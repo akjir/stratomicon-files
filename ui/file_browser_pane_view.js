@@ -111,6 +111,40 @@ export function renderPane(documentObject, refs, model) {
 }
 
 /**
+ * Synchronizes selection, cursor, cut state, and the inline Columns Inspector in place without
+ * replacing entry DOM nodes (preserving native browser `dblclick` delivery and scroll position).
+ * @param {Document} documentObject DOM document factory.
+ * @param {PaneDomRefs} refs Mounted pane DOM refs.
+ * @param {PaneSelectionModel} model Selection and inspector state snapshot.
+ */
+export function syncPaneSelectionDom(documentObject, refs, model) {
+    const items = refs.contentHost.querySelectorAll("[data-sf-entry-path]");
+    for (const item of items) {
+        const entryPath = item.getAttribute("data-sf-entry-path");
+        const isSelected = entryPath !== null && model.selectedIds.has(entryPath);
+        const isCursor = entryPath !== null && model.cursorId === entryPath;
+        const isCut = entryPath !== null && model.cutPaths.has(entryPath);
+        item.classList.toggle("sf-item-selected", isSelected);
+        item.classList.toggle("sf-item-cursor", isCursor);
+        item.classList.toggle("sf-item-cut", isCut);
+        item.setAttribute("aria-selected", String(isSelected));
+    }
+
+    if (model.viewMode === "columns") {
+        const detailCol = /** @type {HTMLElement | null} */ (
+            refs.contentHost.querySelector("[data-sf-columns-inspector]")
+        );
+        if (detailCol) {
+            renderDetailsInspector(documentObject, detailCol, {
+                capabilities: model.capabilities,
+                openWithApps: model.openWithApps,
+                selectedEntries: model.selectedEntries,
+            });
+        }
+    }
+}
+
+/**
  * Builds one compact item row for the left column of `columns` mode (`screenshot-10-46-49`).
  * @param {Document} documentObject DOM document factory.
  * @param {VisiblePaneRow} row Visible row record.
@@ -659,4 +693,16 @@ function renderSearchStrip(refs, model) {
  *   viewMode: "columns" | "grid" | "list",
  *   visibleRows: ReadonlyArray<VisiblePaneRow>,
  * }} PaneRenderModel
+ */
+
+/**
+ * @typedef {{
+ *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
+ *   cursorId: string | null,
+ *   cutPaths: ReadonlySet<string>,
+ *   openWithApps: ReadonlyArray<SystemAppInfo>,
+ *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *   selectedIds: ReadonlySet<string>,
+ *   viewMode: "columns" | "grid" | "list",
+ * }} PaneSelectionModel
  */

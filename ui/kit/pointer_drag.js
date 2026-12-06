@@ -72,7 +72,9 @@ export function createPointerDragController(options) {
             return;
         }
         const wasActive = activeSession.active;
-        releasePointerCaptureSafely(activeSession.captureTarget, activeSession.pointerId);
+        if (wasActive) {
+            releasePointerCaptureSafely(activeSession.captureTarget, activeSession.pointerId);
+        }
         clearHighlight(activeSession);
         activeSession.sourceElement?.classList?.remove("skit-dragging-source");
         if (activeSession.ghostElement?.parentNode) {
@@ -228,7 +230,6 @@ export function createPointerDragController(options) {
             const captureTarget = /** @type {HTMLElement | null} */ (
                 event?.currentTarget ?? event?.target ?? null
             );
-            capturePointerSafely(captureTarget, pointerId);
 
             activeSession = {
                 active: false,
@@ -282,6 +283,7 @@ export function createPointerDragController(options) {
  */
 function activateDragSession(documentObject, session, pointerX, pointerY) {
     session.active = true;
+    capturePointerSafely(session.captureTarget, session.pointerId);
     session.sourceElement?.classList?.add("skit-dragging-source");
     documentObject.body?.classList?.add("skit-is-dragging");
 

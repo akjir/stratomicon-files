@@ -30,7 +30,7 @@ import {
 } from "./file_browser_interactions.js";
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { PLUGIN_ID, VIEWPORT_ID } from "./file_browser_model.js";
-import { buildPaneDom, renderPane } from "./file_browser_pane_view.js";
+import { buildPaneDom, renderPane, syncPaneSelectionDom } from "./file_browser_pane_view.js";
 import { createOverlayService } from "./kit/overlay_service.js";
 import { createPointerDragController } from "./kit/pointer_drag.js";
 import { closeSplit, getActiveTab, openSplit } from "./kit/split_workspace.js";
@@ -128,6 +128,21 @@ export async function activate(context) {
         }
     };
 
+    const renderSelectionOnly = (paneId = null) => {
+        if (lifecycleController.signal.aborted || !controller) {
+            return;
+        }
+        if (paneId === "left" || paneId === "right") {
+            syncMountedPaneSelection(documentObject, state, paneId);
+        } else {
+            syncMountedPaneSelection(documentObject, state, "left");
+            if (state.workspace.split) {
+                syncMountedPaneSelection(documentObject, state, "right");
+            }
+        }
+        renderChromeOnly();
+    };
+
     const renderAllMountedViews = () => {
         if (lifecycleController.signal.aborted || !controller) {
             return;
@@ -147,6 +162,7 @@ export async function activate(context) {
         pluginId,
         renderAll: renderAllMountedViews,
         renderChromeOnly,
+        renderSelectionOnly,
         state,
     });
 
@@ -205,6 +221,17 @@ export async function activate(context) {
             disposers.length = 0;
         },
     };
+}
+
+/**
+ * Builds the set of entry paths currently queued for a clipboard Cut operation.
+ * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
+ * @returns {Set<string>}
+ */
+function buildCutPathsSet(state) {
+    return state.clipboard.mode === "cut"
+        ? new Set(state.clipboard.entries.map((entry) => entry.path))
+        : new Set();
 }
 
 /**
@@ -579,10 +606,7 @@ function renderMountedPane(documentObject, state, controller, paneId) {
     if (!paneState.refs || !tab) {
         return;
     }
-    const cutPaths =
-        state.clipboard.mode === "cut"
-            ? new Set(state.clipboard.entries.map((entry) => entry.path))
-            : new Set();
+    const cutPaths = buildCutPathsSet(state);
 
     renderPane(documentObject, paneState.refs, {
         canGoBack: controller.canGoBack(paneId),
@@ -691,6 +715,28 @@ function subscribeToShellEvents(shell, state, controller, disposers, renderAllMo
             }
         })
     );
+}
+
+/**
+ * Synchronizes selection classes and the inline Columns Inspector for one mounted pane in place.
+ * @param {Document} documentObject DOM document factory.
+ * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
+ * @param {ViewportPaneId} paneId Pane identifier.
+ */
+function syncMountedPaneSelection(documentObject, state, paneId) {
+    const paneState = state.panes[paneId];
+    if (!paneState.refs) {
+        return;
+    }
+    syncPaneSelectionDom(documentObject, paneState.refs, {
+        capabilities: state.capabilities,
+        cursorId: paneState.selection.cursorId,
+        cutPaths: buildCutPathsSet(state),
+        openWithApps: paneState.openWithApps,
+        selectedEntries: getSelectedEntries(state, paneId),
+        selectedIds: paneState.selection.selectedIds,
+        viewMode: resolvePaneViewMode(state, paneId),
+    });
 }
 
 /**

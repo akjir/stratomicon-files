@@ -753,3 +753,239 @@ test("Vault 0.3.0 reactive entity/folder events refresh panes and partial host p
     assert.ok(settingsHost.textContent.includes("Read"));
     roHandle.dispose();
 });
+
+async function simulateRealisticDoubleClick(targetNode, documentObject, modifiers = {}) {
+    const baseEvent = {
+        altKey: Boolean(modifiers.altKey),
+        button: 0,
+        clientX: 40,
+        clientY: 40,
+        ctrlKey: Boolean(modifiers.ctrlKey),
+        metaKey: Boolean(modifiers.metaKey),
+        pointerId: 3,
+        shiftKey: Boolean(modifiers.shiftKey),
+    };
+    targetNode.dispatchEvent({ ...baseEvent, type: "pointerdown" });
+    documentObject.dispatchEvent({ ...baseEvent, type: "pointerup" });
+    targetNode.dispatchEvent({ ...baseEvent, detail: 1, type: "click" });
+    await flushMicrotasks();
+
+    targetNode.dispatchEvent({ ...baseEvent, pointerId: 4, type: "pointerdown" });
+    documentObject.dispatchEvent({ ...baseEvent, pointerId: 4, type: "pointerup" });
+    targetNode.dispatchEvent({ ...baseEvent, detail: 2, type: "click" });
+    targetNode.dispatchEvent({ ...baseEvent, detail: 2, type: "dblclick" });
+    await flushMicrotasks();
+}
+
+test("double-clicking folders opens them like Open folder and double-clicking files opens them in the system viewer across views", async () => {
+    const launched = [];
+    const directories = new Map([
+        [
+            "/home/stefan",
+            [
+                {
+                    childCount: 1,
+                    createdAtMs: 1796550000000,
+                    extension: "",
+                    isDir: true,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "inode/directory",
+                    modifiedAtMs: 1796551000000,
+                    name: "Documents",
+                    path: "/home/stefan/Documents",
+                    permissionsText: "rwxr-xr-x",
+                    sizeBytes: 0,
+                    symlinkTarget: null,
+                },
+                {
+                    childCount: null,
+                    createdAtMs: 1796550000000,
+                    extension: "png",
+                    isDir: false,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "image/png",
+                    modifiedAtMs: 1796551000000,
+                    name: "diagram.png",
+                    path: "/home/stefan/diagram.png",
+                    permissionsText: "rw-r--r--",
+                    sizeBytes: 4096,
+                    symlinkTarget: null,
+                },
+            ],
+        ],
+        [
+            "/home/stefan/Documents",
+            [
+                {
+                    childCount: null,
+                    createdAtMs: 1796550000000,
+                    extension: "pdf",
+                    isDir: false,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "application/pdf",
+                    modifiedAtMs: 1796551000000,
+                    name: "manual.pdf",
+                    path: "/home/stefan/Documents/manual.pdf",
+                    permissionsText: "rw-r--r--",
+                    sizeBytes: 8192,
+                    symlinkTarget: null,
+                },
+            ],
+        ],
+    ]);
+
+    const mockSystemFs = {
+        getCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            return {
+                entries: directories.get(dirPath) ?? [],
+                parentPath: dirPath === "/home/stefan/Documents" ? "/home/stefan" : "/",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+        async listOpenWithApps() {
+            return [{ id: "omaview.desktop", isDefault: true, name: "Media Viewer" }];
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+        },
+        async listRecents() {
+            return [];
+        },
+        async listTrash() {
+            return [];
+        },
+        async openWithApp(filePath, appId) {
+            launched.push({ appId, filePath });
+        },
+    };
+
+    const harness = createMockPluginContext({ systemFs: mockSystemFs });
+    const handle = await activate(harness.context);
+    const leftFooterHost = harness.context.documentObject.createElement("div");
+    harness.context.documentObject.body.appendChild(leftFooterHost);
+    harness.registered.leftFooters[0].mount(leftFooterHost);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    // 1. Click 1 on a file must preserve the row DOM node so Click 2 + dblclick fires on the same node
+    // and launches the file in the OS default system viewer (appId === null).
+    const fileRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/diagram.png"]');
+    assert.ok(fileRow);
+    const fileLabel = fileRow.querySelector(".sf-row-name");
+    assert.ok(fileLabel);
+    fileLabel.dispatchEvent({ button: 0, clientX: 40, clientY: 40, pointerId: 1, type: "pointerdown" });
+    harness.context.documentObject.dispatchEvent({ button: 0, clientX: 40, clientY: 40, pointerId: 1, type: "pointerup" });
+    fileLabel.dispatchEvent({ button: 0, clientX: 40, clientY: 40, detail: 1, type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        harness.viewportHosts.left.contains(fileRow),
+        true,
+        "single-click selection must not detach entry DOM nodes"
+    );
+    assert.equal(
+        harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/diagram.png"]') === fileRow,
+        true,
+        "single-click selection must preserve entry DOM node identity"
+    );
+    assert.equal(fileRow.classList.contains("sf-item-selected"), true);
+
+    fileLabel.dispatchEvent({ button: 0, clientX: 40, clientY: 40, detail: 2, type: "dblclick" });
+    await flushMicrotasks();
+    assert.deepEqual(launched[0], { appId: null, filePath: "/home/stefan/diagram.png" });
+
+    // 2. Rapid Ctrl+Click double-click must not launch files, and double-clicking expand chevron must not navigate.
+    await simulateRealisticDoubleClick(fileLabel, harness.context.documentObject, { ctrlKey: true });
+    assert.equal(launched.length, 1, "Ctrl+dblclick must not launch a file");
+
+    const chevronBtn = harness.viewportHosts.left.querySelector('[data-sf-expand-dir="/home/stefan/Documents"]');
+    assert.ok(chevronBtn);
+    chevronBtn.dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "~", "double-clicking expand chevron must not navigate into folder");
+
+    // 3. Double-clicking while a Shell modal is open must not open folders or launch files.
+    const docsRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/Documents"]');
+    assert.ok(docsRow);
+    harness.setModalOpen(true);
+    docsRow.dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "~", "dblclick must be ignored while modal is open");
+    harness.setModalOpen(false);
+
+    // 4. Realistic double-click on a folder in List view opens the folder like "Open folder".
+    const docsLabel = docsRow.querySelector(".sf-row-name");
+    assert.ok(docsLabel);
+    await simulateRealisticDoubleClick(docsLabel, harness.context.documentObject);
+    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "Documents");
+    assert.ok(harness.viewportHosts.left.textContent.includes("manual.pdf"));
+
+    // 5. Switch to Columns view: single-click updates inline inspector without detaching row; double-click launches file.
+    const viewCycleBtn = leftFooterHost.querySelector("[data-sf-footer-view-mode]");
+    assert.ok(viewCycleBtn);
+    viewCycleBtn.click(); // list -> grid
+    await flushMicrotasks();
+    const pdfTile = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
+    assert.ok(pdfTile);
+    await simulateRealisticDoubleClick(pdfTile, harness.context.documentObject);
+    assert.deepEqual(launched[1], { appId: null, filePath: "/home/stefan/Documents/manual.pdf" });
+
+    viewCycleBtn.click(); // grid -> columns
+    await flushMicrotasks();
+    const pdfColRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
+    assert.ok(pdfColRow);
+    await simulateRealisticDoubleClick(pdfColRow, harness.context.documentObject);
+    assert.equal(
+        harness.viewportHosts.left.contains(pdfColRow),
+        true,
+        "Columns view selection update must not detach compact row DOM"
+    );
+    assert.deepEqual(launched[2], { appId: null, filePath: "/home/stefan/Documents/manual.pdf" });
+
+    handle.dispose();
+
+    // 6. Vault mode: realistic double-click on folder navigates in-pane, and on file opens via system viewer (openFileExternally).
+    const vaultHarness = createMockPluginContext({
+        files: [{ documentId: null, fileName: "guide.md", isNom: false, relativePath: "docs/guide.md", sizeBytes: 120 }],
+        folders: ["docs"],
+    });
+    const vaultHandle = await activate(vaultHarness.context);
+    vaultHarness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    const vaultFolderRow = vaultHarness.viewportHosts.left.querySelector('[data-sf-entry-path="docs"]');
+    assert.ok(vaultFolderRow);
+    await simulateRealisticDoubleClick(vaultFolderRow, vaultHarness.context.documentObject);
+    assert.equal(vaultHarness.getTabsState().panes.left.tabs[0].title, "docs");
+
+    const vaultFileRow = vaultHarness.viewportHosts.left.querySelector('[data-sf-entry-path="docs/guide.md"]');
+    assert.ok(vaultFileRow);
+    await simulateRealisticDoubleClick(vaultFileRow, vaultHarness.context.documentObject);
+    assert.deepEqual(vaultHarness.openedExternally, ["docs/guide.md"]);
+
+    vaultHandle.dispose();
+});

@@ -230,6 +230,60 @@ test("pointer_drag activates after threshold, tracks Ctrl copy mode, drops on ta
     controller.dispose();
 });
 
+test("pointer_drag defers pointer capture until drag threshold is crossed so clicks and double-clicks are not retargeted", () => {
+    const doc = new MockDocument();
+    const captureHost = doc.createElement("div");
+    const sourceEl = doc.createElement("div");
+    captureHost.appendChild(sourceEl);
+    doc.body.appendChild(captureHost);
+
+    const capturedPointers = [];
+    const releasedPointers = [];
+    captureHost.setPointerCapture = (pointerId) => {
+        capturedPointers.push(pointerId);
+    };
+    captureHost.releasePointerCapture = (pointerId) => {
+        releasedPointers.push(pointerId);
+    };
+
+    const controller = createPointerDragController({
+        documentObject: doc,
+        globalObject: {
+            addEventListener: doc.addEventListener.bind(doc),
+            removeEventListener: doc.removeEventListener.bind(doc),
+        },
+        onDrop() {},
+        resolveDropTarget() {
+            return null;
+        },
+    });
+
+    // Stationary click or double-click must never acquire pointer capture on the delegated host.
+    controller.beginDrag(
+        { button: 0, clientX: 40, clientY: 40, ctrlKey: false, currentTarget: captureHost, pointerId: 9 },
+        { items: ["notes.txt"], label: "notes.txt", sourceElement: sourceEl, sourcePaneId: "left" }
+    );
+    doc.dispatchEvent({ clientX: 42, clientY: 41, ctrlKey: false, pointerId: 9, type: "pointermove" });
+    doc.dispatchEvent({ clientX: 42, clientY: 41, ctrlKey: false, pointerId: 9, type: "pointerup" });
+    assert.deepEqual(capturedPointers, [], "stationary click must not call setPointerCapture");
+    assert.deepEqual(releasedPointers, [], "stationary click must not call releasePointerCapture");
+    assert.equal(controller.shouldSuppressClick(), false);
+
+    // Drag moving past threshold acquires capture upon activation and releases on pointerup.
+    controller.beginDrag(
+        { button: 0, clientX: 40, clientY: 40, ctrlKey: false, currentTarget: captureHost, pointerId: 10 },
+        { items: ["notes.txt"], label: "notes.txt", sourceElement: sourceEl, sourcePaneId: "left" }
+    );
+    doc.dispatchEvent({ clientX: 43, clientY: 40, ctrlKey: false, pointerId: 10, type: "pointermove" });
+    assert.deepEqual(capturedPointers, [], "sub-threshold movement must not capture pointer yet");
+    doc.dispatchEvent({ clientX: 70, clientY: 40, ctrlKey: false, pointerId: 10, type: "pointermove" });
+    assert.deepEqual(capturedPointers, [10], "crossing drag threshold must acquire pointer capture");
+    doc.dispatchEvent({ clientX: 70, clientY: 40, ctrlKey: false, pointerId: 10, type: "pointerup" });
+    assert.deepEqual(releasedPointers, [10], "ending active drag must release pointer capture");
+
+    controller.dispose();
+});
+
 test("overlay_service provides safe-DOM prompt, confirm, popover, shortcuts modal, and clean dispose", async () => {
     const doc = new MockDocument();
     const overlay = createOverlayService({

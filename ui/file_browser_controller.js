@@ -108,6 +108,7 @@ export function createPaneRuntimeState() {
         entries: [],
         expandedChildren: new Map(),
         openWithApps: [],
+        openWithAppsEpoch: 0,
         openWithAppsPath: null,
         refs: null,
         refreshEpoch: 0,
@@ -157,6 +158,7 @@ export function resolvePaneViewMode(state, paneId) {
  *   pluginId: string,
  *   renderAll: () => void,
  *   renderChromeOnly: () => void,
+ *   renderSelectionOnly?: (paneId?: ViewportPaneId | null) => void,
  *   state: ExplorerRuntimeState,
  * }} options Controller dependencies.
  * @returns {FileExplorerController}
@@ -170,6 +172,7 @@ export function createFileExplorerController(options) {
         pluginId,
         renderAll,
         renderChromeOnly,
+        renderSelectionOnly,
         state,
     } = options;
     const { config, globalObject, log, shell } = context;
@@ -179,6 +182,9 @@ export function createFileExplorerController(options) {
     let tabContextMenuHandler = () => {};
 
     const isActiveOwner = () => shell.getActiveViewportId() === VIEWPORT_ID;
+
+    const isInteractionBlocked = () =>
+        !isActiveOwner() || Boolean(shell.isModalOpen?.()) || overlays.isModalOpen();
 
     const notifyStatus = (message, tone = "info", undoHandler = null) => {
         if (!lifecycleSignal.aborted && isActiveOwner()) {
@@ -210,6 +216,18 @@ export function createFileExplorerController(options) {
     const syncAllViews = () => {
         syncShellTabs();
         renderAll();
+    };
+
+    /** @param {ViewportPaneId | null} [paneId] */
+    const syncSelectionView = (paneId = null) => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        if (typeof renderSelectionOnly === "function") {
+            renderSelectionOnly(paneId);
+            return;
+        }
+        syncAllViews();
     };
 
     const persistOption = async (key, value) => {
@@ -343,13 +361,27 @@ export function createFileExplorerController(options) {
             selected[0].trashId !== null ||
             !state.capabilities.canOpenWith
         ) {
+            paneState.openWithAppsEpoch += 1;
             paneState.openWithApps = [];
             paneState.openWithAppsPath = null;
             return;
         }
         const targetPath = selected[0].path;
+        if (paneState.openWithAppsPath === targetPath) {
+            return;
+        }
+        const epoch = paneState.openWithAppsEpoch + 1;
+        paneState.openWithAppsEpoch = epoch;
+        paneState.openWithApps = [];
+        paneState.openWithAppsPath = null;
         const apps = await adapter.listOpenWithApps(targetPath).catch(() => []);
-        if (!lifecycleSignal.aborted && paneState.selection.selectedIds.has(targetPath)) {
+        const currentSelected = getSelectedEntries(state, paneId);
+        if (
+            !lifecycleSignal.aborted &&
+            paneState.openWithAppsEpoch === epoch &&
+            currentSelected.length === 1 &&
+            currentSelected[0].path === targetPath
+        ) {
             paneState.openWithApps = apps;
             paneState.openWithAppsPath = targetPath;
         }
@@ -677,6 +709,7 @@ export function createFileExplorerController(options) {
         shell,
         state,
         syncAllViews,
+        syncSelectionView,
     });
     tabContextMenuHandler = builtActions.openTabContextMenu;
 
@@ -721,11 +754,13 @@ export function createFileExplorerController(options) {
             await refreshAllPanes();
         },
         isActiveOwner,
+        isInteractionBlocked,
         loadConfigOptions,
         refreshAllPanes,
         refreshPane,
         scheduleRefresh,
         syncAllViews,
+        syncSelectionView,
         syncShellTabs,
     };
 }
@@ -811,6 +846,7 @@ function normalizeTargetLocation(rawLocation, homeLabel) {
  *   entries: Array<import("./fs_adapter.js").ExplorerEntry>,
  *   expandedChildren: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>,
  *   openWithApps: Array<SystemAppInfo>,
+ *   openWithAppsEpoch: number,
  *   openWithAppsPath: string | null,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs | null,
  *   refreshEpoch: number,
@@ -854,11 +890,13 @@ function normalizeTargetLocation(rawLocation, homeLabel) {
  *   handleFsChangedEvent: (envelope: unknown) => void,
  *   initialize: () => Promise<void>,
  *   isActiveOwner: () => boolean,
+ *   isInteractionBlocked: () => boolean,
  *   loadConfigOptions: () => Promise<void>,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshPane: (paneId: ViewportPaneId) => Promise<void>,
  *   scheduleRefresh: () => void,
  *   syncAllViews: () => void,
+ *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,
  *   syncShellTabs: () => void,
  * }} FileExplorerController
  */

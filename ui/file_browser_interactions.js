@@ -306,7 +306,7 @@ function bindContentDelegationListeners(options) {
             if (dragController.shouldSuppressClick()) {
                 return;
             }
-            const target = /** @type {Element | null} */ (event.target);
+            const target = resolveEventElement(event.target);
             const expandBtn = target?.closest?.("[data-sf-expand-dir]");
             if (expandBtn) {
                 event.stopPropagation();
@@ -345,14 +345,26 @@ function bindContentDelegationListeners(options) {
     refs.contentHost.addEventListener(
         "dblclick",
         (event) => {
-            const target = /** @type {Element | null} */ (event.target);
-            const itemEl = target?.closest?.("[data-sf-entry-path]");
+            if (dragController.shouldSuppressClick() || controller.isInteractionBlocked()) {
+                return;
+            }
+            const mouseEvent = /** @type {MouseEvent} */ (event);
+            if (mouseEvent.ctrlKey || mouseEvent.metaKey || mouseEvent.shiftKey || mouseEvent.altKey) {
+                return;
+            }
+            const target = resolveEventElement(event.target);
+            if (!target || target.closest("[data-sf-expand-dir]") || target.closest("[data-sf-columns-inspector]")) {
+                return;
+            }
+            const itemEl = target.closest("[data-sf-entry-path]");
             if (!itemEl) {
                 return;
             }
             const entryPath = itemEl.getAttribute("data-sf-entry-path");
             const row = state.panes[paneId].visibleRows.find((item) => item.entry.path === entryPath);
             if (row) {
+                event.preventDefault();
+                actions.focusPane(paneId);
                 actions.menuActions.openEntry(paneId, row.entry, null);
             }
         },
@@ -362,7 +374,7 @@ function bindContentDelegationListeners(options) {
     refs.contentHost.addEventListener(
         "contextmenu",
         (event) => {
-            const target = /** @type {Element | null} */ (event.target);
+            const target = resolveEventElement(event.target);
             const itemEl = target?.closest?.("[data-sf-entry-path]");
             if (itemEl) {
                 actions.openEntryContextMenu(paneId, itemEl.getAttribute("data-sf-entry-path"), event);
@@ -380,7 +392,7 @@ function bindContentDelegationListeners(options) {
             if (pointerEvent.button !== 0) {
                 return;
             }
-            const target = /** @type {Element | null} */ (pointerEvent.target);
+            const target = resolveEventElement(pointerEvent.target);
             if (target?.closest?.("[data-sf-expand-dir]") || target?.closest?.("[data-sf-columns-inspector]")) {
                 return;
             }
@@ -453,6 +465,23 @@ function findDropDirectoryInRoot(root, pointerX, pointerY, session, scrollContai
  */
 function isPointInside(rect, x, y) {
     return Boolean(rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
+}
+
+/**
+ * Resolves an event target to its nearest DOM `Element` (unwrapping `Text` nodes safely).
+ * @param {EventTarget | null} rawTarget Incoming event target.
+ * @returns {Element | null}
+ */
+function resolveEventElement(rawTarget) {
+    if (!rawTarget || typeof rawTarget !== "object") {
+        return null;
+    }
+    const node = /** @type {Node} */ (rawTarget);
+    if (node.nodeType === 1) {
+        return /** @type {Element} */ (node);
+    }
+    const parent = node.parentNode;
+    return parent && parent.nodeType === 1 ? /** @type {Element} */ (parent) : null;
 }
 
 /**
@@ -532,7 +561,7 @@ function startMarqueeSelection(startEvent, options) {
 
             const itemRects = collectVisibleItemRects(refs.contentHost);
             selectByMarqueeRect(state.panes[paneId].selection, itemRects, box, additive);
-            controller.syncAllViews();
+            controller.syncSelectionView(paneId);
         },
         { signal: marqueeAbort.signal }
     );
