@@ -21,10 +21,12 @@ import {
     getParentPath,
     isSafeSystemPath,
     isSafeVaultRelativePath,
+    normalizePathForCompare,
     normalizeSortField,
     normalizeViewMode,
     OPTION_FOLDERS_FIRST,
     OPTION_HIDDEN_PLACES,
+    OPTION_PINNED_PATHS,
     OPTION_SHOW_HIDDEN,
     OPTION_SORT_BY,
     OPTION_START_SPLIT,
@@ -81,6 +83,7 @@ export function buildExplorerActions(deps) {
         refreshInspectorApps,
         refreshPane,
         refreshPlaces,
+        renderPaneOnly,
         resolveViewMode,
         schedulePaneSearch,
         shell,
@@ -88,29 +91,73 @@ export function buildExplorerActions(deps) {
         syncAllViews,
         syncSelectionView,
     } = deps;
-    let entryMenuEpoch = 0;
 
-    const toPlaceFolderEntry = (place) => ({
-        childCount: null,
-        createdAtMs: null,
-        documentId: null,
-        extension: "",
-        isDir: true,
-        isExecutable: false,
-        isHidden: false,
-        isNom: false,
-        isReadonly: false,
-        isSymlink: false,
-        mimeType: "inode/directory",
-        modifiedAtMs: null,
-        name: place.label,
-        originalPath: null,
-        path: place.path,
-        permissionsText: null,
-        sizeBytes: 0,
-        symlinkTarget: null,
-        trashId: null,
-    });
+    const syncSelectionAndInspector = (paneId) => {
+        syncSelectionView(paneId);
+        void refreshInspectorApps(paneId).then((changed) => {
+            if (changed && !lifecycleSignal.aborted) {
+                syncSelectionView(paneId);
+            }
+        });
+    };
+
+    const syncPinnedPathMutation = async (previousPath, nextPath) => {
+        const mode = state.capabilities.mode;
+        const targetNorm = normalizePathForCompare(previousPath, mode);
+        let changed = false;
+        /** @type {Array<string>} */
+        const updatedPins = [];
+        for (const pin of state.config.pinnedPaths) {
+            if (normalizePathForCompare(pin, mode) === targetNorm) {
+                changed = true;
+                if (typeof nextPath === "string" && nextPath.length > 0) {
+                    updatedPins.push(nextPath);
+                }
+            } else {
+                updatedPins.push(pin);
+            }
+        }
+        if (!changed || lifecycleSignal.aborted) {
+            return;
+        }
+        state.config.pinnedPaths = updatedPins;
+        await persistOption(OPTION_PINNED_PATHS, updatedPins);
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        await refreshPlaces();
+        if (!lifecycleSignal.aborted) {
+            syncSelectionView(null);
+        }
+    };
+
+    const syncAddressBarDom = (paneId, editing) => {
+        const refs = state.panes[paneId].refs;
+        if (!refs) {
+            return;
+        }
+        refs.breadcrumbs.hidden = editing;
+        refs.addressInput.hidden = !editing;
+    };
+
+    const refreshExpandedListsIfNeeded = (paneId) => {
+        const targets = paneId ? [paneId] : /** @type {Array<ViewportPaneId>} */ (["left", "right"]);
+        for (const targetPaneId of targets) {
+            if (targetPaneId === "right" && !state.workspace.split) {
+                continue;
+            }
+            const tab = getActiveTab(state.workspace, targetPaneId);
+            const paneState = state.panes[targetPaneId];
+            if (
+                resolveViewMode(targetPaneId) === "list" &&
+                tab?.location.kind === "directory" &&
+                tab.expandedDirs.size > 0 &&
+                paneState.expandedChildren.size === 0
+            ) {
+                void refreshPane(targetPaneId);
+            }
+        }
+    };
 
     /** @type {import("./file_browser_menus.js").MenuActionHandlers} */
     const menuActions = {
@@ -120,7 +167,15 @@ export function buildExplorerActions(deps) {
         compressEntries: (paneId, entries) => void fileOps.compressEntries(paneId, entries),
         copyPath: (entry) => void fileOps.copyPath(entry),
         copyToClipboard: (entries) => {
-            const copyable = entries.filter((item) => item && item.trashId === null);
+            if (!state.capabilities.canCopy) {
+                return;
+            }
+            const copyable = entries.filter(
+                (item) =>
+                    Boolean(item) &&
+                    item.trashId === null &&
+                    !(state.capabilities.mode === "vault" && item.isDir)
+            );
             if (copyable.length === 0) {
                 return;
             }
@@ -135,7 +190,12 @@ export function buildExplorerActions(deps) {
             if (!state.capabilities.canWrite) {
                 return;
             }
-            const cuttable = entries.filter((item) => item && item.trashId === null);
+            const cuttable = entries.filter(
+                (item) =>
+                    Boolean(item) &&
+                    item.trashId === null &&
+                    (!item.isDir || state.capabilities.canMoveFolder)
+            );
             if (cuttable.length === 0) {
                 return;
             }
@@ -144,7 +204,7 @@ export function buildExplorerActions(deps) {
             syncSelectionView(null);
         },
         deleteEntriesPermanently: (paneId, entries) => {
-            const deletable = entries.filter((item) => item.trashId === null);
+            const deletable = entries.filter((item) => Boolean(item) && item.trashId === null);
             if (deletable.length > 0) {
                 void fileOps.deletePermanently(paneId, deletable);
             }
@@ -182,19 +242,39 @@ export function buildExplorerActions(deps) {
         previewEntry: (paneId, entry) => fileOps.previewEntry(paneId, entry),
         refreshPane: (paneId) => void refreshPane(paneId),
         renameEntry: (paneId, entry) => void fileOps.renameEntry(paneId, entry),
-        renamePlace: (place) => void fileOps.renameEntry(state.workspace.focusedPaneId, toPlaceFolderEntry(place)),
+        renamePlace: (place) => {
+            void fileOps
+                .renameEntry(state.workspace.focusedPaneId, toPlaceFolderEntry(place))
+                .then((renamedPath) => {
+                    if (renamedPath && !lifecycleSignal.aborted) {
+                        return syncPinnedPathMutation(place.path, renamedPath);
+                    }
+                    return undefined;
+                });
+        },
         restoreTrashEntries: (_paneId, entries) => {
-            const ids = entries.map((item) => item.trashId).filter(Boolean);
+            if (!state.capabilities.canTrash) {
+                return;
+            }
+            const ids = entries.map((item) => item?.trashId ?? null).filter(Boolean);
             if (ids.length === 0) {
                 return;
             }
             void adapter
                 .restoreTrashEntries(ids)
                 .then(async () => {
+                    if (lifecycleSignal.aborted) {
+                        return;
+                    }
                     notifyStatus(`Restored ${ids.length} item${ids.length === 1 ? "" : "s"} from Trash.`, "success");
                     await refreshAllPanes();
                 })
-                .catch((err) => notifyStatus(formatPluginError(err), "error"));
+                .catch(async (err) => {
+                    if (!lifecycleSignal.aborted) {
+                        notifyStatus(formatPluginError(err), "error");
+                        await refreshAllPanes();
+                    }
+                });
         },
         revealInExplorer: (entry) =>
             void adapter.revealInExplorer(entry).catch((err) => notifyStatus(formatPluginError(err), "error")),
@@ -202,32 +282,63 @@ export function buildExplorerActions(deps) {
             const tab = getPane(state.workspace, paneId)?.tabs.find((item) => item.id === tabId);
             void handleToggleSplit(tab?.location ?? null);
         },
-        toggleExecutable: (paneId, entry) =>
+        toggleExecutable: (_paneId, entry) => {
+            if (
+                !state.capabilities.canChmod ||
+                !entry ||
+                entry.isDir ||
+                entry.isSymlink ||
+                entry.trashId !== null
+            ) {
+                return;
+            }
             void adapter
                 .setExecutable(entry.path, !entry.isExecutable)
-                .then(() => refreshPane(paneId))
-                .catch((err) => notifyStatus(formatPluginError(err), "error")),
+                .then(() => {
+                    if (!lifecycleSignal.aborted) {
+                        return refreshAllPanes();
+                    }
+                    return undefined;
+                })
+                .catch((err) => {
+                    if (!lifecycleSignal.aborted) {
+                        notifyStatus(formatPluginError(err), "error");
+                    }
+                });
+        },
         togglePin: (path) => void handleTogglePin(path),
         toggleShowHidden: () => void actions.setShowHidden(!state.config.showHidden),
         toggleSplit: () => void handleToggleSplit(),
         trashEntries: (paneId, entries) => {
-            const trashable = entries.filter((item) => item.trashId === null);
+            const trashable = entries.filter((item) => Boolean(item) && item.trashId === null);
             if (trashable.length > 0) {
                 void fileOps.trashEntries(paneId, trashable);
             }
         },
-        trashPlace: (place) => void fileOps.trashEntries(state.workspace.focusedPaneId, [toPlaceFolderEntry(place)]),
+        trashPlace: (place) => {
+            void fileOps
+                .trashEntries(state.workspace.focusedPaneId, [toPlaceFolderEntry(place)], {
+                    preserveSelection: true,
+                })
+                .then((trashed) => {
+                    if (trashed && !lifecycleSignal.aborted) {
+                        return syncPinnedPathMutation(place.path, null);
+                    }
+                    return undefined;
+                });
+        },
     };
 
     const openTabContextMenu = (paneId, tabId, event) => {
         if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
             return;
         }
-        entryMenuEpoch += 1;
+        event?.preventDefault?.();
+        state.entryMenuEpoch += 1;
         const pane = getPane(state.workspace, paneId);
         shell.showContextMenu(
-            event.clientX ?? 0,
-            event.clientY ?? 0,
+            event?.clientX ?? 0,
+            event?.clientY ?? 0,
             buildTabContextMenu(paneId, tabId, {
                 actions: menuActions,
                 isSplit: state.workspace.split,
@@ -242,7 +353,7 @@ export function buildExplorerActions(deps) {
                 return;
             }
             state.panes[paneId].editingAddress = false;
-            syncAllViews();
+            syncAddressBarDom(paneId, false);
         },
         clearSelection(paneId) {
             const paneState = state.panes[paneId];
@@ -252,12 +363,7 @@ export function buildExplorerActions(deps) {
             paneState.pendingFocusPath = null;
             clearSelection(paneState.selection);
             setTabFocusPath(state.workspace, paneId, null);
-            syncSelectionView(paneId);
-            void refreshInspectorApps(paneId).then(() => {
-                if (!lifecycleSignal.aborted) {
-                    syncSelectionView(paneId);
-                }
-            });
+            syncSelectionAndInspector(paneId);
         },
         commitAddressBar(paneId, rawValue) {
             if (!state.panes[paneId].editingAddress) {
@@ -267,7 +373,7 @@ export function buildExplorerActions(deps) {
             const tab = getActiveTab(state.workspace, paneId);
             const trimmed = String(rawValue ?? "").trim();
             if (trimmed.length === 0 && tab && tab.location.kind !== "directory") {
-                syncAllViews();
+                syncAddressBarDom(paneId, false);
                 return;
             }
             const isSystem = state.capabilities.mode === "system";
@@ -279,13 +385,18 @@ export function buildExplorerActions(deps) {
                 : trimmed === "" || isSafeVaultRelativePath(trimmed);
             if (!isValid) {
                 notifyStatus("Enter a valid folder path.", "error");
-                syncAllViews();
+                syncAddressBarDom(paneId, false);
                 return;
             }
-            if (tab?.location.kind === "directory" && tab.location.path === resolvedPath) {
-                syncAllViews();
+            if (
+                tab?.location.kind === "directory" &&
+                normalizePathForCompare(tab.location.path, state.capabilities.mode) ===
+                    normalizePathForCompare(resolvedPath, state.capabilities.mode)
+            ) {
+                syncAddressBarDom(paneId, false);
                 return;
             }
+            syncAddressBarDom(paneId, false);
             void navigatePane(paneId, {
                 kind: "directory",
                 path: resolvedPath,
@@ -334,13 +445,16 @@ export function buildExplorerActions(deps) {
             }
         },
         handleExternalFileDrop(payload) {
+            if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
+                return;
+            }
             if (!payload || !Array.isArray(payload.paths) || payload.paths.length === 0) {
                 return;
             }
             const paneId = payload.paneId === "right" && state.workspace.split ? "right" : "left";
             focusPane(paneId);
             const hoveredFolder = resolveHoveredDropDirPath(
-                state.panes[paneId].refs?.root ?? null,
+                state.panes[paneId].refs ?? null,
                 payload.clientX,
                 payload.clientY
             );
@@ -357,13 +471,8 @@ export function buildExplorerActions(deps) {
                 modOptions
             );
             setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
-            syncSelectionView(paneId);
+            syncSelectionAndInspector(paneId);
             scrollPaneCursorIntoView(paneState.refs, paneState.selection.cursorId);
-            void refreshInspectorApps(paneId).then(() => {
-                if (!lifecycleSignal.aborted) {
-                    syncSelectionView(paneId);
-                }
-            });
         },
         navigatePanePath(paneId, targetPath) {
             void navigatePane(paneId, {
@@ -392,7 +501,7 @@ export function buildExplorerActions(deps) {
                 return;
             }
             state.panes[paneId].editingAddress = true;
-            syncAllViews();
+            syncAddressBarDom(paneId, true);
             const refs = state.panes[paneId].refs;
             if (refs) {
                 refs.addressInput.value =
@@ -405,7 +514,7 @@ export function buildExplorerActions(deps) {
             if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
                 return;
             }
-            entryMenuEpoch += 1;
+            state.entryMenuEpoch += 1;
             event.preventDefault();
             focusPane(paneId);
             const tab = getActiveTab(state.workspace, paneId);
@@ -417,6 +526,8 @@ export function buildExplorerActions(deps) {
                     canOpenTerminal: state.capabilities.canOpenTerminal,
                     canPaste: state.clipboard.entries.length > 0,
                     canWrite: state.capabilities.canWrite,
+                    capabilities: state.capabilities,
+                    clipboard: state.clipboard,
                     currentDirPath: tab?.location.kind === "directory" ? tab.location.path : null,
                     isSplit: state.workspace.split,
                     paneId,
@@ -428,6 +539,9 @@ export function buildExplorerActions(deps) {
             if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
                 return;
             }
+            if (typeof entryPath !== "string" || entryPath.length === 0) {
+                return;
+            }
             event.preventDefault();
             focusPane(paneId);
             const paneState = state.panes[paneId];
@@ -435,6 +549,8 @@ export function buildExplorerActions(deps) {
             if (!row) {
                 return;
             }
+            const requestEpoch = state.entryMenuEpoch + 1;
+            state.entryMenuEpoch = requestEpoch;
             if (!paneState.selection.selectedIds.has(entryPath)) {
                 paneState.pendingFocusPath = null;
                 selectSingle(paneState.selection, entryPath);
@@ -445,20 +561,27 @@ export function buildExplorerActions(deps) {
             const clientX = event.clientX ?? 0;
             const clientY = event.clientY ?? 0;
             const openMenuNow = () => {
+                const currentRow = paneState.visibleRows.find((item) => item.entry.path === entryPath);
+                const selectedEntries = getSelected(paneId);
+                if (!currentRow || selectedEntries.length === 0) {
+                    return;
+                }
+                const currentTab = getActiveTab(state.workspace, paneId);
                 shell.showContextMenu(
                     clientX,
                     clientY,
-                    buildEntryContextMenu(row.entry, {
+                    buildEntryContextMenu(currentRow.entry, {
                         actions: menuActions,
                         canPaste: state.clipboard.entries.length > 0,
                         capabilities: state.capabilities,
-                        isPinned: state.config.pinnedPaths.includes(row.entry.path),
+                        clipboard: state.clipboard,
+                        isPinned: hasNormalizedPath(state.config.pinnedPaths, currentRow.entry.path, state.capabilities.mode),
                         isSplit: state.workspace.split,
-                        isTrashView: tab?.location.kind === "trash",
+                        isTrashView: currentTab?.location.kind === "trash",
                         openWithApps:
-                            paneState.openWithAppsPath === row.entry.path ? paneState.openWithApps : [],
+                            paneState.openWithAppsPath === currentRow.entry.path ? paneState.openWithApps : [],
                         paneId,
-                        selectedEntries: getSelected(paneId),
+                        selectedEntries,
                     })
                 );
             };
@@ -472,19 +595,19 @@ export function buildExplorerActions(deps) {
                 openMenuNow();
                 return;
             }
-            const requestEpoch = entryMenuEpoch + 1;
-            entryMenuEpoch = requestEpoch;
-            void refreshInspectorApps(paneId).then(() => {
+            void refreshInspectorApps(paneId).then((changed) => {
                 if (
                     lifecycleSignal.aborted ||
-                    entryMenuEpoch !== requestEpoch ||
+                    state.entryMenuEpoch !== requestEpoch ||
                     !isActiveOwner() ||
                     shell.isModalOpen?.() ||
                     overlays.isModalOpen()
                 ) {
                     return;
                 }
-                syncSelectionView(paneId);
+                if (changed) {
+                    syncSelectionView(paneId);
+                }
                 openMenuNow();
             });
         },
@@ -496,7 +619,7 @@ export function buildExplorerActions(deps) {
             if (!place) {
                 return;
             }
-            entryMenuEpoch += 1;
+            state.entryMenuEpoch += 1;
             event.preventDefault();
             shell.showContextMenu(
                 event.clientX ?? 0,
@@ -505,8 +628,9 @@ export function buildExplorerActions(deps) {
                     actions: menuActions,
                     canTrash: state.capabilities.canTrash,
                     canWrite: state.capabilities.canWrite,
+                    capabilities: state.capabilities,
                     isHome: place.kind === "home",
-                    isPinned: state.config.pinnedPaths.includes(place.path),
+                    isPinned: hasNormalizedPath(state.config.pinnedPaths, place.path, state.capabilities.mode),
                 })
             );
         },
@@ -540,23 +664,26 @@ export function buildExplorerActions(deps) {
         resetHiddenPlaces: async () => {
             state.config.hiddenPlaces = [];
             await persistOption(OPTION_HIDDEN_PLACES, []);
+            if (lifecycleSignal.aborted) {
+                return;
+            }
             await refreshPlaces();
-            syncAllViews();
+            if (!lifecycleSignal.aborted) {
+                syncSelectionView(null);
+            }
         },
         selectAllInPane(paneId) {
             const paneState = state.panes[paneId];
             paneState.pendingFocusPath = null;
             selectAll(paneState.selection, paneState.visibleRows.map((row) => row.entry.path));
             setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
-            syncSelectionView(paneId);
-            void refreshInspectorApps(paneId).then(() => {
-                if (!lifecycleSignal.aborted) {
-                    syncSelectionView(paneId);
-                }
-            });
+            syncSelectionAndInspector(paneId);
         },
         selectEntry(paneId, entryPath, modifiers) {
-            entryMenuEpoch += 1;
+            if (typeof entryPath !== "string" || entryPath.length === 0) {
+                return;
+            }
+            state.entryMenuEpoch += 1;
             focusPane(paneId);
             const paneState = state.panes[paneId];
             paneState.pendingFocusPath = null;
@@ -569,16 +696,14 @@ export function buildExplorerActions(deps) {
                 selectSingle(paneState.selection, entryPath);
             }
             setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
-            syncSelectionView(paneId);
-            void refreshInspectorApps(paneId).then(() => {
-                if (!lifecycleSignal.aborted) {
-                    syncSelectionView(paneId);
-                }
-            });
+            syncSelectionAndInspector(paneId);
         },
         setFoldersFirst: async (nextValue) => {
             state.config.foldersFirst = Boolean(nextValue);
             await persistOption(OPTION_FOLDERS_FIRST, state.config.foldersFirst);
+            if (lifecycleSignal.aborted) {
+                return;
+            }
             rebuildAllRows();
             syncAllViews();
         },
@@ -600,18 +725,25 @@ export function buildExplorerActions(deps) {
         setShowHidden: async (nextValue) => {
             state.config.showHidden = Boolean(nextValue);
             await persistOption(OPTION_SHOW_HIDDEN, state.config.showHidden);
-            await refreshAllPanes();
+            if (!lifecycleSignal.aborted) {
+                await refreshAllPanes();
+            }
         },
         setSortBy: async (nextSort) => {
             state.config.sortBy = normalizeSortField(nextSort);
             await persistOption(OPTION_SORT_BY, state.config.sortBy);
+            if (lifecycleSignal.aborted) {
+                return;
+            }
             rebuildAllRows();
             syncAllViews();
         },
         setStartSplit: async (nextValue) => {
             state.config.startSplit = Boolean(nextValue);
             await persistOption(OPTION_START_SPLIT, state.config.startSplit);
-            syncAllViews();
+            if (!lifecycleSignal.aborted) {
+                syncSelectionView(null);
+            }
         },
         setViewMode: async (nextMode, paneId = null) => {
             const normalized = normalizeViewMode(nextMode);
@@ -621,17 +753,21 @@ export function buildExplorerActions(deps) {
                     tab.viewMode = normalized;
                 }
             } else {
-                for (const paneKey of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
-                    const pane = getPane(state.workspace, paneKey);
-                    for (const tab of pane?.tabs ?? []) {
-                        tab.viewMode = null;
-                    }
-                }
+                clearPaneTabViewModes(getPane(state.workspace, "left"));
+                clearPaneTabViewModes(getPane(state.workspace, "right"));
             }
             state.config.viewMode = normalized;
             await persistOption(OPTION_VIEW_MODE, normalized);
+            if (lifecycleSignal.aborted) {
+                return;
+            }
             rebuildAllRows();
-            syncAllViews();
+            if (paneId) {
+                renderPaneOnly(paneId);
+            } else {
+                syncAllViews();
+            }
+            refreshExpandedListsIfNeeded(paneId);
         },
         switchFocusedPane() {
             if (state.workspace.split) {
@@ -639,8 +775,11 @@ export function buildExplorerActions(deps) {
             }
         },
         toggleExpandFolder(paneId, dirPath) {
+            if (typeof dirPath !== "string" || dirPath.length === 0) {
+                return;
+            }
             const tab = getActiveTab(state.workspace, paneId);
-            if (!tab) {
+            if (!tab || tab.location.kind !== "directory") {
                 return;
             }
             if (tab.expandedDirs.has(dirPath)) {
@@ -662,21 +801,55 @@ export function buildExplorerActions(deps) {
             tab.searchOpen = nextOpen;
             if (!nextOpen) {
                 cancelPaneSearchJob(paneId);
-                if (tab.searchQuery) {
+                if (tab.searchQuery.length > 0) {
                     tab.searchQuery = "";
                     void refreshPane(paneId);
                     return;
                 }
             }
-            syncAllViews();
-            if (nextOpen) {
-                state.panes[paneId].refs?.searchInput.focus();
+            const refs = state.panes[paneId].refs;
+            if (refs) {
+                refs.searchBar.hidden = !nextOpen;
+                refs.searchToggleButton.classList.toggle("sf-btn-active", nextOpen);
+                if (nextOpen) {
+                    refs.searchInput.value = tab.searchQuery;
+                    refs.searchInput.focus();
+                }
+                return;
             }
+            renderPaneOnly(paneId);
         },
         undo: () => void fileOps.runUndo(),
     };
 
     return { actions, openTabContextMenu };
+}
+
+/**
+ * Resets per-tab `viewMode` overrides across one pane so global Settings take effect.
+ * @param {{ tabs: Array<import("./kit/split_workspace.js").WorkspaceTab> } | null} pane Target pane state.
+ */
+function clearPaneTabViewModes(pane) {
+    for (const tab of pane?.tabs ?? []) {
+        tab.viewMode = null;
+    }
+}
+
+/**
+ * Returns true when `paths` contains an entry matching `targetPath` under normalized comparison.
+ * @param {ReadonlyArray<string>} paths Candidate path list.
+ * @param {string} targetPath Path to match.
+ * @param {"system" | "vault"} mode Path mode.
+ * @returns {boolean}
+ */
+function hasNormalizedPath(paths, targetPath, mode) {
+    const targetNorm = normalizePathForCompare(targetPath, mode);
+    for (const candidate of paths) {
+        if (normalizePathForCompare(candidate, mode) === targetNorm) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -704,29 +877,84 @@ function hasSelectionInsideDirectory(selection, dirPath, capabilities) {
 }
 
 /**
- * Resolves a hovered `[data-sf-drop-dir]` path inside `paneRoot` for external OS file drops.
- * @param {Element | null} paneRoot Mounted pane root element.
+ * Checks whether `(x, y)` lies inside a positive-area bounding rect.
+ * @param {{ bottom: number, height: number, left: number, right: number, top: number, width: number } | null} rect Rect.
+ * @param {number} x Viewport X coordinate.
+ * @param {number} y Viewport Y coordinate.
+ * @returns {boolean}
+ */
+function isPointInPositiveRect(rect, x, y) {
+    return Boolean(
+        rect &&
+            rect.width > 0 &&
+            rect.height > 0 &&
+            x >= rect.left &&
+            x <= rect.right &&
+            y >= rect.top &&
+            y <= rect.bottom
+    );
+}
+
+/**
+ * Resolves a hovered `[data-sf-drop-dir]` path inside `refs` for external OS file drops,
+ * clipping scrollable body items to the visible scroll container rect.
+ * @param {import("./file_browser_pane_view.js").PaneDomRefs | null} refs Mounted pane DOM refs.
  * @param {number} clientX Pointer viewport X coordinate.
  * @param {number} clientY Pointer viewport Y coordinate.
  * @returns {string | null}
  */
-function resolveHoveredDropDirPath(paneRoot, clientX, clientY) {
-    if (!paneRoot || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+function resolveHoveredDropDirPath(refs, clientX, clientY) {
+    if (!refs?.root || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
         return null;
     }
-    for (const candidate of paneRoot.querySelectorAll("[data-sf-drop-dir]")) {
-        const rect = readBoundingRect(candidate);
+    const columnsList = /** @type {HTMLElement | null} */ (
+        refs.contentHost?.querySelector?.(".sf-columns-list") ?? null
+    );
+    const clipContainer = columnsList ?? refs.body ?? null;
+    const clipRect = clipContainer ? readBoundingRect(clipContainer) : null;
+    for (const candidate of refs.root.querySelectorAll("[data-sf-drop-dir]")) {
         if (
-            rect &&
-            clientX >= rect.left &&
-            clientX <= rect.right &&
-            clientY >= rect.top &&
-            clientY <= rect.bottom
+            clipContainer &&
+            clipRect &&
+            clipContainer.contains(candidate) &&
+            !isPointInPositiveRect(clipRect, clientX, clientY)
         ) {
+            continue;
+        }
+        if (isPointInPositiveRect(readBoundingRect(candidate), clientX, clientY)) {
             return candidate.getAttribute("data-sf-drop-dir");
         }
     }
     return null;
+}
+
+/**
+ * Builds a minimal directory entry for sidebar place Rename/Trash operations using the true basename.
+ * @param {SystemPlaceEntry} place Sidebar place descriptor.
+ * @returns {import("./fs_adapter.js").ExplorerEntry}
+ */
+function toPlaceFolderEntry(place) {
+    return {
+        childCount: null,
+        createdAtMs: null,
+        documentId: null,
+        extension: "",
+        isDir: true,
+        isExecutable: false,
+        isHidden: false,
+        isNom: false,
+        isReadonly: false,
+        isSymlink: false,
+        mimeType: "inode/directory",
+        modifiedAtMs: null,
+        name: extractLocationTitle({ kind: "directory", path: place.path }, place.label),
+        originalPath: null,
+        path: place.path,
+        permissionsText: null,
+        sizeBytes: 0,
+        symlinkTarget: null,
+        trashId: null,
+    };
 }
 
 /**
@@ -754,9 +982,10 @@ function resolveHoveredDropDirPath(paneRoot, clientX, clientY) {
  *   persistOption: (key: string, value: ConfigValue) => Promise<void>,
  *   rebuildAllRows: () => void,
  *   refreshAllPanes: () => Promise<void>,
- *   refreshInspectorApps: (paneId: ViewportPaneId) => Promise<void>,
- *   refreshPane: (paneId: ViewportPaneId) => Promise<void>,
+ *   refreshInspectorApps: (paneId: ViewportPaneId) => Promise<boolean>,
+ *   refreshPane: (paneId: ViewportPaneId) => Promise<"aborted" | "error" | "ok">,
  *   refreshPlaces: () => Promise<void>,
+ *   renderPaneOnly: (paneId: ViewportPaneId) => void,
  *   resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list",
  *   schedulePaneSearch: (paneId: ViewportPaneId) => void,
  *   shell: ShellPluginApi,

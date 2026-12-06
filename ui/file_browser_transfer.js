@@ -14,6 +14,9 @@ import {
     normalizePathForCompare,
 } from "./file_browser_model.js";
 
+const TRAILING_SEPARATORS_PATTERN = /[\\/]+$/;
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
+
 /**
  * Builds a minimal `ExplorerEntry` stub for a known path (for example Trash replacement or OS drop fallback).
  * @param {string} entryPath Absolute or vault-relative entry path.
@@ -46,27 +49,38 @@ export function buildStubEntry(entryPath, name, isDir) {
 }
 
 /**
- * Extracts verified Undo move records from host `succeeded` batch outcomes, excluding replaced targets
- * so Undo never implies restoring an overwritten or trashed sibling.
+ * Extracts verified Undo move records from host `succeeded` batch outcomes, excluding replaced targets,
+ * overwritten batch duplicates, Keep-both renamed destinations, and rootless system entries.
  * @param {ReadonlyArray<SystemFsBatchOutcome>} succeeded Succeeded move outcomes.
  * @param {Map<string, import("./fs_adapter.js").ExplorerEntry>} entryByPath Original entries keyed by source path.
  * @param {ReadonlySet<string>} replacedSourcePaths Source paths that replaced an existing destination entry.
  * @param {"system" | "vault"} mode Active filesystem mode.
+ * @param {ReadonlySet<string> | null} [replacedDestinationPaths] Normalized destination paths replaced during the batch.
  * @returns {Array<{ entry: import("./fs_adapter.js").ExplorerEntry, movedPath: string, parentDir: string }>}
  */
-export function buildUndoMoveRecords(succeeded, entryByPath, replacedSourcePaths, mode) {
+export function buildUndoMoveRecords(
+    succeeded,
+    entryByPath,
+    replacedSourcePaths,
+    mode,
+    replacedDestinationPaths = null
+) {
     const records = [];
     for (const outcome of succeeded) {
-        if (replacedSourcePaths.has(outcome.sourcePath)) {
+        const entry = replacedSourcePaths.has(outcome.sourcePath) ? null : entryByPath.get(outcome.sourcePath);
+        if (!entry || !outcome.destinationPath) {
             continue;
         }
-        const entry = entryByPath.get(outcome.sourcePath);
-        if (entry && outcome.destinationPath) {
-            records.push({
-                entry,
-                movedPath: outcome.destinationPath,
-                parentDir: getParentPath(entry.path, mode) ?? "",
-            });
+        const normalizedDest = normalizePathForCompare(outcome.destinationPath, mode);
+        if (
+            isNormalizedDestinationReplaced(normalizedDest, replacedDestinationPaths, mode) ||
+            extractBasename(outcome.destinationPath) !== entry.name
+        ) {
+            continue;
+        }
+        const parentDir = getParentPath(entry.path, mode);
+        if (parentDir !== null) {
+            records.push({ entry, movedPath: outcome.destinationPath, parentDir });
         }
     }
     return records;
@@ -84,6 +98,12 @@ export function formatTransferStatus(verb, result) {
     const skipCount = result.skipped.length;
     const actionLabel = verb === "Copied" ? "Copy" : "Move";
     if (result.cancelled && okCount === 0 && failCount === 0) {
+        if (skipCount > 0) {
+            return {
+                message: `Skipped ${skipCount} item${skipCount === 1 ? "" : "s"} (remaining cancelled).`,
+                tone: "info",
+            };
+        }
         return { message: `${actionLabel} cancelled.`, tone: "info" };
     }
     if (okCount === 0 && failCount === 0 && skipCount > 0) {
@@ -92,6 +112,9 @@ export function formatTransferStatus(verb, result) {
     if (okCount === 0 && failCount > 0) {
         const reason = result.failed[0].errorCode ?? "operation_failed";
         return { message: `${actionLabel} failed (${reason}).`, tone: "error" };
+    }
+    if (okCount === 0) {
+        return { message: "No items transferred.", tone: "info" };
     }
     if (failCount > 0 || skipCount > 0 || result.cancelled) {
         const details = [];
@@ -134,10 +157,7 @@ export function partitionTransferEntries(entries, targetDir, mode, capabilities)
     let selfTargetCount = 0;
 
     for (const entry of entries) {
-        if (
-            entry.isDir &&
-            isSameOrDescendantPath(entry.path, targetDir, capabilities.mode, capabilities.pathSeparator)
-        ) {
+        if (isSameOrDescendantPath(entry.path, targetDir, capabilities.mode, capabilities.pathSeparator)) {
             selfTargetCount += 1;
             continue;
         }
@@ -189,9 +209,14 @@ export async function runTransferBatch(options) {
     const failed = [];
     /** @type {Set<string>} */
     const replacedSourcePaths = new Set();
+    /** @type {Set<string>} */
+    const replacedDestinationPaths = new Set();
     let cancelled = false;
 
     if (mode === "copy" && sameParentEntries.length > 0) {
+        if (lifecycleSignal.aborted) {
+            return buildTransferSummary(true, succeeded, skipped, failed, replacedSourcePaths, replacedDestinationPaths);
+        }
         const sameResult = await adapter.copyEntries(sameParentEntries, targetDir, {
             conflictPolicy: "rename",
         });
@@ -199,44 +224,27 @@ export async function runTransferBatch(options) {
     }
 
     if (crossDirEntries.length > 0) {
-        const initialResult = await invokeAdapterTransfer(adapter, crossDirEntries, targetDir, mode, "fail");
-        succeeded.push(...initialResult.succeeded);
-        skipped.push(...initialResult.skipped);
-
-        const conflicts = [];
-        for (const item of initialResult.failed) {
-            if (item.errorCode === "system_fs_conflict") {
-                conflicts.push(item);
-            } else {
-                failed.push(item);
-            }
+        if (lifecycleSignal.aborted) {
+            return buildTransferSummary(true, succeeded, skipped, failed, replacedSourcePaths, replacedDestinationPaths);
         }
-
-        if (conflicts.length > 0 && !lifecycleSignal.aborted) {
-            const resolved = await resolveConflictsSequentially({
-                adapter,
-                capabilities,
-                conflicts,
-                entryByPath,
-                lifecycleSignal,
-                mode,
-                overlays,
-                replacedSourcePaths,
-                targetDir,
-            });
-            cancelled = resolved.cancelled;
-            appendBatchResult(resolved, succeeded, skipped, failed);
-        }
+        cancelled = await runCrossDirTransfer({
+            adapter,
+            capabilities,
+            crossDirEntries,
+            entryByPath,
+            failed,
+            lifecycleSignal,
+            mode,
+            overlays,
+            replacedDestinationPaths,
+            replacedSourcePaths,
+            skipped,
+            succeeded,
+            targetDir,
+        });
     }
 
-    return {
-        cancelled,
-        failed,
-        outcomes: [...succeeded, ...skipped, ...failed],
-        replacedSourcePaths,
-        skipped,
-        succeeded,
-    };
+    return buildTransferSummary(cancelled, succeeded, skipped, failed, replacedSourcePaths, replacedDestinationPaths);
 }
 
 /**
@@ -254,18 +262,7 @@ function appendBatchResult(source, succeeded, skipped, failed) {
 
 /**
  * Executes one single-item conflict action (`"skip"`, `"rename"`, or `"replace"`).
- * @param {{
- *   action: string,
- *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
- *   canReplace: boolean,
- *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
- *   conflictOutcome: SystemFsBatchOutcome,
- *   destinationPath: string,
- *   entry: import("./fs_adapter.js").ExplorerEntry,
- *   mode: "copy" | "move",
- *   replacedSourcePaths: Set<string>,
- *   targetDir: string,
- * }} options Conflict execution options.
+ * @param {ConflictActionOptions} options Conflict execution options.
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult>}
  */
 async function applyConflictAction(options) {
@@ -277,7 +274,9 @@ async function applyConflictAction(options) {
         conflictOutcome,
         destinationPath,
         entry,
+        existingTarget,
         mode,
+        replacedDestinationPaths,
         replacedSourcePaths,
         targetDir,
     } = options;
@@ -294,6 +293,7 @@ async function applyConflictAction(options) {
     const replaced = await replaceConflictingEntry(
         adapter,
         entry,
+        existingTarget,
         targetDir,
         destinationPath,
         mode,
@@ -301,8 +301,71 @@ async function applyConflictAction(options) {
     );
     if (replaced.succeeded.length > 0) {
         replacedSourcePaths.add(entry.path);
+        recordReplacedDestination(replacedDestinationPaths, destinationPath, capabilities.mode);
+        if (existingTarget?.path) {
+            recordReplacedDestination(replacedDestinationPaths, existingTarget.path, capabilities.mode);
+        }
     }
     return replaced;
+}
+
+/**
+ * Constructs a monomorphic `TransferExecutionSummary` object.
+ * @param {boolean} cancelled True when transfer was cancelled or aborted.
+ * @param {Array<SystemFsBatchOutcome>} succeeded Succeeded items.
+ * @param {Array<SystemFsBatchOutcome>} skipped Skipped items.
+ * @param {Array<SystemFsBatchOutcome>} failed Failed items.
+ * @param {Set<string>} replacedSourcePaths Source paths that replaced existing items.
+ * @param {Set<string>} replacedDestinationPaths Normalized destination paths replaced in this batch.
+ * @returns {TransferExecutionSummary}
+ */
+function buildTransferSummary(
+    cancelled,
+    succeeded,
+    skipped,
+    failed,
+    replacedSourcePaths,
+    replacedDestinationPaths
+) {
+    return {
+        cancelled,
+        failed,
+        outcomes: [...succeeded, ...skipped, ...failed],
+        replacedDestinationPaths,
+        replacedSourcePaths,
+        skipped,
+        succeeded,
+    };
+}
+
+/**
+ * Extracts the final non-empty basename segment from a file or folder path.
+ * @param {string} entryPath File or folder path.
+ * @returns {string}
+ */
+function extractBasename(entryPath) {
+    const trimmed = String(entryPath ?? "").replace(TRAILING_SEPARATORS_PATTERN, "");
+    if (trimmed.length === 0) {
+        return "";
+    }
+    const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+    return lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed;
+}
+
+/**
+ * Extracts a structured string error `.code` from `error`, or returns `fallbackCode`.
+ * @param {unknown} error Caught exception.
+ * @param {string} fallbackCode Default code when unavailable.
+ * @returns {string}
+ */
+function extractErrorCode(error, fallbackCode) {
+    if (error && typeof error === "object") {
+        const rawCode = /** @type {{ code?: unknown }} */ (error).code;
+        if (typeof rawCode === "string" && rawCode.length > 0) {
+            return rawCode;
+        }
+    }
+    return fallbackCode;
 }
 
 /**
@@ -318,6 +381,26 @@ function invokeAdapterTransfer(adapter, entries, targetDir, mode, conflictPolicy
     return mode === "copy"
         ? adapter.copyEntries(entries, targetDir, { conflictPolicy })
         : adapter.moveEntries(entries, targetDir, { conflictPolicy });
+}
+
+/**
+ * Returns true when `normalizedDest` matches a destination replaced later in the same batch.
+ * @param {string} normalizedDest Normalized destination path.
+ * @param {ReadonlySet<string> | null} replacedDestinationPaths Replaced normalized paths.
+ * @param {"system" | "vault"} mode Active filesystem mode.
+ * @returns {boolean}
+ */
+function isNormalizedDestinationReplaced(normalizedDest, replacedDestinationPaths, mode) {
+    if (!replacedDestinationPaths || replacedDestinationPaths.size === 0) {
+        return false;
+    }
+    if (replacedDestinationPaths.has(normalizedDest)) {
+        return true;
+    }
+    if (mode === "vault" || WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedDest)) {
+        return replacedDestinationPaths.has(normalizedDest.toLowerCase());
+    }
+    return false;
 }
 
 /**
@@ -350,20 +433,49 @@ function promptConflictChoice(options) {
 }
 
 /**
+ * Records a normalized replaced destination path (plus lowercase key on case-insensitive modes).
+ * @param {Set<string>} targetSet Destination tracking set.
+ * @param {string} rawPath Replaced destination path.
+ * @param {"system" | "vault"} mode Active filesystem mode.
+ */
+function recordReplacedDestination(targetSet, rawPath, mode) {
+    const normalized = normalizePathForCompare(rawPath, mode);
+    if (normalized.length === 0) {
+        return;
+    }
+    targetSet.add(normalized);
+    if (mode === "vault" || WINDOWS_DRIVE_PREFIX_PATTERN.test(normalized)) {
+        targetSet.add(normalized.toLowerCase());
+    }
+}
+
+/**
  * Replaces an existing colliding target cleanly: moves the existing target to OS Trash when supported
  * (supporting both files and folders safely), or falls back to host overwrite / permanent replacement.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Source entry.
+ * @param {import("./fs_adapter.js").ExplorerEntry | null} existingTarget Existing target entry metadata when known.
  * @param {string} targetDir Destination directory path.
  * @param {string} destinationPath Full colliding destination path.
  * @param {"copy" | "move"} mode Transfer mode.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult>}
  */
-async function replaceConflictingEntry(adapter, entry, targetDir, destinationPath, mode, capabilities) {
+async function replaceConflictingEntry(
+    adapter,
+    entry,
+    existingTarget,
+    targetDir,
+    destinationPath,
+    mode,
+    capabilities
+) {
     try {
         if (capabilities.mode === "system" && capabilities.canTrash) {
-            await adapter.trashEntries([buildStubEntry(destinationPath, entry.name, entry.isDir)]);
+            const targetIsDir = existingTarget?.isDir ?? entry.isDir;
+            const targetPath = existingTarget?.path || destinationPath;
+            const targetName = existingTarget?.name || entry.name;
+            await adapter.trashEntries([buildStubEntry(targetPath, targetName, targetIsDir)]);
             return invokeAdapterTransfer(adapter, [entry], targetDir, mode, "fail");
         }
 
@@ -372,17 +484,17 @@ async function replaceConflictingEntry(adapter, entry, targetDir, destinationPat
             overwriteResult.succeeded.length === 0 &&
             overwriteResult.failed.some((item) => item.errorCode === "system_fs_conflict");
         if (stillConflicted && capabilities.mode === "system" && capabilities.canDeleteNonNom) {
-            const existingTarget = await adapter.statPath(destinationPath);
-            if (existingTarget?.isDir) {
-                await adapter.deletePermanently([existingTarget]);
-                return invokeAdapterTransfer(adapter, [entry], targetDir, mode, "fail");
+            const resolvedTarget = existingTarget ?? (await adapter.statPath(destinationPath).catch(() => null));
+            if (resolvedTarget && (resolvedTarget.isDir || entry.isDir !== resolvedTarget.isDir)) {
+                await adapter.deletePermanently([resolvedTarget]);
+                return invokeAdapterTransfer(adapter, [entry], targetDir, mode, "overwrite");
             }
         }
         return overwriteResult;
-    } catch {
+    } catch (error) {
         const failedItem = {
             destinationPath: null,
-            errorCode: "replace_failed",
+            errorCode: extractErrorCode(error, "replace_failed"),
             sourcePath: entry.path,
             status: "error",
         };
@@ -395,11 +507,13 @@ async function replaceConflictingEntry(adapter, entry, targetDir, destinationPat
  * @param {import("./fs_adapter.js").ExplorerEntry | null} existingTarget Existing target entry metadata when known.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @param {"copy" | "move"} mode Transfer mode.
+ * @param {string} [destinationPath] Intended destination path for case-collision checks.
  * @returns {boolean}
  */
-function resolveCanReplaceTarget(existingTarget, capabilities, mode) {
+function resolveCanReplaceTarget(existingTarget, capabilities, mode, destinationPath = "") {
     if (capabilities.mode === "system") {
-        return capabilities.canTrash || capabilities.canWrite;
+        const canTransfer = mode === "copy" ? capabilities.canCopy : capabilities.canWrite;
+        return Boolean(canTransfer && (capabilities.canTrash || capabilities.canWrite));
     }
     if (!existingTarget) {
         return mode === "copy" ? capabilities.canCopy : capabilities.canWrite;
@@ -408,9 +522,15 @@ function resolveCanReplaceTarget(existingTarget, capabilities, mode) {
         return capabilities.canDeleteNonNom;
     }
     if (mode === "copy") {
-        return capabilities.canCopy;
+        if (!capabilities.canCopy) {
+            return false;
+        }
+        if (destinationPath && existingTarget.path !== destinationPath) {
+            return capabilities.canDeleteNonNom || Boolean(existingTarget.documentId);
+        }
+        return true;
     }
-    return capabilities.canDeleteNonNom || Boolean(existingTarget.documentId);
+    return capabilities.canWrite && (capabilities.canDeleteNonNom || Boolean(existingTarget.documentId));
 }
 
 /**
@@ -431,22 +551,22 @@ function resolveConflictDialogMessage(capabilities, canReplace) {
 
 /**
  * Resolves a list of colliding transfer outcomes sequentially while respecting `Apply to all` and cancellation.
- * @param {{
- *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
- *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
- *   conflicts: ReadonlyArray<SystemFsBatchOutcome>,
- *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
- *   lifecycleSignal: AbortSignal,
- *   mode: "copy" | "move",
- *   overlays: import("./kit/overlay_service.js").OverlayService,
- *   replacedSourcePaths: Set<string>,
- *   targetDir: string,
- * }} options Conflict resolution parameters.
+ * @param {ConflictSequenceOptions} options Conflict resolution parameters.
  * @returns {Promise<{ cancelled: boolean, failed: Array<SystemFsBatchOutcome>, skipped: Array<SystemFsBatchOutcome>, succeeded: Array<SystemFsBatchOutcome> }>}
  */
 async function resolveConflictsSequentially(options) {
-    const { adapter, capabilities, conflicts, entryByPath, lifecycleSignal, mode, overlays, replacedSourcePaths, targetDir } =
-        options;
+    const {
+        adapter,
+        capabilities,
+        conflicts,
+        entryByPath,
+        lifecycleSignal,
+        mode,
+        overlays,
+        replacedDestinationPaths,
+        replacedSourcePaths,
+        targetDir,
+    } = options;
     const targetFolderLabel = extractLocationTitle(
         { kind: "directory", path: targetDir },
         capabilities.homeLabel
@@ -472,6 +592,7 @@ async function resolveConflictsSequentially(options) {
             overlays,
             remainingCount: conflicts.length - index,
             rememberedAction,
+            replacedDestinationPaths,
             replacedSourcePaths,
             targetDir,
             targetFolderLabel,
@@ -488,21 +609,8 @@ async function resolveConflictsSequentially(options) {
 }
 
 /**
- * Handles one colliding entry: checks destination metadata, prompts if needed, and applies the chosen policy.
- * @param {{
- *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
- *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
- *   conflictOutcome: SystemFsBatchOutcome,
- *   entry: import("./fs_adapter.js").ExplorerEntry | null,
- *   lifecycleSignal: AbortSignal,
- *   mode: "copy" | "move",
- *   overlays: import("./kit/overlay_service.js").OverlayService,
- *   remainingCount: number,
- *   rememberedAction: string | null,
- *   replacedSourcePaths: Set<string>,
- *   targetDir: string,
- *   targetFolderLabel: string,
- * }} options Single-item conflict context.
+ * Handles one colliding entry: checks destination metadata only when needed, prompts if needed, and applies policy.
+ * @param {ConflictStepOptions} options Single-item conflict context.
  * @returns {Promise<{ cancelled: boolean, rememberedAction: string | null, result: import("./fs_adapter.js").TransferBatchResult }>}
  */
 async function resolveOneConflictStep(options) {
@@ -516,6 +624,7 @@ async function resolveOneConflictStep(options) {
         overlays,
         remainingCount,
         rememberedAction,
+        replacedDestinationPaths,
         replacedSourcePaths,
         targetDir,
         targetFolderLabel,
@@ -538,12 +647,20 @@ async function resolveOneConflictStep(options) {
         capabilities.mode,
         capabilities.pathSeparator
     );
-    const existingTarget = await adapter.statPath(destinationPath).catch(() => null);
-    const canReplace = resolveCanReplaceTarget(existingTarget, capabilities, mode);
+    const needsTargetStat = rememberedAction === null || rememberedAction === "replace";
+    const existingTarget = needsTargetStat
+        ? await adapter.statPath(destinationPath).catch(() => null)
+        : null;
+    if (lifecycleSignal.aborted) {
+        return { cancelled: true, rememberedAction, result: emptyResult };
+    }
+    const canReplace = needsTargetStat
+        ? resolveCanReplaceTarget(existingTarget, capabilities, mode, destinationPath)
+        : false;
 
     let action = rememberedAction;
     let nextRemembered = rememberedAction;
-    if (action === null) {
+    if (action === null || (action === "replace" && !canReplace)) {
         const decision = await promptConflictChoice({
             canReplace,
             capabilities,
@@ -570,7 +687,9 @@ async function resolveOneConflictStep(options) {
         conflictOutcome,
         destinationPath,
         entry,
+        existingTarget,
         mode,
+        replacedDestinationPaths,
         replacedSourcePaths,
         targetDir,
     });
@@ -578,10 +697,121 @@ async function resolveOneConflictStep(options) {
 }
 
 /**
+ * Runs the cross-directory transfer phase and any subsequent sequential conflict resolution.
+ * @param {CrossDirTransferOptions} options Cross-directory transfer context.
+ * @returns {Promise<boolean>} True when cancelled or aborted.
+ */
+async function runCrossDirTransfer(options) {
+    const {
+        adapter,
+        capabilities,
+        crossDirEntries,
+        entryByPath,
+        failed,
+        lifecycleSignal,
+        mode,
+        overlays,
+        replacedDestinationPaths,
+        replacedSourcePaths,
+        skipped,
+        succeeded,
+        targetDir,
+    } = options;
+    const initialResult = await invokeAdapterTransfer(adapter, crossDirEntries, targetDir, mode, "fail");
+    succeeded.push(...initialResult.succeeded);
+    skipped.push(...initialResult.skipped);
+
+    const conflicts = [];
+    for (const item of initialResult.failed) {
+        if (item.errorCode === "system_fs_conflict") {
+            conflicts.push(item);
+        } else {
+            failed.push(item);
+        }
+    }
+    if (conflicts.length === 0) {
+        return false;
+    }
+    if (lifecycleSignal.aborted) {
+        return true;
+    }
+    const resolved = await resolveConflictsSequentially({
+        adapter,
+        capabilities,
+        conflicts,
+        entryByPath,
+        lifecycleSignal,
+        mode,
+        overlays,
+        replacedDestinationPaths,
+        replacedSourcePaths,
+        targetDir,
+    });
+    appendBatchResult(resolved, succeeded, skipped, failed);
+    return resolved.cancelled;
+}
+
+/**
+ * @typedef {{
+ *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
+ *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
+ *   mode: "copy" | "move",
+ *   replacedDestinationPaths: Set<string>,
+ *   replacedSourcePaths: Set<string>,
+ *   targetDir: string,
+ * }} ConflictTransferBase
+ */
+
+/**
+ * @typedef {ConflictTransferBase & {
+ *   action: string,
+ *   canReplace: boolean,
+ *   conflictOutcome: SystemFsBatchOutcome,
+ *   destinationPath: string,
+ *   entry: import("./fs_adapter.js").ExplorerEntry,
+ *   existingTarget: import("./fs_adapter.js").ExplorerEntry | null,
+ * }} ConflictActionOptions
+ */
+
+/**
+ * @typedef {ConflictTransferBase & {
+ *   conflicts: ReadonlyArray<SystemFsBatchOutcome>,
+ *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
+ *   lifecycleSignal: AbortSignal,
+ *   overlays: import("./kit/overlay_service.js").OverlayService,
+ * }} ConflictSequenceOptions
+ */
+
+/**
+ * @typedef {ConflictTransferBase & {
+ *   conflictOutcome: SystemFsBatchOutcome,
+ *   entry: import("./fs_adapter.js").ExplorerEntry | null,
+ *   lifecycleSignal: AbortSignal,
+ *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   remainingCount: number,
+ *   rememberedAction: string | null,
+ *   targetFolderLabel: string,
+ * }} ConflictStepOptions
+ */
+
+/**
+ * @typedef {ConflictTransferBase & {
+ *   crossDirEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
+ *   failed: Array<SystemFsBatchOutcome>,
+ *   lifecycleSignal: AbortSignal,
+ *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   skipped: Array<SystemFsBatchOutcome>,
+ *   succeeded: Array<SystemFsBatchOutcome>,
+ * }} CrossDirTransferOptions
+ */
+
+/**
  * @typedef {{
  *   cancelled: boolean,
  *   failed: Array<SystemFsBatchOutcome>,
  *   outcomes: Array<SystemFsBatchOutcome>,
+ *   replacedDestinationPaths?: Set<string>,
  *   replacedSourcePaths: Set<string>,
  *   skipped: Array<SystemFsBatchOutcome>,
  *   succeeded: Array<SystemFsBatchOutcome>,

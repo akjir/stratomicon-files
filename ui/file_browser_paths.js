@@ -6,12 +6,27 @@
  * collision-free duplicate naming, and control/BiDi sanitization for `stratomicon-files`.
  */
 
+const CONSECUTIVE_SLASHES_PATTERN = /\/{2,}/g;
 const INTERNAL_METADATA_DIR = ".stratomicon";
+const LEADING_SEPARATORS_PATTERN = /^[\\/]+/;
 const MAX_PATH_BYTES = 256;
 const MAX_PATH_SEGMENTS = 32;
+const MAX_SEGMENT_BYTES = 255;
 const MAX_SYSTEM_PATH_BYTES = 4096;
-const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:(?:[\\/]|$)/;
+const POSIX_ROOT_ONLY_PATTERN = /^\/+$/;
+const TRAILING_DOTS_AND_SPACES_PATTERN = /[\s.]+$/;
+const TRAILING_SEPARATORS_PATTERN = /[\\/]+$/;
+const TRAILING_SLASHES_PATTERN = /\/+$/;
+const TRAILING_WHITESPACE_PATTERN = /\s$/;
+const UTF8_ENCODER = new TextEncoder();
+const WINDOWS_DRIVE_ONLY_PATTERN = /^[A-Za-z]:$/;
+const WINDOWS_DRIVE_OR_ROOT_PATTERN = /^[A-Za-z]:[\\/]?$/;
+const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:[\\/]/;
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 const WINDOWS_DRIVE_ROOT_PATTERN = /^[A-Za-z]:\/$/;
+const WINDOWS_DRIVE_ROOT_TRAILING_PATTERN = /^[A-Za-z]:[\\/]+$/;
+const WINDOWS_ILLEGAL_CHARS_PATTERN = /[<>:"|?*]/;
+const WINDOWS_RESERVED_DEVICE_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
 /**
  * Splits a vault or system directory path into clickable Folio-style breadcrumb segments.
@@ -32,33 +47,37 @@ export function buildBreadcrumbSegments(rawPath, options = {}) {
 }
 
 /**
- * Generates a collision-free duplicate filename (`notes copy.nom`, `notes copy 2.nom`).
- * @param {string} baseName Original file or folder name.
+ * Generates a collision-free duplicate filename (`notes copy.nom`, `notes copy 2.nom`)
+ * bounded to 255 UTF-8 bytes without colliding across same-millisecond calls.
+ * @param {string} originalName Original file or folder name.
  * @param {Iterable<string>} existingNames Existing sibling entry names.
+ * @param {{ alreadyLowercaseSet?: boolean }} [options] Optional pre-lowercased set hint.
  * @returns {string}
  */
-export function buildUniqueCopyName(baseName, existingNames) {
-    const occupied = new Set();
-    for (const name of existingNames) {
-        occupied.add(String(name).toLowerCase());
-    }
-    const { extension, stem } = splitNameStemAndExtension(baseName);
+export function buildUniqueCopyName(originalName, existingNames, options = {}) {
+    const occupied =
+        options?.alreadyLowercaseSet === true && existingNames instanceof Set
+            ? existingNames
+            : buildLowercaseNameSet(existingNames);
+    const { extension, stem } = splitNameStemAndExtension(originalName);
     const suffix = extension ? `.${extension}` : "";
-    const firstCandidate = `${stem} copy${suffix}`;
+    const firstCandidate = buildBoundedCopyCandidate(stem, " copy", suffix);
     if (!occupied.has(firstCandidate.toLowerCase())) {
         return firstCandidate;
     }
-    for (let counter = 2; counter <= 999; counter += 1) {
-        const candidate = `${stem} copy ${counter}${suffix}`;
+    const maxCounter = Math.max(999, occupied.size + 2);
+    for (let counter = 2; counter <= maxCounter; counter += 1) {
+        const candidate = buildBoundedCopyCandidate(stem, ` copy ${counter}`, suffix);
         if (!occupied.has(candidate.toLowerCase())) {
             return candidate;
         }
     }
-    return `${stem} copy ${Date.now()}${suffix}`;
+    return buildBoundedCopyCandidate(stem, ` copy ${maxCounter + 1}`, suffix);
 }
 
 /**
  * Expands a leading `~`, `~/...`, or `~\...` shorthand against `homePath` using `separator`.
+ * Preserves POSIX `"/"` and Windows drive roots (`"C:\\"` / `"C:/"`) without doubling separators.
  * @param {string} rawPath Candidate user-entered system path.
  * @param {string} homePath Resolved absolute home directory path.
  * @param {"/" | "\\"} [separator] Native platform separator.
@@ -66,7 +85,7 @@ export function buildUniqueCopyName(baseName, existingNames) {
  */
 export function expandHomeShorthand(rawPath, homePath, separator = "/") {
     const trimmed = String(rawPath ?? "").trim();
-    const cleanHome = String(homePath ?? "").replace(/[\\/]+$/, "");
+    const cleanHome = stripTrailingSeparatorsPreservingRoot(homePath);
     if (!cleanHome) {
         return trimmed;
     }
@@ -76,25 +95,13 @@ export function expandHomeShorthand(rawPath, homePath, separator = "/") {
     if (!trimmed.startsWith("~/") && !trimmed.startsWith("~\\")) {
         return trimmed;
     }
-    const remainder = trimmed.slice(2).replace(/^[\\/]+/, "");
+    const remainder = trimmed.slice(2).replace(LEADING_SEPARATORS_PATTERN, "");
     if (remainder.length === 0) {
         return cleanHome;
     }
     const normalizedTail = separator === "\\" ? remainder.replace(/\//g, "\\") : remainder.replace(/\\/g, "/");
-    return `${cleanHome}${separator}${normalizedTail}`;
-}
-
-/**
- * Extracts a lowercase extension without leading dot (`""` for dotfiles or extensionless files).
- * @param {string} fileName Base filename.
- * @returns {string}
- */
-export function extractLowercaseExtension(fileName) {
-    const dotIndex = fileName.lastIndexOf(".");
-    if (dotIndex <= 0 || dotIndex === fileName.length - 1) {
-        return "";
-    }
-    return fileName.slice(dotIndex + 1).toLowerCase();
+    const joiner = cleanHome.endsWith("/") || cleanHome.endsWith("\\") ? "" : separator;
+    return `${cleanHome}${joiner}${normalizedTail}`;
 }
 
 /**
@@ -114,15 +121,31 @@ export function extractLocationTitle(location, homeLabel = "Vault") {
     if (rawPath.length === 0) {
         return homeLabel;
     }
-    const trimmed = rawPath.replace(/[\\/]+$/, "");
+    const trimmed = rawPath.replace(TRAILING_SEPARATORS_PATTERN, "");
     if (trimmed.length === 0) {
         return "/";
     }
-    if (/^[A-Za-z]:$/.test(trimmed)) {
+    if (WINDOWS_DRIVE_ONLY_PATTERN.test(trimmed)) {
         return `${trimmed}\\`;
     }
     const parts = trimmed.split(/[\\/]/).filter(Boolean);
     return parts[parts.length - 1] ?? homeLabel;
+}
+
+/**
+ * Extracts a lowercase extension without leading dot (`""` for non-strings, dotfiles, or extensionless files).
+ * @param {unknown} fileName Base filename.
+ * @returns {string}
+ */
+export function extractLowercaseExtension(fileName) {
+    if (typeof fileName !== "string") {
+        return "";
+    }
+    const dotIndex = fileName.lastIndexOf(".");
+    if (dotIndex <= 0 || dotIndex === fileName.length - 1) {
+        return "";
+    }
+    return fileName.slice(dotIndex + 1).toLowerCase();
 }
 
 /**
@@ -134,17 +157,18 @@ export function extractLocationTitle(location, homeLabel = "Vault") {
 export function getParentPath(rawPath, mode = "vault") {
     const trimmed = String(rawPath ?? "").trim();
     if (mode === "vault") {
-        if (trimmed.length === 0) {
+        const normalizedVault = trimmed.replace(TRAILING_SLASHES_PATTERN, "");
+        if (normalizedVault.length === 0) {
             return null;
         }
-        const slashIndex = trimmed.lastIndexOf("/");
-        return slashIndex >= 0 ? trimmed.slice(0, slashIndex) : "";
+        const slashIndex = normalizedVault.lastIndexOf("/");
+        return slashIndex >= 0 ? normalizedVault.slice(0, slashIndex) : "";
     }
-    if (trimmed === "/" || trimmed.length === 0 || /^[A-Za-z]:[\\/]?$/.test(trimmed)) {
+    if (trimmed === "/" || trimmed.length === 0 || WINDOWS_DRIVE_OR_ROOT_PATTERN.test(trimmed)) {
         return null;
     }
     const separator = trimmed.includes("\\") ? "\\" : "/";
-    const normalized = trimmed.replace(/[\\/]+$/, "");
+    const normalized = trimmed.replace(TRAILING_SEPARATORS_PATTERN, "");
     const lastSep = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
     if (lastSep < 0) {
         return null;
@@ -153,23 +177,29 @@ export function getParentPath(rawPath, mode = "vault") {
         return "/";
     }
     const parent = normalized.slice(0, lastSep);
-    return /^[A-Za-z]:$/.test(parent) ? `${parent}${separator}` : parent;
+    return WINDOWS_DRIVE_ONLY_PATTERN.test(parent) ? `${parent}${separator}` : parent;
 }
 
 /**
- * Returns true when `candidate` is a valid single filename or folder name segment.
+ * Returns true when `candidate` is a valid cross-platform single filename or folder name segment (`<= 255` UTF-8 bytes).
  * @param {unknown} candidate Raw segment text.
  * @returns {boolean}
  */
 export function isSafeSingleSegment(candidate) {
-    if (typeof candidate !== "string" || candidate.includes("/")) {
+    if (typeof candidate !== "string" || candidate.length === 0 || candidate.includes("/")) {
+        return false;
+    }
+    if (exceedsUtf8ByteLimit(candidate, MAX_SEGMENT_BYTES)) {
+        return false;
+    }
+    if (WINDOWS_ILLEGAL_CHARS_PATTERN.test(candidate)) {
         return false;
     }
     return isSafeVaultRelativePath(candidate);
 }
 
 /**
- * Validates a desktop Windows or Linux absolute path free of traversal, NUL, and BiDi/control chars.
+ * Validates a desktop Windows or Linux absolute path free of traversal, UNC, ADS, NUL, and BiDi/control chars.
  * @param {unknown} candidate Candidate desktop path.
  * @returns {boolean}
  */
@@ -177,16 +207,11 @@ export function isSafeSystemPath(candidate) {
     if (typeof candidate !== "string" || candidate.length === 0) {
         return false;
     }
-    if (new TextEncoder().encode(candidate).length > MAX_SYSTEM_PATH_BYTES) {
+    if (exceedsUtf8ByteLimit(candidate, MAX_SYSTEM_PATH_BYTES)) {
         return false;
     }
-    if (candidate.trim() !== candidate) {
+    if (candidate.trim() !== candidate || candidate.startsWith("//") || hasForbiddenControlOrBidi(candidate)) {
         return false;
-    }
-    for (let index = 0; index < candidate.length; index += 1) {
-        if (isForbiddenControlOrBidiCode(candidate.charCodeAt(index))) {
-            return false;
-        }
     }
     const isPosix =
         candidate.startsWith("/") ||
@@ -198,14 +223,14 @@ export function isSafeSystemPath(candidate) {
         return false;
     }
     const remainder = isWindows ? candidate.slice(2) : candidate;
-    return !remainder
-        .split(/[\\/]/)
-        .filter(Boolean)
-        .some((segment) => segment === "." || segment === "..");
+    if (isWindows && remainder.includes(":")) {
+        return false;
+    }
+    return !remainder.split(/[\\/]/).filter(Boolean).some(isInvalidSystemSegment);
 }
 
 /**
- * Validates a clean vault-relative path free of traversal, controls, encoded slashes, and `.stratomicon`.
+ * Validates a clean vault-relative path free of traversal, controls, encoded slashes, reserved devices, and `.stratomicon`.
  * @param {unknown} candidate Candidate relative path.
  * @returns {boolean}
  */
@@ -213,7 +238,7 @@ export function isSafeVaultRelativePath(candidate) {
     if (typeof candidate !== "string" || candidate.length === 0) {
         return false;
     }
-    if (new TextEncoder().encode(candidate).length > MAX_PATH_BYTES) {
+    if (exceedsUtf8ByteLimit(candidate, MAX_PATH_BYTES)) {
         return false;
     }
     if (candidate.trim() !== candidate || candidate.startsWith("/") || candidate.endsWith("/")) {
@@ -242,6 +267,13 @@ export function isSameOrDescendantPath(ancestorPath, candidatePath, mode = "vaul
     if (normalizedAncestor === normalizedCandidate) {
         return true;
     }
+    if (
+        mode === "system" &&
+        WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedAncestor) &&
+        normalizedAncestor.toLowerCase() === normalizedCandidate.toLowerCase()
+    ) {
+        return true;
+    }
     return resolveImmediateChildPath(candidatePath, ancestorPath, mode, separator) !== null;
 }
 
@@ -257,11 +289,11 @@ export function joinDirectoryPath(parentPath, childName, mode = "vault", separat
     if (mode === "vault") {
         return parentPath.length > 0 ? `${parentPath}/${childName}` : childName;
     }
-    const sep = separator === "\\" || parentPath.includes("\\") ? "\\" : "/";
+    const effectiveSeparator = separator === "\\" || parentPath.includes("\\") ? "\\" : "/";
     if (parentPath.endsWith("/") || parentPath.endsWith("\\")) {
         return `${parentPath}${childName}`;
     }
-    return `${parentPath}${sep}${childName}`;
+    return `${parentPath}${effectiveSeparator}${childName}`;
 }
 
 /**
@@ -273,7 +305,7 @@ export function joinDirectoryPath(parentPath, childName, mode = "vault", separat
 export function normalizePathForCompare(rawPath, mode = "vault") {
     const trimmed = String(rawPath ?? "").trim();
     if (mode === "vault") {
-        return trimmed.replace(/^\/+|\/+$/g, "");
+        return trimmed.replace(CONSECUTIVE_SLASHES_PATTERN, "/").replace(/^\/+|\/+$/g, "");
     }
     return normalizeSystemComparisonPath(trimmed);
 }
@@ -298,13 +330,22 @@ export function resolveImmediateChildPath(descendantPath, ancestorPath, mode = "
 }
 
 /**
- * Strips C0/DEL/C1 control and Unicode BiDi override code units from untrusted text.
- * @param {string} text Raw text.
+ * Strips C0/DEL/C1 control and Unicode BiDi override code units from untrusted text,
+ * stopping early once `maxLength` safe characters are collected.
+ * @param {unknown} text Raw text.
+ * @param {number} [maxLength] Optional upper bound on retained characters.
  * @returns {string}
  */
-export function stripControlCharacters(text) {
+export function stripControlCharacters(text, maxLength = Infinity) {
+    if (typeof text !== "string" || text.length === 0) {
+        return "";
+    }
+    const limit = typeof maxLength === "number" && !Number.isNaN(maxLength) ? maxLength : Infinity;
+    if (limit <= 0) {
+        return "";
+    }
     let result = "";
-    for (let index = 0; index < text.length; index += 1) {
+    for (let index = 0; index < text.length && result.length < limit; index += 1) {
         if (!isForbiddenControlOrBidiCode(text.charCodeAt(index))) {
             result += text[index];
         }
@@ -313,7 +354,7 @@ export function stripControlCharacters(text) {
 }
 
 /**
- * Checks whether all vault-relative path segments satisfy containment and internal-dir rules.
+ * Checks whether all vault-relative path segments satisfy containment, reserved-device, and internal-dir rules.
  * @param {Array<string>} segments Split path segments.
  * @returns {boolean}
  */
@@ -323,10 +364,17 @@ function areVaultSegmentsSafe(segments) {
     }
     for (let index = 0; index < segments.length; index += 1) {
         const segment = segments[index];
-        if (segment.length === 0 || segment === "." || segment === "..") {
+        if (segment.length === 0 || segment.endsWith(".") || TRAILING_WHITESPACE_PATTERN.test(segment)) {
             return false;
         }
-        if (index === 0 && segment.toLowerCase() === INTERNAL_METADATA_DIR) {
+        const stripped = segment.trim().replace(TRAILING_DOTS_AND_SPACES_PATTERN, "");
+        if (stripped.length === 0 || stripped === "." || stripped === "..") {
+            return false;
+        }
+        if (stripped.toLowerCase() === INTERNAL_METADATA_DIR) {
+            return false;
+        }
+        if (isWindowsReservedDeviceName(segment)) {
             return false;
         }
     }
@@ -334,50 +382,110 @@ function areVaultSegmentsSafe(segments) {
 }
 
 /**
- * Builds breadcrumbs for Linux/Windows desktop system paths, collapsing `homePath` into `~`.
- * @param {string} rawPath Absolute system path.
+ * Formats one duplicate filename candidate guaranteed to fit within `MAX_SEGMENT_BYTES` UTF-8 bytes.
+ * @param {string} stem Base filename stem.
+ * @param {string} copyTag Copy marker suffix (e.g. `" copy"`, `" copy 2"`).
+ * @param {string} suffix Optional leading-dot extension suffix.
+ * @returns {string}
+ */
+function buildBoundedCopyCandidate(stem, copyTag, suffix) {
+    const candidate = `${stem}${copyTag}${suffix}`;
+    if (!exceedsUtf8ByteLimit(candidate, MAX_SEGMENT_BYTES)) {
+        return candidate;
+    }
+    const copyTagBytes = UTF8_ENCODER.encode(copyTag).length;
+    const suffixBytes = UTF8_ENCODER.encode(suffix).length;
+    if (copyTagBytes + suffixBytes <= MAX_SEGMENT_BYTES) {
+        const truncatedStem = truncateUtf8ByCodePoints(stem, MAX_SEGMENT_BYTES - copyTagBytes - suffixBytes);
+        if (truncatedStem.length > 0) {
+            return `${truncatedStem}${copyTag}${suffix}`;
+        }
+        return `${copyTag.trimStart()}${suffix}`;
+    }
+    const cleanTag = copyTag.trimStart();
+    const cleanTagBytes = UTF8_ENCODER.encode(cleanTag).length;
+    const truncatedSuffix = truncateUtf8ByCodePoints(suffix, MAX_SEGMENT_BYTES - cleanTagBytes);
+    return `${cleanTag}${truncatedSuffix}`;
+}
+
+/**
+ * Builds a lowercased `Set<string>` from an arbitrary iterable of sibling entry names.
+ * @param {Iterable<string>} existingNames Existing sibling entry names.
+ * @returns {Set<string>}
+ */
+function buildLowercaseNameSet(existingNames) {
+    const occupied = new Set();
+    for (const name of existingNames) {
+        occupied.add(String(name).toLowerCase());
+    }
+    return occupied;
+}
+
+/**
+ * Builds breadcrumbs for Linux/Windows desktop system paths, expanding `~` and collapsing `homePath`.
+ * @param {string} rawPath Absolute or tilde-prefixed system path.
  * @param {string} homePath User home directory path.
  * @param {string} homeLabel Display label for home (`"~"`).
- * @param {string} separator Platform path separator.
+ * @param {"/" | "\\"} separator Platform path separator.
  * @returns {Array<{ label: string, path: string }>}
  */
 function buildSystemBreadcrumbs(rawPath, homePath, homeLabel, separator) {
-    const normalizedHome = homePath.replace(/[\\/]+$/, "");
-    const normalizedPath = rawPath.replace(/[\\/]+$/, "");
-
-    if (
-        normalizedHome.length > 0 &&
-        (normalizedPath === normalizedHome ||
-            normalizedPath.startsWith(`${normalizedHome}/`) ||
-            normalizedPath.startsWith(`${normalizedHome}\\`))
-    ) {
-        const crumbs = [{ label: homeLabel, path: normalizedHome }];
-        const relativeTail = normalizedPath.slice(normalizedHome.length).replace(/^[\\/]+/, "");
-        let running = normalizedHome;
-        for (const segment of relativeTail.split(/[\\/]/).filter(Boolean)) {
-            running = `${running}${separator}${segment}`;
-            crumbs.push({ label: segment, path: running });
-        }
-        return crumbs;
+    const expandedPath = expandHomeShorthand(rawPath, homePath, separator);
+    const homeCrumbs = buildSystemHomeBreadcrumbs(expandedPath, homePath, homeLabel, separator);
+    if (homeCrumbs !== null) {
+        return homeCrumbs;
     }
 
-    if (WINDOWS_DRIVE_PATTERN.test(rawPath)) {
-        const driveRoot = `${rawPath.slice(0, 2)}${separator}`;
+    if (WINDOWS_DRIVE_PATTERN.test(expandedPath)) {
+        const driveRoot = `${expandedPath.slice(0, 2)}${separator}`;
         const crumbs = [{ label: driveRoot, path: driveRoot }];
         let running = driveRoot;
-        for (const segment of rawPath.slice(2).split(/[\\/]/).filter(Boolean)) {
-            running = running.endsWith(separator)
-                ? `${running}${segment}`
-                : `${running}${separator}${segment}`;
+        for (const segment of expandedPath.slice(2).split(/[\\/]/).filter(Boolean)) {
+            running = joinDirectoryPath(running, segment, "system", separator);
             crumbs.push({ label: segment, path: running });
         }
         return crumbs;
     }
 
     const crumbs = [{ label: "/", path: "/" }];
-    let running = "";
-    for (const segment of rawPath.split("/").filter(Boolean)) {
-        running = `${running}/${segment}`;
+    let running = "/";
+    for (const segment of expandedPath.split("/").filter(Boolean)) {
+        running = joinDirectoryPath(running, segment, "system", "/");
+        crumbs.push({ label: segment, path: running });
+    }
+    return crumbs;
+}
+
+/**
+ * Builds home-collapsed system breadcrumbs when `expandedPath` equals or sits inside `homePath`, or returns `null`.
+ * @param {string} expandedPath Tilde-expanded system path.
+ * @param {string} homePath User home directory path.
+ * @param {string} homeLabel Display label for home (`"~"`).
+ * @param {"/" | "\\"} separator Platform path separator.
+ * @returns {Array<{ label: string, path: string }> | null}
+ */
+function buildSystemHomeBreadcrumbs(expandedPath, homePath, homeLabel, separator) {
+    const normalizedHome = stripTrailingSeparatorsPreservingRoot(homePath);
+    if (normalizedHome.length === 0) {
+        return null;
+    }
+    const compareHome = normalizeSystemComparisonPath(normalizedHome);
+    const comparePath = normalizeSystemComparisonPath(expandedPath);
+    const caseInsensitive = WINDOWS_DRIVE_PREFIX_PATTERN.test(compareHome);
+    const homeSegments = compareHome === "/" ? [] : compareHome.split("/").filter(Boolean);
+    const pathSegments = comparePath === "/" ? [] : comparePath.split("/").filter(Boolean);
+
+    if (compareHome.startsWith("/") !== comparePath.startsWith("/")) {
+        return null;
+    }
+    if (compareHome !== "/" && !matchesSystemPrefixSegments(pathSegments, homeSegments, caseInsensitive)) {
+        return null;
+    }
+    const crumbs = [{ label: homeLabel, path: normalizedHome }];
+    let running = normalizedHome;
+    for (let index = homeSegments.length; index < pathSegments.length; index += 1) {
+        const segment = pathSegments[index];
+        running = joinDirectoryPath(running, segment, "system", separator);
         crumbs.push({ label: segment, path: running });
     }
     return crumbs;
@@ -400,6 +508,36 @@ function buildVaultBreadcrumbs(rawPath, homeLabel) {
         crumbs.push({ label: segment, path: running });
     }
     return crumbs;
+}
+
+/**
+ * Checks whether `text` exceeds `maxBytes` when UTF-8 encoded without allocating on obvious bounds.
+ * @param {string} text Candidate string.
+ * @param {number} maxBytes Maximum inclusive UTF-8 byte count.
+ * @returns {boolean}
+ */
+function exceedsUtf8ByteLimit(text, maxBytes) {
+    if (text.length > maxBytes) {
+        return true;
+    }
+    if (text.length * 3 <= maxBytes) {
+        return false;
+    }
+    return UTF8_ENCODER.encode(text).length > maxBytes;
+}
+
+/**
+ * Returns true when any code unit in `text` is a forbidden control or BiDi override scalar.
+ * @param {string} text Candidate string.
+ * @returns {boolean}
+ */
+function hasForbiddenControlOrBidi(text) {
+    for (let index = 0; index < text.length; index += 1) {
+        if (isForbiddenControlOrBidiCode(text.charCodeAt(index))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -439,27 +577,69 @@ function isForbiddenControlOrBidiCode(code) {
 }
 
 /**
- * Normalizes a system path into forward-slash comparison form while preserving POSIX and drive roots.
+ * Returns true when a system path segment resolves to empty, `.`, or `..` after trimming spaces and trailing dots.
+ * @param {string} segment Individual system path segment.
+ * @returns {boolean}
+ */
+function isInvalidSystemSegment(segment) {
+    const stripped = segment.trim().replace(TRAILING_DOTS_AND_SPACES_PATTERN, "");
+    return stripped.length === 0 || stripped === "." || stripped === "..";
+}
+
+/**
+ * Returns true when `segment` matches a Windows reserved DOS device name (bare or before its first `.`).
+ * @param {string} segment Candidate path segment.
+ * @returns {boolean}
+ */
+function isWindowsReservedDeviceName(segment) {
+    const firstDot = segment.indexOf(".");
+    const base = (firstDot >= 0 ? segment.slice(0, firstDot) : segment).trim();
+    return WINDOWS_RESERVED_DEVICE_PATTERN.test(base);
+}
+
+/**
+ * Returns true when `pathSegments` starts with `prefixSegments` under case-sensitive or case-insensitive matching.
+ * @param {ReadonlyArray<string>} pathSegments Target path segments.
+ * @param {ReadonlyArray<string>} prefixSegments Required prefix segments.
+ * @param {boolean} caseInsensitive Whether comparison folds ASCII/Unicode case.
+ * @returns {boolean}
+ */
+function matchesSystemPrefixSegments(pathSegments, prefixSegments, caseInsensitive) {
+    if (pathSegments.length < prefixSegments.length) {
+        return false;
+    }
+    for (let index = 0; index < prefixSegments.length; index += 1) {
+        const left = caseInsensitive ? pathSegments[index].toLowerCase() : pathSegments[index];
+        const right = caseInsensitive ? prefixSegments[index].toLowerCase() : prefixSegments[index];
+        if (left !== right) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Normalizes a system path into collapsed forward-slash comparison form while preserving POSIX and drive roots.
  * @param {string} rawPath Raw absolute system path.
  * @returns {string}
  */
 function normalizeSystemComparisonPath(rawPath) {
-    const slashed = rawPath.replace(/\\/g, "/");
-    if (/^\/+$/.test(slashed)) {
+    const slashed = rawPath.replace(/\\/g, "/").replace(CONSECUTIVE_SLASHES_PATTERN, "/");
+    if (POSIX_ROOT_ONLY_PATTERN.test(slashed)) {
         return "/";
     }
-    if (/^[A-Za-z]:\/+$/.test(slashed) || /^[A-Za-z]:$/.test(slashed)) {
+    if (WINDOWS_DRIVE_ROOT_PATTERN.test(slashed) || WINDOWS_DRIVE_ONLY_PATTERN.test(slashed)) {
         return `${slashed[0].toUpperCase()}:/`;
     }
-    const trimmed = slashed.replace(/\/+$/, "");
-    if (/^[A-Za-z]:\//.test(trimmed)) {
+    const trimmed = slashed.replace(TRAILING_SLASHES_PATTERN, "");
+    if (WINDOWS_DRIVE_PREFIX_PATTERN.test(trimmed)) {
         return `${trimmed[0].toUpperCase()}${trimmed.slice(1)}`;
     }
     return trimmed;
 }
 
 /**
- * Resolves the immediate child directory inside a desktop system `ancestorPath`.
+ * Resolves the immediate child directory inside a desktop system `ancestorPath`, preserving original child casing.
  * @param {string} descendantPath Trimmed descendant path.
  * @param {string} ancestorPath Trimmed ancestor path.
  * @param {string} separator Platform separator.
@@ -481,26 +661,29 @@ function resolveSystemImmediateChild(descendantPath, ancestorPath, separator) {
         const firstSegment = normalizedDescendant.slice(1).split("/")[0];
         return firstSegment ? joinDirectoryPath("/", firstSegment, "system", "/") : null;
     }
-    if (WINDOWS_DRIVE_ROOT_PATTERN.test(normalizedAncestor)) {
-        if (
-            !normalizedDescendant.startsWith(normalizedAncestor) ||
-            normalizedDescendant.length <= normalizedAncestor.length
-        ) {
-            return null;
-        }
-        const firstSegment = normalizedDescendant.slice(normalizedAncestor.length).split("/")[0];
-        const driveRoot = `${ancestorPath.slice(0, 2)}${effectiveSeparator}`;
-        return firstSegment ? joinDirectoryPath(driveRoot, firstSegment, "system", effectiveSeparator) : null;
-    }
-    const prefix = `${normalizedAncestor}/`;
-    if (!normalizedDescendant.startsWith(prefix)) {
+
+    const caseInsensitive = WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedAncestor);
+    if (
+        caseInsensitive !== WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedDescendant) ||
+        normalizedAncestor.startsWith("/") !== normalizedDescendant.startsWith("/")
+    ) {
         return null;
     }
-    const firstSegment = normalizedDescendant.slice(prefix.length).split("/")[0];
+    const ancestorSegments = normalizedAncestor.split("/").filter(Boolean);
+    const descendantSegments = normalizedDescendant.split("/").filter(Boolean);
+    if (
+        descendantSegments.length <= ancestorSegments.length ||
+        !matchesSystemPrefixSegments(descendantSegments, ancestorSegments, caseInsensitive)
+    ) {
+        return null;
+    }
+    const firstSegment = descendantSegments[ancestorSegments.length];
     if (!firstSegment) {
         return null;
     }
-    const cleanedAncestor = ancestorPath.replace(/[\\/]+$/, "");
+    const cleanedAncestor = WINDOWS_DRIVE_ROOT_PATTERN.test(normalizedAncestor)
+        ? `${ancestorPath.slice(0, 2)}${effectiveSeparator}`
+        : stripTrailingSeparatorsPreservingRoot(ancestorPath);
     return joinDirectoryPath(cleanedAncestor, firstSegment, "system", effectiveSeparator);
 }
 
@@ -511,8 +694,8 @@ function resolveSystemImmediateChild(descendantPath, ancestorPath, separator) {
  * @returns {string | null}
  */
 function resolveVaultImmediateChild(descendantPath, ancestorPath) {
-    const cleanedDescendant = descendantPath.replace(/^\/+|\/+$/g, "");
-    const cleanedAncestor = ancestorPath.replace(/^\/+|\/+$/g, "");
+    const cleanedDescendant = descendantPath.replace(CONSECUTIVE_SLASHES_PATTERN, "/").replace(/^\/+|\/+$/g, "");
+    const cleanedAncestor = ancestorPath.replace(CONSECUTIVE_SLASHES_PATTERN, "/").replace(/^\/+|\/+$/g, "");
     if (cleanedDescendant.length === 0) {
         return null;
     }
@@ -542,4 +725,67 @@ function splitNameStemAndExtension(baseName) {
         extension: baseName.slice(dotIndex + 1),
         stem: baseName.slice(0, dotIndex),
     };
+}
+
+/**
+ * Strips trailing path separators while preserving POSIX `"/"` and Windows drive roots (`"C:\\"` / `"C:/"`).
+ * @param {unknown} rawPath Candidate directory path.
+ * @returns {string}
+ */
+function stripTrailingSeparatorsPreservingRoot(rawPath) {
+    const value = String(rawPath ?? "").trim();
+    if (value.length === 0) {
+        return "";
+    }
+    if (POSIX_ROOT_ONLY_PATTERN.test(value)) {
+        return "/";
+    }
+    if (WINDOWS_DRIVE_ROOT_TRAILING_PATTERN.test(value)) {
+        return value.slice(0, 3);
+    }
+    return value.replace(TRAILING_SEPARATORS_PATTERN, "");
+}
+
+/**
+ * Truncates `text` to at most `maxBytes` UTF-8 bytes along Unicode code-point boundaries.
+ * @param {string} text Input string.
+ * @param {number} maxBytes Maximum inclusive UTF-8 byte count.
+ * @returns {string}
+ */
+function truncateUtf8ByCodePoints(text, maxBytes) {
+    if (maxBytes <= 0 || text.length === 0) {
+        return "";
+    }
+    if (!exceedsUtf8ByteLimit(text, maxBytes)) {
+        return text;
+    }
+    let result = "";
+    let usedBytes = 0;
+    for (const character of text) {
+        const charBytes = utf8ByteLengthForCodePoint(character.codePointAt(0) ?? 0);
+        if (usedBytes + charBytes > maxBytes) {
+            break;
+        }
+        result += character;
+        usedBytes += charBytes;
+    }
+    return result;
+}
+
+/**
+ * Computes the UTF-8 encoded byte length of one Unicode code point.
+ * @param {number} codePoint Unicode scalar value or surrogate code unit.
+ * @returns {number}
+ */
+function utf8ByteLengthForCodePoint(codePoint) {
+    if (codePoint <= 0x7f) {
+        return 1;
+    }
+    if (codePoint <= 0x7ff) {
+        return 2;
+    }
+    if (codePoint <= 0xffff) {
+        return 3;
+    }
+    return 4;
 }

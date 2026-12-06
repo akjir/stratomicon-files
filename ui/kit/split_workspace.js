@@ -231,6 +231,9 @@ export function goBack(workspace, paneId) {
     }
     tab.historyIndex -= 1;
     tab.location = cloneLocation(tab.history[tab.historyIndex]);
+    tab.searchQuery = "";
+    tab.searchOpen = false;
+    tab.expandedDirs.clear();
     return true;
 }
 
@@ -247,6 +250,9 @@ export function goForward(workspace, paneId) {
     }
     tab.historyIndex += 1;
     tab.location = cloneLocation(tab.history[tab.historyIndex]);
+    tab.searchQuery = "";
+    tab.searchOpen = false;
+    tab.expandedDirs.clear();
     return true;
 }
 
@@ -257,6 +263,9 @@ export function goForward(workspace, paneId) {
  * @returns {{ moved: boolean, splitChanged: boolean }}
  */
 export function moveTab(workspace, moveRequest) {
+    if (!moveRequest || typeof moveRequest !== "object") {
+        return { moved: false, splitChanged: false };
+    }
     const { sourcePaneId, tabId, targetIndex, targetPaneId } = moveRequest;
     const sourcePane = getPane(workspace, sourcePaneId);
     const targetPane = getPane(workspace, targetPaneId);
@@ -271,6 +280,10 @@ export function moveTab(workspace, moveRequest) {
 
     if (sourcePaneId === targetPaneId) {
         return reorderTabInPane(sourcePane, sourceIndex, targetIndex);
+    }
+
+    if (targetPane.tabs.length >= MAX_TABS_PER_PANE) {
+        return { moved: false, splitChanged: false };
     }
 
     // Prevent emptying the sole unsplit left pane by dragging its only tab into right.
@@ -290,14 +303,16 @@ export function moveTab(workspace, moveRequest) {
         splitChanged = true;
     }
 
-    const clampedIndex = Math.max(0, Math.min(targetIndex, targetPane.tabs.length));
+    const normalizedIndex = Number.isFinite(targetIndex)
+        ? Math.trunc(targetIndex)
+        : targetPane.tabs.length;
+    const clampedIndex = Math.max(0, Math.min(normalizedIndex, targetPane.tabs.length));
     targetPane.tabs.splice(clampedIndex, 0, movingTab);
     targetPane.activeTabId = movingTab.id;
     workspace.focusedPaneId = targetPaneId;
 
     if (sourcePane.tabs.length === 0) {
-        closeSplit(workspace, targetPaneId);
-        splitChanged = true;
+        splitChanged = closeSplit(workspace, targetPaneId) || splitChanged;
     } else if (sourcePane.activeTabId === tabId) {
         sourcePane.activeTabId = sourcePane.tabs[Math.min(sourceIndex, sourcePane.tabs.length - 1)].id;
     }
@@ -314,9 +329,11 @@ export function moveTab(workspace, moveRequest) {
  * @returns {WorkspaceTab | null}
  */
 export function navigateTab(workspace, paneId, nextLocation, options = {}) {
-    const tab = getActiveTab(workspace, paneId);
+    const resolvedPaneId = paneId === "right" && workspace.split ? "right" : "left";
+    const safeOptions = options ?? {};
+    const tab = getActiveTab(workspace, resolvedPaneId);
     if (!tab) {
-        return openTab(workspace, paneId, nextLocation);
+        return openTab(workspace, resolvedPaneId, nextLocation);
     }
     const normalized = cloneLocation(nextLocation);
     const sameLocation =
@@ -324,7 +341,7 @@ export function navigateTab(workspace, paneId, nextLocation, options = {}) {
     tab.location = normalized;
     tab.searchQuery = "";
     tab.searchOpen = false;
-    if (sameLocation && !options.replaceHistory) {
+    if (sameLocation && !safeOptions.replaceHistory) {
         tab.history[tab.historyIndex] = normalized;
         return tab;
     }
@@ -332,7 +349,7 @@ export function navigateTab(workspace, paneId, nextLocation, options = {}) {
         tab.expandedDirs.clear();
     }
 
-    if (options.replaceHistory) {
+    if (safeOptions.replaceHistory) {
         tab.history[tab.historyIndex] = normalized;
         if (!sameLocation) {
             tab.historyFocusPaths[tab.historyIndex] = null;
@@ -380,24 +397,29 @@ export function openSplit(workspace, rightLocation = null) {
  * @returns {WorkspaceTab}
  */
 export function openTab(workspace, paneId, location = null) {
-    const pane = getPane(workspace, paneId) ?? workspace.panes.left;
+    const resolvedPaneId = paneId === "right" && workspace.split ? "right" : "left";
+    const pane = workspace.panes[resolvedPaneId];
     const resolvedLocation = cloneLocation(
-        location ?? getActiveTab(workspace, paneId)?.location ?? workspace.defaultLocation
+        location ?? getActiveTab(workspace, resolvedPaneId)?.location ?? workspace.defaultLocation
     );
     if (pane.tabs.length >= MAX_TABS_PER_PANE) {
         const reused = pane.tabs[pane.tabs.length - 1];
+        reused.expandedDirs.clear();
         reused.location = resolvedLocation;
         reused.history = [resolvedLocation];
         reused.historyFocusPaths = [null];
         reused.historyIndex = 0;
+        reused.searchOpen = false;
+        reused.searchQuery = "";
+        reused.viewMode = null;
         pane.activeTabId = reused.id;
-        workspace.focusedPaneId = paneId;
+        workspace.focusedPaneId = resolvedPaneId;
         return reused;
     }
     const tab = createTabRecord(workspace, resolvedLocation);
     pane.tabs.push(tab);
     pane.activeTabId = tab.id;
-    workspace.focusedPaneId = paneId;
+    workspace.focusedPaneId = resolvedPaneId;
     return tab;
 }
 
@@ -479,8 +501,11 @@ function createTabRecord(workspace, location) {
  * @returns {{ moved: boolean, splitChanged: boolean }}
  */
 function reorderTabInPane(pane, sourceIndex, targetIndex) {
+    const normalizedIndex = Number.isFinite(targetIndex)
+        ? Math.trunc(targetIndex)
+        : pane.tabs.length;
     const [movingTab] = pane.tabs.splice(sourceIndex, 1);
-    const adjustedIndex = sourceIndex < targetIndex ? targetIndex - 1 : targetIndex;
+    const adjustedIndex = sourceIndex < normalizedIndex ? normalizedIndex - 1 : normalizedIndex;
     const clampedIndex = Math.max(0, Math.min(adjustedIndex, pane.tabs.length));
     pane.tabs.splice(clampedIndex, 0, movingTab);
     pane.activeTabId = movingTab.id;

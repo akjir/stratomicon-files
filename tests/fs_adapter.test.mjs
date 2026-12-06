@@ -421,3 +421,600 @@ test("fs_adapter Vault mode enforces conflictPolicy (fail, skip, rename, overwri
         ]
     );
 });
+
+test("fs_adapter System-FS validates paths everywhere, expands ~, hardens payloads, and fixes duplicate/transfer edge cases", async () => {
+    const capturedCalls = [];
+    let placesMode = "throw";
+    let copyOutcomeMode = "malformed";
+    const mockSystemFs = {
+        async compressEntries(paths, archivePath, options) {
+            capturedCalls.push({ archivePath, op: "compress", options, paths });
+        },
+        async copyEntries(sourcePaths, targetDir, options) {
+            capturedCalls.push({ op: "copy", options, sourcePaths, targetDir });
+            if (copyOutcomeMode === "malformed") {
+                return { unexpected: true };
+            }
+            if (copyOutcomeMode === "legacy") {
+                return undefined;
+            }
+            if (copyOutcomeMode === "trailing-slash") {
+                return [
+                    { destinationPath: `${targetDir}/docs copy/`, errorCode: null, sourcePath: sourcePaths[0], status: "ok" },
+                ];
+            }
+            return [
+                { destinationPath: `${targetDir}/ok.txt`, errorCode: null, sourcePath: sourcePaths[0], status: "ok" },
+                { destinationPath: null, errorCode: "system_fs_denied", sourcePath: sourcePaths[1], status: "error" },
+            ];
+        },
+        async createDirectory(parentPath, name) {
+            capturedCalls.push({ name, op: "mkdir", parentPath });
+        },
+        async createFile(parentPath, name) {
+            capturedCalls.push({ name, op: "mkfile", parentPath });
+        },
+        async deletePermanently(paths) {
+            capturedCalls.push({ op: "delete", paths });
+        },
+        getCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: true,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            capturedCalls.push({ dirPath, op: "list" });
+            return {
+                entries: [
+                    null,
+                    "bad-entry",
+                    { path: "../escape", name: "evil" },
+                    {
+                        childCount: -4,
+                        createdAtMs: Number.NaN,
+                        extension: ".nom",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: true,
+                        mimeType: "text/plain\u202E",
+                        modifiedAtMs: Number.POSITIVE_INFINITY,
+                        name: "",
+                        path: `${dirPath}/notes.nom/`,
+                        permissionsText: "rw-r--r--\x1b[31m",
+                        sizeBytes: -99,
+                        symlinkTarget: "/opt/\u202Etarget",
+                    },
+                    {
+                        childCount: null,
+                        createdAtMs: null,
+                        extension: "txt",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "text/plain",
+                        modifiedAtMs: 1000,
+                        name: "readme.txt",
+                        path: `${dirPath}/readme.txt`,
+                        permissionsText: null,
+                        sizeBytes: 12,
+                        symlinkTarget: null,
+                    },
+                ],
+                parentPath: "../bad-parent",
+                path: "../bad-listing-path",
+                truncated: false,
+            };
+        },
+        async listOpenWithApps(entryPath) {
+            capturedCalls.push({ entryPath, op: "openWithApps" });
+            return [null, { id: "nvim", isDefault: true, name: "Neo\u202Evim" }];
+        },
+        async listPlaces() {
+            if (placesMode === "throw") {
+                throw new Error("places temporarily unavailable");
+            }
+            return [
+                null,
+                { icon: "home", id: "bad", kind: "home", label: "Bad", path: "~/unexpanded" },
+                { icon: "home", id: "home", kind: "home", label: "Home\u202E", path: "/home/stefan" },
+            ];
+        },
+        async listTrash() {
+            return [
+                null,
+                { id: "", isDir: false, name: "missing-path.txt", originalPath: "", sizeBytes: 10, trashPath: "" },
+                {
+                    deletedAtMs: Number.NaN,
+                    id: "trash-dir-1",
+                    isDir: true,
+                    name: "old-folder\u202E",
+                    originalPath: "/home/stefan/old-folder",
+                    sizeBytes: -5,
+                    trashPath: "/home/stefan/.local/share/Trash/files/old-folder",
+                },
+                {
+                    deletedAtMs: 2000,
+                    id: "trash-nom-1",
+                    isDir: false,
+                    name: "draft.nom",
+                    originalPath: "/home/stefan/draft.nom",
+                    sizeBytes: 42,
+                    trashPath: "/home/stefan/.local/share/Trash/files/draft.nom",
+                },
+            ];
+        },
+        async moveEntries(sourcePaths, targetDir, options) {
+            capturedCalls.push({ op: "move", options, sourcePaths, targetDir });
+            return [];
+        },
+        async openTerminal(dirPath) {
+            capturedCalls.push({ dirPath, op: "terminal" });
+        },
+        async openWithApp(entryPath, appId) {
+            capturedCalls.push({ appId, entryPath, op: "open" });
+        },
+        async renameEntry(entryPath, newName) {
+            capturedCalls.push({ entryPath, newName, op: "rename" });
+            return null;
+        },
+        async setExecutable(entryPath, executable) {
+            capturedCalls.push({ entryPath, executable, op: "chmod" });
+        },
+        async statPath(entryPath) {
+            capturedCalls.push({ entryPath, op: "stat" });
+            return { isDir: false, name: "readme.txt", path: entryPath, sizeBytes: 12 };
+        },
+        async trashEntries(paths) {
+            capturedCalls.push({ op: "trash", paths });
+        },
+        async watchDirectory(dirPath) {
+            capturedCalls.push({ dirPath, op: "watch" });
+            return "w-1";
+        },
+    };
+
+    const harness = createMockPluginContext({ systemFs: mockSystemFs });
+    const adapter = createFsAdapter(harness.context);
+
+    // getCapabilities tolerates listPlaces() throwing and rejects unexpanded ~ until homePath is known.
+    const fallbackCaps = await adapter.getCapabilities();
+    assert.equal(fallbackCaps.homePath, "/");
+    await assert.rejects(() => adapter.listDirectory("~/Work"), /Invalid system path/);
+    await assert.rejects(() => adapter.createDirectory("../bad", "sub"), /Invalid system path/);
+    await assert.rejects(() => adapter.createFile("//server/share", "a.txt"), /Invalid system path/);
+    await assert.rejects(() => adapter.openTerminal("C:"), /Invalid system path/);
+    await assert.rejects(() => adapter.setExecutable("C:\\a\\b.txt:stream", true), /Invalid system path/);
+    await assert.rejects(() => adapter.watchDirectory("/home/stefan/.. /etc"), /Invalid system path/);
+    await assert.rejects(() => adapter.listOpenWithApps("relative/file.txt"), /Invalid system path/);
+    await assert.rejects(() => adapter.openEntry({ isDir: false, name: "x", path: "../x" }), /Invalid system path/);
+    await assert.rejects(
+        () => adapter.renameEntry({ isDir: false, name: "x", path: "../x" }, "ok.txt"),
+        /Invalid system path/
+    );
+    await assert.rejects(
+        () => adapter.deletePermanently([{ isDir: false, name: "x", path: "//?/C:/x" }]),
+        /Invalid system path/
+    );
+    await assert.rejects(
+        () => adapter.trashEntries([{ isDir: false, name: "x", path: "C:rel" }]),
+        /Invalid system path/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries([{ isDir: false, name: "a.txt", path: "/home/stefan/a.txt" }], "sub/out.zip", "/home/stefan"),
+        /valid archive filename/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries([{ isDir: false, name: "a.txt", path: "/home/stefan/a.txt" }], "out.zip", undefined),
+        /Invalid system path/
+    );
+    assert.equal(await adapter.statPath("~/Work"), null);
+
+    // Once listPlaces() provides a valid homePath, ~ expands cleanly and labels are sanitized.
+    placesMode = "valid";
+    const places = await adapter.listPlaces();
+    assert.equal(places.length, 1);
+    assert.equal(places[0].label, "Home");
+    const loadedCaps = await adapter.getCapabilities();
+    assert.equal(loadedCaps.homePath, "/home/stefan");
+
+    const listed = await adapter.listDirectory("~/Work");
+    assert.equal(listed.path, "/home/stefan/Work");
+    assert.equal(listed.parentPath, "/home/stefan");
+    assert.equal(listed.entries.length, 2);
+    assert.equal(listed.entries[0].name, "notes.nom");
+    assert.equal(listed.entries[0].extension, "nom");
+    assert.equal(listed.entries[0].isNom, true);
+    assert.equal(listed.entries[0].sizeBytes, 0);
+    assert.equal(listed.entries[0].childCount, null);
+    assert.equal(listed.entries[0].createdAtMs, null);
+    assert.equal(listed.entries[0].modifiedAtMs, null);
+    assert.equal(listed.entries[0].permissionsText, "rw-r--r--[31m");
+    assert.equal(listed.entries[0].symlinkTarget, "/opt/target");
+
+    // searchDirectory fallback passes rootPath so ancestor segment "stefan" does not match every file.
+    const noAncestorHits = await adapter.searchDirectory("/home/stefan", "stefan");
+    assert.equal(noAncestorHits.length, 0);
+    const readmeHits = await adapter.searchDirectory("/home/stefan", "readme");
+    assert.equal(readmeHits.length, 1);
+
+    // listTrash normalizes directories with childCount: null (never 0) and computes isNom.
+    const trash = await adapter.listTrash();
+    assert.equal(trash.length, 2);
+    assert.equal(trash[0].name, "old-folder");
+    assert.equal(trash[0].childCount, null);
+    assert.equal(trash[0].sizeBytes, 0);
+    assert.equal(trash[0].modifiedAtMs, null);
+    assert.equal(trash[1].isNom, true);
+
+    // Malformed non-array transfer response reports transfer_failed instead of fake "ok", and options are sanitized.
+    const malformedCopy = await adapter.copyEntries(
+        [{ isDir: false, name: "a.txt", path: "~/a.txt" }],
+        "~/Work",
+        { conflictPolicy: "bogus", extraEvil: true, jobId: "job-1" }
+    );
+    assert.equal(malformedCopy.succeeded.length, 0);
+    assert.equal(malformedCopy.failed.length, 1);
+    assert.equal(malformedCopy.failed[0].errorCode, "transfer_failed");
+    const lastCopy = capturedCalls.findLast((item) => item.op === "copy");
+    assert.deepEqual(lastCopy.options, { jobId: "job-1" });
+    assert.deepEqual(lastCopy.sourcePaths, ["/home/stefan/a.txt"]);
+    assert.equal(lastCopy.targetDir, "/home/stefan/Work");
+
+    // duplicateEntries: trailing slash stripping, legacy fallback occupied tracking, and partial failure error.
+    copyOutcomeMode = "trailing-slash";
+    const dupTrailing = await adapter.duplicateEntries(
+        [{ isDir: true, name: "docs", path: "/home/stefan/docs" }],
+        "/home/stefan",
+        ["docs"]
+    );
+    assert.deepEqual(dupTrailing, ["docs copy"]);
+
+    copyOutcomeMode = "legacy";
+    const dupLegacy = await adapter.duplicateEntries(
+        [
+            { isDir: false, name: "a.txt", path: "/home/stefan/a.txt" },
+            { isDir: false, name: "a.txt", path: "/home/stefan/sub/a.txt" },
+        ],
+        "/home/stefan",
+        ["a.txt"]
+    );
+    assert.deepEqual(dupLegacy, ["a copy.txt", "a copy 2.txt"]);
+
+    copyOutcomeMode = "partial-failure";
+    await assert.rejects(
+        () =>
+            adapter.duplicateEntries(
+                [
+                    { isDir: false, name: "ok.txt", path: "/home/stefan/ok.txt" },
+                    { isDir: false, name: "deny.txt", path: "/home/stefan/deny.txt" },
+                ],
+                "/home/stefan",
+                []
+            ),
+        /failed/
+    );
+});
+
+test("fs_adapter Vault mode prevents overwrite data loss, isolates recents per vault, coalesces snapshots, and hardens normalization", async () => {
+    const deletedTargets = [];
+    const savedTargets = [];
+    let listFilesCalls = 0;
+    let listFoldersCalls = 0;
+    let activeVaultPath = "/vault-alpha";
+    let failExternalOpen = false;
+
+    const harness = createMockPluginContext({
+        fileContents: {
+            "dest/Note.md": "existing-case-variant",
+            "dest/target.bin": "precious-existing-target",
+            "src/good.txt": "fresh-text",
+        },
+        files: [
+            {
+                createdAtMs: Number.NaN,
+                documentId: "doc-fallback",
+                entityId: "",
+                fileName: "../evil.nom",
+                isNom: true,
+                modifiedAtMs: Number.POSITIVE_INFINITY,
+                relativePath: "docs/guide.nom",
+                sizeBytes: -20,
+            },
+            // Duplicate record of same normalized path must be deduplicated so childCount stays accurate.
+            {
+                documentId: "doc-fallback",
+                fileName: "guide.nom",
+                isNom: true,
+                relativePath: "docs/guide.nom",
+                sizeBytes: 100,
+            },
+            { documentId: null, fileName: "good.txt", isNom: false, relativePath: "src/good.txt", sizeBytes: 10 },
+            { documentId: null, fileName: "binary.bin", isNom: false, relativePath: "src/binary.bin", sizeBytes: 4 },
+            { documentId: null, fileName: "nullbase64.txt", isNom: false, relativePath: "src/nullbase64.txt", sizeBytes: 4 },
+            { documentId: null, fileName: "Note.md", isNom: false, relativePath: "dest/Note.md", sizeBytes: 21 },
+            { documentId: null, fileName: "target.bin", isNom: false, relativePath: "dest/target.bin", sizeBytes: 24 },
+        ],
+        folders: ["docs", "src", "dest", "dest/existing-dir"],
+    });
+
+    harness.context.shell.getVaultSnapshot = () => ({
+        documents: [],
+        files: [],
+        folders: [],
+        stats: { blockCount: 0, brokenLinkCount: 0, documentCount: 0, linkCount: 0, templateCount: 0 },
+        vaultPath: activeVaultPath,
+    });
+
+    const origListFiles = harness.context.transport.listVaultFiles;
+    const origListFolders = harness.context.transport.listFolders;
+    harness.context.transport.listVaultFiles = async () => {
+        listFilesCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return origListFiles();
+    };
+    harness.context.transport.listFolders = async () => {
+        listFoldersCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return origListFolders();
+    };
+    harness.context.transport.readVaultFileBase64 = async (relativePath) => {
+        if (relativePath === "src/binary.bin") {
+            return {
+                bytesBase64: Buffer.from([0x89, 0x50, 0x00, 0x47]).toString("base64"),
+                fileName: "binary.bin",
+                mimeType: "application/octet-stream",
+                relativePath,
+                sizeBytes: 4,
+            };
+        }
+        if (relativePath === "src/nullbase64.txt") {
+            return {
+                bytesBase64: null,
+                fileName: "nullbase64.txt",
+                mimeType: "text/plain",
+                relativePath,
+                sizeBytes: 0,
+            };
+        }
+        const text = harness.vaultContents.get(relativePath) ?? "";
+        return {
+            bytesBase64: Buffer.from(text, "utf8").toString("base64"),
+            fileName: relativePath.split("/").pop() ?? "",
+            mimeType: "text/plain",
+            relativePath,
+            sizeBytes: Buffer.byteLength(text, "utf8"),
+        };
+    };
+    const origSave = harness.context.transport.saveRawTextFile;
+    harness.context.transport.saveRawTextFile = async (relativePath, content) => {
+        savedTargets.push({ content, relativePath });
+        return origSave(relativePath, content);
+    };
+    const origOpen = harness.context.transport.openFileExternally;
+    harness.context.transport.openFileExternally = async (relativePath) => {
+        if (failExternalOpen) {
+            throw new Error("launch failed");
+        }
+        return origOpen(relativePath);
+    };
+    harness.context.files.deleteVaultFile = async (relativePath) => {
+        deletedTargets.push(relativePath);
+        harness.vaultContents.delete(relativePath);
+    };
+    harness.context.files.deleteFolder = async (relativePath) => {
+        deletedTargets.push(relativePath);
+    };
+
+    const adapter = createFsAdapter(harness.context);
+
+    // 1. Concurrent snapshot loads coalesce into one RPC pair and deduplicate files.
+    const [places, rootList, docsList] = await Promise.all([
+        adapter.listPlaces(),
+        adapter.listDirectory(""),
+        adapter.listDirectory("docs"),
+    ]);
+    assert.equal(listFilesCalls, 1, "concurrent reads must coalesce listVaultFiles RPC");
+    assert.equal(listFoldersCalls, 1, "concurrent reads must coalesce listFolders RPC");
+    assert.ok(places.length >= 1);
+    const docsFolder = rootList.entries.find((entry) => entry.name === "docs");
+    assert.equal(docsFolder.childCount, 1, "duplicate file paths must not inflate childCount");
+    assert.equal(docsList.entries.length, 1);
+    assert.equal(docsList.entries[0].name, "guide.nom", "unsafe raw.fileName must fall back to basename");
+    assert.equal(docsList.entries[0].documentId, "doc-fallback", "empty entityId must fall back to documentId");
+    assert.equal(docsList.entries[0].sizeBytes, 0);
+    assert.equal(docsList.entries[0].createdAtMs, null);
+    assert.equal(docsList.entries[0].modifiedAtMs, null);
+
+    // 2. O(1) statPath supports both exact and case-insensitive match.
+    assert.equal((await adapter.statPath("docs/guide.nom"))?.path, "docs/guide.nom");
+    assert.equal((await adapter.statPath("docs/GUIDE.NOM"))?.path, "docs/guide.nom");
+
+    // 3. CRITICAL DATA-LOSS PREVENTION: binary overwrite without copyVaultFile MUST NOT delete existing target!
+    const binaryOverwrite = await adapter.copyEntries(
+        [{ isDir: false, name: "target.bin", path: "src/binary.bin" }],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(binaryOverwrite.succeeded.length, 0);
+    assert.equal(binaryOverwrite.failed.length, 1);
+    assert.deepEqual(deletedTargets, [], "failed binary copy overwrite must never delete existing target");
+    assert.equal(harness.vaultContents.get("dest/target.bin"), "precious-existing-target");
+
+    // Null bytesBase64 must throw/fail rather than overwriting target with empty string.
+    const nullPayloadCopy = await adapter.copyEntries(
+        [{ isDir: false, name: "target.bin", path: "src/nullbase64.txt" }],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(nullPayloadCopy.failed.length, 1);
+    assert.deepEqual(deletedTargets, []);
+    assert.equal(harness.vaultContents.get("dest/target.bin"), "precious-existing-target");
+
+    // Self-copy under overwrite short-circuits cleanly as a no-op.
+    const selfCopy = await adapter.copyEntries(
+        [{ isDir: false, name: "good.txt", path: "src/good.txt" }],
+        "src",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(selfCopy.succeeded.length, 1);
+    assert.equal(savedTargets.length, 0, "self-copy under overwrite must short-circuit without rewriting");
+
+    // Case-variant overwrite (dest/Note.md replaced by src/good.txt named note.md) deletes old variant ONLY after decoding text.
+    const caseVariantCopy = await adapter.copyEntries(
+        [{ isDir: false, name: "note.md", path: "src/good.txt" }],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(caseVariantCopy.succeeded.length, 1);
+    assert.deepEqual(deletedTargets, ["dest/Note.md"]);
+    assert.equal(harness.vaultContents.get("dest/note.md"), "fresh-text");
+
+    // Move overwrite without moveFolder MUST NOT delete existing colliding target!
+    deletedTargets.length = 0;
+    const unsupportedFolderMove = await adapter.moveEntries(
+        [{ isDir: true, name: "existing-dir", path: "src" }],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(unsupportedFolderMove.succeeded.length, 0);
+    assert.equal(unsupportedFolderMove.failed.length, 1);
+    assert.deepEqual(deletedTargets, [], "move without moveFolder must not delete colliding target");
+
+    const selfMoveBatch = await adapter.moveEntries(
+        [{ isDir: true, name: "dest", path: "dest" }],
+        "dest/existing-dir",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(selfMoveBatch.failed.length, 1, "self-move inside batch must record structured failure");
+
+    // 4. Batch parity: folder copy failure in mixed batch records failed item and continues copying valid file.
+    const mixedCopy = await adapter.copyEntries(
+        [
+            { isDir: true, name: "docs", path: "docs" },
+            { isDir: false, name: "good.txt", path: "src/good.txt" },
+        ],
+        "dest",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(mixedCopy.failed.length, 1);
+    assert.equal(mixedCopy.succeeded.length, 1);
+    assert.equal(mixedCopy.succeeded[0].destinationPath, "dest/good.txt");
+
+    // 5. Path validation across Vault methods & root-relative searchDirectory.
+    await assert.rejects(() => adapter.searchDirectory("../escape", "a"), /Invalid vault folder path/);
+    await assert.rejects(() => adapter.searchDirectory("/", "a"), /Invalid vault folder path/);
+    await assert.rejects(() => adapter.openEntry({ isDir: false, name: "x", path: "../escape" }), /Invalid entry path/);
+    await assert.rejects(() => adapter.revealInExplorer({ isDir: false, name: "x", path: ".stratomicon/a" }), /Invalid entry path/);
+    await assert.rejects(() => adapter.renameEntry({ isDir: false, name: "x", path: "../escape" }, "ok.txt"), /Invalid entry path/);
+    await assert.rejects(() => adapter.duplicateEntries([{ isDir: false, name: "a.txt", path: "../escape" }], "", []), /Invalid entry path/);
+
+    const docsSearchSelf = await adapter.searchDirectory("docs/", "docs");
+    assert.equal(docsSearchSelf.length, 0, "searching ancestor folder name inside rootPath must not match child files");
+    const docsSearchGuide = await adapter.searchDirectory("docs/", "guide");
+    assert.equal(docsSearchGuide.length, 1);
+
+    // 6. openEntry records recent ONLY after success, isolates per vaultPath, and prunes on rename/delete/move.
+    failExternalOpen = true;
+    await assert.rejects(() => adapter.openEntry(docsList.entries[0]), /launch failed/);
+    assert.equal((await adapter.listRecents()).length, 0, "failed openEntry must not record recent");
+
+    failExternalOpen = false;
+    await adapter.openEntry(docsList.entries[0]);
+    assert.equal((await adapter.listRecents()).length, 1);
+
+    activeVaultPath = "/vault-beta";
+    assert.equal((await adapter.listRecents()).length, 0, "recents must be isolated by active vaultPath");
+
+    activeVaultPath = "/vault-alpha";
+    assert.equal((await adapter.listRecents()).length, 1);
+    await adapter.deletePermanently([docsList.entries[0]]);
+    assert.equal((await adapter.listRecents()).length, 0, "deleting entry must prune stale path from recents");
+
+    await adapter.openEntry({ isDir: false, name: "good.txt", path: "src/good.txt" });
+    assert.equal((await adapter.listRecents()).length, 1);
+    await adapter.renameEntry({ isDir: false, name: "good.txt", path: "src/good.txt" }, "good-renamed.txt");
+    assert.equal((await adapter.listRecents()).length, 0, "renaming entry must prune stale path from recents");
+
+    // 6b. Vault duplicateEntries, createFile, revealInExplorer, move conflict policies, and slash-injected entry.name rejection.
+    await adapter.createFile("src", "fresh.txt");
+    await adapter.revealInExplorer({ isDir: false, name: "fresh.txt", path: "src/fresh.txt" });
+    assert.deepEqual(harness.revealedFiles, ["src/fresh.txt"]);
+    const dupVault = await adapter.duplicateEntries(
+        [
+            { isDir: false, name: "good.txt", path: "src/good.txt" },
+            { isDir: false, name: "good.txt", path: "src/good.txt" },
+        ],
+        "src",
+        ["good.txt"]
+    );
+    assert.deepEqual(dupVault, ["good copy.txt", "good copy 2.txt"]);
+    const slashNameCopy = await adapter.copyEntries(
+        [{ isDir: false, name: "sub/evil.txt", path: "src/good.txt" }],
+        "dest",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(slashNameCopy.failed.length, 1);
+    assert.equal(slashNameCopy.failed[0].errorCode, "invalid_path");
+
+    const moveConflictBatch = await adapter.moveEntries(
+        [
+            { isDir: true, name: "src", path: "src" },
+            { isDir: false, name: "target.bin", path: "src/binary.bin" },
+        ],
+        "src",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(moveConflictBatch.failed.length, 1, "self-move in batch records failed entry");
+    assert.equal(moveConflictBatch.failed[0].errorCode, "self_target");
+    assert.equal(moveConflictBatch.succeeded.length, 1, "valid sibling move in same batch still succeeds");
+
+    const moveSkip = await adapter.moveEntries(
+        [{ isDir: false, name: "target.bin", path: "src/binary.bin" }],
+        "dest",
+        { conflictPolicy: "skip" }
+    );
+    assert.equal(moveSkip.skipped.length, 1);
+    const moveRename = await adapter.moveEntries(
+        [{ isDir: false, name: "target.bin", path: "src/binary.bin" }],
+        "dest",
+        { conflictPolicy: "rename" }
+    );
+    assert.equal(moveRename.succeeded.length, 1);
+    assert.equal(moveRename.succeeded[0].destinationPath, "dest/target copy.bin");
+
+    await adapter.openEntry({ isDir: false, name: "fresh.txt", path: "src/fresh.txt" });
+    await adapter.renameEntry({ isDir: true, name: "src", path: "src" }, "src-renamed");
+    assert.equal((await adapter.listRecents()).length, 0, "renaming folder must prune descendant recents");
+
+    // 7. canCopy requires readVaultFileBase64 when copyVaultFile is absent, and truncation surfaces in listDirectory.
+    const limitedHarness = createMockPluginContext({
+        files: Array.from({ length: 20_001 }, (_, index) => ({
+            documentId: null,
+            fileName: `f${index}.txt`,
+            isNom: false,
+            relativePath: `f${index}.txt`,
+            sizeBytes: 1,
+        })),
+        folders: [],
+    });
+    delete limitedHarness.context.transport.readVaultFileBase64;
+    const limitedAdapter = createFsAdapter(limitedHarness.context);
+    assert.equal((await limitedAdapter.getCapabilities()).canCopy, false);
+    const truncatedListing = await limitedAdapter.listDirectory("");
+    assert.equal(truncatedListing.truncated, true);
+    assert.equal(truncatedListing.entries.length, 20_000);
+});

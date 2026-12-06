@@ -29,6 +29,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_controller.js",
     "ui/file_browser_inspector_view.js",
     "ui/file_browser_interactions.js",
+    "ui/file_browser_loader.js",
     "ui/file_browser_menus.js",
     "ui/file_browser_model.js",
     "ui/file_browser_ops.js",

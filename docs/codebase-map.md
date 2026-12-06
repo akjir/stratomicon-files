@@ -41,7 +41,8 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 - `ui/file_browser_ops.js`: File creation, rename, move/copy transfer, paste, duplicate, Trash, permanent delete, compress, Quick Preview, and undo/redo stack.
 - `ui/file_browser_transfer.js`: Batch transfer partitioning, sequential Replace / Skip / Keep both conflict coordinator (Trash-before-replace on desktop System-FS, permanent overwrite fallback, Vault parity), Undo filtering, and status formatting.
 - `ui/file_browser_actions.js`: UI action handlers and context-menu action bridge.
-- `ui/file_browser_controller.js`: State factory, directory/subtree loading, watch lifecycle, split/tab sync, and config persistence.
+- `ui/file_browser_loader.js`: Directory, bounded-concurrency expanded subtree, debounced search, inspector Open With apps, and OS watch loader.
+- `ui/file_browser_controller.js`: State factory, navigation rollback, split/tab sync, vault reset, and config persistence.
 - `ui/file_browser_interactions.js`: Delegated pane listeners, marquee rectangle loop, cross-pane/sidebar/Trash drop target hit-testing, shortcut bindings.
 - `ui/stratomicon-files.js`: App Shell `activate(context)` entrypoint, 7-surface slot registration, reactive `core:*` events, and `dispose()` teardown.
 - `ui/stratomicon-files.css`: Scoped `.sf-*` and `.skit-*` Folio-aligned styles using Stratomicon CSS custom properties only.
@@ -56,6 +57,9 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 - `tests/kit_controllers.test.mjs`: Unit tests for all 6 `ui/kit/` modules.
 - `tests/file_browser_model.test.mjs`: Path security, breadcrumbs, `ext:` search, sorting, config normalization, formatters, and SVG placeholder tests.
 - `tests/fs_adapter.test.mjs`: Vault v1 fallback projection and desktop `context.systemFs` adapter tests.
+- `tests/file_browser_ops_and_menus.test.mjs`: Unit tests for context menus, conflict-aware transfers, file mutations, and Undo/Redo invariants.
+- `tests/file_browser_views.test.mjs`: Unit tests for Details Inspector, Left sidebar/footer/Settings chrome, and List/Grid/Columns pane rendering.
+- `tests/file_browser_lifecycle_hardening.test.mjs`: Lifecycle rollback, vault switch/close isolation, async watch/epoch races, shortcut/blur guards, marquee selection, and drop-target geometry tests.
 - `tests/shell_lifecycle.test.mjs`: Full 7-surface lifecycle, vertical split, Norton Commander `F6` move, cross-pane drag-and-drop, modals/popovers, Trash/Open With, XSS, and `dispose()` tests.
 - `tests/package_parity.test.mjs`: `plugin.nom`, `rulesets/config.nom`, deterministic `.nomp` ZIP, and unpacked SHA-256 parity tests.
 

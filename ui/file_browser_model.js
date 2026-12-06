@@ -38,10 +38,14 @@ const DOCUMENT_EXTENSIONS = Object.freeze(new Set(["csv", "doc", "docx", "md", "
 const IMAGE_EXTENSIONS = Object.freeze(
     new Set(["avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "svg", "webp"])
 );
+const INTERNAL_SORT_FIELDS = new Set(["name", "kind", "newest", "oldest", "size"]);
+const INTERNAL_VIEW_MODES = new Set(["list", "grid", "columns"]);
 const MAX_ERROR_LENGTH = 240;
 const MAX_PINNED_LIST = 64;
 const MAX_QUERY_LENGTH = 160;
 const VIDEO_EXTENSIONS = Object.freeze(new Set(["avi", "mkv", "mov", "mp4", "webm"]));
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
+const WINDOWS_SYSTEM_ROOT_PATTERN = /^[A-Za-z]:[\\/]/;
 
 export const OPTION_FOLDERS_FIRST = "folders_first";
 export const OPTION_HIDDEN_PLACES = "hidden_places";
@@ -51,8 +55,8 @@ export const OPTION_SORT_BY = "sort_by";
 export const OPTION_START_SPLIT = "start_split";
 export const OPTION_VIEW_MODE = "view_mode";
 export const PLUGIN_ID = "stratomicon-files";
-export const VALID_SORT_FIELDS = Object.freeze(new Set(["name", "kind", "newest", "oldest", "size"]));
-export const VALID_VIEW_MODES = Object.freeze(new Set(["list", "grid", "columns"]));
+export const VALID_SORT_FIELDS = createReadonlyStringSet(INTERNAL_SORT_FIELDS);
+export const VALID_VIEW_MODES = createReadonlyStringSet(INTERNAL_VIEW_MODES);
 export const VIEWPORT_ID = "stratomicon-files:files-browser";
 
 export {
@@ -81,29 +85,29 @@ export function classifyFileCategory(entry) {
     if (entry?.isDir) {
         return "folder";
     }
-    const ext = resolveLowercaseExtension(entry);
-    if (ext === "nom") {
+    const extension = resolveLowercaseExtension(entry);
+    if (extension === "nom") {
         return "nom";
     }
-    if (ext === "pdf") {
+    if (extension === "pdf") {
         return "pdf";
     }
-    if (IMAGE_EXTENSIONS.has(ext)) {
+    if (IMAGE_EXTENSIONS.has(extension)) {
         return "image";
     }
-    if (ARCHIVE_EXTENSIONS.has(ext)) {
+    if (ARCHIVE_EXTENSIONS.has(extension)) {
         return "archive";
     }
-    if (AUDIO_EXTENSIONS.has(ext)) {
+    if (AUDIO_EXTENSIONS.has(extension)) {
         return "audio";
     }
-    if (VIDEO_EXTENSIONS.has(ext)) {
+    if (VIDEO_EXTENSIONS.has(extension)) {
         return "video";
     }
-    if (CODE_EXTENSIONS.has(ext)) {
+    if (CODE_EXTENSIONS.has(extension)) {
         return "code";
     }
-    if (DOCUMENT_EXTENSIONS.has(ext)) {
+    if (DOCUMENT_EXTENSIONS.has(extension)) {
         return "document";
     }
     return "generic";
@@ -119,6 +123,9 @@ export function formatDetailedTimestamp(epochMs) {
         return "Unavailable";
     }
     const date = new Date(epochMs);
+    if (Number.isNaN(date.getTime())) {
+        return "Unavailable";
+    }
     return `${formatShortDate(date)} ${formatShortTime(date)}`;
 }
 
@@ -133,7 +140,14 @@ export function formatEntryTimestamp(epochMs, nowMs = Date.now()) {
         return "";
     }
     const date = new Date(epochMs);
-    const now = new Date(nowMs);
+    if (Number.isNaN(date.getTime())) {
+        return "";
+    }
+    const safeNowMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+    let now = new Date(safeNowMs);
+    if (Number.isNaN(now.getTime())) {
+        now = new Date();
+    }
     const sameDay =
         date.getFullYear() === now.getFullYear() &&
         date.getMonth() === now.getMonth() &&
@@ -150,8 +164,8 @@ export function formatFileKindLabel(entry) {
     if (entry?.isDir) {
         return "Folder";
     }
-    const ext = resolveLowercaseExtension(entry);
-    const upper = ext.toUpperCase();
+    const extension = resolveLowercaseExtension(entry);
+    const upper = extension.toUpperCase();
     const category = classifyFileCategory(entry);
     if (category === "nom") {
         return "NOM document";
@@ -210,10 +224,11 @@ export function formatFolderItemCount(childCount) {
     if (typeof childCount !== "number" || !Number.isFinite(childCount) || childCount < 0) {
         return "";
     }
-    if (childCount === 0) {
+    const count = Math.floor(childCount);
+    if (count === 0) {
         return "Empty";
     }
-    return childCount === 1 ? "1 item" : `${Math.floor(childCount)} items`;
+    return count === 1 ? "1 item" : `${count} items`;
 }
 
 /**
@@ -228,32 +243,38 @@ export function formatPluginError(error) {
     } else if (error && typeof error === "object" && typeof (/** @type {{ message?: unknown }} */ (error).message) === "string") {
         rawMessage = /** @type {{ message: string }} */ (error).message;
     }
-    const cleaned = stripControlCharacters(rawMessage).trim();
+    const cleaned = stripControlCharacters(rawMessage.trim(), MAX_ERROR_LENGTH).trim();
     if (cleaned.length > 0) {
-        return cleaned.slice(0, MAX_ERROR_LENGTH);
+        return cleaned;
     }
     return "Stratomicon files operation failed.";
 }
 
 /**
- * Tests whether an entry matches a parsed Folio-style search filter (`name` and `ext:a,b`).
+ * Tests whether an entry matches a parsed Folio-style search filter (`name` and `ext:a,b`),
+ * excluding `rootPath` ancestor prefixes from path matching when `rootPath` is provided.
  * @param {{ extension?: string, isDir?: boolean, name: string, path: string }} entry Candidate entry.
  * @param {ParsedSearchQuery} parsedQuery Parsed search query.
+ * @param {string} [rootPath] Optional active search root path excluded from path matching.
  * @returns {boolean}
  */
-export function matchesSearchFilter(entry, parsedQuery) {
+export function matchesSearchFilter(entry, parsedQuery, rootPath = "") {
     if (parsedQuery.extensions.length > 0) {
         if (entry.isDir) {
             return false;
         }
-        const ext = resolveLowercaseExtension(entry);
-        if (!parsedQuery.extensions.includes(ext)) {
+        const extension = resolveLowercaseExtension(entry);
+        if (!parsedQuery.extensions.includes(extension)) {
             return false;
         }
     }
     if (parsedQuery.nameQuery.length > 0) {
-        const haystack = `${entry.name} ${entry.path}`.toLowerCase();
-        return haystack.includes(parsedQuery.nameQuery);
+        const nameLower = typeof entry.name === "string" ? entry.name.toLowerCase() : "";
+        if (nameLower.includes(parsedQuery.nameQuery)) {
+            return true;
+        }
+        const relativePath = computeSearchRelativePath(entry.path, rootPath);
+        return relativePath.toLowerCase().includes(parsedQuery.nameQuery);
     }
     return true;
 }
@@ -295,7 +316,7 @@ export function normalizeConfigOptions(rawConfig) {
  * @returns {"kind" | "name" | "newest" | "oldest" | "size"}
  */
 export function normalizeSortField(rawSort) {
-    if (typeof rawSort === "string" && VALID_SORT_FIELDS.has(rawSort)) {
+    if (typeof rawSort === "string" && INTERNAL_SORT_FIELDS.has(rawSort)) {
         return /** @type {"kind" | "name" | "newest" | "oldest" | "size"} */ (rawSort);
     }
     return "name";
@@ -307,7 +328,7 @@ export function normalizeSortField(rawSort) {
  * @returns {"columns" | "grid" | "list"}
  */
 export function normalizeViewMode(rawMode) {
-    if (typeof rawMode === "string" && VALID_VIEW_MODES.has(rawMode)) {
+    if (typeof rawMode === "string" && INTERNAL_VIEW_MODES.has(rawMode)) {
         return /** @type {"columns" | "grid" | "list"} */ (rawMode);
     }
     return "list";
@@ -321,7 +342,7 @@ export function normalizeViewMode(rawMode) {
 export function parseSearchQuery(rawQuery) {
     const cleaned =
         typeof rawQuery === "string"
-            ? stripControlCharacters(rawQuery).trim().slice(0, MAX_QUERY_LENGTH)
+            ? stripControlCharacters(rawQuery.trim(), MAX_QUERY_LENGTH).trim()
             : "";
     if (cleaned.length === 0) {
         return { extensions: [], nameQuery: "", raw: "" };
@@ -344,20 +365,28 @@ export function parseSearchQuery(rawQuery) {
 
 /**
  * Returns a new deterministically sorted copy of `entries` respecting `sortBy` and `foldersFirst`.
+ * Precomputes sort keys once per entry (`O(N)`) before sorting to avoid repeated allocations.
  * @template {{ extension?: string, isDir: boolean, modifiedAtMs?: number | null, name: string, path: string, sizeBytes?: number }} T
  * @param {ReadonlyArray<T>} entries Input directory entries.
  * @param {{ foldersFirst?: boolean, sortBy?: string }} [options] Sort options.
  * @returns {Array<T>}
  */
 export function sortEntries(entries, options = {}) {
+    if (entries.length <= 1) {
+        return [...entries];
+    }
     const foldersFirst = options.foldersFirst !== false;
     const sortBy = normalizeSortField(options.sortBy);
-    return [...entries].sort((left, right) => {
-        if (foldersFirst && left.isDir !== right.isDir) {
-            return left.isDir ? -1 : 1;
-        }
-        return compareBySortField(left, right, sortBy);
-    });
+    const decorated = new Array(entries.length);
+    for (let index = 0; index < entries.length; index += 1) {
+        decorated[index] = decorateEntryForSort(entries[index], sortBy);
+    }
+    decorated.sort((left, right) => compareDecoratedEntries(left, right, sortBy, foldersFirst));
+    const sorted = new Array(decorated.length);
+    for (let index = 0; index < decorated.length; index += 1) {
+        sorted[index] = decorated[index].entry;
+    }
+    return sorted;
 }
 
 /**
@@ -375,54 +404,126 @@ function collectExtensionTokens(rawList, targetSet) {
 }
 
 /**
- * Compares two entries using `sortBy` with deterministic case-insensitive name tie-breaking.
- * @param {{ extension?: string, isDir: boolean, modifiedAtMs?: number | null, name: string, path: string, sizeBytes?: number }} left Left entry.
- * @param {{ extension?: string, isDir: boolean, modifiedAtMs?: number | null, name: string, path: string, sizeBytes?: number }} right Right entry.
+ * Compares two pre-decorated sort records using `sortBy`, `foldersFirst`, and deterministic tie-breakers.
+ * @template {{ isDir: boolean, path: string }} T
+ * @param {DecoratedSortEntry<T>} left Left sort record.
+ * @param {DecoratedSortEntry<T>} right Right sort record.
  * @param {"kind" | "name" | "newest" | "oldest" | "size"} sortBy Active sort field.
+ * @param {boolean} foldersFirst Whether folders always precede files.
  * @returns {number}
  */
-function compareBySortField(left, right, sortBy) {
-    if (sortBy === "size") {
-        const leftSize = left.sizeBytes ?? 0;
-        const rightSize = right.sizeBytes ?? 0;
-        if (rightSize !== leftSize) {
-            return rightSize - leftSize;
+function compareDecoratedEntries(left, right, sortBy, foldersFirst) {
+    if (foldersFirst && left.entry.isDir !== right.entry.isDir) {
+        return left.entry.isDir ? -1 : 1;
+    }
+    if (sortBy === "size" && right.sortSize !== left.sortSize) {
+        return right.sortSize - left.sortSize;
+    }
+    if (sortBy === "newest" || sortBy === "oldest") {
+        if (left.hasTime !== right.hasTime) {
+            return left.hasTime ? -1 : 1;
         }
-    } else if (sortBy === "newest" || sortBy === "oldest") {
-        const leftTime = typeof left.modifiedAtMs === "number" ? left.modifiedAtMs : -1;
-        const rightTime = typeof right.modifiedAtMs === "number" ? right.modifiedAtMs : -1;
-        if (leftTime !== rightTime) {
-            if (leftTime < 0) {
-                return 1;
-            }
-            if (rightTime < 0) {
-                return -1;
-            }
-            return sortBy === "newest" ? rightTime - leftTime : leftTime - rightTime;
-        }
-    } else if (sortBy === "kind") {
-        const leftKind = `${classifyFileCategory(left)}:${resolveLowercaseExtension(left)}`;
-        const rightKind = `${classifyFileCategory(right)}:${resolveLowercaseExtension(right)}`;
-        if (leftKind !== rightKind) {
-            return leftKind < rightKind ? -1 : 1;
+        if (left.hasTime && left.sortTime !== right.sortTime) {
+            return sortBy === "newest" ? right.sortTime - left.sortTime : left.sortTime - right.sortTime;
         }
     }
-
-    const leftLower = left.name.toLowerCase();
-    const rightLower = right.name.toLowerCase();
-    if (leftLower !== rightLower) {
-        return leftLower < rightLower ? -1 : 1;
+    if (sortBy === "kind" && left.kindKey !== right.kindKey) {
+        return left.kindKey < right.kindKey ? -1 : 1;
     }
-    return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
+    if (left.lowerName !== right.lowerName) {
+        return left.lowerName < right.lowerName ? -1 : 1;
+    }
+    const leftPath = typeof left.entry.path === "string" ? left.entry.path : "";
+    const rightPath = typeof right.entry.path === "string" ? right.entry.path : "";
+    return leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0;
 }
 
 /**
- * Formats a `Date` as compact `M/D/YY` (`12/4/26`).
+ * Computes the search-relative portion of `entryPath` after stripping an optional `rootPath` ancestor prefix.
+ * @param {string} entryPath Candidate entry path.
+ * @param {string} rootPath Active search root directory path.
+ * @returns {string}
+ */
+function computeSearchRelativePath(entryPath, rootPath) {
+    if (typeof entryPath !== "string" || entryPath.length === 0) {
+        return "";
+    }
+    if (typeof rootPath !== "string" || rootPath.length === 0) {
+        return entryPath;
+    }
+    const mode = rootPath.startsWith("/") || WINDOWS_SYSTEM_ROOT_PATTERN.test(rootPath) ? "system" : "vault";
+    const normalizedRoot = normalizePathForCompare(rootPath, mode);
+    const normalizedEntry = normalizePathForCompare(entryPath, mode);
+    if (normalizedRoot.length === 0) {
+        return normalizedEntry;
+    }
+    if (mode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedRoot)) {
+        return stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot);
+    }
+    if (normalizedEntry === normalizedRoot) {
+        return "";
+    }
+    const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : `${normalizedRoot}/`;
+    if (normalizedEntry.startsWith(prefix)) {
+        return normalizedEntry.slice(prefix.length);
+    }
+    return normalizedEntry;
+}
+
+/**
+ * Wraps an internal `Set<string>` in a frozen read-only facade preventing external mutation.
+ * @param {Set<string>} sourceSet Backing string set.
+ * @returns {Readonly<{ has: (value: string) => boolean, size: number, values: () => IterableIterator<string>, [Symbol.iterator]: () => IterableIterator<string> }>}
+ */
+function createReadonlyStringSet(sourceSet) {
+    return Object.freeze({
+        get size() {
+            return sourceSet.size;
+        },
+        has(value) {
+            return sourceSet.has(value);
+        },
+        values() {
+            return sourceSet.values();
+        },
+        [Symbol.iterator]() {
+            return sourceSet.values();
+        },
+    });
+}
+
+/**
+ * Precomputes a monomorphic sort record for one explorer entry.
+ * @template {{ extension?: string, isDir: boolean, modifiedAtMs?: number | null, name: string, path: string, sizeBytes?: number }} T
+ * @param {T} entry Source entry.
+ * @param {"kind" | "name" | "newest" | "oldest" | "size"} sortBy Active sort field.
+ * @returns {DecoratedSortEntry<T>}
+ */
+function decorateEntryForSort(entry, sortBy) {
+    const hasTime = typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs);
+    const sortSize =
+        typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) && entry.sizeBytes >= 0
+            ? entry.sizeBytes
+            : 0;
+    const kindKey =
+        sortBy === "kind" ? `${classifyFileCategory(entry)}:${resolveLowercaseExtension(entry)}` : "";
+    return {
+        entry,
+        hasTime,
+        kindKey,
+        lowerName: typeof entry.name === "string" ? entry.name.toLowerCase() : "",
+        sortSize,
+        sortTime: hasTime ? /** @type {number} */ (entry.modifiedAtMs) : 0,
+    };
+}
+
+/**
+ * Formats a `Date` as compact `M/D/YY` with zero-padded two-digit year (`12/4/26`, `1/5/05`).
  * @param {Date} date Date instance.
  * @returns {string}
  */
 function formatShortDate(date) {
-    const yearShort = String(date.getFullYear()).slice(-2);
+    const yearShort = String(Math.abs(date.getFullYear()) % 100).padStart(2, "0");
     return `${date.getMonth() + 1}/${date.getDate()}/${yearShort}`;
 }
 
@@ -494,11 +595,46 @@ function readOwnValue(record, key) {
  * @returns {string}
  */
 function resolveLowercaseExtension(entry) {
-    if (typeof entry?.extension === "string" && entry.extension.length > 0) {
-        return entry.extension.replace(/^\.+/, "").toLowerCase();
+    if (typeof entry?.extension === "string") {
+        const cleaned = entry.extension.replace(/^\.+/, "").toLowerCase();
+        if (cleaned.length > 0) {
+            return cleaned;
+        }
     }
     return typeof entry?.name === "string" ? extractLowercaseExtension(entry.name) : "";
 }
+
+/**
+ * Strips a Windows drive-path `normalizedRoot` prefix from `normalizedEntry` case-insensitively by segments.
+ * @param {string} normalizedEntry Forward-slash normalized entry path.
+ * @param {string} normalizedRoot Forward-slash normalized root path.
+ * @returns {string}
+ */
+function stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot) {
+    const rootParts = normalizedRoot.split("/").filter(Boolean);
+    const entryParts = normalizedEntry.split("/").filter(Boolean);
+    if (entryParts.length < rootParts.length) {
+        return normalizedEntry;
+    }
+    for (let index = 0; index < rootParts.length; index += 1) {
+        if (entryParts[index].toLowerCase() !== rootParts[index].toLowerCase()) {
+            return normalizedEntry;
+        }
+    }
+    return entryParts.slice(rootParts.length).join("/");
+}
+
+/**
+ * @template T
+ * @typedef {{
+ *   entry: T,
+ *   hasTime: boolean,
+ *   kindKey: string,
+ *   lowerName: string,
+ *   sortSize: number,
+ *   sortTime: number,
+ * }} DecoratedSortEntry
+ */
 
 /**
  * @typedef {{

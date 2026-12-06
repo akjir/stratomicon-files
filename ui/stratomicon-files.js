@@ -76,6 +76,8 @@ export async function activate(context) {
     const lifecycleController = new AbortController();
     const disposers = [];
     const state = createInitialExplorerState();
+    /** @type {Set<ViewportPaneId>} */
+    const recentlyMountedPanes = new Set();
 
     const overlays = createOverlayService({ documentObject, globalObject, shell });
     /** @type {import("./file_browser_controller.js").FileExplorerController | null} */
@@ -107,6 +109,7 @@ export async function activate(context) {
         if (state.leftRefs && activeTab) {
             renderLeftSidebar(documentObject, state.leftRefs, {
                 activeLocation: activeTab.location,
+                capabilities: state.capabilities,
                 places: state.places,
             });
         }
@@ -129,6 +132,14 @@ export async function activate(context) {
                 config: state.config,
             });
         }
+    };
+
+    const renderPaneOnly = (paneId) => {
+        if (lifecycleController.signal.aborted || !controller) {
+            return;
+        }
+        renderMountedPane(documentObject, state, controller, paneId);
+        renderChromeOnly();
     };
 
     const renderSelectionOnly = (paneId = null) => {
@@ -157,6 +168,29 @@ export async function activate(context) {
         renderChromeOnly();
     };
 
+    const dispose = () => {
+        lifecycleController.abort();
+        clearRefreshTimer(state);
+        dragController.dispose();
+        overlays.dispose();
+        void controller?.disposeWatches();
+        for (const cleanup of [...state.mountCleanups]) {
+            cleanup();
+        }
+        state.mountCleanups.clear();
+        state.panes.left.refs = null;
+        state.panes.right.refs = null;
+        state.leftRefs = null;
+        state.leftFooterRefs = null;
+        state.rightInspectorRefs = null;
+        state.settingsRefs = null;
+        state.statusNode = null;
+        for (const disposeEntry of disposers) {
+            disposeEntry();
+        }
+        disposers.length = 0;
+    };
+
     controller = createFileExplorerController({
         context,
         documentObject,
@@ -165,12 +199,14 @@ export async function activate(context) {
         pluginId,
         renderAll: renderAllMountedViews,
         renderChromeOnly,
+        renderPaneOnly,
         renderSelectionOnly,
         state,
     });
 
     const shortcutManager = createExplorerShortcutManager({
         controller,
+        documentObject,
         overlays,
         shell,
         state,
@@ -182,8 +218,10 @@ export async function activate(context) {
         disposers,
         documentObject,
         dragController,
-        renderAllMountedViews,
+        globalObject,
+        recentlyMountedPanes,
         renderChromeOnly,
+        renderPaneOnly,
         shell,
         state,
     });
@@ -192,14 +230,22 @@ export async function activate(context) {
         controller,
         disposers,
         dragController,
+        lifecycleSignal: lifecycleController.signal,
         overlays,
+        recentlyMountedPanes,
         renderAllMountedViews,
         renderChromeOnly,
         shell,
         state,
     });
 
-    await controller.initialize();
+    try {
+        await controller.initialize();
+    } catch (error) {
+        dispose();
+        throw error;
+    }
+
     if (!lifecycleController.signal.aborted && typeof context.log?.info === "function") {
         await context.log
             .info("files.activated", {
@@ -209,30 +255,7 @@ export async function activate(context) {
             .catch(() => {});
     }
 
-    return {
-        dispose() {
-            lifecycleController.abort();
-            clearRefreshTimer(state);
-            dragController.dispose();
-            overlays.dispose();
-            void controller?.disposeWatches();
-            for (const cleanup of [...state.mountCleanups]) {
-                cleanup();
-            }
-            state.mountCleanups.clear();
-            state.panes.left.refs = null;
-            state.panes.right.refs = null;
-            state.leftRefs = null;
-            state.leftFooterRefs = null;
-            state.rightInspectorRefs = null;
-            state.settingsRefs = null;
-            state.statusNode = null;
-            for (const disposeEntry of disposers) {
-                disposeEntry();
-            }
-            disposers.length = 0;
-        },
-    };
+    return { dispose };
 }
 
 /**
@@ -276,7 +299,9 @@ function mountLeftFooterSurface(container, documentObject, state, controller, on
     onMounted();
     return trackMountCleanup(state, () => {
         viewController.abort();
-        state.leftFooterRefs = null;
+        if (state.leftFooterRefs === refs) {
+            state.leftFooterRefs = null;
+        }
         container.replaceChildren();
     });
 }
@@ -333,7 +358,9 @@ function mountLeftPanelSurface(container, documentObject, state, controller, onM
     onMounted();
     return trackMountCleanup(state, () => {
         viewController.abort();
-        state.leftRefs = null;
+        if (state.leftRefs === refs) {
+            state.leftRefs = null;
+        }
         container.replaceChildren();
     });
 }
@@ -392,7 +419,9 @@ function mountRightInspectorSurface(container, documentObject, state, controller
     onMounted();
     return trackMountCleanup(state, () => {
         viewController.abort();
-        state.rightInspectorRefs = null;
+        if (state.rightInspectorRefs === refs) {
+            state.rightInspectorRefs = null;
+        }
         container.replaceChildren();
     });
 }
@@ -441,7 +470,9 @@ function mountSettingsSurface(container, documentObject, state, controller) {
 
     return trackMountCleanup(state, () => {
         viewController.abort();
-        state.settingsRefs = null;
+        if (state.settingsRefs === refs) {
+            state.settingsRefs = null;
+        }
         container.replaceChildren();
     });
 }
@@ -453,13 +484,23 @@ function mountSettingsSurface(container, documentObject, state, controller) {
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
  *   dragController: import("./kit/pointer_drag.js").PointerDragController,
- *   renderAllMountedViews: () => void,
+ *   globalObject: Record<string, unknown>,
+ *   recentlyMountedPanes: Set<ViewportPaneId>,
+ *   renderPaneOnly: (paneId: ViewportPaneId) => void,
  *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
  * }} deps Mount dependencies.
  * @returns {() => void}
  */
 function mountViewportPaneSurface(mountContext, deps) {
-    const { controller, documentObject, dragController, renderAllMountedViews, state } = deps;
+    const {
+        controller,
+        documentObject,
+        dragController,
+        globalObject,
+        recentlyMountedPanes,
+        renderPaneOnly,
+        state,
+    } = deps;
     const isModernContext =
         mountContext && typeof mountContext === "object" && "container" in mountContext;
     const container = /** @type {HTMLElement} */ (
@@ -478,6 +519,7 @@ function mountViewportPaneSurface(mountContext, deps) {
         controller,
         documentObject,
         dragController,
+        globalObject,
         paneId,
         refs,
         signal: viewController.signal,
@@ -485,12 +527,16 @@ function mountViewportPaneSurface(mountContext, deps) {
     });
 
     controller.syncShellTabs();
-    renderAllMountedViews();
+    renderPaneOnly(paneId);
+    recentlyMountedPanes.add(paneId);
+    void Promise.resolve().then(() => recentlyMountedPanes.delete(paneId));
     void controller.refreshPane(paneId);
 
     return trackMountCleanup(state, () => {
         viewController.abort();
-        state.panes[paneId].refs = null;
+        if (state.panes[paneId].refs === refs) {
+            state.panes[paneId].refs = null;
+        }
         container.replaceChildren();
     });
 }
@@ -503,8 +549,10 @@ function mountViewportPaneSurface(mountContext, deps) {
  *   disposers: Array<() => void>,
  *   documentObject: Document,
  *   dragController: import("./kit/pointer_drag.js").PointerDragController,
- *   renderAllMountedViews: () => void,
+ *   globalObject: Record<string, unknown>,
+ *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderChromeOnly: () => void,
+ *   renderPaneOnly: (paneId: ViewportPaneId) => void,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
  * }} deps Registration dependencies.
@@ -515,8 +563,10 @@ function registerShellContributions(deps) {
         disposers,
         documentObject,
         dragController,
-        renderAllMountedViews,
+        globalObject,
+        recentlyMountedPanes,
         renderChromeOnly,
+        renderPaneOnly,
         shell,
         state,
     } = deps;
@@ -540,7 +590,9 @@ function registerShellContributions(deps) {
                     controller,
                     documentObject,
                     dragController,
-                    renderAllMountedViews,
+                    globalObject,
+                    recentlyMountedPanes,
+                    renderPaneOnly,
                     state,
                 });
             },
@@ -561,7 +613,7 @@ function registerShellContributions(deps) {
             icon: "folder",
             id: LEFT_PANEL_VIEW_ID,
             mount(container) {
-                return mountLeftPanelSurface(container, documentObject, state, controller, renderAllMountedViews);
+                return mountLeftPanelSurface(container, documentObject, state, controller, renderChromeOnly);
             },
             order: 10,
             title: "Places",
@@ -569,7 +621,7 @@ function registerShellContributions(deps) {
         shell.registerPanelFooter("left", {
             id: LEFT_FOOTER_ID,
             mount(container) {
-                return mountLeftFooterSurface(container, documentObject, state, controller, renderAllMountedViews);
+                return mountLeftFooterSurface(container, documentObject, state, controller, renderChromeOnly);
             },
             order: 10,
         }),
@@ -583,7 +635,7 @@ function registerShellContributions(deps) {
                     documentObject,
                     state,
                     controller,
-                    renderAllMountedViews
+                    renderChromeOnly
                 );
             },
             order: 10,
@@ -599,7 +651,9 @@ function registerShellContributions(deps) {
                 state.statusNode = badge;
                 renderStatusBadge(state);
                 return trackMountCleanup(state, () => {
-                    state.statusNode = null;
+                    if (state.statusNode === badge) {
+                        state.statusNode = null;
+                    }
                     container.replaceChildren();
                 });
             },
@@ -630,7 +684,6 @@ function renderMountedPane(documentObject, state, controller, paneId) {
         return;
     }
     const cutPaths = buildCutPathsSet(state);
-
     const selectedEntries = getSelectedEntries(state, paneId);
     renderPane(documentObject, paneState.refs, {
         canGoBack: controller.canGoBack(paneId),
@@ -657,19 +710,6 @@ function renderMountedPane(documentObject, state, controller, paneId) {
 }
 
 /**
- * Returns `paneState.openWithApps` strictly when it matches the single currently selected entry path.
- * @param {import("./file_browser_controller.js").PaneRuntimeState} paneState Pane state.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
- * @returns {ReadonlyArray<SystemAppInfo>}
- */
-function resolveMatchedOpenWithApps(paneState, selectedEntries) {
-    if (selectedEntries.length !== 1 || paneState.openWithAppsPath !== selectedEntries[0].path) {
-        return [];
-    }
-    return paneState.openWithApps;
-}
-
-/**
  * Updates the global status bar item with active pane item count and selection summary.
  * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Current explorer state.
  */
@@ -688,12 +728,27 @@ function renderStatusBadge(state) {
 }
 
 /**
+ * Returns `paneState.openWithApps` strictly when it matches the single currently selected entry path.
+ * @param {import("./file_browser_controller.js").PaneRuntimeState} paneState Pane state.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
+ * @returns {ReadonlyArray<SystemAppInfo>}
+ */
+function resolveMatchedOpenWithApps(paneState, selectedEntries) {
+    if (selectedEntries.length !== 1 || paneState.openWithAppsPath !== selectedEntries[0].path) {
+        return [];
+    }
+    return paneState.openWithApps;
+}
+
+/**
  * Subscribes to Core reactive topics and Shell split/focus/viewport lifecycle events.
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
  *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   lifecycleSignal: AbortSignal,
  *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderAllMountedViews: () => void,
  *   renderChromeOnly: () => void,
  *   shell: ShellPluginApi,
@@ -701,24 +756,36 @@ function renderStatusBadge(state) {
  * }} deps Subscription dependencies.
  */
 function subscribeToShellEvents(deps) {
-    const { controller, disposers, dragController, overlays, renderAllMountedViews, renderChromeOnly, shell, state } =
-        deps;
+    const {
+        controller,
+        disposers,
+        dragController,
+        lifecycleSignal,
+        overlays,
+        recentlyMountedPanes,
+        renderAllMountedViews,
+        renderChromeOnly,
+        shell,
+        state,
+    } = deps;
     for (const topic of CORE_REFRESH_TOPICS) {
         if (topic === "core:vault:closed") {
             disposers.push(
                 shell.on(topic, () => {
-                    clearRefreshTimer(state);
-                    if (state.capabilities.mode === "vault") {
-                        state.clipboard = { entries: [], mode: "copy" };
-                        state.undoStack.length = 0;
-                        state.redoStack.length = 0;
+                    if (state.capabilities.mode !== "vault") {
+                        return;
                     }
-                    state.panes.left.entries = [];
-                    state.panes.left.visibleRows = [];
-                    state.panes.right.entries = [];
-                    state.panes.right.visibleRows = [];
-                    state.places = [];
+                    controller.resetForVaultChange({ clearPlaces: true, resetTabsToRoot: true });
                     renderAllMountedViews();
+                })
+            );
+        } else if (topic === "core:vault:opened" || topic === "vault:opened") {
+            disposers.push(
+                shell.on(topic, () => {
+                    if (state.capabilities.mode === "vault") {
+                        controller.resetForVaultChange({ clearPlaces: false, resetTabsToRoot: true });
+                    }
+                    controller.scheduleRefresh();
                 })
             );
         } else if (topic === "core:fs:changed") {
@@ -728,13 +795,26 @@ function subscribeToShellEvents(deps) {
         }
     }
     disposers.push(
-        shell.on("core:config:changed", () => void controller.loadConfigOptions().then(() => controller.refreshAllPanes())),
+        shell.on("core:config:changed", () => {
+            void controller.loadConfigOptions().then(() => {
+                if (lifecycleSignal.aborted) {
+                    return;
+                }
+                if (!controller.isActiveOwner()) {
+                    state.dirtyWhileInactive = true;
+                    return;
+                }
+                void controller.refreshAllPanes();
+            });
+        }),
         shell.on("viewport:changed", () => {
             if (!controller.isActiveOwner()) {
                 dragController.cancel();
                 overlays.closeAll();
                 return;
             }
+            const needsDirtyFlush = state.dirtyWhileInactive;
+            state.dirtyWhileInactive = false;
             if (state.workspace.split && typeof shell.setViewportSplit === "function" && !shell.isViewportSplit?.()) {
                 const restored = shell.setViewportSplit(true, {
                     focusPane: state.workspace.focusedPaneId,
@@ -744,24 +824,39 @@ function subscribeToShellEvents(deps) {
                     void controller.releaseRightPaneResources();
                 }
                 controller.syncShellTabs();
-                void controller.refreshAllPanes();
+                if (needsDirtyFlush || !recentlyMountedPanes.has("left")) {
+                    void controller.refreshAllPanes();
+                }
                 return;
             }
-            if (state.config.startSplit && !state.workspace.split) {
+            if (state.config.startSplit && !state.startSplitApplied && !state.workspace.split) {
+                state.startSplitApplied = true;
                 void controller.actions.menuActions.toggleSplit();
                 return;
             }
             controller.syncShellTabs();
-            void controller.refreshAllPanes();
+            if (needsDirtyFlush || !recentlyMountedPanes.has("left")) {
+                void controller.refreshAllPanes();
+            } else if (state.workspace.split && !recentlyMountedPanes.has("right")) {
+                void controller.refreshPane("right");
+            }
         }),
         shell.on("viewport:split-changed", (rawPayload) => {
             if (!controller.isActiveOwner()) {
                 return;
             }
             const payload = /** @type {{ focusedPaneId?: ViewportPaneId, split?: boolean } | null} */ (rawPayload);
-            if (payload?.split === true && !state.workspace.split) {
-                openSplit(state.workspace);
-                void controller.refreshPane("right");
+            if (payload?.split === true) {
+                if (!state.workspace.split) {
+                    openSplit(state.workspace);
+                }
+                if (payload.focusedPaneId === "left" || payload.focusedPaneId === "right") {
+                    state.workspace.focusedPaneId = payload.focusedPaneId;
+                }
+                if (!recentlyMountedPanes.has("right")) {
+                    void controller.refreshPane("right");
+                }
+                renderChromeOnly();
             } else if (payload?.split === false && state.workspace.split) {
                 closeSplit(state.workspace, "left");
                 void controller.releaseRightPaneResources();

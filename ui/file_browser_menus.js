@@ -6,122 +6,10 @@
  * for `stratomicon-files`.
  */
 
-/**
- * Builds the context menu when right-clicking empty space inside a directory pane.
- * @param {{
- *   actions: MenuActionHandlers,
- *   canOpenTerminal?: boolean,
- *   canPaste: boolean,
- *   canWrite: boolean,
- *   currentDirPath?: string | null,
- *   isSplit: boolean,
- *   paneId: ViewportPaneId,
- *   showHidden: boolean,
- * }} options Menu state and callbacks.
- * @returns {Array<ContextMenuItem>}
- */
-export function buildEmptyPaneContextMenu(options) {
-    const {
-        actions,
-        canOpenTerminal = false,
-        canPaste,
-        canWrite,
-        currentDirPath = null,
-        isSplit,
-        paneId,
-        showHidden,
-    } = options;
-    const canMutateDir = canWrite && typeof currentDirPath === "string";
-    /** @type {Array<ContextMenuItem>} */
-    const items = [
-        {
-            disabled: !canMutateDir,
-            icon: "folder-plus",
-            label: "New folder",
-            onSelect: () => actions.createFolder(paneId),
-            shortcut: "Ctrl+Shift+N",
-        },
-        {
-            disabled: !canMutateDir,
-            icon: "file-plus",
-            label: "New file",
-            onSelect: () => actions.createFile(paneId),
-        },
-        {
-            disabled: !canPaste || !canMutateDir,
-            icon: "paste",
-            label: "Paste",
-            onSelect: () => actions.paste(paneId),
-            shortcut: "Ctrl+V",
-        },
-    ];
-    if (canOpenTerminal && typeof currentDirPath === "string" && currentDirPath.length > 0) {
-        items.push(
-            { type: "separator" },
-            {
-                icon: "terminal",
-                label: "Open terminal here",
-                onSelect: () => actions.openTerminal(currentDirPath),
-            }
-        );
-    }
-    items.push(
-        { type: "separator" },
-        {
-            icon: "split-vertical",
-            label: isSplit ? "Close split pane" : "Split right",
-            onSelect: () => actions.toggleSplit(),
-            shortcut: "Ctrl+\\",
-        },
-        {
-            checked: showHidden,
-            label: "Show hidden files",
-            onSelect: () => actions.toggleShowHidden(),
-        },
-        {
-            icon: "refresh",
-            label: "Refresh",
-            onSelect: () => actions.refreshPane(paneId),
-        }
-    );
-    return items;
-}
+import { getParentPath } from "./file_browser_paths.js";
 
-/**
- * Builds the context menu for a file, folder, or Trash entry matching the Folio reference screenshots.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked entry.
- * @param {{
- *   actions: MenuActionHandlers,
- *   canPaste: boolean,
- *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
- *   isPinned: boolean,
- *   isSplit: boolean,
- *   isTrashView: boolean,
- *   openWithApps: ReadonlyArray<SystemAppInfo>,
- *   paneId: ViewportPaneId,
- *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
- * }} options Context menu options.
- * @returns {Array<ContextMenuItem>}
- */
-export function buildEntryContextMenu(entry, options) {
-    if (options.isTrashView) {
-        return buildTrashEntryMenu(entry, options);
-    }
-    if (entry.isDir) {
-        return buildFolderEntryMenu(entry, options);
-    }
-    return buildFileEntryMenu(entry, options);
-}
-
-/**
- * Builds the Folio-aligned categorized keyboard shortcuts catalog for the `?` help modal.
- * @returns {ReadonlyArray<{
- *   items: ReadonlyArray<{ description: string, keys: ReadonlyArray<string>, note?: string }>,
- *   title: string,
- * }>}
- */
-export function buildShortcutsCatalog() {
-    return Object.freeze([
+const SHORTCUTS_CATALOG = Object.freeze(
+    [
         {
             items: [
                 { description: "Move the selection", keys: ["←", "↑", "→", "↓"] },
@@ -176,7 +64,122 @@ export function buildShortcutsCatalog() {
             ],
             title: "VIEW",
         },
-    ]);
+    ].map(freezeShortcutSection)
+);
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
+
+/**
+ * Builds the context menu when right-clicking empty space inside a directory pane.
+ * @param {{
+ *   actions: MenuActionHandlers,
+ *   canOpenTerminal?: boolean,
+ *   canPaste?: boolean,
+ *   canWrite: boolean,
+ *   capabilities?: import("./fs_adapter.js").ExplorerCapabilities,
+ *   clipboard?: ClipboardMenuState,
+ *   currentDirPath?: string | null,
+ *   isSplit: boolean,
+ *   paneId: ViewportPaneId,
+ *   showHidden: boolean,
+ * }} options Menu state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildEmptyPaneContextMenu(options) {
+    const {
+        actions,
+        canOpenTerminal = false,
+        canPaste,
+        canWrite,
+        capabilities,
+        clipboard,
+        currentDirPath = null,
+        isSplit,
+        paneId,
+        showHidden,
+    } = options;
+    const hasDirTarget = typeof currentDirPath === "string";
+    const canMutateDir = canWrite && hasDirTarget;
+    const pasteAllowed = hasDirTarget && canExecutePaste(canPaste, clipboard, capabilities, canWrite);
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
+        {
+            disabled: !canMutateDir,
+            icon: "folder-plus",
+            label: "New folder",
+            onSelect: () => actions.createFolder(paneId),
+            shortcut: "Ctrl+Shift+N",
+        },
+        {
+            disabled: !canMutateDir,
+            icon: "file-plus",
+            label: "New file",
+            onSelect: () => actions.createFile(paneId),
+        },
+        {
+            disabled: !pasteAllowed,
+            icon: "paste",
+            label: "Paste",
+            onSelect: () => actions.paste(paneId),
+            shortcut: "Ctrl+V",
+        },
+    ];
+    if (canOpenTerminal && hasDirTarget && currentDirPath.length > 0) {
+        items.push(
+            { type: "separator" },
+            {
+                icon: "terminal",
+                label: "Open terminal here",
+                onSelect: () => actions.openTerminal(currentDirPath),
+            }
+        );
+    }
+    items.push(
+        { type: "separator" },
+        {
+            icon: "split-vertical",
+            label: isSplit ? "Close split pane" : "Split right",
+            onSelect: () => actions.toggleSplit(),
+            shortcut: "Ctrl+\\",
+        },
+        {
+            checked: showHidden,
+            label: "Show hidden files",
+            onSelect: () => actions.toggleShowHidden(),
+        },
+        {
+            icon: "refresh",
+            label: "Refresh",
+            onSelect: () => actions.refreshPane(paneId),
+        }
+    );
+    return items;
+}
+
+/**
+ * Builds the context menu for a file, folder, or Trash entry matching the Folio reference screenshots.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked entry.
+ * @param {EntryMenuOptions} options Context menu options.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildEntryContextMenu(entry, options) {
+    if (options.isTrashView) {
+        return buildTrashEntryMenu(entry, options);
+    }
+    if (entry.isDir) {
+        return buildFolderEntryMenu(entry, options);
+    }
+    return buildFileEntryMenu(entry, options);
+}
+
+/**
+ * Returns the deeply frozen Folio-aligned categorized keyboard shortcuts catalog for the `?` help modal.
+ * @returns {ReadonlyArray<{
+ *   items: ReadonlyArray<{ description: string, keys: ReadonlyArray<string>, note?: string }>,
+ *   title: string,
+ * }>}
+ */
+export function buildShortcutsCatalog() {
+    return SHORTCUTS_CATALOG;
 }
 
 /**
@@ -186,13 +189,15 @@ export function buildShortcutsCatalog() {
  *   actions: MenuActionHandlers,
  *   canTrash: boolean,
  *   canWrite: boolean,
+ *   capabilities?: import("./fs_adapter.js").ExplorerCapabilities,
  *   isHome: boolean,
  *   isPinned: boolean,
+ *   mode?: "system" | "vault",
  * }} options Place menu state.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildSidebarPlaceContextMenu(place, options) {
-    const { actions, canTrash, canWrite, isHome, isPinned } = options;
+    const { actions, canTrash, canWrite, capabilities, isHome, isPinned, mode } = options;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
@@ -205,7 +210,9 @@ export function buildSidebarPlaceContextMenu(place, options) {
         },
         { type: "separator" },
     ];
-    const isMutablePlace = !isHome && place.kind !== "drive" && place.kind !== "mount";
+    const pathMode = resolvePlacePathMode(place.path, capabilities, mode);
+    const hasParent = getParentPath(place.path, pathMode) !== null;
+    const isMutablePlace = !isHome && place.kind !== "drive" && place.kind !== "mount" && hasParent;
     if (isMutablePlace && canWrite) {
         items.push({
             label: "Rename...",
@@ -295,17 +302,142 @@ export function buildTabContextMenu(paneId, tabId, options) {
 }
 
 /**
+ * Builds the trailing Compress, platform-specific executable/terminal, Reveal, and Trash/Delete items.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked file or folder entry.
+ * @param {EntryMenuOptions} options Entry menu options.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildArchiveAndRevealItems(entry, options) {
+    const { actions, capabilities, paneId, selectedEntries } = options;
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
+        { type: "separator" },
+        {
+            disabled: !capabilities.canCompress,
+            label: "Compress",
+            onSelect: () => actions.compressEntries(paneId, selectedEntries),
+        },
+    ];
+    if (entry.isDir) {
+        items.push({
+            disabled: !capabilities.canOpenTerminal,
+            label: "Open terminal here",
+            onSelect: () => actions.openTerminal(entry.path),
+        });
+    } else if (capabilities.platform === "linux") {
+        items.push({
+            checked: entry.isExecutable,
+            disabled: !capabilities.canChmod || entry.isSymlink,
+            label: entry.isExecutable ? "Remove executable" : "Make executable",
+            onSelect: () => actions.toggleExecutable(paneId, entry),
+        });
+    }
+    if (capabilities.canReveal) {
+        items.push({
+            label: "Reveal in system explorer",
+            onSelect: () => actions.revealInExplorer(entry),
+        });
+    }
+    items.push({ type: "separator" }, buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions));
+    return items;
+}
+
+/**
+ * Chooses Trash vs Permanent Delete item depending on active host capabilities.
+ * @param {ViewportPaneId} paneId Owning pane ID.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active adapter capabilities.
+ * @param {MenuActionHandlers} actions Menu action handlers.
+ * @returns {ContextMenuItem}
+ */
+function buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions) {
+    if (capabilities.canTrash) {
+        return {
+            danger: true,
+            disabled: selectedEntries.length === 0,
+            label: "Trash",
+            onSelect: () => actions.trashEntries(paneId, selectedEntries),
+            shortcut: "Delete",
+        };
+    }
+    const canDelete =
+        selectedEntries.length > 0 &&
+        (capabilities.canDeleteNonNom ||
+            selectedEntries.every((item) => !item.isDir && Boolean(item.documentId)));
+    return {
+        danger: true,
+        disabled: !canDelete,
+        label: "Delete...",
+        onSelect: () => actions.deleteEntriesPermanently(paneId, selectedEntries),
+        shortcut: "Shift+Delete",
+    };
+}
+
+/**
+ * Builds the shared Rename, Duplicate, Copy, Cut, optional Paste into folder, and Copy path items.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked file or folder entry.
+ * @param {EntryMenuOptions} options Entry menu options.
+ * @param {{ canCopySelection: boolean, canCutOrMoveSelection: boolean }} flags Selection capability gates.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildEditClipboardItems(entry, options, flags) {
+    const { actions, canPaste, capabilities, clipboard, paneId, selectedEntries } = options;
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
+        { type: "separator" },
+        {
+            disabled: !capabilities.canWrite || selectedEntries.length > 1,
+            label: "Rename...",
+            onSelect: () => actions.renameEntry(paneId, entry),
+            shortcut: "F2",
+        },
+        {
+            disabled: !flags.canCopySelection,
+            label: "Duplicate",
+            onSelect: () => actions.duplicateEntries(paneId, selectedEntries),
+            shortcut: "Ctrl+Shift+D",
+        },
+        {
+            disabled: !flags.canCopySelection,
+            label: "Copy",
+            onSelect: () => actions.copyToClipboard(selectedEntries),
+            shortcut: "Ctrl+C",
+        },
+        {
+            disabled: !flags.canCutOrMoveSelection,
+            label: "Cut",
+            onSelect: () => actions.cutToClipboard(selectedEntries),
+            shortcut: "Ctrl+X",
+        },
+    ];
+    if (entry.isDir) {
+        const pasteAllowed = canExecutePaste(canPaste, clipboard, capabilities, capabilities.canWrite);
+        items.push({
+            disabled: !pasteAllowed,
+            label: "Paste into folder",
+            onSelect: () => actions.pasteIntoFolder(paneId, entry.path),
+        });
+    }
+    items.push({
+        label: "Copy path",
+        onSelect: () => actions.copyPath(entry),
+        shortcut: "Ctrl+Shift+C",
+    });
+    return items;
+}
+
+/**
  * Builds the file context menu matching Folio screenshot `10-48-44`.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry File entry.
  * @param {EntryMenuOptions} options Menu options.
  * @returns {Array<ContextMenuItem>}
  */
 function buildFileEntryMenu(entry, options) {
-    const { actions, capabilities, isSplit, openWithApps, paneId, selectedEntries } = options;
+    const { actions, capabilities, openWithApps, paneId, selectedEntries } = options;
     const defaultApp = openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
     const openLabel = defaultApp ? `Open with ${defaultApp.name}` : "Open externally";
-
     const openDisabled = capabilities.mode === "system" && !capabilities.canOpenWith;
+    const flags = resolveSelectionCapabilities(entry, selectedEntries, capabilities);
 
     /** @type {Array<ContextMenuItem>} */
     const items = [
@@ -331,78 +463,10 @@ function buildFileEntryMenu(entry, options) {
             onSelect: () => actions.previewEntry(paneId, entry),
             shortcut: "Space",
         },
-        { type: "separator" },
-        {
-            disabled: !capabilities.canWrite || selectedEntries.length > 1,
-            label: "Rename...",
-            onSelect: () => actions.renameEntry(paneId, entry),
-            shortcut: "F2",
-        },
-        {
-            disabled: !capabilities.canCopy,
-            label: "Duplicate",
-            onSelect: () => actions.duplicateEntries(paneId, selectedEntries),
-            shortcut: "Ctrl+Shift+D",
-        },
-        {
-            label: "Copy",
-            onSelect: () => actions.copyToClipboard(selectedEntries),
-            shortcut: "Ctrl+C",
-        },
-        {
-            disabled: !capabilities.canWrite,
-            label: "Cut",
-            onSelect: () => actions.cutToClipboard(selectedEntries),
-            shortcut: "Ctrl+X",
-        },
-        {
-            label: "Copy path",
-            onSelect: () => actions.copyPath(entry),
-            shortcut: "Ctrl+Shift+C",
-        }
+        ...buildEditClipboardItems(entry, options, flags),
+        ...buildSplitTransferItems(options, flags),
+        ...buildArchiveAndRevealItems(entry, options)
     );
-
-    if (isSplit) {
-        items.push(
-            { type: "separator" },
-            {
-                disabled: !capabilities.canCopy,
-                label: "Copy to opposite pane",
-                onSelect: () => actions.copyToOppositePane(paneId),
-                shortcut: "F5",
-            },
-            {
-                disabled: !capabilities.canWrite,
-                label: "Move to opposite pane",
-                onSelect: () => actions.moveToOppositePane(paneId),
-                shortcut: "F6",
-            }
-        );
-    }
-
-    items.push(
-        { type: "separator" },
-        {
-            disabled: !capabilities.canCompress,
-            label: "Compress",
-            onSelect: () => actions.compressEntries(paneId, selectedEntries),
-        }
-    );
-    if (capabilities.platform === "linux") {
-        items.push({
-            checked: entry.isExecutable,
-            disabled: !capabilities.canChmod || entry.isSymlink,
-            label: entry.isExecutable ? "Remove executable" : "Make executable",
-            onSelect: () => actions.toggleExecutable(paneId, entry),
-        });
-    }
-    if (capabilities.canReveal) {
-        items.push({
-            label: "Reveal in system explorer",
-            onSelect: () => actions.revealInExplorer(entry),
-        });
-    }
-    items.push({ type: "separator" }, buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions));
     return items;
 }
 
@@ -413,9 +477,9 @@ function buildFileEntryMenu(entry, options) {
  * @returns {Array<ContextMenuItem>}
  */
 function buildFolderEntryMenu(entry, options) {
-    const { actions, canPaste, capabilities, isPinned, isSplit, paneId, selectedEntries } = options;
-    /** @type {Array<ContextMenuItem>} */
-    const items = [
+    const { actions, capabilities, isPinned, isSplit, paneId, selectedEntries } = options;
+    const flags = resolveSelectionCapabilities(entry, selectedEntries, capabilities);
+    return [
         {
             label: "Open folder",
             onSelect: () => actions.openEntry(paneId, entry, null),
@@ -439,79 +503,38 @@ function buildFolderEntryMenu(entry, options) {
             onSelect: () => actions.togglePin(entry.path),
             shortcut: "Ctrl+P",
         },
+        ...buildEditClipboardItems(entry, options, flags),
+        ...buildSplitTransferItems(options, flags),
+        ...buildArchiveAndRevealItems(entry, options),
+    ];
+}
+
+/**
+ * Builds Norton Commander split-pane transfer items (`F5` / `F6`) when dual-pane split is open.
+ * @param {EntryMenuOptions} options Entry menu options.
+ * @param {{ canCopySelection: boolean, canCutOrMoveSelection: boolean }} flags Selection capability gates.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildSplitTransferItems(options, flags) {
+    const { actions, isSplit, paneId } = options;
+    if (!isSplit) {
+        return [];
+    }
+    return [
         { type: "separator" },
         {
-            disabled: !capabilities.canWrite || selectedEntries.length > 1,
-            label: "Rename...",
-            onSelect: () => actions.renameEntry(paneId, entry),
-            shortcut: "F2",
+            disabled: !flags.canCopySelection,
+            label: "Copy to opposite pane",
+            onSelect: () => actions.copyToOppositePane(paneId),
+            shortcut: "F5",
         },
         {
-            disabled: !capabilities.canCopy || capabilities.mode === "vault",
-            label: "Duplicate",
-            onSelect: () => actions.duplicateEntries(paneId, selectedEntries),
-            shortcut: "Ctrl+Shift+D",
-        },
-        {
-            label: "Copy",
-            onSelect: () => actions.copyToClipboard(selectedEntries),
-            shortcut: "Ctrl+C",
-        },
-        {
-            disabled: !capabilities.canMoveFolder,
-            label: "Cut",
-            onSelect: () => actions.cutToClipboard(selectedEntries),
-            shortcut: "Ctrl+X",
-        },
-        {
-            disabled: !canPaste || !capabilities.canWrite,
-            label: "Paste into folder",
-            onSelect: () => actions.pasteIntoFolder(paneId, entry.path),
-        },
-        {
-            label: "Copy path",
-            onSelect: () => actions.copyPath(entry),
-            shortcut: "Ctrl+Shift+C",
+            disabled: !flags.canCutOrMoveSelection,
+            label: "Move to opposite pane",
+            onSelect: () => actions.moveToOppositePane(paneId),
+            shortcut: "F6",
         },
     ];
-    if (isSplit) {
-        items.push(
-            { type: "separator" },
-            {
-                disabled: !capabilities.canCopy || capabilities.mode === "vault",
-                label: "Copy to opposite pane",
-                onSelect: () => actions.copyToOppositePane(paneId),
-                shortcut: "F5",
-            },
-            {
-                disabled: !capabilities.canMoveFolder,
-                label: "Move to opposite pane",
-                onSelect: () => actions.moveToOppositePane(paneId),
-                shortcut: "F6",
-            }
-        );
-    }
-    items.push(
-        { type: "separator" },
-        {
-            disabled: !capabilities.canCompress,
-            label: "Compress",
-            onSelect: () => actions.compressEntries(paneId, selectedEntries),
-        },
-        {
-            disabled: !capabilities.canOpenTerminal,
-            label: "Open terminal here",
-            onSelect: () => actions.openTerminal(entry.path),
-        }
-    );
-    if (capabilities.canReveal) {
-        items.push({
-            label: "Reveal in system explorer",
-            onSelect: () => actions.revealInExplorer(entry),
-        });
-    }
-    items.push({ type: "separator" }, buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions));
-    return items;
 }
 
 /**
@@ -524,7 +547,7 @@ function buildTrashEntryMenu(entry, options) {
     const { actions, capabilities, paneId, selectedEntries } = options;
     return [
         {
-            disabled: !capabilities.canTrash,
+            disabled: !capabilities.canTrash || selectedEntries.length === 0,
             label: "Restore",
             onSelect: () => actions.restoreTrashEntries(paneId, selectedEntries),
         },
@@ -549,33 +572,105 @@ function buildTrashEntryMenu(entry, options) {
 }
 
 /**
- * Chooses Trash vs Permanent Delete item depending on active host capabilities.
- * @param {ViewportPaneId} paneId Owning pane ID.
+ * Evaluates whether Paste / Paste into folder is permitted given clipboard mode, folder entries, and capabilities.
+ * @param {boolean | undefined} canPaste Explicit caller paste flag.
+ * @param {ClipboardMenuState | undefined} clipboard Optional active clipboard snapshot.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities | undefined} capabilities Optional adapter capabilities.
+ * @param {boolean} fallbackCanWrite Fallback write flag when `capabilities` is omitted.
+ * @returns {boolean}
+ */
+function canExecutePaste(canPaste, clipboard, capabilities, fallbackCanWrite) {
+    if (canPaste === false) {
+        return false;
+    }
+    if (clipboard) {
+        if (!Array.isArray(clipboard.entries) || clipboard.entries.length === 0) {
+            return false;
+        }
+        const hasFolders = clipboard.entries.some((item) => Boolean(item?.isDir));
+        if (clipboard.mode === "cut") {
+            const canWrite = capabilities ? capabilities.canWrite : fallbackCanWrite;
+            if (!canWrite) {
+                return false;
+            }
+            return !hasFolders || !capabilities || capabilities.canMoveFolder;
+        }
+        if (capabilities) {
+            return capabilities.canCopy && !(hasFolders && capabilities.mode === "vault");
+        }
+        return Boolean(canPaste && fallbackCanWrite);
+    }
+    if (!canPaste) {
+        return false;
+    }
+    return capabilities ? capabilities.canWrite : Boolean(fallbackCanWrite);
+}
+
+/**
+ * Deeply freezes one keyboard shortcut descriptor item.
+ * @param {{ description: string, keys: ReadonlyArray<string>, note?: string }} item Raw shortcut item.
+ * @returns {Readonly<{ description: string, keys: ReadonlyArray<string>, note?: string }>}
+ */
+function freezeShortcutItem(item) {
+    return Object.freeze({
+        ...item,
+        keys: Object.freeze([...item.keys]),
+    });
+}
+
+/**
+ * Deeply freezes one categorized shortcut section and all its items.
+ * @param {{ items: ReadonlyArray<{ description: string, keys: ReadonlyArray<string>, note?: string }>, title: string }} section Raw section.
+ * @returns {Readonly<{ items: ReadonlyArray<Readonly<{ description: string, keys: ReadonlyArray<string>, note?: string }>>, title: string }>}
+ */
+function freezeShortcutSection(section) {
+    return Object.freeze({
+        items: Object.freeze(section.items.map(freezeShortcutItem)),
+        title: section.title,
+    });
+}
+
+/**
+ * Resolves the path mode (`"system"` or `"vault"`) used to detect root paths in sidebar place menus.
+ * @param {string} placePath Sidebar place path.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities | undefined} capabilities Optional capabilities.
+ * @param {"system" | "vault" | undefined} mode Optional explicit mode override.
+ * @returns {"system" | "vault"}
+ */
+function resolvePlacePathMode(placePath, capabilities, mode) {
+    if (capabilities?.mode === "system" || capabilities?.mode === "vault") {
+        return capabilities.mode;
+    }
+    if (mode === "system" || mode === "vault") {
+        return mode;
+    }
+    if (typeof placePath === "string" && (placePath.startsWith("/") || WINDOWS_DRIVE_PREFIX_PATTERN.test(placePath))) {
+        return "system";
+    }
+    return "vault";
+}
+
+/**
+ * Resolves copy/duplicate and cut/move capability gates for single or mixed file+folder selections.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked entry.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active adapter capabilities.
- * @param {MenuActionHandlers} actions Menu action handlers.
- * @returns {ContextMenuItem}
+ * @returns {{ canCopySelection: boolean, canCutOrMoveSelection: boolean }}
  */
-function buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions) {
-    if (capabilities.canTrash) {
-        return {
-            danger: true,
-            label: "Trash",
-            onSelect: () => actions.trashEntries(paneId, selectedEntries),
-            shortcut: "Delete",
-        };
-    }
-    const canDelete =
-        capabilities.canDeleteNonNom ||
-        selectedEntries.every((item) => !item.isDir && Boolean(item.documentId));
+function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
+    const hasSelectedFolders = entry.isDir || selectedEntries.some((item) => Boolean(item?.isDir));
     return {
-        danger: true,
-        disabled: !canDelete,
-        label: "Delete...",
-        onSelect: () => actions.deleteEntriesPermanently(paneId, selectedEntries),
-        shortcut: "Shift+Delete",
+        canCopySelection: capabilities.canCopy && !(hasSelectedFolders && capabilities.mode === "vault"),
+        canCutOrMoveSelection: capabilities.canWrite && (!hasSelectedFolders || capabilities.canMoveFolder),
     };
 }
+
+/**
+ * @typedef {{
+ *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *   mode: "copy" | "cut",
+ * }} ClipboardMenuState
+ */
 
 /**
  * @typedef {{
@@ -621,8 +716,9 @@ function buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions) {
 /**
  * @typedef {{
  *   actions: MenuActionHandlers,
- *   canPaste: boolean,
+ *   canPaste?: boolean,
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
+ *   clipboard?: ClipboardMenuState,
  *   isPinned: boolean,
  *   isSplit: boolean,
  *   isTrashView: boolean,

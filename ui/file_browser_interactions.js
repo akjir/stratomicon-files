@@ -9,11 +9,12 @@
 
 import { getSelectedEntries, resolvePaneViewMode } from "./file_browser_controller.js";
 import { getParentPath, isSameOrDescendantPath, normalizePathForCompare } from "./file_browser_model.js";
-import { readBoundingRect } from "./kit/dom_helpers.js";
+import { isEditableTarget, readBoundingRect } from "./kit/dom_helpers.js";
 import { computeNormalizedRect, selectByMarqueeRect } from "./kit/selection_engine.js";
 import { createShortcutManager } from "./kit/shortcut_manager.js";
 import { getActiveTab, setTabFocusPath } from "./kit/split_workspace.js";
 
+const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]));
 const MARQUEE_THRESHOLD_PX = 5;
 
 /**
@@ -22,6 +23,7 @@ const MARQUEE_THRESHOLD_PX = 5;
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
  *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   globalObject?: Record<string, unknown>,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
  *   signal: AbortSignal,
@@ -29,10 +31,18 @@ const MARQUEE_THRESHOLD_PX = 5;
  * }} options Pane binding dependencies.
  */
 export function bindPaneInteractions(options) {
-    const { controller, documentObject, dragController, paneId, refs, signal, state } = options;
+    const { controller, documentObject, dragController, globalObject, paneId, refs, signal, state } = options;
     const { actions } = controller;
 
-    refs.root.addEventListener("pointerdown", () => actions.focusPane(paneId), { signal });
+    refs.root.addEventListener(
+        "pointerdown",
+        () => {
+            if (!controller.isInteractionBlocked()) {
+                actions.focusPane(paneId);
+            }
+        },
+        { signal }
+    );
     refs.backButton.addEventListener("click", () => actions.goBack(paneId), { signal });
     refs.forwardButton.addEventListener("click", () => actions.goForward(paneId), { signal });
     refs.upButton.addEventListener("click", () => actions.goUp(paneId), { signal });
@@ -43,13 +53,23 @@ export function bindPaneInteractions(options) {
 
     bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal);
     bindSearchBarListeners(refs, paneId, actions, signal);
-    bindContentDelegationListeners({ controller, documentObject, dragController, paneId, refs, signal, state });
+    bindContentDelegationListeners({
+        controller,
+        documentObject,
+        dragController,
+        globalObject,
+        paneId,
+        refs,
+        signal,
+        state,
+    });
 }
 
 /**
  * Creates the Folio + Norton Commander keyboard shortcut manager bound to the active plugin viewport.
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
+ *   documentObject?: Document,
  *   overlays: import("./kit/overlay_service.js").OverlayService,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
@@ -57,7 +77,7 @@ export function bindPaneInteractions(options) {
  * @returns {import("./kit/shortcut_manager.js").ShortcutManager}
  */
 export function createExplorerShortcutManager(options) {
-    const { controller, overlays, shell, state } = options;
+    const { controller, documentObject, overlays, shell, state } = options;
     const { actions } = controller;
     const focused = () => state.workspace.focusedPaneId;
     const selected = () => getSelectedEntries(state, focused());
@@ -70,6 +90,8 @@ export function createExplorerShortcutManager(options) {
         return (cursorId ? items.find((item) => item.path === cursorId) : null) ?? items[0];
     };
     const isGridView = () => resolvePaneViewMode(state, focused()) === "grid";
+    const canActOnSelectedItem = (event) =>
+        !isInteractiveControlTarget(resolveShortcutTarget(event, documentObject)) && primarySelected() !== null;
 
     /** @type {Array<import("./kit/shortcut_manager.js").ShortcutBinding>} */
     const bindings = [
@@ -95,6 +117,7 @@ export function createExplorerShortcutManager(options) {
             combo: "Enter",
             description: "Open",
             section: "MOVING AROUND",
+            when: canActOnSelectedItem,
         },
         {
             action: () => {
@@ -164,7 +187,13 @@ export function createExplorerShortcutManager(options) {
         { action: () => actions.menuActions.createFolder(focused()), combo: "F7", description: "New folder", section: "FILES" },
         { action: () => actions.menuActions.copyToOppositePane(focused()), combo: "F5", description: "Copy to opposite pane", section: "FILES" },
         { action: () => actions.menuActions.moveToOppositePane(focused()), combo: "F6", description: "Move to opposite pane", section: "FILES" },
-        { action: () => actions.menuActions.previewEntry(focused(), primarySelected()), combo: "Space", description: "Preview", section: "FILES" },
+        {
+            action: () => actions.menuActions.previewEntry(focused(), primarySelected()),
+            combo: "Space",
+            description: "Preview",
+            section: "FILES",
+            when: canActOnSelectedItem,
+        },
         { action: () => actions.menuActions.trashEntries(focused(), selected()), combo: "Delete", description: "Move to Trash", section: "FILES" },
         { action: () => actions.menuActions.trashEntries(focused(), selected()), combo: "F8", description: "Move to Trash", section: "FILES" },
         { action: () => actions.menuActions.deleteEntriesPermanently(focused(), selected()), combo: "Shift+Delete", description: "Delete permanently", section: "FILES" },
@@ -174,7 +203,11 @@ export function createExplorerShortcutManager(options) {
             action: () => {
                 const entry = primarySelected();
                 const tab = getActiveTab(state.workspace, focused());
-                const pinTarget = entry?.isDir ? entry.path : tab?.location.path;
+                if (tab?.location.kind !== "directory") {
+                    return;
+                }
+                const pinTarget =
+                    entry?.isDir && entry.trashId === null ? entry.path : tab.location.path;
                 if (pinTarget) {
                     actions.menuActions.togglePin(pinTarget);
                 }
@@ -217,13 +250,19 @@ export function createExplorerShortcutManager(options) {
             combo: "Escape",
             description: "Cancel search",
             section: "FILES",
-            when: () => {
+            when: (event) => {
                 const paneId = focused();
+                const paneState = state.panes[paneId];
                 const tab = getActiveTab(state.workspace, paneId);
+                const target = resolveShortcutTarget(event, documentObject);
+                if (isEditableTarget(target)) {
+                    return Boolean(
+                        paneState.refs &&
+                            (target === paneState.refs.addressInput || target === paneState.refs.searchInput)
+                    );
+                }
                 return Boolean(
-                    state.panes[paneId].editingAddress ||
-                        tab?.searchOpen ||
-                        state.panes[paneId].selection.selectedIds.size > 0
+                    paneState.editingAddress || tab?.searchOpen || paneState.selection.selectedIds.size > 0
                 );
             },
         },
@@ -249,7 +288,7 @@ export function createExplorerShortcutManager(options) {
  * @returns {import("./kit/pointer_drag.js").ResolvedDropTarget | null}
  */
 export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
-    const canDropDirectory = session.mode === "copy" ? state.capabilities.canCopy : state.capabilities.canWrite;
+    const canDropDirectory = canDropSessionIntoDirectory(state, session);
 
     // 1. Check Trash and Places drop targets in sidebar.
     if (state.leftRefs) {
@@ -290,18 +329,19 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
         if (!refs) {
             continue;
         }
+        const scrollContainer = resolvePaneScrollContainer(refs);
         const dirMatch = findDropDirectoryInRoot(
             refs.root,
             pointerX,
             pointerY,
             session,
             state.capabilities,
-            refs.body
+            scrollContainer
         );
         if (dirMatch) {
             return dirMatch;
         }
-        if (isPointInside(readBoundingRect(refs.body), pointerX, pointerY)) {
+        if (isPointInside(readBoundingRect(scrollContainer), pointerX, pointerY)) {
             const tab = getActiveTab(state.workspace, paneId);
             if (
                 tab?.location.kind === "directory" &&
@@ -311,7 +351,7 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
                 return {
                     element: refs.body,
                     label: session.mode === "copy" ? `Copy to ${tab.location.title}` : `Move to ${tab.location.title}`,
-                    scrollContainer: refs.body,
+                    scrollContainer,
                     target: { kind: "directory", path: tab.location.path },
                 };
             }
@@ -360,7 +400,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
     refs.addressInput.addEventListener(
         "blur",
         () => {
-            actions.commitAddressBar(paneId, refs.addressInput.value);
+            actions.cancelAddressEditor(paneId);
         },
         { signal }
     );
@@ -372,6 +412,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
  *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   globalObject?: Record<string, unknown>,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
  *   signal: AbortSignal,
@@ -379,7 +420,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
  * }} options Content binding options.
  */
 function bindContentDelegationListeners(options) {
-    const { controller, documentObject, dragController, paneId, refs, signal, state } = options;
+    const { controller, documentObject, dragController, globalObject, paneId, refs, signal, state } = options;
     const { actions } = controller;
 
     let suppressEmptyClickUntil = 0;
@@ -399,7 +440,7 @@ function bindContentDelegationListeners(options) {
     refs.contentHost.addEventListener(
         "click",
         (event) => {
-            if (dragController.shouldSuppressClick()) {
+            if (dragController.shouldSuppressClick() || controller.isInteractionBlocked()) {
                 return;
             }
             const target = resolveEventElement(event.target);
@@ -478,6 +519,9 @@ function bindContentDelegationListeners(options) {
         "contextmenu",
         (event) => {
             const target = resolveEventElement(event.target);
+            if (target?.closest?.("[data-sf-columns-inspector]")) {
+                return;
+            }
             const itemEl = target?.closest?.("[data-sf-entry-path]");
             if (itemEl) {
                 actions.openEntryContextMenu(paneId, itemEl.getAttribute("data-sf-entry-path"), event);
@@ -491,6 +535,9 @@ function bindContentDelegationListeners(options) {
     refs.contentHost.addEventListener(
         "pointerdown",
         (event) => {
+            if (controller.isInteractionBlocked()) {
+                return;
+            }
             const pointerEvent = /** @type {PointerEvent} */ (event);
             if (pointerEvent.button !== 0) {
                 return;
@@ -507,6 +554,7 @@ function bindContentDelegationListeners(options) {
             startMarqueeSelection(pointerEvent, {
                 controller,
                 documentObject,
+                globalObject,
                 onMarqueeEnd: () => {
                     suppressEmptyClickUntil = Date.now() + 250;
                 },
@@ -541,6 +589,77 @@ function bindSearchBarListeners(refs, paneId, actions, signal) {
 }
 
 /**
+ * Checks whether the current drag session can legally drop into a directory target.
+ * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
+ * @param {import("./kit/pointer_drag.js").PointerDragSnapshot} session Active drag session.
+ * @returns {boolean}
+ */
+function canDropSessionIntoDirectory(state, session) {
+    const canDropBase = session.mode === "copy" ? state.capabilities.canCopy : state.capabilities.canWrite;
+    if (!canDropBase) {
+        return false;
+    }
+    const sourcePane = state.panes[session.sourcePaneId];
+    if (!sourcePane) {
+        return canDropBase;
+    }
+    const draggedSet = new Set(session.items);
+    let includesFolder = false;
+    for (const row of sourcePane.visibleRows) {
+        if (row.entry.isDir && draggedSet.has(row.entry.path)) {
+            includesFolder = true;
+            break;
+        }
+    }
+    if (!includesFolder) {
+        return true;
+    }
+    if (session.mode === "copy") {
+        return state.capabilities.mode !== "vault" && state.capabilities.canCopy;
+    }
+    return state.capabilities.canMoveFolder;
+}
+
+/**
+ * Clamps `rect` to the visible bounds of `clipRect`, returning null when outside.
+ * @param {{ bottom: number, left: number, right: number, top: number }} rect Candidate rect.
+ * @param {{ bottom: number, left: number, right: number, top: number }} clipRect Visible scroll rect.
+ * @returns {{ bottom: number, height: number, left: number, right: number, top: number, width: number } | null}
+ */
+function clampRectToViewport(rect, clipRect) {
+    const left = Math.max(rect.left, clipRect.left);
+    const top = Math.max(rect.top, clipRect.top);
+    const right = Math.min(rect.right, clipRect.right);
+    const bottom = Math.min(rect.bottom, clipRect.bottom);
+    if (right <= left || bottom <= top) {
+        return null;
+    }
+    return { bottom, height: bottom - top, left, right, top, width: right - left };
+}
+
+/**
+ * Collects visible bounding rectangles for `[data-sf-entry-path]` elements clipped to `clipRect`.
+ * @param {HTMLElement} container Pane content host.
+ * @param {{ bottom: number, left: number, right: number, top: number } | null} clipRect Visible viewport rect.
+ * @returns {Array<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>}
+ */
+function collectVisibleItemRects(container, clipRect) {
+    const rects = [];
+    for (const node of container.querySelectorAll("[data-sf-entry-path]")) {
+        const id = node.getAttribute("data-sf-entry-path");
+        const rawRect = readBoundingRect(node);
+        if (!id || !rawRect || rawRect.width <= 0 || rawRect.height <= 0) {
+            continue;
+        }
+        const visibleRect = clipRect ? clampRectToViewport(rawRect, clipRect) : rawRect;
+        if (visibleRect) {
+            rects.push({ id, rect: visibleRect });
+        }
+    }
+    return rects;
+}
+
+/**
  * Searches `[data-sf-drop-dir]` elements under `root` for a valid folder drop target at `(pointerX, pointerY)`.
  * @param {Element} root Container root to search.
  * @param {number} pointerX Pointer viewport X coordinate.
@@ -559,7 +678,8 @@ function findDropDirectoryInRoot(root, pointerX, pointerY, session, capabilities
     );
     const bodyRect = scrollClips ? readBoundingRect(scrollContainer) : null;
     for (const candidate of candidates) {
-        if (scrollContainer && bodyRect && scrollContainer.contains(candidate) && !isPointInside(bodyRect, pointerX, pointerY)) {
+        const insideScrollContainer = Boolean(scrollContainer && scrollContainer.contains(candidate));
+        if (insideScrollContainer && bodyRect && !isPointInside(bodyRect, pointerX, pointerY)) {
             continue;
         }
         if (!isPointInside(readBoundingRect(candidate), pointerX, pointerY)) {
@@ -572,11 +692,46 @@ function findDropDirectoryInRoot(root, pointerX, pointerY, session, capabilities
         return {
             element: candidate,
             label: session.mode === "copy" ? "Copy into folder" : "Move into folder",
-            scrollContainer,
+            scrollContainer: insideScrollContainer ? scrollContainer : null,
             target: { kind: "directory", path: targetPath },
         };
     }
     return null;
+}
+
+/**
+ * Returns true when `rawTarget` is or resides inside a native interactive control such as a button or link.
+ * @param {EventTarget | null | undefined} rawTarget Event target or active element.
+ * @returns {boolean}
+ */
+function isInteractiveControlTarget(rawTarget) {
+    const element = resolveEventElement(rawTarget ?? null);
+    if (!element) {
+        return false;
+    }
+    if (INTERACTIVE_CONTROL_TAGS.has(element.tagName)) {
+        return true;
+    }
+    return Boolean(element.closest?.("button, a, select, input, textarea, [role='button']"));
+}
+
+/**
+ * Checks whether `(x, y)` lies inside a positive-area bounding rect.
+ * @param {{ bottom: number, height: number, left: number, right: number, top: number, width: number } | null} rect Bounding rect.
+ * @param {number} x Viewport X coordinate.
+ * @param {number} y Viewport Y coordinate.
+ * @returns {boolean}
+ */
+function isPointInside(rect, x, y) {
+    return Boolean(
+        rect &&
+            rect.width > 0 &&
+            rect.height > 0 &&
+            x >= rect.left &&
+            x <= rect.right &&
+            y >= rect.top &&
+            y <= rect.bottom
+    );
 }
 
 /**
@@ -607,17 +762,6 @@ function isValidDirectoryDropTarget(targetPath, session, capabilities) {
 }
 
 /**
- * Checks whether `(x, y)` lies inside `rect`.
- * @param {{ bottom: number, left: number, right: number, top: number } | null} rect Bounding rect.
- * @param {number} x Viewport X coordinate.
- * @param {number} y Viewport Y coordinate.
- * @returns {boolean}
- */
-function isPointInside(rect, x, y) {
-    return Boolean(rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
-}
-
-/**
  * Resolves an event target to its nearest DOM `Element` (unwrapping `Text` nodes safely).
  * @param {EventTarget | null} rawTarget Incoming event target.
  * @returns {Element | null}
@@ -632,6 +776,31 @@ function resolveEventElement(rawTarget) {
     }
     const parent = node.parentNode;
     return parent && parent.nodeType === 1 ? /** @type {Element} */ (parent) : null;
+}
+
+/**
+ * Resolves the real scrollable element for one pane (`.sf-columns-list` in Columns mode, otherwise `refs.body`).
+ * @param {import("./file_browser_pane_view.js").PaneDomRefs} refs Pane DOM refs.
+ * @returns {HTMLElement}
+ */
+function resolvePaneScrollContainer(refs) {
+    const columnsList = /** @type {HTMLElement | null} */ (
+        refs.contentHost?.querySelector?.(".sf-columns-list") ?? null
+    );
+    return columnsList ?? refs.body;
+}
+
+/**
+ * Resolves the active target for a shortcut predicate from the event or document activeElement.
+ * @param {KeyboardEvent | undefined} event Keyboard event.
+ * @param {Document | undefined} documentObject Document reference.
+ * @returns {EventTarget | null}
+ */
+function resolveShortcutTarget(event, documentObject) {
+    if (event?.target) {
+        return event.target;
+    }
+    return documentObject?.activeElement ?? null;
 }
 
 /**
@@ -655,14 +824,17 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
     if (!row || row.entry.trashId !== null) {
         return;
     }
-    const rawItems = paneState.selection.selectedIds.has(entryPath)
-        ? [...paneState.selection.selectedIds]
-        : [entryPath];
-    const rowByPath = new Map(paneState.visibleRows.map((candidate) => [candidate.entry.path, candidate.entry]));
-    const items = rawItems.filter((path) => {
-        const entry = rowByPath.get(path);
-        return Boolean(entry) && entry.trashId === null;
-    });
+    /** @type {Array<string>} */
+    let items;
+    if (!paneState.selection.selectedIds.has(entryPath) || paneState.selection.selectedIds.size <= 1) {
+        items = [entryPath];
+    } else {
+        const rowByPath = new Map(paneState.visibleRows.map((candidate) => [candidate.entry.path, candidate.entry]));
+        items = [...paneState.selection.selectedIds].filter((path) => {
+            const entry = rowByPath.get(path);
+            return Boolean(entry) && entry.trashId === null;
+        });
+    }
     if (items.length === 0) {
         return;
     }
@@ -682,6 +854,7 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
+ *   globalObject?: Record<string, unknown>,
  *   onMarqueeEnd?: () => void,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
@@ -690,76 +863,105 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
  * }} options Marquee session dependencies.
  */
 function startMarqueeSelection(startEvent, options) {
-    const { controller, documentObject, onMarqueeEnd, paneId, refs, signal, state } = options;
+    const { controller, documentObject, globalObject, onMarqueeEnd, paneId, refs, signal, state } = options;
     const startX = Number.isFinite(startEvent.clientX) ? startEvent.clientX : 0;
     const startY = Number.isFinite(startEvent.clientY) ? startEvent.clientY : 0;
+    const activePointerId = startEvent.pointerId;
     const additive = Boolean(startEvent.ctrlKey || startEvent.shiftKey);
     const bodyRect = readBoundingRect(refs.body);
     if (!bodyRect) {
         return;
     }
 
+    const scrollContainer = resolvePaneScrollContainer(refs);
+    const scrollClipRect = readBoundingRect(scrollContainer) ?? bodyRect;
+    const baseSelectedIds = additive ? new Set(state.panes[paneId].selection.selectedIds) : null;
     const marqueeAbort = new AbortController();
     let active = false;
+    let cachedScrollTop = NaN;
+    let cachedScrollLeft = NaN;
+    /** @type {Array<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>} */
+    let cachedItemRects = [];
 
     const cleanup = () => {
         const wasActive = active;
         active = false;
         marqueeAbort.abort();
         refs.marqueeBox.hidden = true;
-        if (wasActive) {
+        if (wasActive && !signal.aborted) {
             onMarqueeEnd?.();
-            void controller.refreshInspectorApps(paneId).then(() => {
-                if (!signal.aborted) {
+            void controller.refreshInspectorApps(paneId).then((changed) => {
+                if (changed && !signal.aborted) {
                     controller.syncSelectionView(paneId);
                 }
             });
         }
     };
-    signal.addEventListener("abort", cleanup, { once: true });
+    signal.addEventListener("abort", cleanup, { once: true, signal: marqueeAbort.signal });
 
     documentObject.addEventListener(
         "pointermove",
         (moveEvent) => {
+            if (activePointerId !== undefined && moveEvent.pointerId !== activePointerId) {
+                return;
+            }
             const clientX = Number.isFinite(moveEvent.clientX) ? moveEvent.clientX : startX;
             const clientY = Number.isFinite(moveEvent.clientY) ? moveEvent.clientY : startY;
             if (!active && Math.hypot(clientX - startX, clientY - startY) < MARQUEE_THRESHOLD_PX) {
                 return;
             }
             active = true;
-            const box = computeNormalizedRect(startX, startY, clientX, clientY);
-            refs.marqueeBox.hidden = false;
-            refs.marqueeBox.style.left = `${Math.round(box.left - bodyRect.left)}px`;
-            refs.marqueeBox.style.top = `${Math.round(box.top - bodyRect.top + refs.body.scrollTop)}px`;
-            refs.marqueeBox.style.width = `${Math.round(box.width)}px`;
-            refs.marqueeBox.style.height = `${Math.round(box.height)}px`;
 
-            const itemRects = collectVisibleItemRects(refs.contentHost);
+            // Batch layout reads before writing marquee overlay styles.
+            const scrollTop = Number.isFinite(refs.body.scrollTop) ? refs.body.scrollTop : 0;
+            const scrollLeft = Number.isFinite(refs.body.scrollLeft) ? refs.body.scrollLeft : 0;
+            if (scrollTop !== cachedScrollTop || scrollLeft !== cachedScrollLeft) {
+                cachedScrollTop = scrollTop;
+                cachedScrollLeft = scrollLeft;
+                cachedItemRects = collectVisibleItemRects(refs.contentHost, scrollClipRect);
+            }
+            const rawBox = computeNormalizedRect(startX, startY, clientX, clientY);
+            const clippedBox = clampRectToViewport(rawBox, scrollClipRect);
+
+            refs.marqueeBox.hidden = false;
+            refs.marqueeBox.style.left = `${Math.round(rawBox.left - bodyRect.left + scrollLeft)}px`;
+            refs.marqueeBox.style.top = `${Math.round(rawBox.top - bodyRect.top + scrollTop)}px`;
+            refs.marqueeBox.style.width = `${Math.round(rawBox.width)}px`;
+            refs.marqueeBox.style.height = `${Math.round(rawBox.height)}px`;
+
             state.panes[paneId].pendingFocusPath = null;
-            selectByMarqueeRect(state.panes[paneId].selection, itemRects, box, additive);
+            const hitBox = clippedBox ?? { bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 };
+            selectByMarqueeRect(state.panes[paneId].selection, cachedItemRects, hitBox, {
+                additive,
+                baseSelectedIds,
+            });
             setTabFocusPath(state.workspace, paneId, state.panes[paneId].selection.cursorId);
             controller.syncSelectionView(paneId);
         },
         { signal: marqueeAbort.signal }
     );
 
-    documentObject.addEventListener("pointerup", cleanup, { once: true, signal: marqueeAbort.signal });
-    documentObject.addEventListener("pointercancel", cleanup, { once: true, signal: marqueeAbort.signal });
-}
-
-/**
- * Collects bounding rectangles for all rendered `[data-sf-entry-path]` elements in `container`.
- * @param {HTMLElement} container Pane content host.
- * @returns {Array<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>}
- */
-function collectVisibleItemRects(container) {
-    const rects = [];
-    for (const node of container.querySelectorAll("[data-sf-entry-path]")) {
-        const id = node.getAttribute("data-sf-entry-path");
-        const rect = readBoundingRect(node);
-        if (id && rect) {
-            rects.push({ id, rect });
+    const handleEndEvent = (endEvent) => {
+        if (activePointerId !== undefined && endEvent.pointerId !== activePointerId) {
+            return;
         }
+        cleanup();
+    };
+    documentObject.addEventListener("pointerup", handleEndEvent, { signal: marqueeAbort.signal });
+    documentObject.addEventListener("pointercancel", handleEndEvent, { signal: marqueeAbort.signal });
+    documentObject.addEventListener(
+        "keydown",
+        (keyEvent) => {
+            if (keyEvent.key === "Escape") {
+                keyEvent.preventDefault?.();
+                keyEvent.stopPropagation?.();
+                cleanup();
+            }
+        },
+        { capture: true, signal: marqueeAbort.signal }
+    );
+    const windowTarget = /** @type {{ addEventListener?: Function } | undefined} */ (globalObject);
+    if (typeof windowTarget?.addEventListener === "function") {
+        windowTarget.addEventListener("blur", cleanup, { signal: marqueeAbort.signal });
     }
-    return rects;
 }

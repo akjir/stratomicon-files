@@ -22,6 +22,7 @@ flowchart LR
     Entry --> Chrome["ui/file_browser_chrome_view.js"]
     Entry --> Kit["ui/kit/* (Standalone UI Kit)"]
     Ctrl --> Actions["ui/file_browser_actions.js"]
+    Ctrl --> Loader["ui/file_browser_loader.js"]
     Ctrl --> Ops["ui/file_browser_ops.js"]
     Ctrl --> Adapter["ui/fs_adapter.js"]
     Adapter -->|"when available"| SysFs["context.systemFs (Desktop Host API)"]
@@ -47,7 +48,7 @@ Reusable, plugin-agnostic ES modules designed for extraction and sharing with `a
 - `ui/file_browser_paths.js` and `ui/file_browser_model.js`: Path security validators (vault + Windows/Linux system paths), breadcrumbs, `ext:` search parser, 5-mode sorter (`name`, `kind`, `newest`, `oldest`, `size`, `foldersFirst`), config normalizer, and formatters.
 - `ui/file_icons.js`: Safe-DOM monochrome UI icons and large Folio-aligned SVG placeholder cards (folder silhouettes and extension-badged file cards).
 - `ui/fs_adapter.js` and `ui/fs_adapter_vault.js`: Dual-mode desktop System-FS adapter and Vault v1 directory projection fallback.
-- `ui/file_browser_menus.js`, `ui/file_browser_transfer.js`, `ui/file_browser_ops.js`, `ui/file_browser_actions.js`, `ui/file_browser_controller.js`, `ui/file_browser_interactions.js`: Menus, conflict-aware batch transfers, file mutations/undo, UI actions, directory/split controller, drag/marquee/shortcut wiring.
+- `ui/file_browser_menus.js`, `ui/file_browser_transfer.js`, `ui/file_browser_ops.js`, `ui/file_browser_actions.js`, `ui/file_browser_loader.js`, `ui/file_browser_controller.js`, `ui/file_browser_interactions.js`: Menus, conflict-aware batch transfers, file mutations/undo, UI actions, async directory/tree/watch loader, workspace/split controller, drag/marquee/shortcut wiring.
 - `ui/file_browser_inspector_view.js`, `ui/file_browser_pane_view.js`, `ui/file_browser_chrome_view.js`, `ui/stratomicon-files.js`, `ui/stratomicon-files.css`: App Shell views, entrypoint, and theme-tokenized CSS.
 
 ## 3. Unidirectional Module DAG
@@ -59,7 +60,7 @@ Zero circular ES-module imports exist across `ui/` and `ui/kit/` (enforced autom
 - Layer 2: `ui/file_icons`, `ui/fs_adapter_vault`, `ui/file_browser_menus`, `ui/file_browser_transfer`.
 - Layer 3: `ui/fs_adapter`, `ui/file_browser_inspector_view`, `ui/file_browser_chrome_view`.
 - Layer 4: `ui/file_browser_pane_view`, `ui/file_browser_ops`.
-- Layer 5: `ui/file_browser_actions`.
+- Layer 5: `ui/file_browser_actions`, `ui/file_browser_loader`.
 - Layer 6: `ui/file_browser_controller`.
 - Layer 7: `ui/file_browser_interactions`.
 - Layer 8: `ui/stratomicon-files`.

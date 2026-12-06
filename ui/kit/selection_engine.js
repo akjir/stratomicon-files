@@ -12,9 +12,10 @@
  * @param {{ keepCursor?: boolean }} [options] Optional cursor preservation flag.
  */
 export function clearSelection(state, options = {}) {
+    const safeOptions = options ?? {};
     state.selectedIds.clear();
     state.anchorId = null;
-    if (!options.keepCursor) {
+    if (!safeOptions.keepCursor) {
         state.cursorId = null;
     }
 }
@@ -28,10 +29,14 @@ export function clearSelection(state, options = {}) {
  * @returns {SelectionRect}
  */
 export function computeNormalizedRect(startX, startY, currentX, currentY) {
-    const left = Math.min(startX, currentX);
-    const right = Math.max(startX, currentX);
-    const top = Math.min(startY, currentY);
-    const bottom = Math.max(startY, currentY);
+    const safeStartX = Number.isFinite(startX) ? startX : 0;
+    const safeStartY = Number.isFinite(startY) ? startY : 0;
+    const safeCurrentX = Number.isFinite(currentX) ? currentX : 0;
+    const safeCurrentY = Number.isFinite(currentY) ? currentY : 0;
+    const left = Math.min(safeStartX, safeCurrentX);
+    const right = Math.max(safeStartX, safeCurrentX);
+    const top = Math.min(safeStartY, safeCurrentY);
+    const bottom = Math.max(safeStartY, safeCurrentY);
     return {
         bottom,
         height: bottom - top,
@@ -63,20 +68,28 @@ export function createSelectionState() {
  * @returns {string | null}
  */
 export function moveCursor(state, visibleIds, delta, options = {}) {
+    if (typeof delta !== "number" || !Number.isFinite(delta)) {
+        return state.cursorId;
+    }
     if (visibleIds.length === 0) {
         clearSelection(state);
         return null;
     }
+    const safeOptions = options ?? {};
+    const step = Math.trunc(delta);
     const currentIndex = resolveCursorIndex(state, visibleIds);
-    const rawTarget = currentIndex < 0 ? (delta >= 0 ? 0 : visibleIds.length - 1) : currentIndex + delta;
+    const rawTarget = currentIndex < 0 ? (step >= 0 ? 0 : visibleIds.length - 1) : currentIndex + step;
     const targetIndex = Math.max(0, Math.min(visibleIds.length - 1, rawTarget));
     const targetId = visibleIds[targetIndex];
 
-    if (options.extend) {
+    if (safeOptions.extend) {
+        if (state.anchorId === null && currentIndex >= 0) {
+            state.anchorId = visibleIds[currentIndex];
+        }
         selectRange(state, visibleIds, targetId, false);
         return targetId;
     }
-    if (options.preserveSelection) {
+    if (safeOptions.preserveSelection) {
         state.cursorId = targetId;
         if (state.anchorId === null) {
             state.anchorId = targetId;
@@ -93,8 +106,11 @@ export function moveCursor(state, visibleIds, delta, options = {}) {
  * @param {ReadonlyArray<string>} visibleIds Current visible item IDs.
  */
 export function reconcileSelection(state, visibleIds) {
+    if (state.selectedIds.size === 0 && state.cursorId === null && state.anchorId === null) {
+        return;
+    }
     const present = new Set(visibleIds);
-    for (const id of [...state.selectedIds]) {
+    for (const id of state.selectedIds) {
         if (!present.has(id)) {
             state.selectedIds.delete(id);
         }
@@ -118,9 +134,16 @@ export function selectAll(state, visibleIds) {
     for (const id of visibleIds) {
         state.selectedIds.add(id);
     }
-    if (visibleIds.length > 0) {
-        state.anchorId = state.anchorId ?? visibleIds[0];
-        state.cursorId = state.cursorId ?? visibleIds[visibleIds.length - 1];
+    if (visibleIds.length === 0) {
+        state.anchorId = null;
+        state.cursorId = null;
+        return;
+    }
+    if (state.anchorId === null || !state.selectedIds.has(state.anchorId)) {
+        state.anchorId = visibleIds[0];
+    }
+    if (state.cursorId === null || !state.selectedIds.has(state.cursorId)) {
+        state.cursorId = visibleIds[visibleIds.length - 1];
     }
 }
 
@@ -129,23 +152,45 @@ export function selectAll(state, visibleIds) {
  * @param {SelectionState} state Mutable selection state.
  * @param {ReadonlyArray<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>} itemRects Item geometry snapshots.
  * @param {{ bottom: number, left: number, right: number, top: number }} marqueeRect Normalized marquee bounds.
- * @param {boolean} additive When true, merges intersections into existing selection.
+ * @param {boolean | { additive?: boolean, baseSelectedIds?: Iterable<string> | null }} [options] Marquee mode or options.
  */
-export function selectByMarqueeRect(state, itemRects, marqueeRect, additive) {
+export function selectByMarqueeRect(state, itemRects, marqueeRect, options = {}) {
+    const isBooleanOption = typeof options === "boolean";
+    const additive = isBooleanOption ? options : Boolean(options?.additive);
+    const baseSelectedIds =
+        !isBooleanOption && options?.baseSelectedIds ? options.baseSelectedIds : null;
+
     if (!additive) {
         state.selectedIds.clear();
+    } else if (baseSelectedIds !== null && baseSelectedIds !== state.selectedIds) {
+        state.selectedIds.clear();
+        for (const id of baseSelectedIds) {
+            state.selectedIds.add(id);
+        }
     }
+
+    let firstHit = null;
     let lastHit = null;
     for (const item of itemRects) {
-        if (rectsIntersect(item.rect, marqueeRect)) {
-            state.selectedIds.add(item.id);
-            lastHit = item.id;
+        if (!rectsIntersect(item.rect, marqueeRect)) {
+            continue;
         }
+        state.selectedIds.add(item.id);
+        if (firstHit === null) {
+            firstHit = item.id;
+        }
+        lastHit = item.id;
+    }
+
+    if (!additive) {
+        state.anchorId = firstHit;
+        state.cursorId = lastHit;
+        return;
     }
     if (lastHit !== null) {
         state.cursorId = lastHit;
         if (state.anchorId === null) {
-            state.anchorId = lastHit;
+            state.anchorId = firstHit;
         }
     }
 }
@@ -211,11 +256,22 @@ export function toggleItem(state, id) {
  * @returns {boolean}
  */
 function rectsIntersect(first, second) {
+    if (!first || !second) {
+        return false;
+    }
+    const hasPositiveArea =
+        first.right > first.left &&
+        first.bottom > first.top &&
+        second.right > second.left &&
+        second.bottom > second.top;
+    if (!hasPositiveArea) {
+        return false;
+    }
     return (
-        first.left <= second.right &&
-        first.right >= second.left &&
-        first.top <= second.bottom &&
-        first.bottom >= second.top
+        first.left < second.right &&
+        first.right > second.left &&
+        first.top < second.bottom &&
+        first.bottom > second.top
     );
 }
 

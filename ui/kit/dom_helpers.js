@@ -6,7 +6,13 @@
  * shared across Stratomicon UI kit modules and plugins.
  */
 
+const BLOCKED_ATTR_NAMES = Object.freeze(
+    new Set(["action", "formaction", "href", "src", "srcdoc", "xlink:href"])
+);
 const EDITABLE_TAG_NAMES = Object.freeze(new Set(["INPUT", "SELECT", "TEXTAREA"]));
+const SAFE_SVG_SHAPE_TAGS = Object.freeze(
+    new Set(["circle", "ellipse", "g", "line", "path", "polygon", "polyline", "rect"])
+);
 
 export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
@@ -41,30 +47,31 @@ export function clampNumber(value, minimum, maximum) {
  * @returns {HTMLElement}
  */
 export function createElement(documentObject, tagName, options = {}) {
+    const safeOptions = options ?? {};
     const element = documentObject.createElement(tagName);
-    if (typeof options.className === "string" && options.className.length > 0) {
-        element.className = options.className;
+    if (typeof safeOptions.className === "string" && safeOptions.className.length > 0) {
+        element.className = safeOptions.className;
     }
-    if (typeof options.type === "string" && options.type.length > 0) {
-        /** @type {HTMLButtonElement | HTMLInputElement} */ (element).type = options.type;
+    if (typeof safeOptions.type === "string" && safeOptions.type.length > 0) {
+        /** @type {HTMLButtonElement | HTMLInputElement} */ (element).type = safeOptions.type;
     }
-    if (typeof options.textContent === "string") {
-        element.textContent = options.textContent;
+    if (typeof safeOptions.textContent === "string") {
+        element.textContent = safeOptions.textContent;
     }
-    if (typeof options.placeholder === "string") {
-        /** @type {HTMLInputElement} */ (element).placeholder = options.placeholder;
+    if (typeof safeOptions.placeholder === "string") {
+        /** @type {HTMLInputElement} */ (element).placeholder = safeOptions.placeholder;
     }
-    if (typeof options.title === "string") {
-        element.title = options.title;
+    if (typeof safeOptions.title === "string") {
+        element.title = safeOptions.title;
     }
-    if (options.hidden === true) {
+    if (safeOptions.hidden === true) {
         element.hidden = true;
     }
-    if (options.disabled === true) {
+    if (safeOptions.disabled === true) {
         /** @type {HTMLButtonElement | HTMLInputElement} */ (element).disabled = true;
     }
-    if (options.attrs && typeof options.attrs === "object") {
-        applyAttributes(element, options.attrs);
+    if (safeOptions.attrs && typeof safeOptions.attrs === "object") {
+        applyAttributes(element, safeOptions.attrs);
     }
     return element;
 }
@@ -95,24 +102,28 @@ export function createKbdBadge(documentObject, keyLabel) {
  * @returns {Element}
  */
 export function createSvgIcon(documentObject, shapes, options = {}) {
+    const safeOptions = options ?? {};
     const createSvgNode =
         typeof documentObject.createElementNS === "function"
             ? (tag) => documentObject.createElementNS(SVG_NAMESPACE, tag)
             : (tag) => documentObject.createElement(tag);
 
     const svg = createSvgNode("svg");
-    const className = options.className ? `skit-icon ${options.className}` : "skit-icon";
+    const className = safeOptions.className ? `skit-icon ${safeOptions.className}` : "skit-icon";
     svg.setAttribute("class", className);
-    svg.setAttribute("viewBox", options.viewBox ?? "0 0 24 24");
+    svg.setAttribute("viewBox", safeOptions.viewBox ?? "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
-    if (typeof options.fill === "string") {
-        svg.setAttribute("fill", options.fill);
+    if (typeof safeOptions.fill === "string") {
+        svg.setAttribute("fill", safeOptions.fill);
     }
-    if (typeof options.strokeWidth === "string") {
-        svg.setAttribute("stroke-width", options.strokeWidth);
+    if (typeof safeOptions.strokeWidth === "string") {
+        svg.setAttribute("stroke-width", safeOptions.strokeWidth);
     }
 
     for (const [shapeTag, attributes] of shapes) {
+        if (typeof shapeTag !== "string" || !SAFE_SVG_SHAPE_TAGS.has(shapeTag)) {
+            continue;
+        }
         const node = createSvgNode(shapeTag);
         applyAttributes(node, attributes);
         svg.appendChild(node);
@@ -167,14 +178,43 @@ export function readBoundingRect(element) {
 }
 
 /**
- * Copies own string attributes from `attributes` onto `element`.
+ * Copies safe own string attributes from `attributes` onto `element`, rejecting event handlers,
+ * blocked executable URL/srcdoc attributes, and prototype property names.
  * @param {Element} element Destination DOM or SVG element.
- * @param {Readonly<Record<string, string>>} attributes Attribute map.
+ * @param {Readonly<Record<string, string>> | null | undefined} attributes Attribute map.
  */
 function applyAttributes(element, attributes) {
-    for (const [key, value] of Object.entries(attributes)) {
-        if (typeof value === "string") {
-            element.setAttribute(key, value);
-        }
+    if (!attributes || typeof attributes !== "object") {
+        return;
     }
+    for (const key of Object.keys(attributes)) {
+        if (!Object.hasOwn(attributes, key)) {
+            continue;
+        }
+        const value = attributes[key];
+        if (typeof value !== "string") {
+            continue;
+        }
+        const normalizedName = key.trim().toLowerCase();
+        if (isBlockedAttributeName(normalizedName)) {
+            continue;
+        }
+        element.setAttribute(key, value);
+    }
+}
+
+/**
+ * Returns true when a trimmed lowercase attribute name is blocked for security or prototype safety.
+ * @param {string} normalizedName Trimmed lowercase attribute name.
+ * @returns {boolean}
+ */
+function isBlockedAttributeName(normalizedName) {
+    return (
+        normalizedName.length === 0 ||
+        normalizedName.startsWith("on") ||
+        BLOCKED_ATTR_NAMES.has(normalizedName) ||
+        normalizedName === "__proto__" ||
+        normalizedName === "constructor" ||
+        normalizedName === "prototype"
+    );
 }

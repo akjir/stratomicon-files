@@ -18,6 +18,7 @@ const GHOST_OFFSET_Y_PX = 12;
  * @param {{
  *   documentObject: Document,
  *   globalObject?: Record<string, any>,
+ *   now?: () => number,
  *   onDragStateChange?: (active: boolean) => void,
  *   onDrop: (dropPayload: PointerDropPayload) => void,
  *   resolveDropTarget: (pointerX: number, pointerY: number, session: PointerDragSnapshot) => ResolvedDropTarget | null,
@@ -27,10 +28,22 @@ const GHOST_OFFSET_Y_PX = 12;
 export function createPointerDragController(options) {
     const documentObject = options.documentObject;
     const globalObject = options.globalObject ?? globalThis;
+    const now = typeof options.now === "function" ? options.now : () => Date.now();
+    const setTimeoutFn =
+        typeof globalObject.setTimeout === "function"
+            ? globalObject.setTimeout.bind(globalObject)
+            : globalThis.setTimeout;
+    const clearTimeoutFn =
+        typeof globalObject.clearTimeout === "function"
+            ? globalObject.clearTimeout.bind(globalObject)
+            : globalThis.clearTimeout;
     const { onDragStateChange, onDrop, resolveDropTarget } = options;
 
     /** @type {ActiveDragSession | null} */
     let activeSession = null;
+    /** @type {unknown} */
+    let clickSuppressionTimer = null;
+    let disposed = false;
     let suppressClickUntil = 0;
 
     const detachSessionListeners = () => {
@@ -44,19 +57,38 @@ export function createPointerDragController(options) {
         }
     };
 
-    const handleSuppressedClick = (event) => {
+    const clearClickSuppression = () => {
+        suppressClickUntil = 0;
+        if (clickSuppressionTimer !== null) {
+            clearTimeoutFn(/** @type {number} */ (clickSuppressionTimer));
+            clickSuppressionTimer = null;
+        }
         documentObject.removeEventListener("click", handleSuppressedClick, true);
-        if (Date.now() <= suppressClickUntil) {
+    };
+
+    const handleSuppressedClick = (event) => {
+        const shouldSuppress = now() <= suppressClickUntil;
+        clearClickSuppression();
+        if (shouldSuppress) {
             event.preventDefault();
             event.stopPropagation();
         }
-        suppressClickUntil = 0;
     };
 
     const armClickSuppression = () => {
-        suppressClickUntil = Date.now() + CLICK_SUPPRESSION_WINDOW_MS;
-        documentObject.removeEventListener("click", handleSuppressedClick, true);
+        if (disposed) {
+            return;
+        }
+        clearClickSuppression();
+        suppressClickUntil = now() + CLICK_SUPPRESSION_WINDOW_MS;
         documentObject.addEventListener("click", handleSuppressedClick, true);
+        if (typeof setTimeoutFn === "function") {
+            clickSuppressionTimer = setTimeoutFn(() => {
+                clickSuppressionTimer = null;
+                clearClickSuppression();
+            }, CLICK_SUPPRESSION_WINDOW_MS);
+            unrefTimerSafely(clickSuppressionTimer);
+        }
     };
 
     const clearHighlight = (session) => {
@@ -96,32 +128,50 @@ export function createPointerDragController(options) {
             : session.mode === "copy"
               ? "Copy"
               : "Move";
-        session.ghostModeBadge.textContent = modeText;
-        session.ghostElement.classList.toggle("skit-drag-ghost-copy", session.mode === "copy");
+        if (session.ghostModeText !== modeText) {
+            session.ghostModeBadge.textContent = modeText;
+            session.ghostModeText = modeText;
+        }
+        const isCopyMode = session.mode === "copy";
+        if (session.ghostCopyMode !== isCopyMode) {
+            session.ghostElement.classList.toggle("skit-drag-ghost-copy", isCopyMode);
+            session.ghostCopyMode = isCopyMode;
+        }
     };
 
     const updateDropTarget = (pointerX, pointerY) => {
         if (activeSession === null || !Number.isFinite(pointerX) || !Number.isFinite(pointerY)) {
             return;
         }
-        activeSession.lastPointerX = pointerX;
-        activeSession.lastPointerY = pointerY;
-        positionGhost(activeSession.ghostElement, pointerX, pointerY);
-
+        // Batch all DOM/layout reads before applying transform, scroll, class, or text writes.
         const resolved = resolveDropTarget(pointerX, pointerY, {
             items: activeSession.items,
             mode: activeSession.mode,
             sourcePaneId: activeSession.sourcePaneId,
         });
-        if (resolved?.scrollContainer) {
-            applyEdgeAutoScroll(resolved.scrollContainer, pointerY);
+        if (activeSession === null) {
+            return;
         }
-        clearHighlight(activeSession);
+        const scrollContainer = resolved?.scrollContainer ?? null;
+        const nextScrollTop = scrollContainer
+            ? computeEdgeAutoScrollTop(scrollContainer, pointerY)
+            : null;
+
+        activeSession.lastPointerX = pointerX;
+        activeSession.lastPointerY = pointerY;
+        positionGhost(activeSession.ghostElement, pointerX, pointerY);
+        if (scrollContainer && nextScrollTop !== null) {
+            scrollContainer.scrollTop = nextScrollTop;
+        }
+        const nextHighlight = resolved?.element ?? null;
+        if (activeSession.highlightedElement !== nextHighlight) {
+            clearHighlight(activeSession);
+            if (nextHighlight !== null) {
+                nextHighlight.classList.add("skit-drop-target");
+                activeSession.highlightedElement = nextHighlight;
+            }
+        }
         activeSession.resolvedTarget = resolved;
-        if (resolved?.element) {
-            resolved.element.classList.add("skit-drop-target");
-            activeSession.highlightedElement = resolved.element;
-        }
         syncGhostContent(activeSession);
     };
 
@@ -156,23 +206,25 @@ export function createPointerDragController(options) {
         if (activeSession === null || !matchesSessionPointer(activeSession, event)) {
             return;
         }
-        activeSession.mode = event.ctrlKey ? "copy" : "move";
-        if (activeSession.active && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
-            updateDropTarget(event.clientX, event.clientY);
+        let wasActive = false;
+        /** @type {PointerDropPayload | null} */
+        let payload = null;
+        try {
+            activeSession.mode = event.ctrlKey ? "copy" : "move";
+            if (activeSession.active && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+                updateDropTarget(event.clientX, event.clientY);
+            }
+            if (activeSession !== null) {
+                wasActive = activeSession.active;
+                payload = buildDropPayload(activeSession);
+            }
+        } finally {
+            cancel();
         }
-        const wasActive = activeSession.active;
-        const resolvedTarget = activeSession.resolvedTarget;
-        const payload = {
-            items: [...activeSession.items],
-            mode: activeSession.mode,
-            sourcePaneId: activeSession.sourcePaneId,
-            target: resolvedTarget ? resolvedTarget.target : null,
-        };
-        cancel();
 
         if (wasActive) {
             armClickSuppression();
-            if (payload.target !== null) {
+            if (payload !== null && payload.target !== null) {
                 onDrop(payload);
             }
         }
@@ -193,26 +245,33 @@ export function createPointerDragController(options) {
         if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
-            cancel();
+            handleCancel();
             return;
         }
-        if (event.key === "Control" && activeSession.active) {
-            activeSession.mode = "copy";
-            updateDropTarget(activeSession.lastPointerX, activeSession.lastPointerY);
+        if (event.key !== "Control" || !activeSession.active) {
+            return;
         }
+        if (event.repeat || activeSession.mode === "copy") {
+            return;
+        }
+        activeSession.mode = "copy";
+        updateDropTarget(activeSession.lastPointerX, activeSession.lastPointerY);
     };
 
     const handleKeyUp = (event) => {
-        if (activeSession !== null && activeSession.active && event.key === "Control") {
-            activeSession.mode = "move";
-            updateDropTarget(activeSession.lastPointerX, activeSession.lastPointerY);
+        if (activeSession === null || !activeSession.active || event.key !== "Control") {
+            return;
         }
+        if (event.ctrlKey || activeSession.mode === "move") {
+            return;
+        }
+        activeSession.mode = "move";
+        updateDropTarget(activeSession.lastPointerX, activeSession.lastPointerY);
     };
 
     return {
         beginDrag(event, dragOptions) {
-            cancel();
-            if (Number.isFinite(event?.button) && event.button !== 0) {
+            if (disposed || event?.button !== 0) {
                 return;
             }
             const startPointerX = Number.isFinite(event?.clientX) ? event.clientX : null;
@@ -225,6 +284,7 @@ export function createPointerDragController(options) {
             ) {
                 return;
             }
+            cancel();
 
             const pointerId = Number.isFinite(event?.pointerId) ? event.pointerId : null;
             const captureTarget = /** @type {HTMLElement | null} */ (
@@ -234,8 +294,10 @@ export function createPointerDragController(options) {
             activeSession = {
                 active: false,
                 captureTarget,
+                ghostCopyMode: false,
                 ghostElement: null,
                 ghostModeBadge: null,
+                ghostModeText: "",
                 highlightedElement: null,
                 items: [...dragOptions.items],
                 label: dragOptions.label || `${dragOptions.items.length} items`,
@@ -261,15 +323,15 @@ export function createPointerDragController(options) {
         },
         cancel,
         dispose() {
+            disposed = true;
             cancel();
-            suppressClickUntil = 0;
-            documentObject.removeEventListener("click", handleSuppressedClick, true);
+            clearClickSuppression();
         },
         isDragging() {
             return activeSession !== null && activeSession.active;
         },
         shouldSuppressClick() {
-            return Date.now() <= suppressClickUntil;
+            return now() <= suppressClickUntil;
         },
     };
 }
@@ -289,43 +351,43 @@ function activateDragSession(documentObject, session, pointerX, pointerY) {
 
     const ghost = documentObject.createElement("div");
     ghost.className = "skit-drag-ghost";
+    ghost.style.left = "0px";
+    ghost.style.top = "0px";
 
     const title = documentObject.createElement("span");
     title.className = "skit-drag-ghost-label";
     title.textContent = session.label;
 
+    const initialModeText = session.mode === "copy" ? "Copy" : "Move";
     const badge = documentObject.createElement("span");
     badge.className = "skit-drag-ghost-mode";
-    badge.textContent = session.mode === "copy" ? "Copy" : "Move";
+    badge.textContent = initialModeText;
 
+    const isCopyMode = session.mode === "copy";
+    ghost.classList.toggle("skit-drag-ghost-copy", isCopyMode);
     ghost.append(title, badge);
     if (documentObject.body) {
         documentObject.body.appendChild(ghost);
     }
+    session.ghostCopyMode = isCopyMode;
     session.ghostElement = ghost;
     session.ghostModeBadge = badge;
+    session.ghostModeText = initialModeText;
     positionGhost(ghost, pointerX, pointerY);
 }
 
 /**
- * Scrolls `scrollContainer` when the pointer approaches its top or bottom edge during drag.
- * @param {HTMLElement} scrollContainer Scrollable container element.
- * @param {number} pointerY Pointer viewport Y coordinate.
+ * Captures a defensive drop payload snapshot from an active drag session.
+ * @param {ActiveDragSession} session Active drag session.
+ * @returns {PointerDropPayload}
  */
-function applyEdgeAutoScroll(scrollContainer, pointerY) {
-    if (typeof scrollContainer.getBoundingClientRect !== "function") {
-        return;
-    }
-    const rect = scrollContainer.getBoundingClientRect();
-    if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)) {
-        return;
-    }
-    if (pointerY - rect.top < AUTO_SCROLL_EDGE_PX) {
-        scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - AUTO_SCROLL_STEP_PX);
-    } else if (rect.bottom - pointerY < AUTO_SCROLL_EDGE_PX) {
-        const maxScroll = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
-        scrollContainer.scrollTop = Math.min(maxScroll, scrollContainer.scrollTop + AUTO_SCROLL_STEP_PX);
-    }
+function buildDropPayload(session) {
+    return {
+        items: [...session.items],
+        mode: session.mode,
+        sourcePaneId: session.sourcePaneId,
+        target: session.resolvedTarget ? session.resolvedTarget.target : null,
+    };
 }
 
 /**
@@ -345,6 +407,33 @@ function capturePointerSafely(target, pointerId) {
 }
 
 /**
+ * Computes the next `scrollTop` for edge auto-scrolling using layout reads only.
+ * @param {HTMLElement} scrollContainer Scrollable container element.
+ * @param {number} pointerY Pointer viewport Y coordinate.
+ * @returns {number | null}
+ */
+function computeEdgeAutoScrollTop(scrollContainer, pointerY) {
+    if (typeof scrollContainer.getBoundingClientRect !== "function") {
+        return null;
+    }
+    const rect = scrollContainer.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)) {
+        return null;
+    }
+    const currentTop = scrollContainer.scrollTop;
+    if (pointerY - rect.top < AUTO_SCROLL_EDGE_PX) {
+        const nextTop = Math.max(0, currentTop - AUTO_SCROLL_STEP_PX);
+        return nextTop !== currentTop ? nextTop : null;
+    }
+    if (rect.bottom - pointerY < AUTO_SCROLL_EDGE_PX) {
+        const maxScroll = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+        const nextTop = Math.min(maxScroll, currentTop + AUTO_SCROLL_STEP_PX);
+        return nextTop !== currentTop ? nextTop : null;
+    }
+    return null;
+}
+
+/**
  * Checks whether an incoming pointer event belongs to `session`.
  * @param {ActiveDragSession} session Active drag session.
  * @param {PointerEvent} event Pointer event.
@@ -359,7 +448,7 @@ function matchesSessionPointer(session, event) {
 }
 
 /**
- * Positions the floating drag ghost near the pointer coordinates.
+ * Positions the floating drag ghost near the pointer coordinates via compositor transform.
  * @param {HTMLElement | null} ghostElement Ghost DOM node.
  * @param {number} pointerX Pointer viewport X coordinate.
  * @param {number} pointerY Pointer viewport Y coordinate.
@@ -368,8 +457,9 @@ function positionGhost(ghostElement, pointerX, pointerY) {
     if (!ghostElement) {
         return;
     }
-    ghostElement.style.left = `${Math.round(pointerX + GHOST_OFFSET_X_PX)}px`;
-    ghostElement.style.top = `${Math.round(pointerY + GHOST_OFFSET_Y_PX)}px`;
+    const x = Math.round(pointerX + GHOST_OFFSET_X_PX);
+    const y = Math.round(pointerY + GHOST_OFFSET_Y_PX);
+    ghostElement.style.transform = `translate3d(${x}px, ${y}px, 0)`;
 }
 
 /**
@@ -385,6 +475,20 @@ function releasePointerCaptureSafely(target, pointerId) {
         target.releasePointerCapture(pointerId);
     } catch {
         // Capture may already have been released on pointercancel.
+    }
+}
+
+/**
+ * Unrefs a Node timer handle when supported so pending cleanup timers do not keep event loops alive.
+ * @param {unknown} timerHandle Timer identifier or Node Timeout object.
+ */
+function unrefTimerSafely(timerHandle) {
+    if (
+        timerHandle !== null &&
+        typeof timerHandle === "object" &&
+        typeof (/** @type {{ unref?: () => void }} */ (timerHandle)).unref === "function"
+    ) {
+        /** @type {{ unref: () => void }} */ (timerHandle).unref();
     }
 }
 
@@ -418,8 +522,10 @@ function releasePointerCaptureSafely(target, pointerId) {
  * @typedef {{
  *   active: boolean,
  *   captureTarget: HTMLElement | null,
+ *   ghostCopyMode: boolean,
  *   ghostElement: HTMLElement | null,
  *   ghostModeBadge: HTMLElement | null,
+ *   ghostModeText: string,
  *   highlightedElement: Element | null,
  *   items: Array<string>,
  *   label: string,

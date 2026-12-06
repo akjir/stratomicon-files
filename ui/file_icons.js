@@ -6,8 +6,25 @@
  * Uses `createElementNS` and `textContent` exclusively (zero `innerHTML` or data-URI SVG injection).
  */
 
-import { classifyFileCategory, extractLowercaseExtension } from "./file_browser_model.js";
+import {
+    classifyFileCategory,
+    extractLowercaseExtension,
+    stripControlCharacters,
+} from "./file_browser_model.js";
 import { createSvgIcon, SVG_NAMESPACE } from "./kit/dom_helpers.js";
+
+const CATEGORY_TO_ICON = Object.freeze({
+    archive: "archive",
+    audio: "audio",
+    code: "code",
+    document: "document",
+    folder: "folder",
+    generic: "file",
+    image: "image",
+    nom: "document",
+    pdf: "document",
+    video: "video",
+});
 
 /** @type {Map<string, ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>>} */
 const UI_ICON_SHAPES = new Map([
@@ -251,18 +268,7 @@ const UI_ICON_SHAPES = new Map([
     ],
 ]);
 
-const CATEGORY_TO_ICON = Object.freeze({
-    archive: "archive",
-    audio: "audio",
-    code: "code",
-    document: "document",
-    folder: "folder",
-    generic: "file",
-    image: "image",
-    nom: "document",
-    pdf: "document",
-    video: "video",
-});
+const UI_ICON_TUPLES = buildIconAttributeTuples(UI_ICON_SHAPES);
 
 /**
  * Creates a small inline SVG icon for an explorer entry based on its file category.
@@ -320,6 +326,26 @@ export function createUiIcon(documentObject, iconName, extraClass = "") {
 }
 
 /**
+ * Appends a centered category-specific vector emblem inside the file placeholder card.
+ * @param {(tag: string) => Element} createSvgNode SVG element factory.
+ * @param {Element} svg Target SVG root.
+ * @param {string} category File category token.
+ */
+function appendCategoryGlyph(createSvgNode, svg, category) {
+    const group = createSvgNode("g");
+    group.setAttribute("class", "sf-svg-card-glyph");
+    group.setAttribute("transform", "translate(44, 22) scale(1.35)");
+    const iconName = CATEGORY_TO_ICON[category] ?? "file";
+    const shapes = UI_ICON_TUPLES.get(iconName) ?? UI_ICON_TUPLES.get("file");
+    for (const [shapeTag, attributePairs] of shapes) {
+        const node = createSvgNode(shapeTag);
+        applySvgAttributes(node, attributePairs);
+        group.appendChild(node);
+    }
+    svg.appendChild(group);
+}
+
+/**
  * Appends the crisp file-card placeholder silhouette, inner glyph, and uppercase extension badge.
  * @param {(tag: string) => Element} createSvgNode SVG element factory.
  * @param {Element} svg Target SVG root.
@@ -358,28 +384,6 @@ function appendFileCardPlaceholder(createSvgNode, svg, category, badgeText) {
 }
 
 /**
- * Appends a centered category-specific vector emblem inside the file placeholder card.
- * @param {(tag: string) => Element} createSvgNode SVG element factory.
- * @param {Element} svg Target SVG root.
- * @param {string} category File category token.
- */
-function appendCategoryGlyph(createSvgNode, svg, category) {
-    const group = createSvgNode("g");
-    group.setAttribute("class", "sf-svg-card-glyph");
-    group.setAttribute("transform", "translate(44, 22) scale(1.35)");
-    const iconName = CATEGORY_TO_ICON[category] ?? "file";
-    const shapes = UI_ICON_SHAPES.get(iconName) ?? UI_ICON_SHAPES.get("file");
-    for (const [shapeTag, attributes] of shapes) {
-        const node = createSvgNode(shapeTag);
-        for (const [key, value] of Object.entries(attributes)) {
-            node.setAttribute(key, value);
-        }
-        group.appendChild(node);
-    }
-    svg.appendChild(group);
-}
-
-/**
  * Appends a clean Folio-style folder silhouette SVG matching the reference Grid screenshots.
  * @param {(tag: string) => Element} createSvgNode SVG element factory.
  * @param {Element} svg Target SVG root.
@@ -395,6 +399,31 @@ function appendFolderSilhouette(createSvgNode, svg) {
 }
 
 /**
+ * Sets pre-flattened `[key, value]` SVG attributes onto `node` without allocating per call.
+ * @param {Element} node Destination SVG element.
+ * @param {ReadonlyArray<readonly [string, string]>} attributePairs Flattened attribute tuples.
+ */
+function applySvgAttributes(node, attributePairs) {
+    for (const [key, value] of attributePairs) {
+        node.setAttribute(key, value);
+    }
+}
+
+/**
+ * Pre-flattens icon attribute objects into frozen `[key, value]` tuple arrays once at module load.
+ * @param {Map<string, ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>>} shapeMap Source icon shape map.
+ * @returns {Map<string, ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]>>}
+ */
+function buildIconAttributeTuples(shapeMap) {
+    /** @type {Map<string, ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]>>} */
+    const tupleMap = new Map();
+    for (const [iconName, shapes] of shapeMap) {
+        tupleMap.set(iconName, flattenShapeAttributes(shapes));
+    }
+    return tupleMap;
+}
+
+/**
  * Returns an SVG node factory using `createElementNS` when supported by `documentObject`.
  * @param {Document} documentObject DOM document factory.
  * @returns {(tag: string) => Element}
@@ -406,18 +435,40 @@ function createSvgNodeFactory(documentObject) {
 }
 
 /**
- * Derives a short uppercase badge label (`ZIP`, `PNG`, `NOM`, `PDF`, `RS`) for the SVG placeholder card.
- * @param {{ extension?: string, name?: string }} entry Explorer entry.
+ * Converts one icon's shape definitions into frozen `[tag, attributeTuples]` entries.
+ * @param {ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>} shapes Icon primitive shapes.
+ * @returns {ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]>}
+ */
+function flattenShapeAttributes(shapes) {
+    return Object.freeze(
+        shapes.map(([shapeTag, attributes]) =>
+            Object.freeze(/** @type {readonly [string, ReadonlyArray<readonly [string, string]>]} */ ([
+                shapeTag,
+                Object.freeze(Object.entries(attributes)),
+            ]))
+        )
+    );
+}
+
+/**
+ * Derives a short sanitized uppercase badge label (`ZIP`, `PNG`, `NOM`, `PDF`, `RS`) for the SVG placeholder card.
+ * @param {{ extension?: unknown, name?: unknown }} entry Explorer entry.
  * @param {string} category File category token.
  * @returns {string}
  */
 function resolveExtensionBadge(entry, category) {
-    const ext =
-        typeof entry?.extension === "string" && entry.extension.length > 0
-            ? entry.extension.replace(/^\.+/, "")
-            : extractLowercaseExtension(entry?.name ?? "");
-    if (ext.length > 0) {
-        return ext.slice(0, 5).toUpperCase();
+    const rawExtension =
+        typeof entry?.extension === "string"
+            ? stripControlCharacters(entry.extension).trim().replace(/^\.+/, "")
+            : "";
+    const resolved =
+        rawExtension.length > 0
+            ? rawExtension
+            : typeof entry?.name === "string"
+              ? stripControlCharacters(extractLowercaseExtension(entry.name)).trim()
+              : "";
+    if (resolved.length > 0) {
+        return resolved.slice(0, 5).toUpperCase();
     }
     return category === "generic" ? "FILE" : category.slice(0, 5).toUpperCase();
 }
