@@ -1,0 +1,240 @@
+# Stratomicon Host API and Shell Extensions Specification (Proposal v1)
+
+This specification defines the desktop filesystem host capabilities, App Shell UI primitives, and shared UI kit extraction path requested from Stratomicon (`stratomicon-core`, `stratomicon-plugin`, `stratomicon-app`, and `frontend/`) so external desktop file explorer plugins such as `stratomicon-files` can behave as full Windows and Linux system file managers without bypassing Stratomicon's plugin sandbox.
+
+> [!NOTE]
+> `stratomicon-files` v0.1.0 remains strictly compatible with Stratomicon `STRAT-PLUGIN 0.2.0` and `ScopedPluginTransport` v1 today. Its runtime adapter (`ui/fs_adapter.js`) feature-detects these host APIs and upgrades automatically from Vault v1 fallback mode to full desktop System-FS mode as soon as Stratomicon exposes them.
+
+## 1. Scope and Design Goals
+
+1. **Target desktop platforms:** Windows and Linux (via Tauri desktop host and `stratomicon-core`). Mobile platforms remain out of scope for system filesystem browsing.
+2. **Host-mediated security:** Zero WASM host imports, zero direct `fetch()`/`window.__TAURI__` access from plugins. All OS filesystem and process calls execute inside Stratomicon's audited Rust backend behind explicit manifest permissions and per-plugin user approval.
+3. **Reuse `stratomicon-library`:** All path safety checks, MIME detection, UTC timestamp formatting, and identifier validation in the new host commands reuse `crates/stratomicon-library`.
+4. **Incremental adoption:** Every host extension is optional and capability-discoverable at runtime so older Stratomicon builds continue operating cleanly in Vault v1 mode.
+
+## 2. Manifest Permissions and Trust Policy (`STRAT-PLUGIN`)
+
+Extend `STRAT-PLUGIN` manifest permissions and `PluginTrustPolicy` with four desktop-scoped capabilities:
+
+| Permission | Origin | Risk Level | Approval Requirement | Unlocks |
+| :--- | :--- | :--- | :--- | :--- |
+| `system_fs:read` | Core or External | `High` | Explicit user approval in Settings -> Plugins (hash-pinned to `packageSha256`) | Read OS directory listings, file metadata, system places/drives, recent files, and directory watch events outside the active vault. |
+| `system_fs:write` | Core or External | `High` | Explicit user approval (implies `system_fs:read` confirmation) | Create folders/files, rename, move, recursive copy/duplicate, compress/extract, permanent delete, and POSIX executable bit (`chmod +x` on Linux). |
+| `system_fs:trash` | Core or External | `High` | Explicit user approval | Move items to OS Trash / Windows Recycle Bin, list Trash entries, restore from Trash, and empty Trash. |
+| `os:launch` | Core or External | `High` | Explicit user approval | Query OS registered applications for a file/MIME (`Open With`), launch a file with a chosen application, and open a configured system terminal in a directory. |
+
+**Security invariants:**
+- Never grant `system_fs:*` or `os:launch` automatically when `plugins.allow_external` is enabled; require an explicit per-plugin approval button pinned to `packageSha256` (identical to the existing `wasm_sha256` approval UX in `frontend/plugins_view.js`).
+- Reject NUL bytes, C0/C1/DEL control characters, and Unicode BiDi overrides via `stratomicon_library::is_forbidden_control_or_bidi` on every path and filename argument.
+- Never silently follow symlinks during recursive copy, recursive delete, or compress; report symlink status explicitly and act on the link itself unless the caller opts in.
+- Bound directory listings (`MAX_DIR_ENTRIES = 10_000` per page or cursor pagination) and emit cancelable job IDs for long-running copy/move/delete/compress tasks.
+
+## 3. Desktop System Filesystem Host API (`context.systemFs`)
+
+Expose a frozen `context.systemFs` API (backed by `ScopedPluginTransport` methods and Tauri IPC / HTTP commands) to active plugins holding the matching approved permissions.
+
+### 3.1 Core Data Types
+
+```ts
+interface SystemPlaceEntry {
+    id: string;
+    icon: "home" | "folder" | "documents" | "download" | "music" | "image" | "video" | "hard-drive";
+    kind: "home" | "user_dir" | "drive" | "mount";
+    label: string;
+    path: string;
+}
+
+interface SystemFsEntry {
+    childCount: number | null;
+    createdAtMs: number | null;
+    extension: string;
+    isDir: boolean;
+    isExecutable: boolean;
+    isHidden: boolean;
+    isReadonly: boolean;
+    isSymlink: boolean;
+    mimeType: string;
+    modifiedAtMs: number | null;
+    name: string;
+    path: string;
+    permissionsText: string | null;
+    sizeBytes: number;
+    symlinkTarget: string | null;
+}
+
+interface SystemDirListing {
+    entries: SystemFsEntry[];
+    parentPath: string | null;
+    path: string;
+    truncated: boolean;
+}
+
+interface SystemTrashEntry {
+    deletedAtMs: number | null;
+    id: string;
+    isDir: boolean;
+    name: string;
+    originalPath: string;
+    sizeBytes: number;
+    trashPath: string;
+}
+
+interface SystemAppInfo {
+    id: string;
+    isDefault: boolean;
+    name: string;
+}
+
+interface SystemFsCapabilities {
+    canChmod: boolean;
+    canCompress: boolean;
+    canOpenTerminal: boolean;
+    canOpenWith: boolean;
+    canRead: boolean;
+    canRecents: boolean;
+    canTrash: boolean;
+    canWatch: boolean;
+    canWrite: boolean;
+    pathSeparator: "/" | "\\";
+    platform: "linux" | "windows";
+}
+```
+
+### 3.2 Host Methods (`context.systemFs`)
+
+| Method | Permission | Purpose |
+| :--- | :--- | :--- |
+| `getCapabilities()` | *(none)* | Returns `SystemFsCapabilities` for feature gating without throwing. |
+| `listPlaces()` | `system_fs:read` | Returns `SystemPlaceEntry[]`: home directory (`~`), XDG / Windows Known Folders (`Documents`, `Downloads`, `Music`, `Pictures`, `Videos`), and Windows drive letters / Linux mounts. |
+| `listDirectory(path, { includeHidden? })` | `system_fs:read` | Lists immediate children of `path` with full `stat` metadata (`createdAtMs`, `modifiedAtMs`, `permissionsText`, `childCount` bounded). |
+| `statPath(path)` | `system_fs:read` | Returns `SystemFsEntry` metadata for one path (used by Inspector and breadcrumb validation). |
+| `searchDirectory(rootPath, { query, extensions?, includeHidden?, maxResults?, jobId? })` | `system_fs:read` | Bounded recursive search supporting name substring and extension filter (`ext:jpg,png`). Cancelable via `cancelJob(jobId)`. |
+| `listRecents({ limit? })` | `system_fs:read` | Reads OS recent files (Linux XDG `recently-used.xbel`, Windows Recent folder) bounded to `<= 200` items. |
+| `createDirectory(parentPath, name)` | `system_fs:write` | Creates a single child directory; rejects separators, traversal, and collisions. |
+| `createFile(parentPath, name)` | `system_fs:write` | Creates a new empty file without overwriting existing entries. |
+| `renameEntry(path, newName)` | `system_fs:write` | Renames a file or folder in place. |
+| `moveEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Moves files and folders across directories (supports cross-pane drag-and-drop and `F6`). Returns per-item outcome list for Undo. |
+| `copyEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Recursively copies files and folders (`F5`, `Ctrl+C`/`Ctrl+V`, `Ctrl`-drag, `Duplicate`). `conflictPolicy`: `"fail" \| "rename" \| "overwrite" \| "skip"`. |
+| `deletePermanently(paths, { jobId? })` | `system_fs:write` | Permanently removes files or folders after explicit user confirmation (`Shift+Delete`). |
+| `compressEntries(paths, targetArchivePath, { format?, jobId? })` | `system_fs:write` | Creates a `.zip` (or `.tar.gz` on Linux) archive from selected entries. |
+| `setExecutable(path, executable)` | `system_fs:write` | Toggles POSIX `+x` mode bits on Linux (`no-op` / unsupported error on Windows). |
+| `trashEntries(paths)` | `system_fs:trash` | Moves entries to OS Trash / Windows Recycle Bin (`Delete`) using the Rust `trash` crate (or OS-native APIs). |
+| `listTrash()` | `system_fs:trash` | Returns `SystemTrashEntry[]` for the `Trash` view. |
+| `restoreTrashEntries(ids)` | `system_fs:trash` | Restores selected items from OS Trash to their original paths. |
+| `emptyTrash()` | `system_fs:trash` | Permanently empties the OS Trash after explicit user confirmation. |
+| `listOpenWithApps(path)` | `os:launch` | Returns `SystemAppInfo[]` registered for the file's MIME/extension (Linux `.desktop` MIME associations / Windows `AssocQueryString` + Shell handlers). |
+| `openWithApp(path, appId)` | `os:launch` | Launches `path` with the selected application (or system default when `appId` is `null`). |
+| `openTerminal(directoryPath)` | `os:launch` | Launches the user's preferred terminal emulator (`$TERMINAL` / XDG / Omarchy terminal on Linux; Windows Terminal / PowerShell on Windows) with `cwd = directoryPath`. |
+| `watchDirectory(path)` / `unwatchDirectory(watchId)` | `system_fs:read` | Watches an active tab directory and emits `core:fs:changed` (`{ watchId, path, changeKind }`) through the existing Core event stream. |
+| `cancelJob(jobId)` | `system_fs:read` | Cancels an in-flight copy, move, delete, compress, or recursive search job (`Escape`). |
+
+### 3.3 Recommended Enhancements to Vault v1 APIs (Even Before Full System-FS)
+
+If Vault-only plugins also benefit from richer metadata, extending `VaultFileEntry` in `crates/stratomicon-core/src/files.rs` and `ScopedPluginTransport` with the following fields improves both `app-base` and `stratomicon-files`:
+- Add `createdAtMs`, `modifiedAtMs`, `isHidden`, and `mimeType` to `VaultFileEntry`.
+- Add `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, and `moveFolder(oldRelativePath, newRelativePath)` to `context.files` (`file:write`).
+
+## 4. App Shell UI Extensions (`frontend/`)
+
+These four small primitives belong in Stratomicon's App Shell (`context.shell`) because they require top-level stacking, single-instance coordination, and `shell.isModalOpen()` synchronization across all plugins:
+
+### 4.1 Context Menu Submenus (`frontend/context_menu.js`)
+
+Extend `ContextMenuItem` with an optional nested submenu:
+
+```ts
+type ContextMenuItem =
+    | { type: "separator" }
+    | {
+          checked?: boolean;
+          children?: ContextMenuItem[];
+          danger?: boolean;
+          disabled?: boolean;
+          icon?: string;
+          label: string;
+          onSelect?: () => void;
+          shortcut?: string;
+          type?: "item";
+      };
+```
+
+Behavior:
+- Items with non-empty `children` render a trailing right-chevron indicator (`>`) and open an aligned cascading submenu on hover, `ArrowRight`, or `Enter`.
+- `ArrowLeft` closes the active submenu and returns focus to the parent item; `Escape` closes the entire menu tree.
+- Required by `Open With >` and `Share >` in `stratomicon-files`, and reusable by `app-base` (for example block conversions or template insertion).
+
+### 4.2 Shell-Tracked Dialog and Popover Primitives (`frontend/shell_plugins.js`)
+
+Add active-owner-guarded modal and popover helpers tracked automatically by `shell.isModalOpen()`:
+
+```ts
+interface ShellDialogSpec {
+    body?: string | ((container: HTMLElement) => (() => void) | void);
+    confirmDanger?: boolean;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    title: string;
+    width?: "sm" | "md" | "lg";
+}
+
+interface ShellPromptSpec {
+    confirmLabel?: string;
+    defaultValue?: string;
+    label?: string;
+    placeholder?: string;
+    selectStem?: boolean;
+    title: string;
+    validate?: (value: string) => string | null;
+}
+
+interface ShellPopoverSpec {
+    anchor: HTMLElement;
+    align?: "start" | "end";
+    ariaLabel: string;
+    mount: (container: HTMLElement, close: () => void) => (() => void) | void;
+    placement?: "top" | "bottom";
+}
+```
+
+Methods on `ShellPluginApi`:
+- `shell.showConfirm(spec: ShellDialogSpec): Promise<boolean>`
+- `shell.showPrompt(spec: ShellPromptSpec): Promise<string | null>`
+- `shell.showDialog(spec: ShellDialogSpec): { close: () => void }` (for custom overlays such as Keyboard shortcuts or Quick Preview)
+- `shell.showPopover(spec: ShellPopoverSpec): { close: () => void }` (for anchored controls such as the Sort popover)
+
+While any Shell dialog is open, `shell.isModalOpen()` MUST return `true` so global plugin shortcuts and context menus suspend cleanly without plugins attaching raw elements to `document.body`.
+
+### 4.3 Expanded Shell Icon Tokens (`frontend/shell_icons.js`)
+
+Add standard monochrome 24x24 stroke icon tokens to `ICON_DEFINITIONS`:
+- Navigation and places: `home`, `hard-drive`, `clock`, `trash`, `pin`, `download`, `chevron-right`, `chevron-up`, `arrow-up`, `external-link`.
+- Views and sorting: `list`, `grid`, `columns`, `sort`, `eye`, `eye-off`.
+- File types and actions: `image`, `music`, `video`, `code`, `archive`, `terminal`, `cut`, `paste`, `undo`, `redo`, `keyboard`, `folder-open`.
+
+### 4.4 Desktop External OS Drag-and-Drop Bridge (`frontend/shell_host.js`, Optional)
+
+On Tauri desktop (Windows and Linux), forward native OS file drop events (`tauri://drag-enter`, `tauri://drag-over`, `tauri://drag-drop`, `tauri://drag-leave`) to the active Viewport plugin via an opt-in hook on `registerViewport`:
+
+```ts
+onExternalFileDrop?: (payload: {
+    clientX: number;
+    clientY: number;
+    paneId: ViewportPaneId;
+    paths: string[];
+}) => void;
+```
+
+## 5. Shared UI Kit Extraction Blueprint (`ui/kit/` -> `stratomicon-ui`)
+
+`stratomicon-files` implements its reusable UI controllers inside `ui/kit/` with zero plugin-specific coupling so they can be promoted into a standalone vanilla ES-module UI kit shared by `app-base`, `stratomicon-files`, and future plugins:
+
+| Module (`ui/kit/`) | Shared Responsibility | Overlap with `app-base` |
+| :--- | :--- | :--- |
+| `dom_helpers.js` | Safe DOM factories, SVG namespace builder, accessible button helpers. | `workspace_dom.js`, `shell_icons.js` |
+| `split_workspace.js` | Dual-pane `left`/`right` tab state, `onMoveTab` reorder/cross-pane/drop-to-split, empty-pane collapse with right-to-left promotion, per-pane navigation history. | `workspace_model.js`, `workspace_pane_state.js`, `navigation_controller.js` |
+| `selection_engine.js` | Multi-select state machine (`Click`, `Shift+Click`, `Ctrl+Click`, `Ctrl+Space`, `Ctrl+A`, cursor move without selection change, marquee box hit-test). | Future multi-file selection in `app-base` explorer |
+| `pointer_drag.js` | Pointer-capture drag controller with threshold, floating multi-item ghost, Move vs Ctrl-Copy mode, edge auto-scroll, Escape cancel, click suppression, and arbitrary registered drop zones. | Generalizes `app-base`'s `file_tree_drag.js` |
+| `overlay_service.js` | Unified Dialog / Prompt / Confirm / Popover / Shortcuts Modal facade delegating to `shell.showDialog`/`shell.showPopover` when present and falling back to safe DOM overlays. | Quick Switcher, confirm dialogs, future shortcut cheatsheets |
+| `shortcut_manager.js` | Active-viewport and `isModalOpen()` guarded keyboard dispatcher plus structured keybinding catalog renderer (`<kbd>` badges). | `app-base` global shortcut handler + Raw edit shortcut card |
+
+**Versioning strategy for external plugins:** Once stabilized across `app-base` and `stratomicon-files`, either publish `stratomicon-ui` as a standalone zero-dependency vanilla ES-module package vendored into `.nomp` archives (zero host-version lock-in) or serve it from Stratomicon under an explicitly versioned read-only contract (`/ui-lib/v1/`).

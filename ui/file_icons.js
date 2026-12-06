@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Safe-DOM monochrome SVG icons and large category preview placeholders for `stratomicon-files`.
+ * Uses `createElementNS` and `textContent` exclusively (zero `innerHTML` or data-URI SVG injection).
+ */
+
+import { classifyFileCategory, extractLowercaseExtension } from "./file_browser_model.js";
+import { createSvgIcon, SVG_NAMESPACE } from "./kit/dom_helpers.js";
+
+/** @type {Map<string, ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>>} */
+const UI_ICON_SHAPES = new Map([
+    [
+        "archive",
+        [
+            ["rect", { height: "16", rx: "2", width: "16", x: "4", y: "4" }],
+            ["line", { x1: "4", x2: "20", y1: "10", y2: "10" }],
+            ["line", { x1: "12", x2: "12", y1: "10", y2: "16" }],
+            ["line", { x1: "10", x2: "14", y1: "13", y2: "13" }],
+        ],
+    ],
+    [
+        "arrow-left",
+        [
+            ["line", { x1: "19", x2: "5", y1: "12", y2: "12" }],
+            ["polyline", { points: "11 6 5 12 11 18" }],
+        ],
+    ],
+    [
+        "arrow-right",
+        [
+            ["line", { x1: "5", x2: "19", y1: "12", y2: "12" }],
+            ["polyline", { points: "13 6 19 12 13 18" }],
+        ],
+    ],
+    [
+        "arrow-up",
+        [
+            ["line", { x1: "12", x2: "12", y1: "19", y2: "5" }],
+            ["polyline", { points: "6 11 12 5 18 11" }],
+        ],
+    ],
+    [
+        "audio",
+        [
+            ["path", { d: "M9 18V5l12-2v13" }],
+            ["circle", { cx: "6", cy: "18", r: "3" }],
+            ["circle", { cx: "18", cy: "16", r: "3" }],
+        ],
+    ],
+    [
+        "check",
+        [["polyline", { points: "20 6 9 17 4 12" }]],
+    ],
+    [
+        "chevron-down",
+        [["polyline", { points: "6 9 12 15 18 9" }]],
+    ],
+    [
+        "chevron-right",
+        [["polyline", { points: "9 6 15 12 9 18" }]],
+    ],
+    [
+        "clock",
+        [
+            ["circle", { cx: "12", cy: "12", r: "9" }],
+            ["polyline", { points: "12 7 12 12 15.5 14" }],
+        ],
+    ],
+    [
+        "close",
+        [
+            ["line", { x1: "6", x2: "18", y1: "6", y2: "18" }],
+            ["line", { x1: "18", x2: "6", y1: "6", y2: "18" }],
+        ],
+    ],
+    [
+        "code",
+        [
+            ["polyline", { points: "8 8 4 12 8 16" }],
+            ["polyline", { points: "16 8 20 12 16 16" }],
+            ["line", { x1: "14", x2: "10", y1: "5", y2: "19" }],
+        ],
+    ],
+    [
+        "columns",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "9", x2: "9", y1: "4", y2: "20" }],
+            ["line", { x1: "15", x2: "15", y1: "4", y2: "20" }],
+        ],
+    ],
+    [
+        "document",
+        [
+            ["path", { d: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" }],
+            ["polyline", { points: "14 3 14 8 19 8" }],
+            ["line", { x1: "9", x2: "15", y1: "13", y2: "13" }],
+            ["line", { x1: "9", x2: "13", y1: "17", y2: "17" }],
+        ],
+    ],
+    [
+        "download",
+        [
+            ["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }],
+            ["polyline", { points: "7 10 12 15 17 10" }],
+            ["line", { x1: "12", x2: "12", y1: "15", y2: "3" }],
+        ],
+    ],
+    [
+        "file",
+        [
+            ["path", { d: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" }],
+            ["polyline", { points: "14 3 14 8 19 8" }],
+        ],
+    ],
+    [
+        "folder",
+        [["path", { d: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }]],
+    ],
+    [
+        "folder-plus",
+        [
+            ["path", { d: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }],
+            ["line", { x1: "12", x2: "12", y1: "11", y2: "16" }],
+            ["line", { x1: "9.5", x2: "14.5", y1: "13.5", y2: "13.5" }],
+        ],
+    ],
+    [
+        "grid",
+        [
+            ["rect", { height: "6", rx: "1", width: "6", x: "4", y: "4" }],
+            ["rect", { height: "6", rx: "1", width: "6", x: "14", y: "4" }],
+            ["rect", { height: "6", rx: "1", width: "6", x: "4", y: "14" }],
+            ["rect", { height: "6", rx: "1", width: "6", x: "14", y: "14" }],
+        ],
+    ],
+    [
+        "hard-drive",
+        [
+            ["rect", { height: "14", rx: "2", width: "18", x: "3", y: "5" }],
+            ["line", { x1: "3", x2: "21", y1: "14", y2: "14" }],
+            ["circle", { cx: "17", cy: "17", r: "0.9" }],
+        ],
+    ],
+    [
+        "help",
+        [
+            ["circle", { cx: "12", cy: "12", r: "9" }],
+            ["path", { d: "M9.4 9.2a2.7 2.7 0 0 1 5.2.9c0 1.8-2.6 2.3-2.6 3.7" }],
+            ["circle", { cx: "12", cy: "17.2", r: "0.7" }],
+        ],
+    ],
+    [
+        "home",
+        [
+            ["path", { d: "M3 10.5L12 3l9 7.5" }],
+            ["path", { d: "M5 9.5V20h14V9.5" }],
+        ],
+    ],
+    [
+        "image",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["circle", { cx: "8.5", cy: "9.5", r: "1.5" }],
+            ["polyline", { points: "21 16 15.5 11 6 20" }],
+        ],
+    ],
+    [
+        "list",
+        [
+            ["line", { x1: "4", x2: "20", y1: "7", y2: "7" }],
+            ["line", { x1: "4", x2: "20", y1: "12", y2: "12" }],
+            ["line", { x1: "4", x2: "20", y1: "17", y2: "17" }],
+        ],
+    ],
+    [
+        "pin",
+        [
+            ["path", { d: "M12 17v5" }],
+            ["path", { d: "M7 4h10l-1.5 6 2.5 3H6l2.5-3z" }],
+        ],
+    ],
+    [
+        "refresh",
+        [
+            ["polyline", { points: "23 4 23 10 17 10" }],
+            ["polyline", { points: "1 20 1 14 7 14" }],
+            ["path", { d: "M3.5 9a9 9 0 0 1 14.8-3.4L23 10" }],
+            ["path", { d: "M20.5 15a9 9 0 0 1-14.8 3.4L1 14" }],
+        ],
+    ],
+    [
+        "search",
+        [
+            ["circle", { cx: "11", cy: "11", r: "7" }],
+            ["line", { x1: "20", x2: "16.2", y1: "20", y2: "16.2" }],
+        ],
+    ],
+    [
+        "sort",
+        [
+            ["line", { x1: "7", x2: "7", y1: "4", y2: "20" }],
+            ["polyline", { points: "4 17 7 20 10 17" }],
+            ["line", { x1: "14", x2: "20", y1: "7", y2: "7" }],
+            ["line", { x1: "14", x2: "18", y1: "12", y2: "12" }],
+            ["line", { x1: "14", x2: "16", y1: "17", y2: "17" }],
+        ],
+    ],
+    [
+        "split",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
+        ],
+    ],
+    [
+        "trash",
+        [
+            ["polyline", { points: "4 7 20 7" }],
+            ["path", { d: "M9 7V4h6v3" }],
+            ["path", { d: "M6 7l1 13h10l1-13" }],
+            ["line", { x1: "10", x2: "10", y1: "11", y2: "16" }],
+            ["line", { x1: "14", x2: "14", y1: "11", y2: "16" }],
+        ],
+    ],
+    [
+        "video",
+        [
+            ["rect", { height: "14", rx: "2", width: "18", x: "3", y: "5" }],
+            ["polygon", { points: "10 9 16 12 10 15 10 9" }],
+        ],
+    ],
+]);
+
+const CATEGORY_TO_ICON = Object.freeze({
+    archive: "archive",
+    audio: "audio",
+    code: "code",
+    document: "document",
+    folder: "folder",
+    generic: "file",
+    image: "image",
+    nom: "document",
+    pdf: "document",
+    video: "video",
+});
+
+/**
+ * Creates a small inline SVG icon for an explorer entry based on its file category.
+ * @param {Document} documentObject DOM document factory.
+ * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.
+ * @param {string} [extraClass] Extra CSS class names.
+ * @returns {Element}
+ */
+export function createEntryRowIcon(documentObject, entry, extraClass = "") {
+    const category = classifyFileCategory(entry);
+    const token = CATEGORY_TO_ICON[category] ?? "file";
+    return createUiIcon(documentObject, token, `sf-cat-${category} ${extraClass}`.trim());
+}
+
+/**
+ * Creates a large Folio-aligned SVG placeholder graphic (folder silhouette or badged file card)
+ * used in Grid view, Columns/Details preview, Right panel Inspector, and Quick Preview modal.
+ * @param {Document} documentObject DOM document factory.
+ * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.
+ * @param {"preview" | "tile"} [variant] Visual sizing preset.
+ * @returns {Element}
+ */
+export function createPreviewPlaceholderSvg(documentObject, entry, variant = "tile") {
+    const category = classifyFileCategory(entry);
+    const createSvgNode = createSvgNodeFactory(documentObject);
+    const svg = createSvgNode("svg");
+    svg.setAttribute("class", `sf-placeholder-svg sf-placeholder-${variant} sf-cat-${category}`);
+    svg.setAttribute("viewBox", "0 0 120 96");
+    svg.setAttribute("aria-hidden", "true");
+
+    if (category === "folder") {
+        appendFolderSilhouette(createSvgNode, svg);
+        return svg;
+    }
+
+    const badgeText = resolveExtensionBadge(entry, category);
+    appendFileCardPlaceholder(createSvgNode, svg, category, badgeText);
+    return svg;
+}
+
+/**
+ * Creates a compact monochrome 24x24 UI icon from the local icon registry.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} iconName Canonical UI icon name.
+ * @param {string} [extraClass] Optional extra CSS class names.
+ * @returns {Element}
+ */
+export function createUiIcon(documentObject, iconName, extraClass = "") {
+    const shapes = UI_ICON_SHAPES.get(iconName) ?? UI_ICON_SHAPES.get("file");
+    return createSvgIcon(documentObject, shapes, {
+        className: `sf-ui-icon ${extraClass}`.trim(),
+        fill: "none",
+        strokeWidth: "1.75",
+    });
+}
+
+/**
+ * Appends the crisp file-card placeholder silhouette, inner glyph, and uppercase extension badge.
+ * @param {(tag: string) => Element} createSvgNode SVG element factory.
+ * @param {Element} svg Target SVG root.
+ * @param {string} category File category token.
+ * @param {string} badgeText Uppercase extension badge label.
+ */
+function appendFileCardPlaceholder(createSvgNode, svg, category, badgeText) {
+    const card = createSvgNode("rect");
+    card.setAttribute("class", "sf-svg-card-body");
+    card.setAttribute("x", "22");
+    card.setAttribute("y", "8");
+    card.setAttribute("width", "76");
+    card.setAttribute("height", "80");
+    card.setAttribute("rx", "4");
+    svg.appendChild(card);
+
+    appendCategoryGlyph(createSvgNode, svg, category);
+
+    if (badgeText.length > 0) {
+        const badgeRect = createSvgNode("rect");
+        badgeRect.setAttribute("class", "sf-svg-badge-bg");
+        badgeRect.setAttribute("x", "28");
+        badgeRect.setAttribute("y", "62");
+        badgeRect.setAttribute("width", String(Math.min(54, Math.max(28, badgeText.length * 8 + 12))));
+        badgeRect.setAttribute("height", "18");
+        badgeRect.setAttribute("rx", "2");
+        svg.appendChild(badgeRect);
+
+        const label = createSvgNode("text");
+        label.setAttribute("class", "sf-svg-badge-text");
+        label.setAttribute("x", "34");
+        label.setAttribute("y", "75");
+        label.textContent = badgeText;
+        svg.appendChild(label);
+    }
+}
+
+/**
+ * Appends a centered category-specific vector emblem inside the file placeholder card.
+ * @param {(tag: string) => Element} createSvgNode SVG element factory.
+ * @param {Element} svg Target SVG root.
+ * @param {string} category File category token.
+ */
+function appendCategoryGlyph(createSvgNode, svg, category) {
+    const group = createSvgNode("g");
+    group.setAttribute("class", "sf-svg-card-glyph");
+    group.setAttribute("transform", "translate(44, 22) scale(1.35)");
+    const iconName = CATEGORY_TO_ICON[category] ?? "file";
+    const shapes = UI_ICON_SHAPES.get(iconName) ?? UI_ICON_SHAPES.get("file");
+    for (const [shapeTag, attributes] of shapes) {
+        const node = createSvgNode(shapeTag);
+        for (const [key, value] of Object.entries(attributes)) {
+            node.setAttribute(key, value);
+        }
+        group.appendChild(node);
+    }
+    svg.appendChild(group);
+}
+
+/**
+ * Appends a clean Folio-style folder silhouette SVG matching the reference Grid screenshots.
+ * @param {(tag: string) => Element} createSvgNode SVG element factory.
+ * @param {Element} svg Target SVG root.
+ */
+function appendFolderSilhouette(createSvgNode, svg) {
+    const path = createSvgNode("path");
+    path.setAttribute("class", "sf-svg-folder-body");
+    path.setAttribute(
+        "d",
+        "M12 22a4 4 0 0 1 4-4h28l8 8h52a4 4 0 0 1 4 4v50a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4z"
+    );
+    svg.appendChild(path);
+}
+
+/**
+ * Returns an SVG node factory using `createElementNS` when supported by `documentObject`.
+ * @param {Document} documentObject DOM document factory.
+ * @returns {(tag: string) => Element}
+ */
+function createSvgNodeFactory(documentObject) {
+    return typeof documentObject.createElementNS === "function"
+        ? (tag) => documentObject.createElementNS(SVG_NAMESPACE, tag)
+        : (tag) => documentObject.createElement(tag);
+}
+
+/**
+ * Derives a short uppercase badge label (`ZIP`, `PNG`, `NOM`, `PDF`, `RS`) for the SVG placeholder card.
+ * @param {{ extension?: string, name?: string }} entry Explorer entry.
+ * @param {string} category File category token.
+ * @returns {string}
+ */
+function resolveExtensionBadge(entry, category) {
+    const ext =
+        typeof entry?.extension === "string" && entry.extension.length > 0
+            ? entry.extension.replace(/^\.+/, "")
+            : extractLowercaseExtension(entry?.name ?? "");
+    if (ext.length > 0) {
+        return ext.slice(0, 5).toUpperCase();
+    }
+    return category === "generic" ? "FILE" : category.slice(0, 5).toUpperCase();
+}

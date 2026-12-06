@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Shared Folio-aligned File Details and SVG Placeholder Preview renderer
+ * reused by the `columns` view mode, `right_panel` Inspector, and `Space` Quick Preview modal.
+ */
+
+import {
+    formatDetailedTimestamp,
+    formatFileKindLabel,
+    formatFileSize,
+    formatFolderItemCount,
+} from "./file_browser_model.js";
+import { createPreviewPlaceholderSvg } from "./file_icons.js";
+import { createElement } from "./kit/dom_helpers.js";
+
+/**
+ * Renders the Details & SVG Placeholder Inspector into `container`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Destination inspector container.
+ * @param {InspectorRenderModel} model Current selection and capability state.
+ */
+export function renderDetailsInspector(documentObject, container, model) {
+    const fragment = documentObject.createDocumentFragment();
+    const selected = model.selectedEntries;
+
+    if (selected.length === 0) {
+        fragment.appendChild(
+            createElement(documentObject, "div", {
+                className: "sf-inspector-empty",
+                textContent: "Select a file or folder to view details.",
+            })
+        );
+        container.replaceChildren(fragment);
+        return;
+    }
+
+    if (selected.length > 1) {
+        renderMultiSelectionInspector(documentObject, fragment, selected);
+        container.replaceChildren(fragment);
+        return;
+    }
+
+    const entry = selected[0];
+    const previewStage = createElement(documentObject, "div", { className: "sf-inspector-stage" });
+    previewStage.appendChild(createPreviewPlaceholderSvg(documentObject, entry, "preview"));
+
+    const title = createElement(documentObject, "div", {
+        className: "sf-inspector-title",
+        textContent: entry.name,
+    });
+    const metaSubtitle = entry.isDir
+        ? `Folder · ${formatFolderItemCount(entry.childCount) || "Directory"}`
+        : `${formatFileKindLabel(entry)} · ${formatFileSize(entry.sizeBytes)}`;
+    const subtitle = createElement(documentObject, "div", {
+        className: "sf-inspector-subtitle",
+        textContent: metaSubtitle,
+    });
+
+    const table = buildInspectorMetadataTable(documentObject, entry, model);
+    const footer = createElement(documentObject, "div", { className: "sf-inspector-footer" });
+    const defaultApp = model.openWithApps.find((app) => app.isDefault) ?? model.openWithApps[0] ?? null;
+    const primaryLabel = entry.isDir
+        ? "Open folder"
+        : defaultApp
+          ? `Open with ${defaultApp.name}`
+          : "Open externally";
+
+    const primaryButton = createElement(documentObject, "button", {
+        attrs: { "data-sf-inspector-open": entry.path },
+        className: "sf-inspector-cta",
+        type: "button",
+    });
+    primaryButton.append(
+        createElement(documentObject, "span", { textContent: primaryLabel }),
+        createElement(documentObject, "span", { className: "sf-cta-return", textContent: "↵" })
+    );
+    footer.appendChild(primaryButton);
+
+    fragment.append(previewStage, title, subtitle, table, footer);
+    container.replaceChildren(fragment);
+}
+
+/**
+ * Builds the key-value metadata definition list matching Folio screenshot `10-46-49`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
+ * @param {InspectorRenderModel} model Inspector render context.
+ * @returns {HTMLElement}
+ */
+function buildInspectorMetadataTable(documentObject, entry, model) {
+    const list = createElement(documentObject, "dl", { className: "sf-inspector-dl" });
+    const pairs = [
+        ["Created", formatDetailedTimestamp(entry.createdAtMs)],
+        ["Modified", formatDetailedTimestamp(entry.modifiedAtMs)],
+        ["Permissions", entry.permissionsText || (entry.isReadonly ? "r--r--r--" : "Standard")],
+        ["Location", entry.originalPath || entry.path || model.capabilities.homeLabel],
+    ];
+    for (const [label, value] of pairs) {
+        list.append(
+            createElement(documentObject, "dt", { textContent: label }),
+            createElement(documentObject, "dd", { textContent: value })
+        );
+    }
+    if (!entry.isDir) {
+        const dt = createElement(documentObject, "dt", { textContent: "Opens with" });
+        const dd = createElement(documentObject, "dd");
+        const select = createElement(documentObject, "select", {
+            attrs: { "aria-label": "Opens with", "data-sf-opens-with": entry.path },
+            className: "sf-opens-with-select",
+        });
+        if (model.openWithApps.length === 0) {
+            const option = /** @type {HTMLOptionElement} */ (
+                createElement(documentObject, "option", { textContent: "System default" })
+            );
+            option.value = "";
+            select.appendChild(option);
+        } else {
+            for (const app of model.openWithApps) {
+                const option = /** @type {HTMLOptionElement} */ (
+                    createElement(documentObject, "option", { textContent: app.name })
+                );
+                option.value = app.id;
+                if (app.isDefault) {
+                    option.selected = true;
+                }
+                select.appendChild(option);
+            }
+        }
+        dd.appendChild(select);
+        list.append(dt, dd);
+    }
+    return list;
+}
+
+/**
+ * Renders multi-selection summary inside the Details inspector.
+ * @param {Document} documentObject DOM document factory.
+ * @param {DocumentFragment} fragment Destination fragment.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Selected entries.
+ */
+function renderMultiSelectionInspector(documentObject, fragment, entries) {
+    let totalBytes = 0;
+    let folderCount = 0;
+    let fileCount = 0;
+    for (const entry of entries) {
+        if (entry.isDir) {
+            folderCount += 1;
+        } else {
+            fileCount += 1;
+            totalBytes += entry.sizeBytes;
+        }
+    }
+    const summaryTitle = createElement(documentObject, "div", {
+        className: "sf-inspector-title",
+        textContent: `${entries.length} items selected`,
+    });
+    const detail = createElement(documentObject, "div", {
+        className: "sf-inspector-subtitle",
+        textContent: `${folderCount} folders · ${fileCount} files · ${formatFileSize(totalBytes)}`,
+    });
+    fragment.append(summaryTitle, detail);
+}
+
+/**
+ * @typedef {{
+ *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
+ *   openWithApps: ReadonlyArray<SystemAppInfo>,
+ *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ * }} InspectorRenderModel
+ */

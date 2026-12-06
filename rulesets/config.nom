@@ -1,0 +1,84 @@
+NOM 1.0.0
+
+ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace stratomicon-files
+    description "Declarative configuration schema for the stratomicon-files desktop file explorer plugin."
+
+    block_rule cfg-stratomicon-files 2026-12-06T00:00:00Z {
+        directive stratomicon-files_config
+        applies_to config
+        description "File explorer display, sorting, split, and sidebar place options for stratomicon-files."
+        unknown_fields reject
+        field sort-by {
+            name sort_by
+            cardinality 0 1
+            description "Default sort field for directory listings."
+            arg 1 {
+                type enum
+                values name kind newest oldest size
+                default name
+            }
+        }
+        field folders-first {
+            name folders_first
+            cardinality 0 1
+            description "Place directories before files in sorted listings."
+            arg 1 {
+                type bool
+                default true
+            }
+        }
+        field view-mode {
+            name view_mode
+            cardinality 0 1
+            description "Default per-pane file display mode."
+            arg 1 {
+                type enum
+                values list grid columns
+                default list
+            }
+        }
+        field show-hidden {
+            name show_hidden
+            cardinality 0 1
+            description "Include dot-prefixed hidden files and folders in listings."
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field start-split {
+            name start_split
+            cardinality 0 1
+            description "Open the vertical dual-pane split automatically when entering Files."
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field pinned-paths {
+            name pinned_paths
+            cardinality 0 1
+            description "User-pinned folder paths displayed in the sidebar."
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 1 512
+            }
+        }
+        field hidden-places {
+            name hidden_places
+            cardinality 0 1
+            description "Sidebar place paths hidden by the user."
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 1 512
+            }
+        }
+    }
+}
