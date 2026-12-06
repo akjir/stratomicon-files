@@ -114,10 +114,13 @@ export async function activate(context) {
             renderLeftFooterState(documentObject, state.leftFooterRefs, resolvePaneViewMode(state, focusedPaneId));
         }
         if (state.rightInspectorRefs) {
+            const focusedSelected = getSelectedEntries(state, focusedPaneId);
+            const focusedPaneState = state.panes[focusedPaneId];
             renderDetailsInspector(documentObject, state.rightInspectorRefs.body, {
                 capabilities: state.capabilities,
-                openWithApps: state.panes[focusedPaneId].openWithApps,
-                selectedEntries: getSelectedEntries(state, focusedPaneId),
+                openWithApps: resolveMatchedOpenWithApps(focusedPaneState, focusedSelected),
+                selectedAppId: focusedPaneState.selectedOpenWithAppId,
+                selectedEntries: focusedSelected,
             });
         }
         if (state.settingsRefs) {
@@ -185,7 +188,16 @@ export async function activate(context) {
         state,
     });
 
-    subscribeToShellEvents(shell, state, controller, disposers, renderAllMountedViews, renderChromeOnly);
+    subscribeToShellEvents({
+        controller,
+        disposers,
+        dragController,
+        overlays,
+        renderAllMountedViews,
+        renderChromeOnly,
+        shell,
+        state,
+    });
 
     await controller.initialize();
     if (!lifecycleController.signal.aborted && typeof context.log?.info === "function") {
@@ -341,6 +353,17 @@ function mountRightInspectorSurface(container, documentObject, state, controller
     container.replaceChildren(refs.root);
     state.rightInspectorRefs = refs;
 
+    refs.body.addEventListener(
+        "change",
+        (event) => {
+            const target = /** @type {Element | null} */ (event.target);
+            const selectEl = /** @type {HTMLSelectElement | null} */ (target?.closest?.("[data-sf-opens-with]"));
+            if (selectEl) {
+                controller.actions.setInspectorSelectedApp(state.workspace.focusedPaneId, selectEl.value);
+            }
+        },
+        { signal: viewController.signal }
+    );
     refs.body.addEventListener(
         "click",
         (event) => {
@@ -608,6 +631,7 @@ function renderMountedPane(documentObject, state, controller, paneId) {
     }
     const cutPaths = buildCutPathsSet(state);
 
+    const selectedEntries = getSelectedEntries(state, paneId);
     renderPane(documentObject, paneState.refs, {
         canGoBack: controller.canGoBack(paneId),
         canGoForward: controller.canGoForward(paneId),
@@ -619,16 +643,30 @@ function renderMountedPane(documentObject, state, controller, paneId) {
         isFocused: state.workspace.focusedPaneId === paneId,
         isSplit: state.workspace.split,
         location: tab.location,
-        openWithApps: paneState.openWithApps,
+        openWithApps: resolveMatchedOpenWithApps(paneState, selectedEntries),
         paneId,
         searchOpen: tab.searchOpen,
         searchQuery: tab.searchQuery,
-        selectedEntries: getSelectedEntries(state, paneId),
+        selectedAppId: paneState.selectedOpenWithAppId,
+        selectedEntries,
         selectedIds: paneState.selection.selectedIds,
         truncated: paneState.truncated,
         viewMode: resolvePaneViewMode(state, paneId),
         visibleRows: paneState.visibleRows,
     });
+}
+
+/**
+ * Returns `paneState.openWithApps` strictly when it matches the single currently selected entry path.
+ * @param {import("./file_browser_controller.js").PaneRuntimeState} paneState Pane state.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
+ * @returns {ReadonlyArray<SystemAppInfo>}
+ */
+function resolveMatchedOpenWithApps(paneState, selectedEntries) {
+    if (selectedEntries.length !== 1 || paneState.openWithAppsPath !== selectedEntries[0].path) {
+        return [];
+    }
+    return paneState.openWithApps;
 }
 
 /**
@@ -651,19 +689,30 @@ function renderStatusBadge(state) {
 
 /**
  * Subscribes to Core reactive topics and Shell split/focus/viewport lifecycle events.
- * @param {ShellPluginApi} shell Host Shell API.
- * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
- * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
- * @param {Array<() => void>} disposers Collected cleanup callbacks.
- * @param {() => void} renderAllMountedViews Full re-render callback.
- * @param {() => void} renderChromeOnly Non-destructive chrome re-render callback.
+ * @param {{
+ *   controller: import("./file_browser_controller.js").FileExplorerController,
+ *   disposers: Array<() => void>,
+ *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   renderAllMountedViews: () => void,
+ *   renderChromeOnly: () => void,
+ *   shell: ShellPluginApi,
+ *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
+ * }} deps Subscription dependencies.
  */
-function subscribeToShellEvents(shell, state, controller, disposers, renderAllMountedViews, renderChromeOnly) {
+function subscribeToShellEvents(deps) {
+    const { controller, disposers, dragController, overlays, renderAllMountedViews, renderChromeOnly, shell, state } =
+        deps;
     for (const topic of CORE_REFRESH_TOPICS) {
         if (topic === "core:vault:closed") {
             disposers.push(
                 shell.on(topic, () => {
                     clearRefreshTimer(state);
+                    if (state.capabilities.mode === "vault") {
+                        state.clipboard = { entries: [], mode: "copy" };
+                        state.undoStack.length = 0;
+                        state.redoStack.length = 0;
+                    }
                     state.panes.left.entries = [];
                     state.panes.left.visibleRows = [];
                     state.panes.right.entries = [];
@@ -682,6 +731,20 @@ function subscribeToShellEvents(shell, state, controller, disposers, renderAllMo
         shell.on("core:config:changed", () => void controller.loadConfigOptions().then(() => controller.refreshAllPanes())),
         shell.on("viewport:changed", () => {
             if (!controller.isActiveOwner()) {
+                dragController.cancel();
+                overlays.closeAll();
+                return;
+            }
+            if (state.workspace.split && typeof shell.setViewportSplit === "function" && !shell.isViewportSplit?.()) {
+                const restored = shell.setViewportSplit(true, {
+                    focusPane: state.workspace.focusedPaneId,
+                });
+                if (!restored) {
+                    closeSplit(state.workspace, "left");
+                    void controller.releaseRightPaneResources();
+                }
+                controller.syncShellTabs();
+                void controller.refreshAllPanes();
                 return;
             }
             if (state.config.startSplit && !state.workspace.split) {
@@ -701,6 +764,7 @@ function subscribeToShellEvents(shell, state, controller, disposers, renderAllMo
                 void controller.refreshPane("right");
             } else if (payload?.split === false && state.workspace.split) {
                 closeSplit(state.workspace, "left");
+                void controller.releaseRightPaneResources();
                 controller.syncAllViews();
             }
         }),
@@ -728,12 +792,14 @@ function syncMountedPaneSelection(documentObject, state, paneId) {
     if (!paneState.refs) {
         return;
     }
+    const selectedEntries = getSelectedEntries(state, paneId);
     syncPaneSelectionDom(documentObject, paneState.refs, {
         capabilities: state.capabilities,
         cursorId: paneState.selection.cursorId,
         cutPaths: buildCutPathsSet(state),
-        openWithApps: paneState.openWithApps,
-        selectedEntries: getSelectedEntries(state, paneId),
+        openWithApps: resolveMatchedOpenWithApps(paneState, selectedEntries),
+        selectedAppId: paneState.selectedOpenWithAppId,
+        selectedEntries,
         selectedIds: paneState.selection.selectedIds,
         viewMode: resolvePaneViewMode(state, paneId),
     });

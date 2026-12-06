@@ -205,6 +205,20 @@ export function getPane(workspace, paneId) {
 }
 
 /**
+ * Returns the remembered focus path for the active history entry of `paneId`, or `null`.
+ * @param {SplitWorkspaceState} workspace Workspace state.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @returns {string | null}
+ */
+export function getTabFocusPath(workspace, paneId) {
+    const tab = getActiveTab(workspace, paneId);
+    if (!tab || tab.historyIndex < 0 || tab.historyIndex >= tab.historyFocusPaths.length) {
+        return null;
+    }
+    return tab.historyFocusPaths[tab.historyIndex] ?? null;
+}
+
+/**
  * Navigates the active tab of `paneId` one step backward in its history stack.
  * @param {SplitWorkspaceState} workspace Mutable workspace state.
  * @param {ViewportPaneId} paneId Target pane identifier.
@@ -314,14 +328,23 @@ export function navigateTab(workspace, paneId, nextLocation, options = {}) {
         tab.history[tab.historyIndex] = normalized;
         return tab;
     }
+    if (!sameLocation) {
+        tab.expandedDirs.clear();
+    }
 
     if (options.replaceHistory) {
         tab.history[tab.historyIndex] = normalized;
+        if (!sameLocation) {
+            tab.historyFocusPaths[tab.historyIndex] = null;
+        }
     } else {
         tab.history.splice(tab.historyIndex + 1);
+        tab.historyFocusPaths.splice(tab.historyIndex + 1);
         tab.history.push(normalized);
+        tab.historyFocusPaths.push(null);
         if (tab.history.length > MAX_HISTORY_ENTRIES) {
             tab.history.shift();
+            tab.historyFocusPaths.shift();
         }
         tab.historyIndex = tab.history.length - 1;
     }
@@ -364,6 +387,9 @@ export function openTab(workspace, paneId, location = null) {
     if (pane.tabs.length >= MAX_TABS_PER_PANE) {
         const reused = pane.tabs[pane.tabs.length - 1];
         reused.location = resolvedLocation;
+        reused.history = [resolvedLocation];
+        reused.historyFocusPaths = [null];
+        reused.historyIndex = 0;
         pane.activeTabId = reused.id;
         workspace.focusedPaneId = paneId;
         return reused;
@@ -373,6 +399,21 @@ export function openTab(workspace, paneId, location = null) {
     pane.activeTabId = tab.id;
     workspace.focusedPaneId = paneId;
     return tab;
+}
+
+/**
+ * Records the remembered focus path on the active history entry of `paneId`.
+ * @param {SplitWorkspaceState} workspace Mutable workspace state.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @param {string | null} focusPath Focused item path to remember, or `null` to clear.
+ */
+export function setTabFocusPath(workspace, paneId, focusPath) {
+    const tab = getActiveTab(workspace, paneId);
+    if (!tab || tab.historyIndex < 0 || tab.historyIndex >= tab.historyFocusPaths.length) {
+        return;
+    }
+    tab.historyFocusPaths[tab.historyIndex] =
+        typeof focusPath === "string" && focusPath.length > 0 ? focusPath : null;
 }
 
 /**
@@ -402,6 +443,7 @@ function cloneLocation(rawLocation) {
  */
 function cloneTabRecord(workspace, sourceTab) {
     const nextTab = createTabRecord(workspace, cloneLocation(sourceTab.location));
+    nextTab.historyFocusPaths = [sourceTab.historyFocusPaths[sourceTab.historyIndex] ?? null];
     nextTab.viewMode = sourceTab.viewMode;
     nextTab.expandedDirs = new Set(sourceTab.expandedDirs);
     return nextTab;
@@ -419,6 +461,7 @@ function createTabRecord(workspace, location) {
     return {
         expandedDirs: new Set(),
         history: [location],
+        historyFocusPaths: [null],
         historyIndex: 0,
         id,
         location,
@@ -457,6 +500,7 @@ function reorderTabInPane(pane, sourceIndex, targetIndex) {
  * @typedef {{
  *   expandedDirs: Set<string>,
  *   history: Array<WorkspaceLocation>,
+ *   historyFocusPaths: Array<string | null>,
  *   historyIndex: number,
  *   id: string,
  *   location: WorkspaceLocation,

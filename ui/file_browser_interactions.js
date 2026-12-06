@@ -7,11 +7,12 @@
  * and Folio + Norton Commander keyboard shortcut registration.
  */
 
-import { getSelectedEntries } from "./file_browser_controller.js";
+import { getSelectedEntries, resolvePaneViewMode } from "./file_browser_controller.js";
+import { getParentPath, isSameOrDescendantPath, normalizePathForCompare } from "./file_browser_model.js";
 import { readBoundingRect } from "./kit/dom_helpers.js";
 import { computeNormalizedRect, selectByMarqueeRect } from "./kit/selection_engine.js";
 import { createShortcutManager } from "./kit/shortcut_manager.js";
-import { getActiveTab } from "./kit/split_workspace.js";
+import { getActiveTab, setTabFocusPath } from "./kit/split_workspace.js";
 
 const MARQUEE_THRESHOLD_PX = 5;
 
@@ -60,7 +61,15 @@ export function createExplorerShortcutManager(options) {
     const { actions } = controller;
     const focused = () => state.workspace.focusedPaneId;
     const selected = () => getSelectedEntries(state, focused());
-    const primarySelected = () => selected()[0] ?? null;
+    const primarySelected = () => {
+        const items = selected();
+        if (items.length === 0) {
+            return null;
+        }
+        const cursorId = state.panes[focused()].selection.cursorId;
+        return (cursorId ? items.find((item) => item.path === cursorId) : null) ?? items[0];
+    };
+    const isGridView = () => resolvePaneViewMode(state, focused()) === "grid";
 
     /** @type {Array<import("./kit/shortcut_manager.js").ShortcutBinding>} */
     const bindings = [
@@ -68,6 +77,8 @@ export function createExplorerShortcutManager(options) {
         { action: () => actions.moveSelection(focused(), 1, { extend: false }), combo: "ArrowDown", description: "Next item", section: "MOVING AROUND" },
         { action: () => actions.moveSelection(focused(), -1, { extend: true }), combo: "Shift+ArrowUp", description: "Extend up", section: "SELECTING" },
         { action: () => actions.moveSelection(focused(), 1, { extend: true }), combo: "Shift+ArrowDown", description: "Extend down", section: "SELECTING" },
+        { action: () => actions.moveSelection(focused(), -1, { extend: true }), combo: "Shift+ArrowLeft", description: "Extend left", section: "SELECTING", when: isGridView },
+        { action: () => actions.moveSelection(focused(), 1, { extend: true }), combo: "Shift+ArrowRight", description: "Extend right", section: "SELECTING", when: isGridView },
         { action: () => actions.moveSelection(focused(), -1, { preserveSelection: true }), combo: "Ctrl+ArrowUp", description: "Move cursor up", section: "SELECTING" },
         { action: () => actions.moveSelection(focused(), 1, { preserveSelection: true }), combo: "Ctrl+ArrowDown", description: "Move cursor down", section: "SELECTING" },
         { action: () => actions.moveSelection(focused(), -10, { extend: false }), combo: "PageUp", description: "Page up", section: "MOVING AROUND" },
@@ -87,6 +98,10 @@ export function createExplorerShortcutManager(options) {
         },
         {
             action: () => {
+                if (isGridView()) {
+                    actions.moveSelection(focused(), 1, { extend: false });
+                    return;
+                }
                 const entry = primarySelected();
                 if (entry?.isDir) {
                     actions.menuActions.openEntry(focused(), entry, null);
@@ -96,7 +111,18 @@ export function createExplorerShortcutManager(options) {
             description: "Into folder",
             section: "MOVING AROUND",
         },
-        { action: () => actions.goUp(focused()), combo: "ArrowLeft", description: "Parent folder", section: "MOVING AROUND" },
+        {
+            action: () => {
+                if (isGridView()) {
+                    actions.moveSelection(focused(), -1, { extend: false });
+                    return;
+                }
+                actions.goUp(focused());
+            },
+            combo: "ArrowLeft",
+            description: "Parent folder",
+            section: "MOVING AROUND",
+        },
         { action: () => actions.goUp(focused()), combo: "Backspace", description: "Parent folder", section: "MOVING AROUND" },
         { action: () => actions.goBack(focused()), combo: "Alt+ArrowLeft", description: "Back", section: "MOVING AROUND" },
         { action: () => actions.goForward(focused()), combo: "Alt+ArrowRight", description: "Forward", section: "MOVING AROUND" },
@@ -104,8 +130,8 @@ export function createExplorerShortcutManager(options) {
         { action: () => actions.openAddressEditor(focused()), combo: "Ctrl+L", description: "Edit path", section: "MOVING AROUND" },
         { action: () => actions.openAddressEditor(focused()), combo: "Alt+D", description: "Edit path", section: "MOVING AROUND" },
         { action: () => actions.toggleSearch(focused(), true), combo: "/", description: "Search", section: "MOVING AROUND" },
-        { action: () => actions.switchFocusedPane(), combo: "Tab", description: "Switch split pane", section: "MOVING AROUND" },
-        { action: () => actions.switchFocusedPane(), combo: "Shift+Tab", description: "Switch split pane", section: "MOVING AROUND" },
+        { action: () => actions.switchFocusedPane(), combo: "Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
+        { action: () => actions.switchFocusedPane(), combo: "Shift+Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
         { action: () => actions.selectAllInPane(focused()), combo: "Ctrl+A", description: "Select all", section: "SELECTING" },
         {
             action: () => {
@@ -122,7 +148,17 @@ export function createExplorerShortcutManager(options) {
         { action: () => actions.menuActions.cutToClipboard(selected()), combo: "Ctrl+X", description: "Cut", section: "FILES" },
         { action: () => actions.menuActions.paste(focused()), combo: "Ctrl+V", description: "Paste", section: "FILES" },
         { action: () => actions.menuActions.copyPath(primarySelected()), combo: "Ctrl+Shift+C", description: "Copy path", section: "FILES" },
-        { action: () => actions.menuActions.renameEntry(focused(), primarySelected()), combo: "F2", description: "Rename", section: "FILES" },
+        {
+            action: () => {
+                const items = selected();
+                if (items.length === 1) {
+                    actions.menuActions.renameEntry(focused(), items[0]);
+                }
+            },
+            combo: "F2",
+            description: "Rename",
+            section: "FILES",
+        },
         { action: () => actions.menuActions.duplicateEntries(focused(), selected()), combo: "Ctrl+Shift+D", description: "Duplicate", section: "FILES" },
         { action: () => actions.menuActions.createFolder(focused()), combo: "Ctrl+Shift+N", description: "New folder", section: "FILES" },
         { action: () => actions.menuActions.createFolder(focused()), combo: "F7", description: "New folder", section: "FILES" },
@@ -169,21 +205,38 @@ export function createExplorerShortcutManager(options) {
             action: () => {
                 const paneId = focused();
                 const tab = getActiveTab(state.workspace, paneId);
-                if (tab?.searchOpen) {
+                if (state.panes[paneId].editingAddress) {
+                    actions.cancelAddressEditor(paneId);
+                } else if (tab?.searchOpen) {
                     actions.toggleSearch(paneId, false);
+                } else if (state.panes[paneId].selection.selectedIds.size > 0) {
+                    actions.clearSelection(paneId);
                 }
             },
             allowInInput: true,
             combo: "Escape",
             description: "Cancel search",
             section: "FILES",
+            when: () => {
+                const paneId = focused();
+                const tab = getActiveTab(state.workspace, paneId);
+                return Boolean(
+                    state.panes[paneId].editingAddress ||
+                        tab?.searchOpen ||
+                        state.panes[paneId].selection.selectedIds.size > 0
+                );
+            },
         },
     ];
 
     return createShortcutManager({
         bindings,
         isActive: () => controller.isActiveOwner(),
-        isSuspended: () => Boolean(shell.isModalOpen?.()) || overlays.isModalOpen(),
+        isSuspended: () =>
+            Boolean(shell.isModalOpen?.()) ||
+            Boolean(shell.isContextMenuOpen?.()) ||
+            overlays.isModalOpen() ||
+            overlays.isPopoverOpen(),
     });
 }
 
@@ -196,23 +249,39 @@ export function createExplorerShortcutManager(options) {
  * @returns {import("./kit/pointer_drag.js").ResolvedDropTarget | null}
  */
 export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
-    // 1. Check Trash drop target in sidebar.
+    const canDropDirectory = session.mode === "copy" ? state.capabilities.canCopy : state.capabilities.canWrite;
+
+    // 1. Check Trash and Places drop targets in sidebar.
     if (state.leftRefs) {
-        const trashNode = state.leftRefs.viewsList.querySelector("[data-sf-drop-trash]");
-        if (trashNode && isPointInside(readBoundingRect(trashNode), pointerX, pointerY)) {
-            return {
-                element: trashNode,
-                label: "Move to Trash",
-                target: { kind: "trash" },
-            };
+        if (state.capabilities.canTrash) {
+            const trashNode = state.leftRefs.viewsList.querySelector("[data-sf-drop-trash]");
+            if (trashNode && isPointInside(readBoundingRect(trashNode), pointerX, pointerY)) {
+                return {
+                    element: trashNode,
+                    label: "Move to Trash",
+                    target: { kind: "trash" },
+                };
+            }
         }
-        const sidebarMatch = findDropDirectoryInRoot(state.leftRefs.placesList, pointerX, pointerY, session);
-        if (sidebarMatch) {
-            return sidebarMatch;
+        if (canDropDirectory) {
+            const sidebarMatch = findDropDirectoryInRoot(
+                state.leftRefs.placesList,
+                pointerX,
+                pointerY,
+                session,
+                state.capabilities
+            );
+            if (sidebarMatch) {
+                return sidebarMatch;
+            }
         }
     }
 
-    // 2. Check mounted left and right panes (folder rows/tiles, breadcrumbs, then empty pane body).
+    if (!canDropDirectory) {
+        return null;
+    }
+
+    // 2. Check mounted left and right panes (breadcrumbs, visible folder rows/tiles, then opposite pane body).
     for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
         if (paneId === "right" && !state.workspace.split) {
             continue;
@@ -221,13 +290,24 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
         if (!refs) {
             continue;
         }
-        const dirMatch = findDropDirectoryInRoot(refs.root, pointerX, pointerY, session, refs.body);
+        const dirMatch = findDropDirectoryInRoot(
+            refs.root,
+            pointerX,
+            pointerY,
+            session,
+            state.capabilities,
+            refs.body
+        );
         if (dirMatch) {
             return dirMatch;
         }
         if (isPointInside(readBoundingRect(refs.body), pointerX, pointerY)) {
             const tab = getActiveTab(state.workspace, paneId);
-            if (tab?.location.kind === "directory" && paneId !== session.sourcePaneId) {
+            if (
+                tab?.location.kind === "directory" &&
+                paneId !== session.sourcePaneId &&
+                isValidDirectoryDropTarget(tab.location.path, session, state.capabilities)
+            ) {
                 return {
                     element: refs.body,
                     label: session.mode === "copy" ? `Copy to ${tab.location.title}` : `Move to ${tab.location.title}`,
@@ -267,9 +347,11 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
         (event) => {
             if (event.key === "Enter") {
                 event.preventDefault();
+                event.stopPropagation();
                 actions.commitAddressBar(paneId, refs.addressInput.value);
             } else if (event.key === "Escape") {
                 event.preventDefault();
+                event.stopPropagation();
                 actions.cancelAddressEditor(paneId);
             }
         },
@@ -299,6 +381,20 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
 function bindContentDelegationListeners(options) {
     const { controller, documentObject, dragController, paneId, refs, signal, state } = options;
     const { actions } = controller;
+
+    let suppressEmptyClickUntil = 0;
+
+    refs.contentHost.addEventListener(
+        "change",
+        (event) => {
+            const target = resolveEventElement(event.target);
+            const selectEl = /** @type {HTMLSelectElement | null} */ (target?.closest?.("[data-sf-opens-with]"));
+            if (selectEl) {
+                actions.setInspectorSelectedApp(paneId, selectEl.value);
+            }
+        },
+        { signal }
+    );
 
     refs.contentHost.addEventListener(
         "click",
@@ -330,6 +426,9 @@ function bindContentDelegationListeners(options) {
                 }
                 return;
             }
+            if (target?.closest?.("[data-sf-columns-inspector]")) {
+                return;
+            }
             const itemEl = target?.closest?.("[data-sf-entry-path]");
             if (itemEl) {
                 const entryPath = itemEl.getAttribute("data-sf-entry-path");
@@ -337,6 +436,10 @@ function bindContentDelegationListeners(options) {
                     ctrlKey: Boolean(/** @type {MouseEvent} */ (event).ctrlKey || /** @type {MouseEvent} */ (event).metaKey),
                     shiftKey: Boolean(/** @type {MouseEvent} */ (event).shiftKey),
                 });
+                return;
+            }
+            if (Date.now() > suppressEmptyClickUntil) {
+                actions.clearSelection(paneId);
             }
         },
         { signal }
@@ -401,7 +504,17 @@ function bindContentDelegationListeners(options) {
                 startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragController);
                 return;
             }
-            startMarqueeSelection(pointerEvent, { controller, documentObject, paneId, refs, signal, state });
+            startMarqueeSelection(pointerEvent, {
+                controller,
+                documentObject,
+                onMarqueeEnd: () => {
+                    suppressEmptyClickUntil = Date.now() + 250;
+                },
+                paneId,
+                refs,
+                signal,
+                state,
+            });
         },
         { signal }
     );
@@ -433,17 +546,27 @@ function bindSearchBarListeners(refs, paneId, actions, signal) {
  * @param {number} pointerX Pointer viewport X coordinate.
  * @param {number} pointerY Pointer viewport Y coordinate.
  * @param {import("./kit/pointer_drag.js").PointerDragSnapshot} session Active drag session.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @param {HTMLElement | null} [scrollContainer] Optional scroll container for edge auto-scroll.
  * @returns {import("./kit/pointer_drag.js").ResolvedDropTarget | null}
  */
-function findDropDirectoryInRoot(root, pointerX, pointerY, session, scrollContainer = null) {
+function findDropDirectoryInRoot(root, pointerX, pointerY, session, capabilities, scrollContainer = null) {
     const candidates = root.querySelectorAll("[data-sf-drop-dir]");
+    const scrollClips = Boolean(
+        scrollContainer &&
+            (scrollContainer.scrollHeight > scrollContainer.clientHeight ||
+                scrollContainer.scrollWidth > scrollContainer.clientWidth)
+    );
+    const bodyRect = scrollClips ? readBoundingRect(scrollContainer) : null;
     for (const candidate of candidates) {
+        if (scrollContainer && bodyRect && scrollContainer.contains(candidate) && !isPointInside(bodyRect, pointerX, pointerY)) {
+            continue;
+        }
         if (!isPointInside(readBoundingRect(candidate), pointerX, pointerY)) {
             continue;
         }
         const targetPath = candidate.getAttribute("data-sf-drop-dir");
-        if (targetPath === null || session.items.includes(targetPath)) {
+        if (targetPath === null || !isValidDirectoryDropTarget(targetPath, session, capabilities)) {
             continue;
         }
         return {
@@ -454,6 +577,33 @@ function findDropDirectoryInRoot(root, pointerX, pointerY, session, scrollContai
         };
     }
     return null;
+}
+
+/**
+ * Returns true when `targetPath` is a valid drop target for at least one dragged item in `session`.
+ * Blocks dropping onto self/descendant folders and no-op move drops onto the items' current parent.
+ * @param {string} targetPath Candidate drop directory path.
+ * @param {import("./kit/pointer_drag.js").PointerDragSnapshot} session Active drag session.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
+ * @returns {boolean}
+ */
+function isValidDirectoryDropTarget(targetPath, session, capabilities) {
+    const normalizedTarget = normalizePathForCompare(targetPath, capabilities.mode);
+    let hasActionableItem = false;
+    for (const sourcePath of session.items) {
+        if (isSameOrDescendantPath(sourcePath, targetPath, capabilities.mode, capabilities.pathSeparator)) {
+            return false;
+        }
+        if (session.mode === "copy") {
+            hasActionableItem = true;
+            continue;
+        }
+        const parentPath = getParentPath(sourcePath, capabilities.mode) ?? "";
+        if (normalizePathForCompare(parentPath, capabilities.mode) !== normalizedTarget) {
+            hasActionableItem = true;
+        }
+    }
+    return hasActionableItem;
 }
 
 /**
@@ -497,12 +647,26 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
     if (!entryPath) {
         return;
     }
+    if (!state.capabilities.canWrite && !state.capabilities.canCopy && !state.capabilities.canTrash) {
+        return;
+    }
     const paneState = state.panes[paneId];
-    const items = paneState.selection.selectedIds.has(entryPath)
+    const row = paneState.visibleRows.find((candidate) => candidate.entry.path === entryPath);
+    if (!row || row.entry.trashId !== null) {
+        return;
+    }
+    const rawItems = paneState.selection.selectedIds.has(entryPath)
         ? [...paneState.selection.selectedIds]
         : [entryPath];
-    const row = paneState.visibleRows.find((candidate) => candidate.entry.path === entryPath);
-    const label = items.length === 1 ? row?.entry.name ?? entryPath : `${items.length} items`;
+    const rowByPath = new Map(paneState.visibleRows.map((candidate) => [candidate.entry.path, candidate.entry]));
+    const items = rawItems.filter((path) => {
+        const entry = rowByPath.get(path);
+        return Boolean(entry) && entry.trashId === null;
+    });
+    if (items.length === 0) {
+        return;
+    }
+    const label = items.length === 1 ? row.entry.name : `${items.length} items`;
 
     dragController.beginDrag(pointerEvent, {
         items,
@@ -518,6 +682,7 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
+ *   onMarqueeEnd?: () => void,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
  *   signal: AbortSignal,
@@ -525,7 +690,7 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
  * }} options Marquee session dependencies.
  */
 function startMarqueeSelection(startEvent, options) {
-    const { controller, documentObject, paneId, refs, signal, state } = options;
+    const { controller, documentObject, onMarqueeEnd, paneId, refs, signal, state } = options;
     const startX = Number.isFinite(startEvent.clientX) ? startEvent.clientX : 0;
     const startY = Number.isFinite(startEvent.clientY) ? startEvent.clientY : 0;
     const additive = Boolean(startEvent.ctrlKey || startEvent.shiftKey);
@@ -538,8 +703,18 @@ function startMarqueeSelection(startEvent, options) {
     let active = false;
 
     const cleanup = () => {
+        const wasActive = active;
+        active = false;
         marqueeAbort.abort();
         refs.marqueeBox.hidden = true;
+        if (wasActive) {
+            onMarqueeEnd?.();
+            void controller.refreshInspectorApps(paneId).then(() => {
+                if (!signal.aborted) {
+                    controller.syncSelectionView(paneId);
+                }
+            });
+        }
     };
     signal.addEventListener("abort", cleanup, { once: true });
 
@@ -560,7 +735,9 @@ function startMarqueeSelection(startEvent, options) {
             refs.marqueeBox.style.height = `${Math.round(box.height)}px`;
 
             const itemRects = collectVisibleItemRects(refs.contentHost);
+            state.panes[paneId].pendingFocusPath = null;
             selectByMarqueeRect(state.panes[paneId].selection, itemRects, box, additive);
+            setTabFocusPath(state.workspace, paneId, state.panes[paneId].selection.cursorId);
             controller.syncSelectionView(paneId);
         },
         { signal: marqueeAbort.signal }

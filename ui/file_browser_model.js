@@ -16,7 +16,10 @@ import {
     isSafeSingleSegment,
     isSafeSystemPath,
     isSafeVaultRelativePath,
+    isSameOrDescendantPath,
     joinDirectoryPath,
+    normalizePathForCompare,
+    resolveImmediateChildPath,
     stripControlCharacters,
 } from "./file_browser_paths.js";
 
@@ -62,7 +65,10 @@ export {
     isSafeSingleSegment,
     isSafeSystemPath,
     isSafeVaultRelativePath,
+    isSameOrDescendantPath,
     joinDirectoryPath,
+    normalizePathForCompare,
+    resolveImmediateChildPath,
     stripControlCharacters,
 };
 
@@ -216,11 +222,15 @@ export function formatFolderItemCount(childCount) {
  * @returns {string}
  */
 export function formatPluginError(error) {
-    if (error instanceof Error && typeof error.message === "string") {
-        const cleaned = stripControlCharacters(error.message).trim();
-        if (cleaned.length > 0) {
-            return cleaned.slice(0, MAX_ERROR_LENGTH);
-        }
+    let rawMessage = "";
+    if (typeof error === "string") {
+        rawMessage = error;
+    } else if (error && typeof error === "object" && typeof (/** @type {{ message?: unknown }} */ (error).message) === "string") {
+        rawMessage = /** @type {{ message: string }} */ (error).message;
+    }
+    const cleaned = stripControlCharacters(rawMessage).trim();
+    if (cleaned.length > 0) {
+        return cleaned.slice(0, MAX_ERROR_LENGTH);
     }
     return "Stratomicon files operation failed.";
 }

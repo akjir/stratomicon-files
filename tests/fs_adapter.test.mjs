@@ -374,3 +374,50 @@ test("fs_adapter handles System-FS batch outcomes, tar.gz compression, symlinks,
         ["deleteEntity", "deleteVaultFile", "deleteFolder", "moveFolder", "copyVaultFile"]
     );
 });
+
+test("fs_adapter Vault mode enforces conflictPolicy (fail, skip, rename, overwrite) and supports statPath", async () => {
+    const ops = [];
+    const vaultHarness = createMockPluginContext({
+        files: [
+            { documentId: null, fileName: "plugin.nomp", isNom: false, relativePath: "dist/plugin.nomp", sizeBytes: 100 },
+            { documentId: null, fileName: "plugin.nomp", isNom: false, relativePath: "plugins/plugin.nomp", sizeBytes: 50 },
+        ],
+        folders: ["dist", "plugins"],
+    });
+    vaultHarness.context.files.copyVaultFile = async (source, target) => {
+        ops.push({ op: "copy", source, target });
+    };
+    vaultHarness.context.files.deleteVaultFile = async (rel) => {
+        ops.push({ op: "delete", rel });
+    };
+    const adapter = createFsAdapter(vaultHarness.context);
+    const sourceEntry = { documentId: null, isDir: false, name: "plugin.nomp", path: "dist/plugin.nomp" };
+
+    const statExisting = await adapter.statPath("plugins/plugin.nomp");
+    assert.equal(statExisting?.path, "plugins/plugin.nomp");
+    assert.equal(await adapter.statPath("plugins/missing.nomp"), null);
+
+    const failResult = await adapter.copyEntries([sourceEntry], "plugins", { conflictPolicy: "fail" });
+    assert.equal(failResult.succeeded.length, 0);
+    assert.equal(failResult.failed.length, 1);
+    assert.equal(failResult.failed[0].errorCode, "system_fs_conflict");
+
+    const skipResult = await adapter.copyEntries([sourceEntry], "plugins", { conflictPolicy: "skip" });
+    assert.equal(skipResult.skipped.length, 1);
+    assert.equal(ops.length, 0);
+
+    const renameResult = await adapter.copyEntries([sourceEntry], "plugins", { conflictPolicy: "rename" });
+    assert.equal(renameResult.succeeded.length, 1);
+    assert.equal(renameResult.succeeded[0].destinationPath, "plugins/plugin copy.nomp");
+
+    const overwriteResult = await adapter.copyEntries([sourceEntry], "plugins", { conflictPolicy: "overwrite" });
+    assert.equal(overwriteResult.succeeded.length, 1);
+    assert.equal(overwriteResult.succeeded[0].destinationPath, "plugins/plugin.nomp");
+    assert.deepEqual(
+        ops.slice(-2),
+        [
+            { op: "delete", rel: "plugins/plugin.nomp" },
+            { op: "copy", source: "dist/plugin.nomp", target: "plugins/plugin.nomp" },
+        ]
+    );
+});

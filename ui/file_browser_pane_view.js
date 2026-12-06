@@ -91,6 +91,7 @@ export function renderPane(documentObject, refs, model) {
     refs.upButton.disabled = !model.canGoUp;
     refs.newFolderButton.disabled = !model.capabilities.canWrite || model.location.kind !== "directory";
     refs.splitButton.classList.toggle("sf-icon-btn-active", model.isSplit);
+    refs.splitButton.setAttribute("aria-pressed", String(model.isSplit));
     refs.splitButton.title = model.isSplit ? "Close split pane (Ctrl+\\)" : "Split vertically (Ctrl+\\)";
 
     renderBreadcrumbs(documentObject, refs, model);
@@ -101,12 +102,39 @@ export function renderPane(documentObject, refs, model) {
     refs.emptyTrashButton.disabled = !model.capabilities.canTrash || model.visibleRows.length === 0;
     refs.truncatedBanner.hidden = !model.truncated;
 
+    const locationKey = `${model.location.kind}:${model.location.path}`;
+    if (refs.root.getAttribute("data-sf-rendered-location") !== locationKey) {
+        refs.root.setAttribute("data-sf-rendered-location", locationKey);
+        refs.body.scrollTop = 0;
+    }
+    refs.body.classList.toggle("sf-pane-body-columns", model.viewMode === "columns");
+
     if (model.viewMode === "grid") {
         renderGridView(documentObject, refs.contentHost, model);
     } else if (model.viewMode === "columns") {
         renderColumnsView(documentObject, refs.contentHost, model);
     } else {
         renderListView(documentObject, refs.contentHost, model);
+    }
+}
+
+/**
+ * Scrolls the rendered entry matching `cursorId` into view inside the mounted pane.
+ * @param {PaneDomRefs | null} refs Mounted pane DOM refs.
+ * @param {string | null} cursorId Active cursor entry path.
+ */
+export function scrollPaneCursorIntoView(refs, cursorId) {
+    if (!refs || !cursorId) {
+        return;
+    }
+    const items = refs.contentHost.querySelectorAll("[data-sf-entry-path]");
+    for (const item of items) {
+        if (item.getAttribute("data-sf-entry-path") === cursorId) {
+            if (typeof item.scrollIntoView === "function") {
+                item.scrollIntoView({ block: "nearest", inline: "nearest" });
+            }
+            return;
+        }
     }
 }
 
@@ -138,6 +166,7 @@ export function syncPaneSelectionDom(documentObject, refs, model) {
             renderDetailsInspector(documentObject, detailCol, {
                 capabilities: model.capabilities,
                 openWithApps: model.openWithApps,
+                selectedAppId: model.selectedAppId ?? null,
                 selectedEntries: model.selectedEntries,
             });
         }
@@ -251,7 +280,7 @@ function buildItemAttrs(entry, model) {
         "data-sf-pane-id": model.paneId,
         role: "option",
     };
-    if (entry.isDir) {
+    if (entry.isDir && entry.trashId === null && model.location.kind !== "trash") {
         attrs["data-sf-drop-dir"] = entry.path;
         attrs["data-sf-drop-pane"] = model.paneId;
     }
@@ -519,6 +548,9 @@ function renderBreadcrumbs(documentObject, refs, model) {
         );
     }
     refs.breadcrumbs.replaceChildren(fragment);
+    if (Number.isFinite(refs.breadcrumbs.scrollWidth)) {
+        refs.breadcrumbs.scrollLeft = refs.breadcrumbs.scrollWidth;
+    }
 }
 
 /**
@@ -551,6 +583,7 @@ function renderColumnsView(documentObject, host, model) {
     renderDetailsInspector(documentObject, detailCol, {
         capabilities: model.capabilities,
         openWithApps: model.openWithApps,
+        selectedAppId: model.selectedAppId ?? null,
         selectedEntries: model.selectedEntries,
     });
 
@@ -616,6 +649,7 @@ function renderListView(documentObject, host, model) {
 function renderSearchStrip(refs, model) {
     refs.searchBar.hidden = !model.searchOpen;
     refs.searchToggleButton.classList.toggle("sf-icon-btn-active", model.searchOpen);
+    refs.searchToggleButton.setAttribute("aria-pressed", String(model.searchOpen));
     if (refs.searchInput.value !== model.searchQuery) {
         refs.searchInput.value = model.searchQuery;
     }
@@ -687,6 +721,7 @@ function renderSearchStrip(refs, model) {
  *   paneId: ViewportPaneId,
  *   searchOpen: boolean,
  *   searchQuery: string,
+ *   selectedAppId?: string | null,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   selectedIds: ReadonlySet<string>,
  *   truncated: boolean,
@@ -701,6 +736,7 @@ function renderSearchStrip(refs, model) {
  *   cursorId: string | null,
  *   cutPaths: ReadonlySet<string>,
  *   openWithApps: ReadonlyArray<SystemAppInfo>,
+ *   selectedAppId?: string | null,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   selectedIds: ReadonlySet<string>,
  *   viewMode: "columns" | "grid" | "list",

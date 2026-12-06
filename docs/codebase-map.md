@@ -24,7 +24,7 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 - `ui/kit/split_workspace.js`: Dual-pane `left`/`right` tab workspace state, `ShellTabsState` payload builder, cross-pane `moveTab`, empty-pane collapse, per-tab history.
 - `ui/kit/selection_engine.js`: Multi-select state machine (`Click`, `Shift`, `Ctrl`, `Ctrl+Arrow`, `Ctrl+A`, marquee rectangle intersection).
 - `ui/kit/pointer_drag.js`: Pointer-capture drag-and-drop controller with multi-item ghost, Move vs `Ctrl`-Copy toggle, edge auto-scroll, Escape cancel.
-- `ui/kit/overlay_service.js`: Dialog, Prompt, Confirm, Anchored Popover, and Keyboard Shortcuts modal facade with Shell API delegation and safe-DOM fallback.
+- `ui/kit/overlay_service.js`: Dialog, Prompt, Confirm, multi-choice conflict dialog (`choose`), Anchored Popover (`showPopover`, `closePopover`), and Keyboard Shortcuts modal facade with Shell API delegation and safe-DOM fallback.
 - `ui/kit/shortcut_manager.js`: Active-viewport and modal-guarded keyboard shortcut matcher and keycap formatter.
 
 ## 4. Explorer Domain, Adapters, and App Shell Views (`ui/`)
@@ -39,6 +39,7 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 - `ui/file_browser_pane_view.js`: Per-pane pathbar, inline search, Trash banner, List/Expandable-Tree, Grid, and Columns views.
 - `ui/file_browser_chrome_view.js`: Left panel (`HOME` + `VIEWS`), Left footer (`?`, view cycle, Sort popover), Right panel host, Settings card.
 - `ui/file_browser_ops.js`: File creation, rename, move/copy transfer, paste, duplicate, Trash, permanent delete, compress, Quick Preview, and undo/redo stack.
+- `ui/file_browser_transfer.js`: Batch transfer partitioning, sequential Replace / Skip / Keep both conflict coordinator (Trash-before-replace on desktop System-FS, permanent overwrite fallback, Vault parity), Undo filtering, and status formatting.
 - `ui/file_browser_actions.js`: UI action handlers and context-menu action bridge.
 - `ui/file_browser_controller.js`: State factory, directory/subtree loading, watch lifecycle, split/tab sync, and config persistence.
 - `ui/file_browser_interactions.js`: Delegated pane listeners, marquee rectangle loop, cross-pane/sidebar/Trash drop target hit-testing, shortcut bindings.

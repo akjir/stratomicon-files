@@ -325,6 +325,17 @@ function createSystemFsAdapter(context, systemFs) {
             }
             await systemFs.setExecutable(entryPath, executable);
         },
+        async statPath(entryPath) {
+            if (typeof systemFs.statPath !== "function" || !isSafeSystemPath(entryPath)) {
+                return null;
+            }
+            try {
+                const raw = await systemFs.statPath(entryPath);
+                return normalizeSystemEntry(raw);
+            } catch {
+                return null;
+            }
+        },
         async trashEntries(entries) {
             if (typeof systemFs.trashEntries !== "function") {
                 throw new Error("Moving items to Trash requires Stratomicon system_fs:trash support.");
@@ -511,6 +522,7 @@ function normalizeTransferOutcomes(rawOutcomes, entries, targetDir, separator) {
  *   revealInExplorer: (entry: ExplorerEntry) => Promise<void>,
  *   searchDirectory: (rootPath: string, rawQuery: string, options?: { includeHidden?: boolean, jobId?: string }) => Promise<Array<ExplorerEntry>>,
  *   setExecutable: (entryPath: string, executable: boolean) => Promise<void>,
+ *   statPath: (entryPath: string) => Promise<ExplorerEntry | null>,
  *   trashEntries: (entries: ReadonlyArray<ExplorerEntry>) => Promise<void>,
  *   unwatchDirectory: (watchId: string) => Promise<void>,
  *   watchDirectory: (dirPath: string) => Promise<string | null>,

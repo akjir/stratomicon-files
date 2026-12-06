@@ -11,16 +11,25 @@ import {
     extractLocationTitle,
     formatPluginError,
     getParentPath,
+    matchesSearchFilter,
     normalizeConfigOptions,
     normalizeViewMode,
     OPTION_HIDDEN_PLACES,
     OPTION_PINNED_PATHS,
+    parseSearchQuery,
+    resolveImmediateChildPath,
     sortEntries,
     VIEWPORT_ID,
 } from "./file_browser_model.js";
 import { createFileOperations } from "./file_browser_ops.js";
+import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
 import { createFsAdapter } from "./fs_adapter.js";
-import { clearSelection, createSelectionState, reconcileSelection } from "./kit/selection_engine.js";
+import {
+    clearSelection,
+    createSelectionState,
+    reconcileSelection,
+    selectSingle,
+} from "./kit/selection_engine.js";
 import {
     activateTab,
     buildShellTabsPayload,
@@ -31,23 +40,35 @@ import {
     createSplitWorkspace,
     getActiveTab,
     getPane,
+    getTabFocusPath,
+    goBack,
+    goForward,
     moveTab,
     navigateTab,
     openSplit,
     openTab,
+    setTabFocusPath,
 } from "./kit/split_workspace.js";
 
+const FS_EVENT_DEBOUNCE_MS = 50;
 const REFRESH_DEBOUNCE_MS = 60;
 const SEARCH_DEBOUNCE_MS = 80;
 
 /**
- * Clears any queued coalesced reactive refresh timer stored on `state`.
+ * Clears any queued coalesced reactive refresh timers stored on `state`.
  * @param {ExplorerRuntimeState} state Mutable explorer state.
  */
 export function clearRefreshTimer(state) {
     if (state.refreshTimerId !== null) {
         clearTimeout(state.refreshTimerId);
         state.refreshTimerId = null;
+    }
+    for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
+        const timerId = state.panes[paneId].fsRefreshTimerId;
+        if (timerId !== null) {
+            clearTimeout(timerId);
+            state.panes[paneId].fsRefreshTimerId = null;
+        }
     }
 }
 
@@ -107,12 +128,15 @@ export function createPaneRuntimeState() {
         editingAddress: false,
         entries: [],
         expandedChildren: new Map(),
+        fsRefreshTimerId: null,
         openWithApps: [],
         openWithAppsEpoch: 0,
         openWithAppsPath: null,
+        pendingFocusPath: null,
         refs: null,
         refreshEpoch: 0,
         searchTimerId: null,
+        selectedOpenWithAppId: null,
         selection: createSelectionState(),
         truncated: false,
         visibleRows: [],
@@ -180,6 +204,7 @@ export function createFileExplorerController(options) {
 
     /** @type {(paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void} */
     let tabContextMenuHandler = () => {};
+    let initialized = false;
 
     const isActiveOwner = () => shell.getActiveViewportId() === VIEWPORT_ID;
 
@@ -349,6 +374,13 @@ export function createFileExplorerController(options) {
 
     const releaseRightPaneResources = async () => {
         cancelPaneSearchJob("right");
+        if (state.panes.right.fsRefreshTimerId !== null) {
+            clearTimeout(state.panes.right.fsRefreshTimerId);
+            state.panes.right.fsRefreshTimerId = null;
+        }
+        state.panes.right.pendingFocusPath = null;
+        state.panes.right.selectedOpenWithAppId = null;
+        clearSelection(state.panes.right.selection);
         await syncDirectoryWatch("right", { kind: "recents", path: "", title: "" });
     };
 
@@ -364,6 +396,7 @@ export function createFileExplorerController(options) {
             paneState.openWithAppsEpoch += 1;
             paneState.openWithApps = [];
             paneState.openWithAppsPath = null;
+            paneState.selectedOpenWithAppId = null;
             return;
         }
         const targetPath = selected[0].path;
@@ -374,6 +407,7 @@ export function createFileExplorerController(options) {
         paneState.openWithAppsEpoch = epoch;
         paneState.openWithApps = [];
         paneState.openWithAppsPath = null;
+        paneState.selectedOpenWithAppId = null;
         const apps = await adapter.listOpenWithApps(targetPath).catch(() => []);
         const currentSelected = getSelectedEntries(state, paneId);
         if (
@@ -387,12 +421,26 @@ export function createFileExplorerController(options) {
         }
     };
 
-    const loadExpandedSubtrees = async (paneState, tab) => {
+    const loadExpandedSubtrees = async (paneState, tab, expectedEpoch) => {
         paneState.expandedChildren.clear();
         if (tab.location.kind !== "directory" || tab.searchQuery) {
             return;
         }
         for (const dirPath of [...tab.expandedDirs]) {
+            if (lifecycleSignal.aborted || paneState.refreshEpoch !== expectedEpoch) {
+                return;
+            }
+            const isDescendant =
+                resolveImmediateChildPath(
+                    dirPath,
+                    tab.location.path,
+                    state.capabilities.mode,
+                    state.capabilities.pathSeparator
+                ) !== null;
+            if (!isDescendant) {
+                tab.expandedDirs.delete(dirPath);
+                continue;
+            }
             try {
                 const sub = await adapter.listDirectory(dirPath, {
                     includeHidden: state.config.showHidden,
@@ -448,7 +496,7 @@ export function createFileExplorerController(options) {
     };
 
     const refreshPane = async (paneId) => {
-        if (lifecycleSignal.aborted || (paneId === "right" && !state.workspace.split)) {
+        if (!initialized || lifecycleSignal.aborted || (paneId === "right" && !state.workspace.split)) {
             return;
         }
         const tab = getActiveTab(state.workspace, paneId);
@@ -475,17 +523,24 @@ export function createFileExplorerController(options) {
             }
             paneState.entries = fetched.entries;
             paneState.truncated = fetched.truncated;
-            await loadExpandedSubtrees(paneState, tab);
+            await loadExpandedSubtrees(paneState, tab, epoch);
             if (lifecycleSignal.aborted || paneState.refreshEpoch !== epoch) {
                 return;
             }
             rebuildVisibleRows(paneId);
+            const focusedTarget = applyPendingFocusPath(paneState);
+            if (focusedTarget !== null) {
+                setTabFocusPath(state.workspace, paneId, focusedTarget);
+            }
             await refreshInspectorApps(paneId);
             if (lifecycleSignal.aborted || paneState.refreshEpoch !== epoch) {
                 return;
             }
             await syncDirectoryWatch(paneId, tab.location, epoch);
             syncAllViews();
+            if (focusedTarget !== null) {
+                scrollPaneCursorIntoView(paneState.refs, focusedTarget);
+            }
         } catch (error) {
             if (!lifecycleSignal.aborted && paneState.refreshEpoch === epoch && !isJobCancelledError(error)) {
                 notifyStatus(formatPluginError(error), "error");
@@ -527,17 +582,58 @@ export function createFileExplorerController(options) {
             return;
         }
         for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
-            if (state.panes[paneId].watchId === watchId) {
-                void refreshPane(paneId);
+            const paneState = state.panes[paneId];
+            if (paneState.watchId === watchId && paneState.fsRefreshTimerId === null) {
+                paneState.fsRefreshTimerId = setTimeout(() => {
+                    paneState.fsRefreshTimerId = null;
+                    void refreshPane(paneId);
+                }, FS_EVENT_DEBOUNCE_MS);
             }
         }
     };
 
+    const saveActiveTabFocusPath = (paneId) => {
+        setTabFocusPath(state.workspace, paneId, resolveCurrentFocusPath(state.panes[paneId].selection));
+    };
+
     const navigatePane = async (paneId, nextLocation) => {
+        const previousLocation = getActiveTab(state.workspace, paneId)?.location ?? null;
+        saveActiveTabFocusPath(paneId);
         cancelPaneSearchJob(paneId);
         const targetLocation = normalizeTargetLocation(nextLocation, state.capabilities.homeLabel);
+        const sameLocation = Boolean(
+            previousLocation &&
+                previousLocation.kind === targetLocation.kind &&
+                previousLocation.path === targetLocation.path
+        );
+        const currentFocusPath = resolveCurrentFocusPath(state.panes[paneId].selection);
         state.panes[paneId].editingAddress = false;
         navigateTab(state.workspace, paneId, targetLocation);
+        state.panes[paneId].pendingFocusPath = sameLocation
+            ? currentFocusPath
+            : resolveReturnFocusPath(previousLocation, targetLocation, state.capabilities, null);
+        clearSelection(state.panes[paneId].selection);
+        await refreshPane(paneId);
+    };
+
+    const navigateHistory = async (paneId, direction) => {
+        const previousLocation = getActiveTab(state.workspace, paneId)?.location ?? null;
+        saveActiveTabFocusPath(paneId);
+        const moved =
+            direction === "back" ? goBack(state.workspace, paneId) : goForward(state.workspace, paneId);
+        if (!moved) {
+            return;
+        }
+        cancelPaneSearchJob(paneId);
+        state.panes[paneId].editingAddress = false;
+        const nextLocation = getActiveTab(state.workspace, paneId)?.location ?? null;
+        const savedFocusPath = getTabFocusPath(state.workspace, paneId);
+        state.panes[paneId].pendingFocusPath = resolveReturnFocusPath(
+            previousLocation,
+            nextLocation,
+            state.capabilities,
+            savedFocusPath
+        );
         clearSelection(state.panes[paneId].selection);
         await refreshPane(paneId);
     };
@@ -581,29 +677,47 @@ export function createFileExplorerController(options) {
         if (!state.workspace.split) {
             return;
         }
+        saveActiveTabFocusPath("left");
+        saveActiveTabFocusPath("right");
         closeSplit(state.workspace, paneId === "left" ? "right" : "left");
+        if (paneId === "left") {
+            state.panes.left.pendingFocusPath = getTabFocusPath(state.workspace, "left");
+            clearSelection(state.panes.left.selection);
+        }
         await releaseRightPaneResources();
         syncSplitWithShell(false, "left");
         await refreshPane("left");
     };
 
     const handleActivateTab = async (paneId, tabId) => {
+        const currentTab = getActiveTab(state.workspace, paneId);
+        if (currentTab?.id === tabId) {
+            focusPane(paneId);
+            return;
+        }
+        saveActiveTabFocusPath(paneId);
         if (activateTab(state.workspace, paneId, tabId)) {
             cancelPaneSearchJob(paneId);
             state.panes[paneId].editingAddress = false;
+            state.panes[paneId].pendingFocusPath = getTabFocusPath(state.workspace, paneId);
+            clearSelection(state.panes[paneId].selection);
             await refreshPane(paneId);
         }
     };
 
     const handleNewTab = async (paneId, location = null) => {
+        saveActiveTabFocusPath(paneId);
         const normalized = location
             ? normalizeTargetLocation(location, state.capabilities.homeLabel)
             : null;
         openTab(state.workspace, paneId, normalized);
+        state.panes[paneId].pendingFocusPath = null;
+        clearSelection(state.panes[paneId].selection);
         await refreshPane(paneId);
     };
 
     const handleCloseTab = async (paneId, tabId) => {
+        const previousActiveTabId = getActiveTab(state.workspace, paneId)?.id ?? null;
         const outcome = closeTab(state.workspace, paneId, tabId, state.workspace.defaultLocation);
         if (!outcome.closed) {
             return;
@@ -612,7 +726,12 @@ export function createFileExplorerController(options) {
             if (!state.workspace.split) {
                 await releaseRightPaneResources();
             }
+            state.panes.left.pendingFocusPath = getTabFocusPath(state.workspace, "left");
+            clearSelection(state.panes.left.selection);
             syncSplitWithShell(state.workspace.split, state.workspace.focusedPaneId);
+        } else if (previousActiveTabId === tabId) {
+            state.panes[paneId].pendingFocusPath = getTabFocusPath(state.workspace, paneId);
+            clearSelection(state.panes[paneId].selection);
         }
         await refreshAllPanes();
     };
@@ -623,15 +742,32 @@ export function createFileExplorerController(options) {
         if (!pane || !kept) {
             return;
         }
+        const activeChanged = pane.activeTabId !== kept.id;
         pane.tabs = [kept];
         pane.activeTabId = kept.id;
+        if (activeChanged) {
+            cancelPaneSearchJob(paneId);
+            state.panes[paneId].editingAddress = false;
+            state.panes[paneId].pendingFocusPath = getTabFocusPath(state.workspace, paneId);
+            clearSelection(state.panes[paneId].selection);
+        }
         await refreshPane(paneId);
     };
 
     const handleMoveTab = async (moveRequest) => {
+        saveActiveTabFocusPath("left");
+        if (state.workspace.split) {
+            saveActiveTabFocusPath("right");
+        }
         const outcome = moveTab(state.workspace, moveRequest);
         if (!outcome.moved) {
             return;
+        }
+        for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
+            cancelPaneSearchJob(paneId);
+            state.panes[paneId].editingAddress = false;
+            state.panes[paneId].pendingFocusPath = getTabFocusPath(state.workspace, paneId);
+            clearSelection(state.panes[paneId].selection);
         }
         if (outcome.splitChanged) {
             if (!state.workspace.split) {
@@ -695,6 +831,7 @@ export function createFileExplorerController(options) {
         handleToggleSplit,
         isActiveOwner,
         lifecycleSignal,
+        navigateHistory,
         navigatePane,
         notifyStatus,
         overlays,
@@ -751,13 +888,16 @@ export function createFileExplorerController(options) {
             };
             state.workspace.defaultLocation = homeLocation;
             navigateTab(state.workspace, "left", homeLocation, { replaceHistory: true });
+            initialized = true;
             await refreshAllPanes();
         },
         isActiveOwner,
         isInteractionBlocked,
         loadConfigOptions,
         refreshAllPanes,
+        refreshInspectorApps,
         refreshPane,
+        releaseRightPaneResources,
         scheduleRefresh,
         syncAllViews,
         syncSelectionView,
@@ -787,6 +927,25 @@ function appendExpandedDescendants(childrenMap, expandedDirs, parentPath, depth,
 }
 
 /**
+ * Consumes `paneState.pendingFocusPath` after visible rows rebuild and selects it if present.
+ * @param {PaneRuntimeState} paneState Mutable pane state.
+ * @returns {string | null}
+ */
+function applyPendingFocusPath(paneState) {
+    const targetPath = paneState.pendingFocusPath;
+    if (targetPath === null) {
+        return null;
+    }
+    paneState.pendingFocusPath = null;
+    const matchedRow = paneState.visibleRows.find((row) => row.entry.path === targetPath);
+    if (!matchedRow) {
+        return null;
+    }
+    selectSingle(paneState.selection, matchedRow.entry.path);
+    return matchedRow.entry.path;
+}
+
+/**
  * Fetches entries for `tab` depending on whether it shows a directory, Recents, Trash, or Search.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
  * @param {import("./kit/split_workspace.js").WorkspaceTab} tab Active tab.
@@ -795,13 +954,24 @@ function appendExpandedDescendants(childrenMap, expandedDirs, parentPath, depth,
  * @returns {Promise<{ entries: Array<import("./fs_adapter.js").ExplorerEntry>, truncated: boolean }>}
  */
 async function fetchTabEntries(adapter, tab, includeHidden, searchJobId) {
+    const trimmedQuery = tab.searchQuery.trim();
     if (tab.location.kind === "recents") {
-        return { entries: await adapter.listRecents(), truncated: false };
+        const recents = await adapter.listRecents();
+        if (trimmedQuery.length === 0) {
+            return { entries: recents, truncated: false };
+        }
+        const parsed = parseSearchQuery(trimmedQuery);
+        return { entries: recents.filter((entry) => matchesSearchFilter(entry, parsed)), truncated: false };
     }
     if (tab.location.kind === "trash") {
-        return { entries: await adapter.listTrash(), truncated: false };
+        const trashed = await adapter.listTrash();
+        if (trimmedQuery.length === 0) {
+            return { entries: trashed, truncated: false };
+        }
+        const parsed = parseSearchQuery(trimmedQuery);
+        return { entries: trashed.filter((entry) => matchesSearchFilter(entry, parsed)), truncated: false };
     }
-    if (tab.searchQuery.trim().length > 0) {
+    if (trimmedQuery.length > 0) {
         const options = searchJobId ? { includeHidden, jobId: searchJobId } : { includeHidden };
         return { entries: await adapter.searchDirectory(tab.location.path, tab.searchQuery, options), truncated: false };
     }
@@ -840,17 +1010,58 @@ function normalizeTargetLocation(rawLocation, homeLabel) {
 }
 
 /**
+ * Returns the active cursor path, or the first selected entry path when no cursor is set.
+ * @param {import("./kit/selection_engine.js").SelectionState} selection Pane selection state.
+ * @returns {string | null}
+ */
+function resolveCurrentFocusPath(selection) {
+    if (selection.cursorId !== null) {
+        return selection.cursorId;
+    }
+    for (const id of selection.selectedIds) {
+        return id;
+    }
+    return null;
+}
+
+/**
+ * Determines which entry should receive focus when navigating from `previousLocation` to `targetLocation`.
+ * @param {import("./kit/split_workspace.js").WorkspaceLocation | null} previousLocation Departed location.
+ * @param {import("./kit/split_workspace.js").WorkspaceLocation | null} targetLocation Destination location.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active filesystem capabilities.
+ * @param {string | null} fallbackFocusPath Remembered history focus path when not leaving a child folder.
+ * @returns {string | null}
+ */
+function resolveReturnFocusPath(previousLocation, targetLocation, capabilities, fallbackFocusPath) {
+    if (previousLocation?.kind === "directory" && targetLocation?.kind === "directory") {
+        const childPath = resolveImmediateChildPath(
+            previousLocation.path,
+            targetLocation.path,
+            capabilities.mode,
+            capabilities.pathSeparator
+        );
+        if (childPath !== null) {
+            return childPath;
+        }
+    }
+    return fallbackFocusPath;
+}
+
+/**
  * @typedef {{
  *   activeSearchJobId: string | null,
  *   editingAddress: boolean,
  *   entries: Array<import("./fs_adapter.js").ExplorerEntry>,
  *   expandedChildren: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>,
+ *   fsRefreshTimerId: ReturnType<typeof setTimeout> | null,
  *   openWithApps: Array<SystemAppInfo>,
  *   openWithAppsEpoch: number,
  *   openWithAppsPath: string | null,
+ *   pendingFocusPath: string | null,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs | null,
  *   refreshEpoch: number,
  *   searchTimerId: ReturnType<typeof setTimeout> | null,
+ *   selectedOpenWithAppId: string | null,
  *   selection: import("./kit/selection_engine.js").SelectionState,
  *   truncated: boolean,
  *   visibleRows: Array<import("./file_browser_pane_view.js").VisiblePaneRow>,
@@ -893,7 +1104,9 @@ function normalizeTargetLocation(rawLocation, homeLabel) {
  *   isInteractionBlocked: () => boolean,
  *   loadConfigOptions: () => Promise<void>,
  *   refreshAllPanes: () => Promise<void>,
+ *   refreshInspectorApps: (paneId: ViewportPaneId) => Promise<void>,
  *   refreshPane: (paneId: ViewportPaneId) => Promise<void>,
+ *   releaseRightPaneResources: () => Promise<void>,
  *   scheduleRefresh: () => void,
  *   syncAllViews: () => void,
  *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,

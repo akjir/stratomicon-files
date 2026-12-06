@@ -29,7 +29,9 @@ import {
     OPTION_SORT_BY,
     OPTION_START_SPLIT,
     OPTION_VIEW_MODE,
+    resolveImmediateChildPath,
 } from "./file_browser_model.js";
+import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
 import { readBoundingRect } from "./kit/dom_helpers.js";
 import {
     clearSelection,
@@ -43,8 +45,7 @@ import {
     getActiveTab,
     getOppositePaneId,
     getPane,
-    goBack,
-    goForward,
+    setTabFocusPath,
 } from "./kit/split_workspace.js";
 
 /**
@@ -70,6 +71,7 @@ export function buildExplorerActions(deps) {
         handleToggleSplit,
         isActiveOwner,
         lifecycleSignal,
+        navigateHistory,
         navigatePane,
         notifyStatus,
         overlays,
@@ -118,16 +120,27 @@ export function buildExplorerActions(deps) {
         compressEntries: (paneId, entries) => void fileOps.compressEntries(paneId, entries),
         copyPath: (entry) => void fileOps.copyPath(entry),
         copyToClipboard: (entries) => {
-            state.clipboard = { entries: [...entries], mode: "copy" };
-            notifyStatus(`Copied ${entries.length} item${entries.length === 1 ? "" : "s"} to clipboard.`, "info");
+            const copyable = entries.filter((item) => item && item.trashId === null);
+            if (copyable.length === 0) {
+                return;
+            }
+            state.clipboard = { entries: [...copyable], mode: "copy" };
+            notifyStatus(`Copied ${copyable.length} item${copyable.length === 1 ? "" : "s"} to clipboard.`, "info");
             syncSelectionView(null);
         },
         copyToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "copy"),
         createFile: (paneId) => void fileOps.createFile(paneId),
         createFolder: (paneId) => void fileOps.createFolder(paneId),
         cutToClipboard: (entries) => {
-            state.clipboard = { entries: [...entries], mode: "cut" };
-            notifyStatus(`Cut ${entries.length} item${entries.length === 1 ? "" : "s"}.`, "info");
+            if (!state.capabilities.canWrite) {
+                return;
+            }
+            const cuttable = entries.filter((item) => item && item.trashId === null);
+            if (cuttable.length === 0) {
+                return;
+            }
+            state.clipboard = { entries: [...cuttable], mode: "cut" };
+            notifyStatus(`Cut ${cuttable.length} item${cuttable.length === 1 ? "" : "s"}.`, "info");
             syncSelectionView(null);
         },
         deleteEntriesPermanently: (paneId, entries) => {
@@ -210,6 +223,7 @@ export function buildExplorerActions(deps) {
         if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
             return;
         }
+        entryMenuEpoch += 1;
         const pane = getPane(state.workspace, paneId);
         shell.showContextMenu(
             event.clientX ?? 0,
@@ -230,12 +244,32 @@ export function buildExplorerActions(deps) {
             state.panes[paneId].editingAddress = false;
             syncAllViews();
         },
+        clearSelection(paneId) {
+            const paneState = state.panes[paneId];
+            if (paneState.selection.selectedIds.size === 0 && paneState.selection.cursorId === null) {
+                return;
+            }
+            paneState.pendingFocusPath = null;
+            clearSelection(paneState.selection);
+            setTabFocusPath(state.workspace, paneId, null);
+            syncSelectionView(paneId);
+            void refreshInspectorApps(paneId).then(() => {
+                if (!lifecycleSignal.aborted) {
+                    syncSelectionView(paneId);
+                }
+            });
+        },
         commitAddressBar(paneId, rawValue) {
             if (!state.panes[paneId].editingAddress) {
                 return;
             }
             state.panes[paneId].editingAddress = false;
+            const tab = getActiveTab(state.workspace, paneId);
             const trimmed = String(rawValue ?? "").trim();
+            if (trimmed.length === 0 && tab && tab.location.kind !== "directory") {
+                syncAllViews();
+                return;
+            }
             const isSystem = state.capabilities.mode === "system";
             const resolvedPath = isSystem
                 ? expandHomeShorthand(trimmed, state.capabilities.homePath, state.capabilities.pathSeparator)
@@ -245,6 +279,10 @@ export function buildExplorerActions(deps) {
                 : trimmed === "" || isSafeVaultRelativePath(trimmed);
             if (!isValid) {
                 notifyStatus("Enter a valid folder path.", "error");
+                syncAllViews();
+                return;
+            }
+            if (tab?.location.kind === "directory" && tab.location.path === resolvedPath) {
                 syncAllViews();
                 return;
             }
@@ -259,18 +297,8 @@ export function buildExplorerActions(deps) {
             void actions.setViewMode(nextViewModeInCycle(resolveViewMode(paneId)), paneId);
         },
         focusPane,
-        goBack(paneId) {
-            if (goBack(state.workspace, paneId)) {
-                clearSelection(state.panes[paneId].selection);
-                void refreshPane(paneId);
-            }
-        },
-        goForward(paneId) {
-            if (goForward(state.workspace, paneId)) {
-                clearSelection(state.panes[paneId].selection);
-                void refreshPane(paneId);
-            }
-        },
+        goBack: (paneId) => void navigateHistory(paneId, "back"),
+        goForward: (paneId) => void navigateHistory(paneId, "forward"),
         goHome: (paneId) => void navigatePane(paneId, state.workspace.defaultLocation),
         goUp(paneId) {
             const tab = getActiveTab(state.workspace, paneId);
@@ -291,12 +319,16 @@ export function buildExplorerActions(deps) {
             const entryByPath = new Map(
                 state.panes[sourcePaneId].visibleRows.map((row) => [row.entry.path, row.entry])
             );
-            const dragged = items.map((path) => entryByPath.get(path)).filter(Boolean);
+            const dragged = items
+                .map((path) => entryByPath.get(path))
+                .filter((entry) => Boolean(entry) && entry.trashId === null);
             if (dragged.length === 0) {
                 return;
             }
             if (target.kind === "trash") {
-                void fileOps.trashEntries(sourcePaneId, dragged);
+                if (state.capabilities.canTrash) {
+                    void fileOps.trashEntries(sourcePaneId, dragged);
+                }
             } else if (target.kind === "directory" && typeof target.path === "string") {
                 void fileOps.executeTransfer(dragged, target.path, mode);
             }
@@ -317,13 +349,16 @@ export function buildExplorerActions(deps) {
         menuActions,
         moveSelection(paneId, delta, modOptions) {
             const paneState = state.panes[paneId];
+            paneState.pendingFocusPath = null;
             moveCursor(
                 paneState.selection,
                 paneState.visibleRows.map((row) => row.entry.path),
                 delta,
                 modOptions
             );
+            setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionView(paneId);
+            scrollPaneCursorIntoView(paneState.refs, paneState.selection.cursorId);
             void refreshInspectorApps(paneId).then(() => {
                 if (!lifecycleSignal.aborted) {
                     syncSelectionView(paneId);
@@ -360,7 +395,8 @@ export function buildExplorerActions(deps) {
             syncAllViews();
             const refs = state.panes[paneId].refs;
             if (refs) {
-                refs.addressInput.value = tab.location.path;
+                refs.addressInput.value =
+                    tab.location.kind === "directory" ? tab.location.path : state.capabilities.homePath;
                 refs.addressInput.focus();
                 refs.addressInput.select();
             }
@@ -369,6 +405,7 @@ export function buildExplorerActions(deps) {
             if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
                 return;
             }
+            entryMenuEpoch += 1;
             event.preventDefault();
             focusPane(paneId);
             const tab = getActiveTab(state.workspace, paneId);
@@ -399,7 +436,9 @@ export function buildExplorerActions(deps) {
                 return;
             }
             if (!paneState.selection.selectedIds.has(entryPath)) {
+                paneState.pendingFocusPath = null;
                 selectSingle(paneState.selection, entryPath);
+                setTabFocusPath(state.workspace, paneId, entryPath);
                 syncSelectionView(paneId);
             }
             const tab = getActiveTab(state.workspace, paneId);
@@ -457,6 +496,7 @@ export function buildExplorerActions(deps) {
             if (!place) {
                 return;
             }
+            entryMenuEpoch += 1;
             event.preventDefault();
             shell.showContextMenu(
                 event.clientX ?? 0,
@@ -472,6 +512,10 @@ export function buildExplorerActions(deps) {
         },
         openShortcutsModal: () => overlays.showShortcutsModal("Keyboard shortcuts", buildShortcutsCatalog()),
         openSortPopover(anchorElement) {
+            if (overlays.isPopoverOpen()) {
+                overlays.closePopover();
+                return;
+            }
             overlays.showPopover({
                 anchor: anchorElement,
                 ariaLabel: "Sort order",
@@ -501,7 +545,9 @@ export function buildExplorerActions(deps) {
         },
         selectAllInPane(paneId) {
             const paneState = state.panes[paneId];
+            paneState.pendingFocusPath = null;
             selectAll(paneState.selection, paneState.visibleRows.map((row) => row.entry.path));
+            setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionView(paneId);
             void refreshInspectorApps(paneId).then(() => {
                 if (!lifecycleSignal.aborted) {
@@ -510,8 +556,10 @@ export function buildExplorerActions(deps) {
             });
         },
         selectEntry(paneId, entryPath, modifiers) {
+            entryMenuEpoch += 1;
             focusPane(paneId);
             const paneState = state.panes[paneId];
+            paneState.pendingFocusPath = null;
             const visibleIds = paneState.visibleRows.map((row) => row.entry.path);
             if (modifiers.shiftKey) {
                 selectRange(paneState.selection, visibleIds, entryPath, Boolean(modifiers.ctrlKey));
@@ -520,6 +568,7 @@ export function buildExplorerActions(deps) {
             } else {
                 selectSingle(paneState.selection, entryPath);
             }
+            setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionView(paneId);
             void refreshInspectorApps(paneId).then(() => {
                 if (!lifecycleSignal.aborted) {
@@ -532,6 +581,14 @@ export function buildExplorerActions(deps) {
             await persistOption(OPTION_FOLDERS_FIRST, state.config.foldersFirst);
             rebuildAllRows();
             syncAllViews();
+        },
+        setInspectorSelectedApp(paneId, appId) {
+            const paneState = state.panes[paneId];
+            if (!paneState) {
+                return;
+            }
+            paneState.selectedOpenWithAppId = typeof appId === "string" && appId.length > 0 ? appId : null;
+            syncSelectionView(paneId);
         },
         setSearchQuery(paneId, nextQuery) {
             const tab = getActiveTab(state.workspace, paneId);
@@ -563,6 +620,13 @@ export function buildExplorerActions(deps) {
                 if (tab) {
                     tab.viewMode = normalized;
                 }
+            } else {
+                for (const paneKey of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
+                    const pane = getPane(state.workspace, paneKey);
+                    for (const tab of pane?.tabs ?? []) {
+                        tab.viewMode = null;
+                    }
+                }
             }
             state.config.viewMode = normalized;
             await persistOption(OPTION_VIEW_MODE, normalized);
@@ -581,6 +645,9 @@ export function buildExplorerActions(deps) {
             }
             if (tab.expandedDirs.has(dirPath)) {
                 tab.expandedDirs.delete(dirPath);
+                if (hasSelectionInsideDirectory(state.panes[paneId].selection, dirPath, state.capabilities)) {
+                    state.panes[paneId].pendingFocusPath = dirPath;
+                }
             } else {
                 tab.expandedDirs.add(dirPath);
             }
@@ -610,6 +677,30 @@ export function buildExplorerActions(deps) {
     };
 
     return { actions, openTabContextMenu };
+}
+
+/**
+ * Returns true when the pane cursor or any selected item is a strict descendant of `dirPath`.
+ * @param {import("./kit/selection_engine.js").SelectionState} selection Pane selection state.
+ * @param {string} dirPath Collapsed folder path.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active filesystem capabilities.
+ * @returns {boolean}
+ */
+function hasSelectionInsideDirectory(selection, dirPath, capabilities) {
+    if (
+        selection.cursorId !== null &&
+        resolveImmediateChildPath(selection.cursorId, dirPath, capabilities.mode, capabilities.pathSeparator) !== null
+    ) {
+        return true;
+    }
+    for (const selectedPath of selection.selectedIds) {
+        if (
+            resolveImmediateChildPath(selectedPath, dirPath, capabilities.mode, capabilities.pathSeparator) !== null
+        ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -656,6 +747,7 @@ function resolveHoveredDropDirPath(paneRoot, clientX, clientY) {
  *   handleToggleSplit: (optionalRightLocation?: import("./kit/split_workspace.js").WorkspaceLocation | null) => Promise<void>,
  *   isActiveOwner: () => boolean,
  *   lifecycleSignal: AbortSignal,
+ *   navigateHistory: (paneId: ViewportPaneId, direction: "back" | "forward") => Promise<void>,
  *   navigatePane: (paneId: ViewportPaneId, location: import("./kit/split_workspace.js").WorkspaceLocation) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   overlays: import("./kit/overlay_service.js").OverlayService,

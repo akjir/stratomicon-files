@@ -38,12 +38,15 @@ export function createShortcutManager(options) {
     }));
 
     const handleKeyDown = (event) => {
-        if (!options.isActive() || options.isSuspended()) {
+        if (event.defaultPrevented || !options.isActive() || options.isSuspended()) {
             return false;
         }
         const inEditable = isEditableTarget(event.target);
         for (const entry of parsedBindings) {
             if (inEditable && !entry.allowInInput) {
+                continue;
+            }
+            if (typeof entry.binding.when === "function" && !entry.binding.when()) {
                 continue;
             }
             if (matchesSpec(event, entry.spec)) {
@@ -81,18 +84,35 @@ export function formatShortcutKey(keyName) {
  */
 function matchesSpec(event, spec) {
     const ctrlPressed = Boolean(event.ctrlKey || event.metaKey);
+    const rawKey = typeof event.key === "string" ? event.key : "";
+    const ignoreLayoutShift =
+        !spec.ctrl &&
+        !spec.alt &&
+        !spec.shift &&
+        spec.key.length === 1 &&
+        isNonLetterCharacter(spec.key) &&
+        rawKey === spec.key;
     if (
         ctrlPressed !== spec.ctrl ||
         Boolean(event.altKey) !== spec.alt ||
-        Boolean(event.shiftKey) !== spec.shift
+        (!ignoreLayoutShift && Boolean(event.shiftKey) !== spec.shift)
     ) {
         return false;
     }
-    const rawKey = typeof event.key === "string" ? event.key : "";
     if (spec.key === "space") {
         return rawKey === " " || rawKey.toLowerCase() === "spacebar";
     }
     return rawKey.toLowerCase() === spec.key;
+}
+
+/**
+ * Returns true when a single-character shortcut token is punctuation/symbol (not an ASCII letter)
+ * whose production may require holding Shift depending on the user's keyboard layout (`?`, `/`).
+ * @param {string} character Single character key token.
+ * @returns {boolean}
+ */
+function isNonLetterCharacter(character) {
+    return character.toLowerCase() === character.toUpperCase();
 }
 
 /**
@@ -131,6 +151,7 @@ function parseCombo(combo) {
  *   combo: string,
  *   description: string,
  *   section: string,
+ *   when?: () => boolean,
  * }} ShortcutBinding
  */
 

@@ -31,24 +31,25 @@ export function buildEmptyPaneContextMenu(options) {
         paneId,
         showHidden,
     } = options;
+    const canMutateDir = canWrite && typeof currentDirPath === "string";
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
-            disabled: !canWrite,
+            disabled: !canMutateDir,
             icon: "folder-plus",
             label: "New folder",
             onSelect: () => actions.createFolder(paneId),
             shortcut: "Ctrl+Shift+N",
         },
         {
-            disabled: !canWrite,
+            disabled: !canMutateDir,
             icon: "file-plus",
             label: "New file",
             onSelect: () => actions.createFile(paneId),
         },
         {
-            disabled: !canPaste || !canWrite,
-            icon: "copy",
+            disabled: !canPaste || !canMutateDir,
+            icon: "paste",
             label: "Paste",
             onSelect: () => actions.paste(paneId),
             shortcut: "Ctrl+V",
@@ -204,7 +205,8 @@ export function buildSidebarPlaceContextMenu(place, options) {
         },
         { type: "separator" },
     ];
-    if (!isHome && canWrite) {
+    const isMutablePlace = !isHome && place.kind !== "drive" && place.kind !== "mount";
+    if (isMutablePlace && canWrite) {
         items.push({
             label: "Rename...",
             onSelect: () => actions.renamePlace(place),
@@ -221,7 +223,7 @@ export function buildSidebarPlaceContextMenu(place, options) {
             onSelect: () => actions.hidePlace(place.path),
         });
     }
-    if (!isHome && canTrash) {
+    if (isMutablePlace && canTrash) {
         items.push(
             { type: "separator" },
             {
@@ -389,7 +391,7 @@ function buildFileEntryMenu(entry, options) {
     if (capabilities.platform === "linux") {
         items.push({
             checked: entry.isExecutable,
-            disabled: !capabilities.canChmod,
+            disabled: !capabilities.canChmod || entry.isSymlink,
             label: entry.isExecutable ? "Remove executable" : "Make executable",
             onSelect: () => actions.toggleExecutable(paneId, entry),
         });
@@ -445,7 +447,7 @@ function buildFolderEntryMenu(entry, options) {
             shortcut: "F2",
         },
         {
-            disabled: !capabilities.canCopy,
+            disabled: !capabilities.canCopy || capabilities.mode === "vault",
             label: "Duplicate",
             onSelect: () => actions.duplicateEntries(paneId, selectedEntries),
             shortcut: "Ctrl+Shift+D",
@@ -456,7 +458,7 @@ function buildFolderEntryMenu(entry, options) {
             shortcut: "Ctrl+C",
         },
         {
-            disabled: !capabilities.canWrite,
+            disabled: !capabilities.canMoveFolder,
             label: "Cut",
             onSelect: () => actions.cutToClipboard(selectedEntries),
             shortcut: "Ctrl+X",
@@ -471,6 +473,25 @@ function buildFolderEntryMenu(entry, options) {
             onSelect: () => actions.copyPath(entry),
             shortcut: "Ctrl+Shift+C",
         },
+    ];
+    if (isSplit) {
+        items.push(
+            { type: "separator" },
+            {
+                disabled: !capabilities.canCopy || capabilities.mode === "vault",
+                label: "Copy to opposite pane",
+                onSelect: () => actions.copyToOppositePane(paneId),
+                shortcut: "F5",
+            },
+            {
+                disabled: !capabilities.canMoveFolder,
+                label: "Move to opposite pane",
+                onSelect: () => actions.moveToOppositePane(paneId),
+                shortcut: "F6",
+            }
+        );
+    }
+    items.push(
         { type: "separator" },
         {
             disabled: !capabilities.canCompress,
@@ -481,8 +502,8 @@ function buildFolderEntryMenu(entry, options) {
             disabled: !capabilities.canOpenTerminal,
             label: "Open terminal here",
             onSelect: () => actions.openTerminal(entry.path),
-        },
-    ];
+        }
+    );
     if (capabilities.canReveal) {
         items.push({
             label: "Reveal in system explorer",

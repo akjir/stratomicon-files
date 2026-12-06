@@ -202,7 +202,11 @@ export function renderSortPopoverContent(documentObject, container, options) {
     for (const option of SORT_MENU_OPTIONS) {
         const isActive = option.value === options.sortBy;
         const item = createElement(documentObject, "button", {
-            attrs: { "data-sf-sort-option": option.value, role: "menuitemradio" },
+            attrs: {
+                "aria-checked": String(isActive),
+                "data-sf-sort-option": option.value,
+                role: "menuitemradio",
+            },
             className: isActive ? "sf-sort-item sf-sort-item-active" : "sf-sort-item",
             type: "button",
         });
@@ -217,7 +221,11 @@ export function renderSortPopoverContent(documentObject, container, options) {
     fragment.appendChild(createElement(documentObject, "div", { className: "sf-sort-separator" }));
 
     const foldersItem = createElement(documentObject, "button", {
-        attrs: { "data-sf-sort-folders-first": "true", role: "menuitemcheckbox" },
+        attrs: {
+            "aria-checked": String(Boolean(options.foldersFirst)),
+            "data-sf-sort-folders-first": "true",
+            role: "menuitemcheckbox",
+        },
         className: "sf-sort-item",
         type: "button",
     });

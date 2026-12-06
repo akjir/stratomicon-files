@@ -563,7 +563,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
         .map((item) => item.label);
     assert.ok(emptyLabels.includes("Open terminal here"));
 
-    // External OS file drop copies files safely into target pane with conflictPolicy rename.
+    // External OS file drop copies non-colliding files cleanly into target pane (prompts only on collision).
     harness.triggerExternalFileDrop({
         clientX: 100,
         clientY: 100,
@@ -574,7 +574,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     assert.equal(copied.length, 1);
     assert.deepEqual(copied[0].sourcePaths, ["/tmp/dropped.pdf"]);
     assert.equal(copied[0].targetDir, "/home/stefan");
-    assert.equal(copied[0].options.conflictPolicy, "rename");
+    assert.equal(copied[0].options.conflictPolicy, "fail");
 
     // Same-directory copy/paste sends conflictPolicy: "rename".
     const notesRowForCopy = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
@@ -586,7 +586,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     assert.equal(copied.length, 2);
     assert.equal(copied[1].options.conflictPolicy, "rename");
 
-    // Cross-pane F6 move with system_fs_conflict reports error and must NOT push Undo.
+    // Cross-pane F6 move with system_fs_conflict opens conflict dialog; Escape cancels and must NOT push Undo.
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
     await flushMicrotasks();
     assert.equal(watched.length, 2);
@@ -603,13 +603,19 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     harness.context.documentObject.dispatchEvent({ key: "F6", type: "keydown" });
     await flushMicrotasks();
     assert.equal(movedCalls.length, 1);
+    assert.ok(
+        harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]'),
+        "F6 conflict must open the Replace/Skip/Keep both dialog"
+    );
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    await flushMicrotasks();
     const conflictStatus = harness.statusHistory[harness.statusHistory.length - 1];
-    assert.equal(conflictStatus.tone, "error");
-    assert.equal(conflictStatus.message, "Move failed (system_fs_conflict).");
+    assert.equal(conflictStatus.tone, "info");
+    assert.equal(conflictStatus.message, "Move cancelled.");
     assert.equal(conflictStatus.undoHandler, null);
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "z", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(movedCalls.length, 1, "failed move conflict must not push an Undo record");
+    assert.equal(movedCalls.length, 1, "cancelled move conflict must not push an Undo record");
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
     await flushMicrotasks();
     assert.ok(unwatched.includes("watch-2") || unwatched.includes("watch-3"), "closing split unwatches right pane");
@@ -988,4 +994,788 @@ test("double-clicking folders opens them like Open folder and double-clicking fi
     assert.deepEqual(vaultHarness.openedExternally, ["docs/guide.md"]);
 
     vaultHandle.dispose();
+});
+test("navigating back or up from a folder selects it so ArrowDown moves to the next sibling", async () => {
+    const makeDir = (parentPath, name) => ({
+        childCount: 1,
+        createdAtMs: 1796550000000,
+        extension: "",
+        isDir: true,
+        isExecutable: false,
+        isHidden: false,
+        isReadonly: false,
+        isSymlink: false,
+        mimeType: "inode/directory",
+        modifiedAtMs: 1796551000000,
+        name,
+        path: `${parentPath}/${name}`,
+        permissionsText: "rwxr-xr-x",
+        sizeBytes: 0,
+        symlinkTarget: null,
+    });
+    const directories = new Map([
+        [
+            "/home/stefan",
+            [
+                makeDir("/home/stefan", "A"),
+                makeDir("/home/stefan", "B"),
+                makeDir("/home/stefan", "C"),
+            ],
+        ],
+        [
+            "/home/stefan/B",
+            [
+                makeDir("/home/stefan/B", "sub1"),
+                makeDir("/home/stefan/B", "sub2"),
+                makeDir("/home/stefan/B", "sub3"),
+            ],
+        ],
+        ["/home/stefan/B/sub1", []],
+    ]);
+
+    const mockSystemFs = {
+        getCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            return {
+                entries: directories.get(dirPath) ?? [],
+                parentPath: dirPath === "/home/stefan" ? "/" : "/home/stefan",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+        },
+        async listRecents() {
+            return [];
+        },
+        async listTrash() {
+            return [];
+        },
+    };
+
+    const harness = createMockPluginContext({ systemFs: mockSystemFs });
+    const handle = await activate(harness.context);
+    const leftPanelHost = harness.context.documentObject.createElement("div");
+    harness.context.documentObject.body.appendChild(leftPanelHost);
+    harness.registered.leftViews[0].mount(leftPanelHost);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    const getSelectedPaths = () =>
+        harness.viewportHosts.left
+            .querySelectorAll(".sf-item-selected")
+            .map((node) => node.getAttribute("data-sf-entry-path"));
+    const getCursorPath = () =>
+        harness.viewportHosts.left.querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path") ?? null;
+
+    // 1. Open folder B via double-click, then go up with Backspace -> B is selected & cursor, ArrowDown moves to C.
+    const rowB = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B"]');
+    assert.ok(rowB);
+    await simulateRealisticDoubleClick(rowB, harness.context.documentObject);
+    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "B");
+
+    harness.context.documentObject.dispatchEvent({ key: "Backspace", type: "keydown" });
+    await flushMicrotasks();
+    assert.ok(harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/A"]'));
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "returning up from B must select B");
+    assert.equal(getCursorPath(), "/home/stefan/B", "returning up from B must place cursor on B");
+
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"], "ArrowDown after returning from B must move to C");
+    assert.equal(getCursorPath(), "/home/stefan/C");
+
+    // 2. Navigate into B via keyboard (ArrowUp -> B, Enter), go back with Alt+ArrowLeft -> B selected, ArrowUp moves to A.
+    harness.context.documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"]);
+    harness.context.documentObject.dispatchEvent({ key: "Enter", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "B");
+
+    // Select sub2 inside B so history remembers sub2 for Forward navigation.
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub2"]);
+
+    harness.context.documentObject.dispatchEvent({ altKey: true, key: "ArrowLeft", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "Alt+ArrowLeft from B must select B");
+    assert.equal(getCursorPath(), "/home/stefan/B");
+
+    // Forward restores sub2 inside B so ArrowDown moves to sub3.
+    harness.context.documentObject.dispatchEvent({ altKey: true, key: "ArrowRight", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub2"], "Alt+ArrowRight must restore sub2 in B");
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub3"]);
+
+    // Back with ArrowLeft (parent) -> B selected, ArrowUp moves to A.
+    harness.context.documentObject.dispatchEvent({ key: "ArrowLeft", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"]);
+    harness.context.documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/A"], "ArrowUp after returning from B must move to A");
+
+    // 3. Breadcrumb jump from descendant B/sub1 to ~ selects immediate child B so Shift+ArrowDown selects [B, C].
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ key: "ArrowRight", type: "keydown" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ key: "ArrowRight", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "sub1");
+
+    const homeCrumb = harness.viewportHosts.left.querySelector('[data-sf-crumb-path="/home/stefan"]');
+    assert.ok(homeCrumb);
+    homeCrumb.click();
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "breadcrumb jump from B/sub1 to ~ must select B");
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", shiftKey: true, type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B", "/home/stefan/C"]);
+
+    // 4. Navigating to Trash and going Back restores B selection in parent folder.
+    harness.context.documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"]);
+    const trashBtn = leftPanelHost.querySelector('[data-sf-view-kind="trash"]');
+    assert.ok(trashBtn);
+    trashBtn.click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ altKey: true, key: "ArrowLeft", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "returning from Trash via Back must restore B");
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
+
+    // 5. Switching to a new tab and back preserves B selection so ArrowDown moves to C.
+    harness.context.documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"]);
+    const firstTabId = harness.getTabsState().panes.left.activeTabId;
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), [], "newly opened tab starts without stale selection");
+    harness.getTabsState().onActivate("left", firstTabId);
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "reactivating first tab must restore B");
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
+
+    // 6. Collapsing an expanded folder while a descendant is selected focuses that folder so ArrowDown moves to C.
+    const expandB = harness.viewportHosts.left.querySelector('[data-sf-expand-dir="/home/stefan/B"]');
+    assert.ok(expandB);
+    expandB.click();
+    await flushMicrotasks();
+    const childSub1 = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B/sub1"]');
+    assert.ok(childSub1);
+    childSub1.click();
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub1"]);
+
+    const collapseB = harness.viewportHosts.left.querySelector('[data-sf-expand-dir="/home/stefan/B"]');
+    assert.ok(collapseB);
+    collapseB.click();
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "collapsing B with child selected must select B");
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
+
+    // 7. Toolbar Back button from B selects B so ArrowDown moves to C, and deleted departed folder clears cleanly.
+    const rowBForBackBtn = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B"]');
+    await simulateRealisticDoubleClick(rowBForBackBtn, harness.context.documentObject);
+    const backBtn = harness.viewportHosts.left.querySelector('[data-sf-nav-back="left"]');
+    assert.ok(backBtn && !backBtn.disabled);
+    backBtn.click();
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "toolbar Back button must select B");
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
+
+    const rowBForDelete = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B"]');
+    await simulateRealisticDoubleClick(rowBForDelete, harness.context.documentObject);
+    directories.set("/home/stefan", [makeDir("/home/stefan", "A"), makeDir("/home/stefan", "C")]);
+    harness.context.documentObject.dispatchEvent({ key: "Backspace", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), []);
+    assert.equal(getCursorPath(), null);
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/A"]);
+
+    handle.dispose();
+
+    // 8. Vault mode parity: opening B and pressing Backspace selects B so ArrowDown moves to C.
+    const vaultHarness = createMockPluginContext({
+        files: [{ documentId: null, fileName: "note.nom", isNom: true, relativePath: "B/note.nom", sizeBytes: 10 }],
+        folders: ["A", "B", "C"],
+    });
+    const vaultHandle = await activate(vaultHarness.context);
+    vaultHarness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    const vaultB = vaultHarness.viewportHosts.left.querySelector('[data-sf-entry-path="B"]');
+    assert.ok(vaultB);
+    await simulateRealisticDoubleClick(vaultB, vaultHarness.context.documentObject);
+    vaultHarness.context.documentObject.dispatchEvent({ key: "Backspace", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        vaultHarness.viewportHosts.left
+            .querySelectorAll(".sf-item-selected")
+            .map((node) => node.getAttribute("data-sf-entry-path")),
+        ["B"]
+    );
+    vaultHarness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        vaultHarness.viewportHosts.left
+            .querySelectorAll(".sf-item-selected")
+            .map((node) => node.getAttribute("data-sf-entry-path")),
+        ["C"]
+    );
+    vaultHandle.dispose();
+});
+
+test("copying and moving colliding items opens Replace/Skip/Keep both dialog and trashes replaced targets", async () => {
+    const fileContents = new Map([
+        ["/home/stefan/dist/stratomicon-files-0.1.0.nomp", "new-build"],
+        ["/home/stefan/dist/extra.nomp", "new-extra"],
+        ["/home/stefan/plugins/stratomicon-files-0.1.0.nomp", "old-build"],
+        ["/home/stefan/plugins/extra.nomp", "old-extra"],
+    ]);
+    const trashedPaths = [];
+    const copyCalls = [];
+
+    const makeFile = (filePath) => ({
+        childCount: null,
+        createdAtMs: 1796550000000,
+        extension: "nomp",
+        isDir: false,
+        isExecutable: false,
+        isHidden: false,
+        isReadonly: false,
+        isSymlink: false,
+        mimeType: "application/zip",
+        modifiedAtMs: 1796551000000,
+        name: filePath.split("/").pop(),
+        path: filePath,
+        permissionsText: "rw-r--r--",
+        sizeBytes: (fileContents.get(filePath) ?? "").length,
+        symlinkTarget: null,
+    });
+
+    const mockSystemFs = {
+        async copyEntries(sourcePaths, targetDir, options = {}) {
+            copyCalls.push({ options, sourcePaths, targetDir });
+            const policy = options.conflictPolicy ?? "fail";
+            return sourcePaths.map((src) => {
+                const name = src.split("/").pop();
+                let dest = `${targetDir}/${name}`;
+                if (fileContents.has(dest)) {
+                    if (policy === "fail") {
+                        return { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: src, status: "error" };
+                    }
+                    if (policy === "skip") {
+                        return { destinationPath: null, errorCode: null, sourcePath: src, status: "skipped" };
+                    }
+                    if (policy === "rename") {
+                        dest = `${targetDir}/${name.replace(/\.nomp$/, " (copy).nomp")}`;
+                    }
+                }
+                fileContents.set(dest, fileContents.get(src) ?? "");
+                return { destinationPath: dest, errorCode: null, sourcePath: src, status: "ok" };
+            });
+        },
+        getCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            const entries = [];
+            for (const filePath of fileContents.keys()) {
+                const parent = filePath.slice(0, filePath.lastIndexOf("/"));
+                if (parent === dirPath) {
+                    entries.push(makeFile(filePath));
+                }
+            }
+            return { entries, parentPath: "/home/stefan", path: dirPath, truncated: false };
+        },
+        async listPlaces() {
+            return [
+                { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan/dist" },
+                { icon: "folder", id: "plugins", kind: "user_dir", label: "plugins", path: "/home/stefan/plugins" },
+            ];
+        },
+        async listRecents() {
+            return [];
+        },
+        async listTrash() {
+            return [];
+        },
+        async moveEntries(sourcePaths, targetDir, options = {}) {
+            const policy = options.conflictPolicy ?? "fail";
+            return sourcePaths.map((src) => {
+                const name = src.split("/").pop();
+                let dest = `${targetDir}/${name}`;
+                if (fileContents.has(dest)) {
+                    if (policy === "fail") {
+                        return { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: src, status: "error" };
+                    }
+                    if (policy === "rename") {
+                        dest = `${targetDir}/${name.replace(/\.nomp$/, " (copy).nomp")}`;
+                    }
+                }
+                fileContents.set(dest, fileContents.get(src) ?? "");
+                fileContents.delete(src);
+                return { destinationPath: dest, errorCode: null, sourcePath: src, status: "ok" };
+            });
+        },
+        async statPath(candidatePath) {
+            return fileContents.has(candidatePath) ? makeFile(candidatePath) : null;
+        },
+        async trashEntries(paths) {
+            for (const target of paths) {
+                trashedPaths.push(target);
+                fileContents.delete(target);
+            }
+        },
+    };
+
+    const harness = createMockPluginContext({ systemFs: mockSystemFs });
+    const handle = await activate(harness.context);
+    const leftPanelHost = harness.context.documentObject.createElement("div");
+    harness.context.documentObject.body.appendChild(leftPanelHost);
+    harness.registered.leftViews[0].mount(leftPanelHost);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    // 1. Copy stratomicon-files-0.1.0.nomp -> paste into plugins -> Replace moves old file to Trash then copies new.
+    const nompRow = harness.viewportHosts.left.querySelector(
+        '[data-sf-entry-path="/home/stefan/dist/stratomicon-files-0.1.0.nomp"]'
+    );
+    assert.ok(nompRow);
+    nompRow.click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
+
+    const pluginsPlace = leftPanelHost.querySelector('[data-sf-place-path="/home/stefan/plugins"]');
+    assert.ok(pluginsPlace);
+    pluginsPlace.click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+
+    const bodyText = harness.context.documentObject.body.textContent;
+    assert.ok(
+        bodyText.includes("\u201Cstratomicon-files-0.1.0.nomp\u201D already exists in plugins."),
+        "conflict dialog must show filename and target folder name"
+    );
+    assert.ok(
+        bodyText.includes("Replacing moves the one there now to the trash."),
+        "conflict dialog must inform user that replacing moves existing item to Trash"
+    );
+    const replaceBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]');
+    const skipBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="skip"]');
+    const keepBothBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="rename"]');
+    assert.ok(replaceBtn && skipBtn && keepBothBtn);
+    assert.equal(harness.context.documentObject.activeElement, keepBothBtn, "Keep both must be default focused");
+
+    replaceBtn.click();
+    await flushMicrotasks();
+    assert.deepEqual(trashedPaths, ["/home/stefan/plugins/stratomicon-files-0.1.0.nomp"]);
+    assert.equal(fileContents.get("/home/stefan/plugins/stratomicon-files-0.1.0.nomp"), "new-build");
+    assert.equal(harness.statusHistory[harness.statusHistory.length - 1].message, "Copied 1 item.");
+
+    // 2. Paste again -> Keep both creates a non-colliding copy.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    harness.context.documentObject.body.querySelector('[data-skit-choice="rename"]').click();
+    await flushMicrotasks();
+    assert.equal(fileContents.get("/home/stefan/plugins/stratomicon-files-0.1.0 (copy).nomp"), "new-build");
+
+    // 3. Paste again -> Skip leaves existing target untouched and reports Skipped.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    harness.context.documentObject.body.querySelector('[data-skit-choice="skip"]').click();
+    await flushMicrotasks();
+    assert.equal(harness.statusHistory[harness.statusHistory.length - 1].message, "Skipped 1 item.");
+
+    // 4. Cut extra.nomp, paste into plugins, press Escape -> Cut clipboard is preserved so second paste still works.
+    const distPlace = leftPanelHost.querySelector('[data-sf-place-path="/home/stefan/dist"]');
+    distPlace.click();
+    await flushMicrotasks();
+    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/dist/extra.nomp"]').click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "x", type: "keydown" });
+    leftPanelHost.querySelector('[data-sf-place-path="/home/stefan/plugins"]').click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(fileContents.get("/home/stefan/dist/extra.nomp"), "new-extra", "cancelled Cut must keep source");
+
+    // Second Ctrl+V still has extra.nomp in Cut clipboard -> choose Replace -> moves cleanly.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    const secondReplaceBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]');
+    assert.ok(secondReplaceBtn, "Cut clipboard must survive cancelled transfer");
+    secondReplaceBtn.click();
+    await flushMicrotasks();
+    assert.equal(fileContents.has("/home/stefan/dist/extra.nomp"), false);
+    assert.equal(fileContents.get("/home/stefan/plugins/extra.nomp"), "new-extra");
+
+    // 5. External OS drop colliding with existing file also opens the conflict dialog.
+    fileContents.set("/tmp/extra.nomp", "dropped-version");
+    harness.triggerExternalFileDrop({
+        clientX: 100,
+        clientY: 100,
+        paneId: "left",
+        paths: ["/tmp/extra.nomp"],
+    });
+    await flushMicrotasks();
+    const dropReplaceBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]');
+    assert.ok(dropReplaceBtn, "colliding external OS drop must open conflict dialog");
+    dropReplaceBtn.click();
+    await flushMicrotasks();
+    assert.equal(fileContents.get("/home/stefan/plugins/extra.nomp"), "dropped-version");
+
+    // 6. Batch multi-file conflict supports Apply to remaining checkbox.
+    fileContents.set("/tmp/a.nomp", "new-a");
+    fileContents.set("/tmp/b.nomp", "new-b");
+    fileContents.set("/home/stefan/plugins/a.nomp", "old-a");
+    fileContents.set("/home/stefan/plugins/b.nomp", "old-b");
+    harness.triggerExternalFileDrop({
+        clientX: 100,
+        clientY: 100,
+        paneId: "left",
+        paths: ["/tmp/a.nomp", "/tmp/b.nomp"],
+    });
+    await flushMicrotasks();
+    const applyAllCheckbox = harness.context.documentObject.body.querySelector("[data-skit-choice-apply-all]");
+    assert.ok(applyAllCheckbox, "batch conflict with >1 colliding items must show Apply to remaining");
+    applyAllCheckbox.checked = true;
+    harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]').click();
+    await flushMicrotasks();
+    assert.equal(fileContents.get("/home/stefan/plugins/a.nomp"), "new-a");
+    assert.equal(fileContents.get("/home/stefan/plugins/b.nomp"), "new-b");
+    assert.equal(
+        harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]'),
+        null,
+        "Apply to remaining must resolve remaining batch items without prompting again"
+    );
+
+    handle.dispose();
+});
+
+test("Vault mode copy conflict shows Replace, Skip, and Keep both without Trash wording", async () => {
+    const harness = createMockPluginContext({
+        fileContents: {
+            "dest/note.md": "old-doc",
+            "src/note.md": "new-doc",
+        },
+        files: [
+            { documentId: null, fileName: "note.md", isNom: false, relativePath: "src/note.md", sizeBytes: 7 },
+            { documentId: null, fileName: "note.md", isNom: false, relativePath: "dest/note.md", sizeBytes: 7 },
+        ],
+        folders: ["src", "dest"],
+    });
+
+    const handle = await activate(harness.context);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    harness.viewportHosts.left.querySelector('[data-sf-entry-path="src"]').dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    harness.viewportHosts.left.querySelector('[data-sf-entry-path="src/note.md"]').click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
+
+    harness.viewportHosts.left.querySelector('[data-sf-crumb-path=""]').click();
+    await flushMicrotasks();
+    harness.viewportHosts.left.querySelector('[data-sf-entry-path="dest"]').dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+
+    const modalText = harness.context.documentObject.body.textContent;
+    assert.ok(modalText.includes("\u201Cnote.md\u201D already exists in dest."));
+    assert.ok(modalText.includes("Replacing permanently overwrites the existing item."));
+    const replaceBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]');
+    assert.equal(replaceBtn.disabled, false, "Vault text copy replace must be enabled");
+    replaceBtn.click();
+    await flushMicrotasks();
+    assert.equal(harness.vaultContents.get("dest/note.md"), "new-doc");
+
+    handle.dispose();
+});
+
+test("display and handling fixes cover shifted shortcuts, context menu suspension, popover toggle, empty click clear, Recents search, split restore, and sidebar drive safety", async () => {
+    const mockSystemFs = {
+        getCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            return {
+                entries: [
+                    {
+                        childCount: 1,
+                        createdAtMs: 1796550000000,
+                        extension: "",
+                        isDir: true,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "inode/directory",
+                        modifiedAtMs: 1796551000000,
+                        name: "projects",
+                        path: `${dirPath}/projects`,
+                        permissionsText: "rwxr-xr-x",
+                        sizeBytes: 0,
+                        symlinkTarget: null,
+                    },
+                    {
+                        childCount: null,
+                        createdAtMs: 1796550000000,
+                        extension: "txt",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "text/plain",
+                        modifiedAtMs: 1796551000000,
+                        name: "alpha.txt",
+                        path: `${dirPath}/alpha.txt`,
+                        permissionsText: "rw-r--r--",
+                        sizeBytes: 12,
+                        symlinkTarget: null,
+                    },
+                ],
+                parentPath: "/",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+        async listOpenWithApps() {
+            return [
+                { id: "nvim.desktop", isDefault: true, name: "Neovim" },
+                { id: "code.desktop", isDefault: false, name: "VS Code" },
+            ];
+        },
+        async listPlaces() {
+            return [
+                { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+                { icon: "hard-drive", id: "root", kind: "drive", label: "Filesystem", path: "/" },
+            ];
+        },
+        async listRecents() {
+            return [
+                {
+                    childCount: null,
+                    createdAtMs: null,
+                    extension: "md",
+                    isDir: false,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "text/markdown",
+                    modifiedAtMs: 1796551000000,
+                    name: "report.md",
+                    path: "/home/stefan/report.md",
+                    permissionsText: null,
+                    sizeBytes: 30,
+                    symlinkTarget: null,
+                },
+                {
+                    childCount: null,
+                    createdAtMs: null,
+                    extension: "png",
+                    isDir: false,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "image/png",
+                    modifiedAtMs: 1796551000000,
+                    name: "photo.png",
+                    path: "/home/stefan/photo.png",
+                    permissionsText: null,
+                    sizeBytes: 90,
+                    symlinkTarget: null,
+                },
+            ];
+        },
+        async listTrash() {
+            return [
+                {
+                    deletedAtMs: 1796550000000,
+                    id: "trash-dir-1",
+                    isDir: true,
+                    name: "old-folder",
+                    originalPath: "/home/stefan/old-folder",
+                    sizeBytes: 0,
+                    trashPath: "/home/stefan/.local/share/Trash/files/old-folder",
+                },
+            ];
+        },
+    };
+
+    const harness = createMockPluginContext({ systemFs: mockSystemFs });
+    const handle = await activate(harness.context);
+    const leftPanelHost = harness.context.documentObject.createElement("div");
+    const leftFooterHost = harness.context.documentObject.createElement("div");
+    const rightPanelHost = harness.context.documentObject.createElement("div");
+    harness.context.documentObject.body.append(leftPanelHost, leftFooterHost, rightPanelHost);
+    harness.registered.leftViews[0].mount(leftPanelHost);
+    harness.registered.leftFooters[0].mount(leftFooterHost);
+    harness.registered.rightViews[0].mount(rightPanelHost);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    // 1. Shifted ? opens Keyboard shortcuts modal; Escape closes it.
+    harness.context.documentObject.dispatchEvent({ key: "?", shiftKey: true, type: "keydown" });
+    assert.ok(harness.context.documentObject.body.textContent.includes("Keyboard shortcuts"));
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(harness.context.documentObject.body.querySelector(".skit-modal-backdrop"), null);
+
+    // 2. Sort popover toggles closed when clicking Sort button a second time.
+    const sortBtn = leftFooterHost.querySelector("[data-sf-footer-sort]");
+    sortBtn.click();
+    assert.ok(harness.context.documentObject.body.querySelector(".skit-popover"));
+    sortBtn.click();
+    assert.equal(harness.context.documentObject.body.querySelector(".skit-popover"), null);
+
+    // 3. Clicking empty pane clears selection; Ctrl+C on empty selection does not toast "0 items".
+    const alphaRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    alphaRow.click();
+    await flushMicrotasks();
+    assert.equal(alphaRow.classList.contains("sf-item-selected"), true);
+    const contentHost = harness.viewportHosts.left.querySelector('[data-sf-content-host="left"]');
+    contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 5, type: "click" });
+    await flushMicrotasks();
+    assert.equal(alphaRow.classList.contains("sf-item-selected"), false);
+
+    const statusCountBeforeEmptyCopy = harness.statusHistory.length;
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
+    assert.equal(harness.statusHistory.length, statusCountBeforeEmptyCopy);
+
+    // 4. Shortcuts are suspended when Shell context menu is open.
+    harness.setContextMenuOpen(true);
+    harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(harness.viewportHosts.left.querySelectorAll(".sf-item-selected").length, 0);
+    harness.setContextMenuOpen(false);
+
+    // 5. Right Panel Inspector updates primary CTA label when Opens with dropdown changes.
+    alphaRow.click();
+    await flushMicrotasks();
+    const opensWithSelect = rightPanelHost.querySelector("[data-sf-opens-with]");
+    assert.ok(opensWithSelect);
+    opensWithSelect.value = "code.desktop";
+    opensWithSelect.dispatchEvent({ type: "change" });
+    assert.ok(rightPanelHost.querySelector("[data-sf-inspector-open]")?.textContent.includes("Open with VS Code"));
+
+    // 6. Drive place context menu excludes Rename... and Trash.
+    const driveBtn = leftPanelHost.querySelector('[data-sf-place-path="/"]');
+    assert.ok(driveBtn);
+    driveBtn.dispatchEvent({ clientX: 20, clientY: 20, type: "contextmenu" });
+    const driveLabels = harness.contextMenus[harness.contextMenus.length - 1].items
+        .filter((item) => item.type !== "separator")
+        .map((item) => item.label);
+    assert.ok(!driveLabels.includes("Rename..."));
+    assert.ok(!driveLabels.includes("Trash"));
+
+    // 7. Split mode: folder menu includes Copy/Move to opposite pane, and switching viewport away & back restores split.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(harness.context.shell.isViewportSplit(), true);
+    const folderRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    folderRow.dispatchEvent({ clientX: 30, clientY: 30, type: "contextmenu" });
+    const folderLabels = harness.contextMenus[harness.contextMenus.length - 1].items
+        .filter((item) => item.type !== "separator")
+        .map((item) => item.label);
+    assert.ok(folderLabels.includes("Copy to opposite pane"));
+    assert.ok(folderLabels.includes("Move to opposite pane"));
+
+    harness.context.shell.activateViewport("app-base:nom-workspace");
+    assert.equal(harness.context.shell.isViewportSplit(), false);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+    assert.equal(
+        harness.context.shell.isViewportSplit(),
+        true,
+        "returning to stratomicon-files must restore its open dual-pane vertical split"
+    );
+
+    // 8. Recents view supports inline / search filtering (including shifted /) and preserves left focus.
+    assert.equal(harness.context.shell.getFocusedViewportPane(), "left");
+    leftPanelHost.querySelector('[data-sf-view-kind="recents"]').click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ key: "/", shiftKey: true, type: "keydown" });
+    const recentsSearch = harness.viewportHosts.left.querySelector('[data-sf-search-input="left"]');
+    assert.ok(recentsSearch);
+    recentsSearch.value = "ext:png";
+    recentsSearch.dispatchEvent({ type: "input" });
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.ok(harness.viewportHosts.left.textContent.includes("photo.png"));
+    assert.ok(!harness.viewportHosts.left.textContent.includes("report.md"));
+
+    // 9. Trash view folder rows must not advertise data-sf-drop-dir.
+    leftPanelHost.querySelector('[data-sf-view-kind="trash"]').click();
+    await flushMicrotasks();
+    const trashedFolderRow = harness.viewportHosts.left.querySelector(
+        '[data-sf-entry-path="/home/stefan/.local/share/Trash/files/old-folder"]'
+    );
+    assert.ok(trashedFolderRow);
+    assert.equal(trashedFolderRow.getAttribute("data-sf-drop-dir"), null);
+
+    handle.dispose();
 });

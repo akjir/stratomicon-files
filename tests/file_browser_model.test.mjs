@@ -20,10 +20,13 @@ import {
     isSafeSingleSegment,
     isSafeSystemPath,
     isSafeVaultRelativePath,
+    isSameOrDescendantPath,
     joinDirectoryPath,
     matchesSearchFilter,
     normalizeConfigOptions,
+    normalizePathForCompare,
     parseSearchQuery,
+    resolveImmediateChildPath,
     sortEntries,
 } from "../ui/file_browser_model.js";
 import { createPreviewPlaceholderSvg, createUiIcon } from "../ui/file_icons.js";
@@ -108,6 +111,34 @@ test("breadcrumbs, parent resolution, and path joining work for vault, Linux, an
     assert.equal(expandHomeShorthand("~\\Work", "C:\\Users\\Stefan", "\\"), "C:\\Users\\Stefan\\Work");
     assert.equal(expandHomeShorthand("/etc/hosts", "/home/stefan", "/"), "/etc/hosts");
     assert.equal(isSafeSystemPath("~\\Work"), true);
+
+    // Immediate child resolution for return-navigation focus (vault, Linux, Windows).
+    assert.equal(resolveImmediateChildPath("B", "", "vault"), "B");
+    assert.equal(resolveImmediateChildPath("B/sub/leaf", "", "vault"), "B");
+    assert.equal(resolveImmediateChildPath("work/B/sub", "work", "vault"), "work/B");
+    assert.equal(resolveImmediateChildPath("work2/B", "work", "vault"), null);
+    assert.equal(resolveImmediateChildPath("work", "work", "vault"), null);
+    assert.equal(resolveImmediateChildPath("", "", "vault"), null);
+
+    assert.equal(resolveImmediateChildPath("/home/stefan/B", "/home/stefan", "system", "/"), "/home/stefan/B");
+    assert.equal(resolveImmediateChildPath("/home/stefan/B/sub/deep", "/home/stefan", "system", "/"), "/home/stefan/B");
+    assert.equal(resolveImmediateChildPath("/home/stefan/B2", "/home/stefan/B", "system", "/"), null);
+    assert.equal(resolveImmediateChildPath("/home/stefan", "/home/stefan", "system", "/"), null);
+    assert.equal(resolveImmediateChildPath("/home", "/", "system", "/"), "/home");
+    assert.equal(resolveImmediateChildPath("/home/stefan", "/", "system", "/"), "/home");
+    assert.equal(resolveImmediateChildPath("/", "/", "system", "/"), null);
+
+    assert.equal(
+        resolveImmediateChildPath("C:\\Users\\Stefan\\B", "C:\\Users\\Stefan", "system", "\\"),
+        "C:\\Users\\Stefan\\B"
+    );
+    assert.equal(
+        resolveImmediateChildPath("C:\\Users\\Stefan\\B\\sub", "C:\\Users\\Stefan", "system", "\\"),
+        "C:\\Users\\Stefan\\B"
+    );
+    assert.equal(resolveImmediateChildPath("C:\\Users\\Stefan", "C:\\", "system", "\\"), "C:\\Users");
+    assert.equal(resolveImmediateChildPath("D:\\Users\\Stefan", "C:\\", "system", "\\"), null);
+    assert.equal(resolveImmediateChildPath("C:\\Users2\\Stefan", "C:\\Users", "system", "\\"), null);
 });
 
 test("parseSearchQuery and matchesSearchFilter handle ext: filters alone and combined with names", () => {
@@ -212,4 +243,21 @@ test("formatters, unique copy naming, and safe SVG placeholder builders produce 
         formatPluginError(new Error("Bad\x1b[31m\u202Epath")),
         "Bad[31mpath"
     );
+    assert.equal(
+        formatPluginError({ message: "Conflict\u202E on disk" }),
+        "Conflict on disk"
+    );
+    assert.equal(formatPluginError("  Plain error\x00 "), "Plain error");
+
+    assert.equal(normalizePathForCompare("/home/stefan/", "system"), "/home/stefan");
+    assert.equal(normalizePathForCompare("/", "system"), "/");
+    assert.equal(normalizePathForCompare("c:\\Users\\Stefan\\", "system"), "C:/Users/Stefan");
+    assert.equal(normalizePathForCompare("docs/", "vault"), "docs");
+
+    assert.equal(isSameOrDescendantPath("/home/stefan/docs", "/home/stefan/docs", "system"), true);
+    assert.equal(isSameOrDescendantPath("/home/stefan/docs", "/home/stefan/docs/sub", "system"), true);
+    assert.equal(isSameOrDescendantPath("/home/stefan/docs", "/home/stefan/docs2", "system"), false);
+    assert.equal(isSameOrDescendantPath("docs", "docs/sub", "vault"), true);
+    assert.equal(isSameOrDescendantPath("docs", "docs2", "vault"), false);
+    assert.equal(isSameOrDescendantPath("", "docs", "vault"), true);
 });

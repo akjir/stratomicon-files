@@ -46,7 +46,7 @@ export function createOverlayService(options) {
         activeModalClosers.clear();
     };
 
-    const openLocalModal = (dialogElement, onEscape) => {
+    const openLocalModal = (dialogElement, onDismiss) => {
         closeActivePopover();
         const modalController = new AbortController();
         const backdrop = createElement(documentObject, "div", {
@@ -69,6 +69,7 @@ export function createOverlayService(options) {
             if (backdrop.parentNode) {
                 backdrop.parentNode.removeChild(backdrop);
             }
+            onDismiss?.();
         };
 
         backdrop.addEventListener(
@@ -76,7 +77,6 @@ export function createOverlayService(options) {
             (event) => {
                 if (event.target === backdrop) {
                     close();
-                    onEscape?.();
                 }
             },
             { signal: modalController.signal }
@@ -88,7 +88,6 @@ export function createOverlayService(options) {
                     event.preventDefault();
                     event.stopPropagation();
                     close();
-                    onEscape?.();
                 }
             },
             { capture: true, signal: modalController.signal }
@@ -97,6 +96,60 @@ export function createOverlayService(options) {
         activeModalClosers.add(close);
         return close;
     };
+
+    const choose = (spec) =>
+        new Promise((resolve) => {
+            let settled = false;
+            const finish = (outcome) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                resolve(outcome);
+            };
+
+            /** @type {HTMLButtonElement | null} */
+            let defaultFocusButton = null;
+            let bodyMounted = false;
+            let closeDialog = () => {};
+
+            const mountChoiceContent = (container) => {
+                bodyMounted = true;
+                const refs = buildChoiceContent(documentObject, spec, (action, applyToAll) => {
+                    finish({ action, applyToAll });
+                    closeDialog();
+                });
+                defaultFocusButton = refs.defaultButton;
+                container.replaceChildren(refs.root);
+                return () => {
+                    refs.cleanup();
+                    finish(null);
+                };
+            };
+
+            if (typeof shell.showDialog === "function") {
+                const handle = showCustomModal({
+                    body: mountChoiceContent,
+                    title: spec.title,
+                    width: spec.width ?? "md",
+                });
+                closeDialog = () => handle.close();
+                if (!bodyMounted) {
+                    finish(null);
+                    return;
+                }
+            } else {
+                const dialog = createElement(documentObject, "div", {
+                    className: `skit-dialog skit-dialog-${spec.width ?? "md"}`,
+                });
+                const bodyCleanup = mountChoiceContent(dialog);
+                closeDialog = openLocalModal(dialog, bodyCleanup);
+            }
+
+            if (defaultFocusButton && typeof defaultFocusButton.focus === "function") {
+                defaultFocusButton.focus();
+            }
+        });
 
     const prompt = (spec) => {
         if (typeof shell.showPrompt === "function") {
@@ -123,13 +176,13 @@ export function createOverlayService(options) {
                     refs.input.focus();
                     return;
                 }
-                close();
                 finish(candidate);
+                close();
             };
 
             refs.cancelButton.addEventListener("click", () => {
-                close();
                 finish(null);
+                close();
             });
             refs.confirmButton.addEventListener("click", submit);
             refs.input.addEventListener("keydown", (event) => {
@@ -161,12 +214,12 @@ export function createOverlayService(options) {
             const close = openLocalModal(refs.dialog, () => finish(false));
 
             refs.cancelButton.addEventListener("click", () => {
-                close();
                 finish(false);
+                close();
             });
             refs.confirmButton.addEventListener("click", () => {
-                close();
                 finish(true);
+                close();
             });
             refs.confirmButton.focus();
         });
@@ -174,7 +227,42 @@ export function createOverlayService(options) {
 
     const showCustomModal = (spec) => {
         if (typeof shell.showDialog === "function") {
-            return shell.showDialog(spec);
+            let closeRef = null;
+            let closed = false;
+            let mounted = typeof spec.body !== "function";
+            const handle = shell.showDialog({
+                ...spec,
+                body:
+                    typeof spec.body === "function"
+                        ? (container) => {
+                              mounted = true;
+                              const userCleanup = /** @type {(c: HTMLElement) => (() => void) | void} */ (
+                                  spec.body
+                              )(container);
+                              return () => {
+                                  if (closeRef !== null) {
+                                      activeModalClosers.delete(closeRef);
+                                  }
+                                  if (typeof userCleanup === "function") {
+                                      userCleanup();
+                                  }
+                              };
+                          }
+                        : spec.body,
+            });
+            if (!mounted) {
+                return { close() {} };
+            }
+            closeRef = () => {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                activeModalClosers.delete(closeRef);
+                handle.close();
+            };
+            activeModalClosers.add(closeRef);
+            return { close: closeRef };
         }
         const dialog = createElement(documentObject, "div", {
             className: `skit-dialog skit-dialog-${spec.width ?? "md"}`,
@@ -200,18 +288,17 @@ export function createOverlayService(options) {
             bodyHost.textContent = spec.body;
         }
 
-        const closeModal = openLocalModal(dialog, () => {
+        const runBodyCleanup = () => {
             if (typeof bodyCleanup === "function") {
-                bodyCleanup();
+                const cleanup = bodyCleanup;
                 bodyCleanup = null;
+                cleanup();
             }
-        });
+        };
+
+        const closeModal = openLocalModal(dialog, runBodyCleanup);
         return {
             close() {
-                if (typeof bodyCleanup === "function") {
-                    bodyCleanup();
-                    bodyCleanup = null;
-                }
                 closeModal();
             },
         };
@@ -230,9 +317,11 @@ export function createOverlayService(options) {
         closeActivePopover();
         if (typeof shell.showPopover === "function") {
             let closeRef = null;
+            let mounted = false;
             const handle = shell.showPopover({
                 ...spec,
                 mount(container, shellClose) {
+                    mounted = true;
                     const userCleanup = spec.mount(container, shellClose);
                     return () => {
                         if (activePopoverClose === closeRef) {
@@ -244,6 +333,9 @@ export function createOverlayService(options) {
                     };
                 },
             });
+            if (!mounted) {
+                return { close() {} };
+            }
             closeRef = () => handle.close();
             activePopoverClose = closeRef;
             return {
@@ -283,7 +375,7 @@ export function createOverlayService(options) {
         if (documentObject.body) {
             documentObject.body.appendChild(popover);
         }
-        positionPopover(popover, spec.anchor, spec.placement ?? "top", globalObject);
+        positionPopover(popover, spec.anchor, spec.placement ?? "top", spec.align ?? "start", globalObject);
 
         documentObject.addEventListener(
             "mousedown",
@@ -312,10 +404,12 @@ export function createOverlayService(options) {
     };
 
     return {
+        choose,
         closeAll() {
             closeActivePopover();
             closeAllModals();
         },
+        closePopover: closeActivePopover,
         confirm,
         dispose() {
             closeActivePopover();
@@ -331,6 +425,117 @@ export function createOverlayService(options) {
         showCustomModal,
         showPopover,
         showShortcutsModal,
+    };
+}
+
+/**
+ * Builds the safe-DOM multi-action choice content (for example Replace / Skip / Keep both)
+ * with optional batch apply-to-all checkbox and left/right keyboard focus cycling.
+ * @param {Document} documentObject DOM document factory.
+ * @param {OverlayChoiceSpec} spec Choice dialog specification.
+ * @param {(actionId: string, applyToAll: boolean) => void} onSelect Selection callback.
+ * @returns {{ cleanup: () => void, defaultButton: HTMLButtonElement | null, root: HTMLElement }}
+ */
+function buildChoiceContent(documentObject, spec, onSelect) {
+    const contentAbort = new AbortController();
+    const root = createElement(documentObject, "div", { className: "skit-choice-dialog" });
+    if (typeof spec.lead === "string" && spec.lead.length > 0) {
+        root.appendChild(
+            createElement(documentObject, "p", {
+                className: "skit-choice-lead",
+                textContent: spec.lead,
+            })
+        );
+    }
+    if (typeof spec.message === "string" && spec.message.length > 0) {
+        root.appendChild(
+            createElement(documentObject, "p", {
+                className: "skit-dialog-message",
+                textContent: spec.message,
+            })
+        );
+    }
+
+    /** @type {HTMLInputElement | null} */
+    let applyCheckbox = null;
+    if (typeof spec.applyToAllLabel === "string" && spec.applyToAllLabel.length > 0) {
+        const label = createElement(documentObject, "label", { className: "skit-choice-apply-all" });
+        applyCheckbox = /** @type {HTMLInputElement} */ (
+            createElement(documentObject, "input", {
+                attrs: { "data-skit-choice-apply-all": "true" },
+                type: "checkbox",
+            })
+        );
+        label.append(applyCheckbox, createElement(documentObject, "span", { textContent: spec.applyToAllLabel }));
+        root.appendChild(label);
+    }
+
+    const actions = createElement(documentObject, "div", { className: "skit-dialog-actions" });
+    /** @type {Array<HTMLButtonElement>} */
+    const enabledButtons = [];
+    /** @type {HTMLButtonElement | null} */
+    let defaultButton = null;
+
+    for (const option of spec.choices) {
+        const variantClass =
+            option.variant === "primary"
+                ? "skit-btn skit-btn-primary"
+                : option.variant === "danger"
+                  ? "skit-btn skit-btn-danger"
+                  : "skit-btn";
+        const button = /** @type {HTMLButtonElement} */ (
+            createElement(documentObject, "button", {
+                attrs: { "data-skit-choice": option.id },
+                className: variantClass,
+                disabled: Boolean(option.disabled),
+                textContent: option.label,
+                type: "button",
+            })
+        );
+        button.addEventListener(
+            "click",
+            () => {
+                onSelect(option.id, Boolean(applyCheckbox?.checked));
+            },
+            { signal: contentAbort.signal }
+        );
+        actions.appendChild(button);
+        if (!option.disabled) {
+            enabledButtons.push(button);
+            if (option.defaultFocus) {
+                defaultButton = button;
+            }
+        }
+    }
+    if (defaultButton === null && enabledButtons.length > 0) {
+        defaultButton = enabledButtons[enabledButtons.length - 1];
+    }
+
+    actions.addEventListener(
+        "keydown",
+        (event) => {
+            if (enabledButtons.length < 2 || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) {
+                return;
+            }
+            const currentIndex = enabledButtons.indexOf(
+                /** @type {HTMLButtonElement} */ (documentObject.activeElement)
+            );
+            if (currentIndex < 0) {
+                return;
+            }
+            event.preventDefault();
+            const delta = event.key === "ArrowRight" ? 1 : -1;
+            const nextIndex = (currentIndex + delta + enabledButtons.length) % enabledButtons.length;
+            enabledButtons[nextIndex].focus();
+        },
+        { signal: contentAbort.signal }
+    );
+
+    root.appendChild(actions);
+    return {
+        cleanup: () => contentAbort.abort(),
+        defaultButton,
+        root,
     };
 }
 
@@ -487,9 +692,10 @@ function buildShortcutRow(documentObject, item) {
  * @param {HTMLElement} popover Floating popover element.
  * @param {HTMLElement} anchor Trigger element.
  * @param {"top" | "bottom"} placement Preferred vertical side.
+ * @param {"start" | "end"} align Horizontal alignment relative to `anchor`.
  * @param {Record<string, any>} globalObject Window or global object.
  */
-function positionPopover(popover, anchor, placement, globalObject) {
+function positionPopover(popover, anchor, placement, align, globalObject) {
     const anchorRect = readBoundingRect(anchor) ?? {
         bottom: 40,
         height: 30,
@@ -504,8 +710,9 @@ function positionPopover(popover, anchor, placement, globalObject) {
     const viewportWidth = Number.isFinite(globalObject.innerWidth) ? globalObject.innerWidth : 1200;
     const viewportHeight = Number.isFinite(globalObject.innerHeight) ? globalObject.innerHeight : 800;
 
+    const rawLeft = align === "end" ? anchorRect.right - width : anchorRect.left;
     const rawTop = placement === "bottom" ? anchorRect.bottom + 6 : anchorRect.top - height - 6;
-    const left = clampNumber(anchorRect.left, POPOVER_MARGIN_PX, Math.max(POPOVER_MARGIN_PX, viewportWidth - width - POPOVER_MARGIN_PX));
+    const left = clampNumber(rawLeft, POPOVER_MARGIN_PX, Math.max(POPOVER_MARGIN_PX, viewportWidth - width - POPOVER_MARGIN_PX));
     const top = clampNumber(rawTop, POPOVER_MARGIN_PX, Math.max(POPOVER_MARGIN_PX, viewportHeight - height - POPOVER_MARGIN_PX));
     popover.style.left = `${Math.round(left)}px`;
     popover.style.top = `${Math.round(top)}px`;
@@ -532,7 +739,30 @@ function selectInputStemOrAll(input, selectStem) {
 
 /**
  * @typedef {{
+ *   defaultFocus?: boolean,
+ *   disabled?: boolean,
+ *   id: string,
+ *   label: string,
+ *   variant?: "danger" | "default" | "primary",
+ * }} OverlayChoiceOption
+ */
+
+/**
+ * @typedef {{
+ *   applyToAllLabel?: string | null,
+ *   choices: ReadonlyArray<OverlayChoiceOption>,
+ *   lead?: string,
+ *   message?: string,
+ *   title: string,
+ *   width?: "sm" | "md" | "lg",
+ * }} OverlayChoiceSpec
+ */
+
+/**
+ * @typedef {{
+ *   choose: (spec: OverlayChoiceSpec) => Promise<{ action: string, applyToAll: boolean } | null>,
  *   closeAll: () => void,
+ *   closePopover: () => void,
  *   confirm: (spec: ShellDialogSpec) => Promise<boolean>,
  *   dispose: () => void,
  *   isModalOpen: () => boolean,

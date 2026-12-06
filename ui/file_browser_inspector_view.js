@@ -58,19 +58,19 @@ export function renderDetailsInspector(documentObject, container, model) {
         textContent: metaSubtitle,
     });
 
-    const table = buildInspectorMetadataTable(documentObject, entry, model);
-    const footer = createElement(documentObject, "div", { className: "sf-inspector-footer" });
-    const defaultApp = model.openWithApps.find((app) => app.isDefault) ?? model.openWithApps[0] ?? null;
-    const primaryLabel = entry.isDir
-        ? "Open folder"
-        : defaultApp
-          ? `Open with ${defaultApp.name}`
-          : "Open externally";
-
     const primaryDisabled =
         !entry.isDir &&
         (entry.trashId !== null ||
             (model.capabilities.mode === "system" && !model.capabilities.canOpenWith));
+    const activeApp = resolveSelectedApp(model.openWithApps, model.selectedAppId ?? null);
+    const table = buildInspectorMetadataTable(documentObject, entry, model, activeApp, primaryDisabled);
+    const footer = createElement(documentObject, "div", { className: "sf-inspector-footer" });
+    const primaryLabel = entry.isDir
+        ? "Open folder"
+        : activeApp
+          ? `Open with ${activeApp.name}`
+          : "Open externally";
+
     const primaryButton = /** @type {HTMLButtonElement} */ (
         createElement(documentObject, "button", {
             attrs: { "data-sf-inspector-open": entry.path },
@@ -94,9 +94,11 @@ export function renderDetailsInspector(documentObject, container, model) {
  * @param {Document} documentObject DOM document factory.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {InspectorRenderModel} model Inspector render context.
+ * @param {SystemAppInfo | null} activeApp Currently selected or default launch app.
+ * @param {boolean} primaryDisabled True when launching the file is disabled.
  * @returns {HTMLElement}
  */
-function buildInspectorMetadataTable(documentObject, entry, model) {
+function buildInspectorMetadataTable(documentObject, entry, model, activeApp, primaryDisabled) {
     const list = createElement(documentObject, "dl", { className: "sf-inspector-dl" });
     const pairs = [
         ["Created", formatDetailedTimestamp(entry.createdAtMs)],
@@ -116,32 +118,55 @@ function buildInspectorMetadataTable(documentObject, entry, model) {
     if (!entry.isDir) {
         const dt = createElement(documentObject, "dt", { textContent: "Opens with" });
         const dd = createElement(documentObject, "dd");
-        const select = createElement(documentObject, "select", {
-            attrs: { "aria-label": "Opens with", "data-sf-opens-with": entry.path },
-            className: "sf-opens-with-select",
-        });
+        const select = /** @type {HTMLSelectElement} */ (
+            createElement(documentObject, "select", {
+                attrs: { "aria-label": "Opens with", "data-sf-opens-with": entry.path },
+                className: "sf-opens-with-select",
+                disabled: primaryDisabled,
+            })
+        );
         if (model.openWithApps.length === 0) {
             const option = /** @type {HTMLOptionElement} */ (
                 createElement(documentObject, "option", { textContent: "System default" })
             );
             option.value = "";
             select.appendChild(option);
+            select.value = "";
         } else {
             for (const app of model.openWithApps) {
                 const option = /** @type {HTMLOptionElement} */ (
                     createElement(documentObject, "option", { textContent: app.name })
                 );
                 option.value = app.id;
-                if (app.isDefault) {
+                if (activeApp && app.id === activeApp.id) {
                     option.selected = true;
                 }
                 select.appendChild(option);
+            }
+            if (activeApp) {
+                select.value = activeApp.id;
             }
         }
         dd.appendChild(select);
         list.append(dt, dd);
     }
     return list;
+}
+
+/**
+ * Resolves the active Open With app from an explicit user choice, default flag, or first available app.
+ * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate apps.
+ * @param {string | null} selectedAppId Optional user-chosen app ID.
+ * @returns {SystemAppInfo | null}
+ */
+function resolveSelectedApp(openWithApps, selectedAppId) {
+    if (selectedAppId) {
+        const matched = openWithApps.find((app) => app.id === selectedAppId);
+        if (matched) {
+            return matched;
+        }
+    }
+    return openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
 }
 
 /**
@@ -177,6 +202,7 @@ function renderMultiSelectionInspector(documentObject, fragment, entries) {
  * @typedef {{
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
  *   openWithApps: ReadonlyArray<SystemAppInfo>,
+ *   selectedAppId?: string | null,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  * }} InspectorRenderModel
  */

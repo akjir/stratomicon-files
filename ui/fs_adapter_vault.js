@@ -85,29 +85,39 @@ export function createVaultFallbackAdapter(context) {
         async compressEntries() {
             throw new Error("Compress requires Stratomicon desktop system_fs:write host support.");
         },
-        async copyEntries(entries, targetDir) {
+        async copyEntries(entries, targetDir, options = {}) {
+            if (targetDir !== "" && !isSafeVaultRelativePath(targetDir)) {
+                throw new Error("Invalid target folder path.");
+            }
+            const conflictPolicy = normalizeVaultConflictPolicy(options?.conflictPolicy);
             const projection = await loadVaultProjection(true);
             const targetSiblings = collectChildNames(projection, targetDir);
+            const targetByLowerName = buildChildLookupByLowerName(projection, targetDir);
             /** @type {Array<SystemFsBatchOutcome>} */
             const outcomes = [];
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const succeeded = [];
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const skipped = [];
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const failed = [];
             for (const entry of entries) {
                 if (entry.isDir) {
                     throw new Error("Copying folders requires Stratomicon system_fs:write support.");
                 }
-                const targetName = targetSiblings.has(entry.name.toLowerCase())
-                    ? buildUniqueCopyName(entry.name, targetSiblings)
-                    : entry.name;
-                targetSiblings.add(targetName.toLowerCase());
-                const destinationPath = joinDirectoryPath(targetDir, targetName, "vault");
-                await copySingleVaultFile(entry.path, destinationPath, files, transport);
-                outcomes.push({
-                    destinationPath,
-                    errorCode: null,
-                    sourcePath: entry.path,
-                    status: "ok",
+                const outcome = await copyVaultEntryWithPolicy({
+                    conflictPolicy,
+                    entry,
+                    filesApi: files,
+                    targetByLowerName,
+                    targetDir,
+                    targetSiblings,
+                    transport,
                 });
+                outcomes.push(outcome);
+                classifyBatchOutcome(outcome, succeeded, skipped, failed);
             }
-            return { failed: [], outcomes, skipped: [], succeeded: outcomes };
+            return { failed, outcomes, skipped, succeeded };
         },
         async createDirectory(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
@@ -200,22 +210,36 @@ export function createVaultFallbackAdapter(context) {
         async listTrash() {
             return [];
         },
-        async moveEntries(entries, targetDir) {
+        async moveEntries(entries, targetDir, options = {}) {
             if (targetDir !== "" && !isSafeVaultRelativePath(targetDir)) {
                 throw new Error("Invalid target folder path.");
             }
+            const conflictPolicy = normalizeVaultConflictPolicy(options?.conflictPolicy);
+            const projection = await loadVaultProjection(true);
+            const targetSiblings = collectChildNames(projection, targetDir);
+            const targetByLowerName = buildChildLookupByLowerName(projection, targetDir);
             /** @type {Array<SystemFsBatchOutcome>} */
             const outcomes = [];
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const succeeded = [];
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const skipped = [];
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const failed = [];
             for (const entry of entries) {
-                const destinationPath = await moveSingleVaultEntry(entry, targetDir, files);
-                outcomes.push({
-                    destinationPath,
-                    errorCode: null,
-                    sourcePath: entry.path,
-                    status: "ok",
+                const outcome = await moveVaultEntryWithPolicy({
+                    conflictPolicy,
+                    entry,
+                    filesApi: files,
+                    targetByLowerName,
+                    targetDir,
+                    targetSiblings,
+                    transport,
                 });
+                outcomes.push(outcome);
+                classifyBatchOutcome(outcome, succeeded, skipped, failed);
             }
-            return { failed: [], outcomes, skipped: [], succeeded: outcomes };
+            return { failed, outcomes, skipped, succeeded };
         },
         async openEntry(entry) {
             recordRecent(entry);
@@ -267,6 +291,13 @@ export function createVaultFallbackAdapter(context) {
         },
         async setExecutable() {
             throw new Error("Make Executable requires Stratomicon desktop system_fs:write support.");
+        },
+        async statPath(entryPath) {
+            if (!isSafeVaultRelativePath(entryPath)) {
+                return null;
+            }
+            const projection = await loadVaultProjection(true);
+            return projection.allEntries.find((item) => item.path === entryPath) ?? null;
         },
         async trashEntries(entries) {
             throw new Error(
@@ -383,6 +414,37 @@ function buildVaultDirectoryProjection(rawFiles, rawFolders, includeHidden) {
 }
 
 /**
+ * Builds a lowercase-name map of direct children in `dirPath`.
+ * @param {{ childrenByDir: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>> }} projection Vault projection.
+ * @param {string} dirPath Directory path.
+ * @returns {Map<string, import("./fs_adapter.js").ExplorerEntry>}
+ */
+function buildChildLookupByLowerName(projection, dirPath) {
+    const byName = new Map();
+    for (const entry of projection.childrenByDir.get(dirPath) ?? []) {
+        byName.set(entry.name.toLowerCase(), entry);
+    }
+    return byName;
+}
+
+/**
+ * Appends a normalized batch outcome into its matching bucket array.
+ * @param {SystemFsBatchOutcome} outcome Batch outcome item.
+ * @param {Array<SystemFsBatchOutcome>} succeeded Succeeded bucket.
+ * @param {Array<SystemFsBatchOutcome>} skipped Skipped bucket.
+ * @param {Array<SystemFsBatchOutcome>} failed Failed bucket.
+ */
+function classifyBatchOutcome(outcome, succeeded, skipped, failed) {
+    if (outcome.status === "ok") {
+        succeeded.push(outcome);
+    } else if (outcome.status === "skipped") {
+        skipped.push(outcome);
+    } else {
+        failed.push(outcome);
+    }
+}
+
+/**
  * Collects lowercased sibling names inside `dirPath`.
  * @param {{ childrenByDir: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>> }} projection Vault projection.
  * @param {string} dirPath Directory path.
@@ -394,6 +456,52 @@ function collectChildNames(projection, dirPath) {
         names.add(entry.name.toLowerCase());
     }
     return names;
+}
+
+/**
+ * Copies one vault file into `targetDir` while honoring `conflictPolicy`.
+ * @param {{
+ *   conflictPolicy: "fail" | "overwrite" | "rename" | "skip",
+ *   entry: import("./fs_adapter.js").ExplorerEntry,
+ *   filesApi: Readonly<PluginFilesApi> | undefined,
+ *   targetByLowerName: Map<string, import("./fs_adapter.js").ExplorerEntry>,
+ *   targetDir: string,
+ *   targetSiblings: Set<string>,
+ *   transport: Readonly<ScopedPluginTransport>,
+ * }} options Copy operation arguments.
+ * @returns {Promise<SystemFsBatchOutcome>}
+ */
+async function copyVaultEntryWithPolicy(options) {
+    const { conflictPolicy, entry, filesApi, targetByLowerName, targetDir, targetSiblings, transport } = options;
+    const lowerName = entry.name.toLowerCase();
+    const existing = targetByLowerName.get(lowerName) ?? null;
+    let targetName = entry.name;
+
+    if (existing !== null) {
+        if (conflictPolicy === "fail") {
+            return { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: entry.path, status: "error" };
+        }
+        if (conflictPolicy === "skip") {
+            return { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
+        }
+        if (conflictPolicy === "rename") {
+            targetName = buildUniqueCopyName(entry.name, targetSiblings);
+        } else if (conflictPolicy === "overwrite" && existing.path !== entry.path) {
+            const usesRawSaveOnly =
+                !existing.isDir &&
+                typeof filesApi?.copyVaultFile !== "function" &&
+                typeof transport?.saveRawTextFile === "function";
+            if (!usesRawSaveOnly) {
+                await deleteSingleVaultEntry(existing, filesApi, transport);
+            }
+        }
+    }
+
+    const destinationPath = joinDirectoryPath(targetDir, targetName, "vault");
+    await copySingleVaultFile(entry.path, destinationPath, filesApi, transport);
+    targetSiblings.add(targetName.toLowerCase());
+    targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
+    return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
 }
 
 /**
@@ -514,21 +622,64 @@ async function loadRawVaultSnapshot(transport, shell) {
 }
 
 /**
- * Moves one vault file or folder into `targetDir` and returns the destination vault-relative path.
+ * Moves one vault file or folder into `targetDir` while honoring `conflictPolicy`.
+ * @param {{
+ *   conflictPolicy: "fail" | "overwrite" | "rename" | "skip",
+ *   entry: import("./fs_adapter.js").ExplorerEntry,
+ *   filesApi: Readonly<PluginFilesApi> | undefined,
+ *   targetByLowerName: Map<string, import("./fs_adapter.js").ExplorerEntry>,
+ *   targetDir: string,
+ *   targetSiblings: Set<string>,
+ *   transport: Readonly<ScopedPluginTransport>,
+ * }} options Move operation arguments.
+ * @returns {Promise<SystemFsBatchOutcome>}
+ */
+async function moveVaultEntryWithPolicy(options) {
+    const { conflictPolicy, entry, filesApi, targetByLowerName, targetDir, targetSiblings, transport } = options;
+    const directPath = joinDirectoryPath(targetDir, entry.name, "vault");
+    if (directPath === entry.path) {
+        return { destinationPath: directPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+    }
+    if (entry.isDir && (targetDir === entry.path || targetDir.startsWith(`${entry.path}/`))) {
+        throw new Error("Cannot move a folder into itself.");
+    }
+
+    const existing = targetByLowerName.get(entry.name.toLowerCase()) ?? null;
+    let targetName = entry.name;
+    if (existing !== null && existing.path !== entry.path) {
+        if (conflictPolicy === "fail") {
+            return { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: entry.path, status: "error" };
+        }
+        if (conflictPolicy === "skip") {
+            return { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
+        }
+        if (conflictPolicy === "rename") {
+            targetName = buildUniqueCopyName(entry.name, targetSiblings);
+        } else if (conflictPolicy === "overwrite") {
+            await deleteSingleVaultEntry(existing, filesApi, transport);
+        }
+    }
+
+    const destinationPath = await moveSingleVaultEntry(entry, targetDir, targetName, filesApi);
+    targetSiblings.add(targetName.toLowerCase());
+    targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
+    return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+}
+
+/**
+ * Moves one vault file or folder into `targetDir` with explicit `targetName`.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Entry to move.
  * @param {string} targetDir Target vault-relative folder (`""` for root).
+ * @param {string} targetName Destination entry name.
  * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
  * @returns {Promise<string>}
  */
-async function moveSingleVaultEntry(entry, targetDir, filesApi) {
-    const targetPath = joinDirectoryPath(targetDir, entry.name, "vault");
+async function moveSingleVaultEntry(entry, targetDir, targetName, filesApi) {
+    const targetPath = joinDirectoryPath(targetDir, targetName, "vault");
     if (targetPath === entry.path) {
         return targetPath;
     }
     if (entry.isDir) {
-        if (targetDir === entry.path || targetDir.startsWith(`${entry.path}/`)) {
-            throw new Error("Cannot move a folder into itself.");
-        }
         if (typeof filesApi?.moveFolder === "function") {
             await filesApi.moveFolder(entry.path, targetPath);
             return targetPath;
@@ -540,6 +691,18 @@ async function moveSingleVaultEntry(entry, targetDir, filesApi) {
     }
     await filesApi.moveVaultFile(entry.path, targetPath);
     return targetPath;
+}
+
+/**
+ * Normalizes an optional conflict policy token into one of `"fail"`, `"overwrite"`, `"rename"`, or `"skip"`.
+ * @param {unknown} rawPolicy Raw conflict policy token.
+ * @returns {"fail" | "overwrite" | "rename" | "skip"}
+ */
+function normalizeVaultConflictPolicy(rawPolicy) {
+    if (rawPolicy === "overwrite" || rawPolicy === "rename" || rawPolicy === "skip") {
+        return rawPolicy;
+    }
+    return "fail";
 }
 
 /**

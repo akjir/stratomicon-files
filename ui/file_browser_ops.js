@@ -14,7 +14,14 @@ import {
     isSafeSystemPath,
     joinDirectoryPath,
 } from "./file_browser_model.js";
-import { clearSelection, selectSingle } from "./kit/selection_engine.js";
+import {
+    buildStubEntry,
+    buildUndoMoveRecords,
+    formatTransferStatus,
+    partitionTransferEntries,
+    runTransferBatch,
+} from "./file_browser_transfer.js";
+import { clearSelection } from "./kit/selection_engine.js";
 import { getActiveTab, getOppositePaneId } from "./kit/split_workspace.js";
 
 const MAX_UNDO_HISTORY = 30;
@@ -88,31 +95,52 @@ export function createFileOperations(deps) {
     };
 
     const executeTransfer = async (entries, targetDir, mode) => {
-        if (entries.length === 0) {
-            return;
+        const cleanEntries = entries.filter((entry) => entry && entry.trashId === null);
+        if (cleanEntries.length === 0) {
+            return { cancelled: false, failed: [], outcomes: [], skipped: [], succeeded: [] };
         }
-        const filtered = entries.filter((entry) => {
-            const parent = getParentPath(entry.path, state.capabilities.mode) ?? "";
-            return mode === "copy" || (parent !== targetDir && entry.path !== targetDir);
-        });
-        if (filtered.length === 0) {
-            return;
+        if (mode === "copy" && !state.capabilities.canCopy) {
+            notifyStatus("Copying items requires Stratomicon system_fs:write approval.", "error");
+            return { cancelled: false, failed: [], outcomes: [], skipped: [], succeeded: [] };
         }
-        try {
-            if (mode === "copy") {
-                const sameParentCopy = filtered.some(
-                    (entry) => (getParentPath(entry.path, state.capabilities.mode) ?? "") === targetDir
+        if (mode === "move" && !state.capabilities.canWrite) {
+            notifyStatus("Moving items requires Stratomicon system_fs:write approval.", "error");
+            return { cancelled: false, failed: [], outcomes: [], skipped: [], succeeded: [] };
+        }
+
+        const partition = partitionTransferEntries(cleanEntries, targetDir, mode, state.capabilities);
+        if (partition.sameParentEntries.length === 0 && partition.crossDirEntries.length === 0) {
+            if (partition.selfTargetCount > 0) {
+                notifyStatus(
+                    mode === "copy"
+                        ? "Cannot copy a folder into itself."
+                        : "Cannot move a folder into itself.",
+                    "error"
                 );
-                const copyOptions = sameParentCopy ? { conflictPolicy: "rename" } : {};
-                const result = await adapter.copyEntries(filtered, targetDir, copyOptions);
-                const notice = formatTransferStatus("Copied", result);
-                notifyStatus(notice.message, notice.tone);
-            } else {
-                const entryByPath = new Map(filtered.map((entry) => [entry.path, entry]));
-                const result = await adapter.moveEntries(filtered, targetDir);
+            }
+            return { cancelled: false, failed: [], outcomes: [], skipped: [], succeeded: [] };
+        }
+
+        const entryByPath = new Map(cleanEntries.map((entry) => [entry.path, entry]));
+
+        try {
+            const aggregate = await runTransferBatch({
+                adapter,
+                capabilities: state.capabilities,
+                crossDirEntries: partition.crossDirEntries,
+                entryByPath,
+                lifecycleSignal,
+                mode,
+                overlays,
+                sameParentEntries: partition.sameParentEntries,
+                targetDir,
+            });
+
+            if (mode === "move") {
                 const movedRecords = buildUndoMoveRecords(
-                    result.succeeded,
+                    aggregate.succeeded,
                     entryByPath,
+                    aggregate.replacedSourcePaths,
                     state.capabilities.mode
                 );
                 if (movedRecords.length > 0) {
@@ -134,16 +162,22 @@ export function createFileOperations(deps) {
                         },
                     });
                 }
-                const notice = formatTransferStatus("Moved", result);
+                const notice = formatTransferStatus("Moved", aggregate);
                 notifyStatus(
                     notice.message,
                     notice.tone,
                     movedRecords.length > 0 ? () => void runUndo() : null
                 );
+            } else {
+                const notice = formatTransferStatus("Copied", aggregate);
+                notifyStatus(notice.message, notice.tone);
             }
+
             await refreshAllPanes();
+            return aggregate;
         } catch (error) {
             notifyStatus(formatPluginError(error), "error");
+            return { cancelled: false, failed: [], outcomes: [], skipped: [], succeeded: [] };
         }
     };
 
@@ -151,33 +185,67 @@ export function createFileOperations(deps) {
         if (!entry) {
             return;
         }
-        overlays.showCustomModal({
+        /** @type {{ close: () => void } | null} */
+        let modalHandle = null;
+        modalHandle = overlays.showCustomModal({
             body(container) {
                 const previewAbort = new AbortController();
-                const openWithApps =
+                const initialApps =
                     state.panes[paneId].openWithAppsPath === entry.path
                         ? state.panes[paneId].openWithApps
                         : [];
-                renderDetailsInspector(documentObject, container, {
-                    capabilities: state.capabilities,
-                    openWithApps,
-                    selectedEntries: [entry],
-                });
-                const openButton = container.querySelector("[data-sf-inspector-open]");
-                openButton?.addEventListener(
-                    "click",
-                    () => {
-                        const selectEl = /** @type {HTMLSelectElement | null} */ (
-                            container.querySelector("[data-sf-opens-with]")
-                        );
-                        const chosenAppId =
-                            selectEl && typeof selectEl.value === "string" && selectEl.value.length > 0
-                                ? selectEl.value
-                                : null;
-                        void openEntry(paneId, entry, chosenAppId);
-                    },
-                    { signal: previewAbort.signal }
-                );
+
+                const renderPreviewBody = (apps) => {
+                    renderDetailsInspector(documentObject, container, {
+                        capabilities: state.capabilities,
+                        openWithApps: apps,
+                        selectedEntries: [entry],
+                    });
+                    const selectEl = /** @type {HTMLSelectElement | null} */ (
+                        container.querySelector("[data-sf-opens-with]")
+                    );
+                    const openButton = container.querySelector("[data-sf-inspector-open]");
+                    selectEl?.addEventListener(
+                        "change",
+                        () => {
+                            const selectedApp = apps.find((app) => app.id === selectEl.value) ?? null;
+                            const labelNode = openButton?.firstElementChild;
+                            if (labelNode && selectedApp) {
+                                labelNode.textContent = `Open with ${selectedApp.name}`;
+                            }
+                        },
+                        { signal: previewAbort.signal }
+                    );
+                    openButton?.addEventListener(
+                        "click",
+                        () => {
+                            const chosenAppId =
+                                selectEl && typeof selectEl.value === "string" && selectEl.value.length > 0
+                                    ? selectEl.value
+                                    : null;
+                            modalHandle?.close();
+                            void openEntry(paneId, entry, chosenAppId);
+                        },
+                        { signal: previewAbort.signal }
+                    );
+                };
+
+                renderPreviewBody(initialApps);
+                if (
+                    initialApps.length === 0 &&
+                    !entry.isDir &&
+                    entry.trashId === null &&
+                    state.capabilities.canOpenWith
+                ) {
+                    void adapter
+                        .listOpenWithApps(entry.path)
+                        .then((loadedApps) => {
+                            if (!previewAbort.signal.aborted && !lifecycleSignal.aborted && loadedApps.length > 0) {
+                                renderPreviewBody(loadedApps);
+                            }
+                        })
+                        .catch(() => {});
+                }
                 return () => previewAbort.abort();
             },
             title: entry.name,
@@ -252,7 +320,7 @@ export function createFileOperations(deps) {
         },
         async createFile(paneId) {
             const tab = getActiveTab(state.workspace, paneId);
-            if (!tab || tab.location.kind !== "directory") {
+            if (!tab || tab.location.kind !== "directory" || !state.capabilities.canWrite) {
                 return;
             }
             const name = await overlays.prompt({
@@ -271,6 +339,12 @@ export function createFileOperations(deps) {
             }
             try {
                 await adapter.createFile(tab.location.path, name);
+                state.panes[paneId].pendingFocusPath = joinDirectoryPath(
+                    tab.location.path,
+                    name,
+                    state.capabilities.mode,
+                    state.capabilities.pathSeparator
+                );
                 notifyStatus(`Created file ${name}.`, "success");
                 await refreshAllPanes();
             } catch (error) {
@@ -279,7 +353,7 @@ export function createFileOperations(deps) {
         },
         async createFolder(paneId) {
             const tab = getActiveTab(state.workspace, paneId);
-            if (!tab || tab.location.kind !== "directory") {
+            if (!tab || tab.location.kind !== "directory" || !state.capabilities.canWrite) {
                 return;
             }
             const name = await overlays.prompt({
@@ -297,6 +371,12 @@ export function createFileOperations(deps) {
             }
             try {
                 await adapter.createDirectory(tab.location.path, name);
+                state.panes[paneId].pendingFocusPath = joinDirectoryPath(
+                    tab.location.path,
+                    name,
+                    state.capabilities.mode,
+                    state.capabilities.pathSeparator
+                );
                 notifyStatus(`Created folder ${name}.`, "success");
                 await refreshAllPanes();
             } catch (error) {
@@ -304,10 +384,15 @@ export function createFileOperations(deps) {
             }
         },
         async deletePermanently(paneId, entries) {
-            if (entries.length === 0) {
+            const deletable = entries.filter((entry) => entry && entry.trashId === null);
+            if (deletable.length === 0) {
                 return;
             }
-            const label = entries.length === 1 ? `"${entries[0].name}"` : `${entries.length} items`;
+            if (state.capabilities.mode === "system" && !state.capabilities.canDeleteNonNom) {
+                notifyStatus("Permanent deletion requires Stratomicon system_fs:write approval.", "error");
+                return;
+            }
+            const label = deletable.length === 1 ? `"${deletable[0].name}"` : `${deletable.length} items`;
             const confirmed = await overlays.confirm({
                 body: `Permanently delete ${label}? This action cannot be undone.`,
                 confirmDanger: true,
@@ -318,7 +403,7 @@ export function createFileOperations(deps) {
                 return;
             }
             try {
-                await adapter.deletePermanently(entries);
+                await adapter.deletePermanently(deletable);
                 clearSelection(state.panes[paneId].selection);
                 notifyStatus(`Deleted ${label}.`, "success");
                 await refreshAllPanes();
@@ -328,13 +413,14 @@ export function createFileOperations(deps) {
         },
         async duplicateEntries(paneId, entries) {
             const tab = getActiveTab(state.workspace, paneId);
-            if (!tab || tab.location.kind !== "directory" || entries.length === 0) {
+            const duplicable = entries.filter((entry) => entry && entry.trashId === null);
+            if (!tab || tab.location.kind !== "directory" || duplicable.length === 0 || !state.capabilities.canCopy) {
                 return;
             }
             const siblingNames = state.panes[paneId].entries.map((item) => item.name);
             try {
-                const created = await adapter.duplicateEntries(entries, tab.location.path, siblingNames);
-                const count = Array.isArray(created) ? created.length : entries.length;
+                const created = await adapter.duplicateEntries(duplicable, tab.location.path, siblingNames);
+                const count = Array.isArray(created) ? created.length : duplicable.length;
                 notifyStatus(`Duplicated ${count} item${count === 1 ? "" : "s"}.`, "success");
                 await refreshAllPanes();
             } catch (error) {
@@ -392,37 +478,16 @@ export function createFileOperations(deps) {
             if (validPaths.length === 0) {
                 return;
             }
-            const dropEntries = validPaths.map((sourcePath) => ({
-                childCount: null,
-                createdAtMs: null,
-                documentId: null,
-                extension: "",
-                isDir: false,
-                isExecutable: false,
-                isHidden: false,
-                isNom: false,
-                isReadonly: false,
-                isSymlink: false,
-                mimeType: "",
-                modifiedAtMs: null,
-                name: sourcePath.split(/[\\/]/).pop() ?? sourcePath,
-                originalPath: null,
-                path: sourcePath,
-                permissionsText: null,
-                sizeBytes: 0,
-                symlinkTarget: null,
-                trashId: null,
-            }));
-            try {
-                const result = await adapter.copyEntries(dropEntries, targetDir, {
-                    conflictPolicy: "rename",
-                });
-                const notice = formatTransferStatus("Copied", result);
-                notifyStatus(notice.message, notice.tone);
-                await refreshAllPanes();
-            } catch (error) {
-                notifyStatus(formatPluginError(error), "error");
-            }
+            const dropEntries = await Promise.all(
+                validPaths.map(async (sourcePath) => {
+                    const statted = await adapter.statPath(sourcePath).catch(() => null);
+                    if (statted) {
+                        return statted;
+                    }
+                    return buildStubEntry(sourcePath, sourcePath.split(/[\\/]/).pop() ?? sourcePath, false);
+                })
+            );
+            await executeTransfer(dropEntries, targetDir, "copy");
         },
         openEntry,
         async paste(paneId, explicitTargetDir = null) {
@@ -441,15 +506,21 @@ export function createFileOperations(deps) {
             }
             const entries = [...state.clipboard.entries];
             const mode = state.clipboard.mode;
-            if (mode === "cut") {
-                state.clipboard.entries = [];
-                state.clipboard.mode = "copy";
+            const result = await executeTransfer(entries, targetDir, mode === "cut" ? "move" : "copy");
+            if (mode === "cut" && result.succeeded.length > 0) {
+                const movedSources = new Set(result.succeeded.map((item) => item.sourcePath));
+                state.clipboard.entries = state.clipboard.entries.filter(
+                    (item) => !movedSources.has(item.path)
+                );
+                if (state.clipboard.entries.length === 0) {
+                    state.clipboard.mode = "copy";
+                }
+                await refreshAllPanes();
             }
-            await executeTransfer(entries, targetDir, mode === "cut" ? "move" : "copy");
         },
         previewEntry,
         async renameEntry(paneId, entry) {
-            if (!entry) {
+            if (!entry || entry.trashId !== null || !state.capabilities.canWrite) {
                 return;
             }
             const newName = await overlays.prompt({
@@ -486,7 +557,7 @@ export function createFileOperations(deps) {
                         await adapter.renameEntry(renamedEntry, entry.name);
                     },
                 });
-                selectSingle(state.panes[paneId].selection, renamedPath);
+                state.panes[paneId].pendingFocusPath = renamedPath;
                 notifyStatus(`Renamed to ${newName}.`, "success", () => void runUndo());
                 await refreshAllPanes();
             } catch (error) {
@@ -527,62 +598,6 @@ export function createFileOperations(deps) {
 }
 
 /**
- * Extracts verified Undo move records from host `succeeded` batch outcomes.
- * @param {ReadonlyArray<SystemFsBatchOutcome>} succeeded Succeeded move outcomes.
- * @param {Map<string, import("./fs_adapter.js").ExplorerEntry>} entryByPath Original entries keyed by source path.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @returns {Array<{ entry: import("./fs_adapter.js").ExplorerEntry, movedPath: string, parentDir: string }>}
- */
-function buildUndoMoveRecords(succeeded, entryByPath, mode) {
-    const records = [];
-    for (const outcome of succeeded) {
-        const entry = entryByPath.get(outcome.sourcePath);
-        if (entry && outcome.destinationPath) {
-            records.push({
-                entry,
-                movedPath: outcome.destinationPath,
-                parentDir: getParentPath(entry.path, mode) ?? "",
-            });
-        }
-    }
-    return records;
-}
-
-/**
- * Formats a concise status message and tone summarizing a `TransferBatchResult`.
- * @param {"Copied" | "Moved"} verb Past-tense transfer verb.
- * @param {import("./fs_adapter.js").TransferBatchResult} result Normalized transfer outcomes.
- * @returns {{ message: string, tone: string }}
- */
-function formatTransferStatus(verb, result) {
-    const okCount = result.succeeded.length;
-    const failCount = result.failed.length;
-    const skipCount = result.skipped.length;
-    if (okCount === 0 && failCount > 0) {
-        const reason = result.failed[0].errorCode ?? "operation_failed";
-        const actionLabel = verb === "Copied" ? "Copy" : "Move";
-        return { message: `${actionLabel} failed (${reason}).`, tone: "error" };
-    }
-    if (failCount > 0 || skipCount > 0) {
-        const details = [];
-        if (failCount > 0) {
-            details.push(`${failCount} failed`);
-        }
-        if (skipCount > 0) {
-            details.push(`${skipCount} skipped`);
-        }
-        return {
-            message: `${verb} ${okCount} item${okCount === 1 ? "" : "s"} (${details.join(", ")}).`,
-            tone: failCount > 0 ? "error" : "info",
-        };
-    }
-    return {
-        message: `${verb} ${okCount} item${okCount === 1 ? "" : "s"}.`,
-        tone: "success",
-    };
-}
-
-/**
  * @typedef {{
  *   compressEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   copyPath: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<void>,
@@ -591,7 +606,7 @@ function formatTransferStatus(verb, result) {
  *   deletePermanently: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   duplicateEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   emptyTrash: () => Promise<void>,
- *   executeTransfer: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, targetDir: string, mode: "copy" | "move") => Promise<void>,
+ *   executeTransfer: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, targetDir: string, mode: "copy" | "move") => Promise<{ cancelled: boolean, failed: Array<SystemFsBatchOutcome>, outcomes: Array<SystemFsBatchOutcome>, skipped: Array<SystemFsBatchOutcome>, succeeded: Array<SystemFsBatchOutcome> }>,
  *   importExternalDrop: (paneId: ViewportPaneId, rawPaths: ReadonlyArray<string>, explicitTargetDir?: string | null) => Promise<void>,
  *   openEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry | null, appId?: string | null) => Promise<void>,
  *   paste: (paneId: ViewportPaneId, explicitTargetDir?: string | null) => Promise<void>,

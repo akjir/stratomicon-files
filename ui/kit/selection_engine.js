@@ -67,7 +67,7 @@ export function moveCursor(state, visibleIds, delta, options = {}) {
         clearSelection(state);
         return null;
     }
-    const currentIndex = state.cursorId !== null ? visibleIds.indexOf(state.cursorId) : -1;
+    const currentIndex = resolveCursorIndex(state, visibleIds);
     const rawTarget = currentIndex < 0 ? (delta >= 0 ? 0 : visibleIds.length - 1) : currentIndex + delta;
     const targetIndex = Math.max(0, Math.min(visibleIds.length - 1, rawTarget));
     const targetId = visibleIds[targetIndex];
@@ -100,7 +100,8 @@ export function reconcileSelection(state, visibleIds) {
         }
     }
     if (state.cursorId !== null && !present.has(state.cursorId)) {
-        state.cursorId = visibleIds[0] ?? null;
+        const remainingSelected = visibleIds.find((id) => state.selectedIds.has(id));
+        state.cursorId = remainingSelected ?? visibleIds[0] ?? null;
     }
     if (state.anchorId !== null && !present.has(state.anchorId)) {
         state.anchorId = state.cursorId;
@@ -216,6 +217,25 @@ function rectsIntersect(first, second) {
         first.top <= second.bottom &&
         first.bottom >= second.top
     );
+}
+
+/**
+ * Resolves the active cursor index within `visibleIds`, falling back to the first visible selected item.
+ * @param {SelectionState} state Selection state.
+ * @param {ReadonlyArray<string>} visibleIds Ordered visible item IDs.
+ * @returns {number}
+ */
+function resolveCursorIndex(state, visibleIds) {
+    if (state.cursorId !== null) {
+        const cursorIndex = visibleIds.indexOf(state.cursorId);
+        if (cursorIndex >= 0) {
+            return cursorIndex;
+        }
+    }
+    if (state.selectedIds.size > 0) {
+        return visibleIds.findIndex((id) => state.selectedIds.has(id));
+    }
+    return -1;
 }
 
 /**

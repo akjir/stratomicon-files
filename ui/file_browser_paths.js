@@ -11,6 +11,7 @@ const MAX_PATH_BYTES = 256;
 const MAX_PATH_SEGMENTS = 32;
 const MAX_SYSTEM_PATH_BYTES = 4096;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:(?:[\\/]|$)/;
+const WINDOWS_DRIVE_ROOT_PATTERN = /^[A-Za-z]:\/$/;
 
 /**
  * Splits a vault or system directory path into clickable Folio-style breadcrumb segments.
@@ -225,6 +226,26 @@ export function isSafeVaultRelativePath(candidate) {
 }
 
 /**
+ * Returns true when `candidatePath` equals `ancestorPath` or sits strictly inside `ancestorPath`.
+ * @param {string} ancestorPath Potential ancestor directory path.
+ * @param {string} candidatePath Candidate target path.
+ * @param {"system" | "vault"} [mode] Path mode.
+ * @param {string} [separator] Native separator for system paths.
+ * @returns {boolean}
+ */
+export function isSameOrDescendantPath(ancestorPath, candidatePath, mode = "vault", separator = "/") {
+    if (typeof ancestorPath !== "string" || typeof candidatePath !== "string") {
+        return false;
+    }
+    const normalizedAncestor = normalizePathForCompare(ancestorPath, mode);
+    const normalizedCandidate = normalizePathForCompare(candidatePath, mode);
+    if (normalizedAncestor === normalizedCandidate) {
+        return true;
+    }
+    return resolveImmediateChildPath(candidatePath, ancestorPath, mode, separator) !== null;
+}
+
+/**
  * Joins a parent directory path and validated child segment using the appropriate separator.
  * @param {string} parentPath Parent directory path.
  * @param {string} childName Single child segment.
@@ -241,6 +262,39 @@ export function joinDirectoryPath(parentPath, childName, mode = "vault", separat
         return `${parentPath}${childName}`;
     }
     return `${parentPath}${sep}${childName}`;
+}
+
+/**
+ * Normalizes a vault or system path into a canonical slash form for reliable equality comparisons.
+ * @param {string} rawPath Raw directory or file path.
+ * @param {"system" | "vault"} [mode] Path mode.
+ * @returns {string}
+ */
+export function normalizePathForCompare(rawPath, mode = "vault") {
+    const trimmed = String(rawPath ?? "").trim();
+    if (mode === "vault") {
+        return trimmed.replace(/^\/+|\/+$/g, "");
+    }
+    return normalizeSystemComparisonPath(trimmed);
+}
+
+/**
+ * Resolves the immediate child directory path inside `ancestorPath` along `descendantPath`,
+ * or `null` when `descendantPath` is not strictly inside `ancestorPath`.
+ * @param {string} descendantPath Departed child or deeper descendant directory path.
+ * @param {string} ancestorPath Destination ancestor directory path.
+ * @param {"system" | "vault"} [mode] Path mode.
+ * @param {string} [separator] Native separator for system paths.
+ * @returns {string | null}
+ */
+export function resolveImmediateChildPath(descendantPath, ancestorPath, mode = "vault", separator = "/") {
+    if (typeof descendantPath !== "string" || typeof ancestorPath !== "string") {
+        return null;
+    }
+    if (mode === "vault") {
+        return resolveVaultImmediateChild(descendantPath.trim(), ancestorPath.trim());
+    }
+    return resolveSystemImmediateChild(descendantPath.trim(), ancestorPath.trim(), separator);
 }
 
 /**
@@ -382,6 +436,96 @@ function isForbiddenControlOrBidiCode(code) {
         (code >= 0x202a && code <= 0x202e) ||
         (code >= 0x2066 && code <= 0x2069)
     );
+}
+
+/**
+ * Normalizes a system path into forward-slash comparison form while preserving POSIX and drive roots.
+ * @param {string} rawPath Raw absolute system path.
+ * @returns {string}
+ */
+function normalizeSystemComparisonPath(rawPath) {
+    const slashed = rawPath.replace(/\\/g, "/");
+    if (/^\/+$/.test(slashed)) {
+        return "/";
+    }
+    if (/^[A-Za-z]:\/+$/.test(slashed) || /^[A-Za-z]:$/.test(slashed)) {
+        return `${slashed[0].toUpperCase()}:/`;
+    }
+    const trimmed = slashed.replace(/\/+$/, "");
+    if (/^[A-Za-z]:\//.test(trimmed)) {
+        return `${trimmed[0].toUpperCase()}${trimmed.slice(1)}`;
+    }
+    return trimmed;
+}
+
+/**
+ * Resolves the immediate child directory inside a desktop system `ancestorPath`.
+ * @param {string} descendantPath Trimmed descendant path.
+ * @param {string} ancestorPath Trimmed ancestor path.
+ * @param {string} separator Platform separator.
+ * @returns {string | null}
+ */
+function resolveSystemImmediateChild(descendantPath, ancestorPath, separator) {
+    if (descendantPath.length === 0 || ancestorPath.length === 0) {
+        return null;
+    }
+    const effectiveSeparator =
+        separator === "\\" || ancestorPath.includes("\\") || descendantPath.includes("\\") ? "\\" : "/";
+    const normalizedDescendant = normalizeSystemComparisonPath(descendantPath);
+    const normalizedAncestor = normalizeSystemComparisonPath(ancestorPath);
+
+    if (normalizedAncestor === "/") {
+        if (!normalizedDescendant.startsWith("/") || normalizedDescendant.length <= 1) {
+            return null;
+        }
+        const firstSegment = normalizedDescendant.slice(1).split("/")[0];
+        return firstSegment ? joinDirectoryPath("/", firstSegment, "system", "/") : null;
+    }
+    if (WINDOWS_DRIVE_ROOT_PATTERN.test(normalizedAncestor)) {
+        if (
+            !normalizedDescendant.startsWith(normalizedAncestor) ||
+            normalizedDescendant.length <= normalizedAncestor.length
+        ) {
+            return null;
+        }
+        const firstSegment = normalizedDescendant.slice(normalizedAncestor.length).split("/")[0];
+        const driveRoot = `${ancestorPath.slice(0, 2)}${effectiveSeparator}`;
+        return firstSegment ? joinDirectoryPath(driveRoot, firstSegment, "system", effectiveSeparator) : null;
+    }
+    const prefix = `${normalizedAncestor}/`;
+    if (!normalizedDescendant.startsWith(prefix)) {
+        return null;
+    }
+    const firstSegment = normalizedDescendant.slice(prefix.length).split("/")[0];
+    if (!firstSegment) {
+        return null;
+    }
+    const cleanedAncestor = ancestorPath.replace(/[\\/]+$/, "");
+    return joinDirectoryPath(cleanedAncestor, firstSegment, "system", effectiveSeparator);
+}
+
+/**
+ * Resolves the immediate child directory inside a vault-relative `ancestorPath`.
+ * @param {string} descendantPath Trimmed vault descendant path.
+ * @param {string} ancestorPath Trimmed vault ancestor path.
+ * @returns {string | null}
+ */
+function resolveVaultImmediateChild(descendantPath, ancestorPath) {
+    const cleanedDescendant = descendantPath.replace(/^\/+|\/+$/g, "");
+    const cleanedAncestor = ancestorPath.replace(/^\/+|\/+$/g, "");
+    if (cleanedDescendant.length === 0) {
+        return null;
+    }
+    if (cleanedAncestor.length === 0) {
+        const firstSegment = cleanedDescendant.split("/")[0];
+        return firstSegment || null;
+    }
+    const prefix = `${cleanedAncestor}/`;
+    if (!cleanedDescendant.startsWith(prefix)) {
+        return null;
+    }
+    const firstSegment = cleanedDescendant.slice(prefix.length).split("/")[0];
+    return firstSegment ? `${cleanedAncestor}/${firstSegment}` : null;
 }
 
 /**

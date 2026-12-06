@@ -464,12 +464,14 @@ export function createMockPluginContext(options = {}) {
     const savedRawTextFiles = [];
     const copiedClipboard = [];
     const configStore = new Map(Object.entries(options.initialConfig ?? {}));
+    const vaultContents = new Map(Object.entries(options.fileContents ?? {}));
 
     let activeViewportId = options.initialActiveViewportId ?? "app-base:nom-workspace";
     let viewportSplit = false;
     let focusedPaneId = "left";
     let tabsState = null;
     let modalOpen = Boolean(options.modalOpen);
+    let contextMenuOpen = Boolean(options.contextMenuOpen);
     let leftPanelOpen = true;
     let rightPanelOpen = false;
     let currentFiles = Array.isArray(options.files) ? [...options.files] : [];
@@ -615,6 +617,9 @@ export function createMockPluginContext(options = {}) {
                 split: viewportSplit,
                 viewportId: activeViewportId,
             };
+        },
+        isContextMenuOpen() {
+            return contextMenuOpen;
         },
         isModalOpen() {
             return modalOpen;
@@ -833,12 +838,13 @@ export function createMockPluginContext(options = {}) {
             return null;
         },
         async readVaultFileBase64(relativePath) {
+            const rawText = vaultContents.get(relativePath) ?? "";
             return {
-                bytesBase64: "",
+                bytesBase64: Buffer.from(rawText, "utf8").toString("base64"),
                 fileName: relativePath.split("/").pop() ?? "",
                 mimeType: "application/octet-stream",
                 relativePath,
-                sizeBytes: 0,
+                sizeBytes: Buffer.byteLength(rawText, "utf8"),
             };
         },
         resolvePluginAssetUrl() {
@@ -850,6 +856,7 @@ export function createMockPluginContext(options = {}) {
         },
         async saveRawTextFile(relativePath, content) {
             savedRawTextFiles.push({ content, relativePath });
+            vaultContents.set(relativePath, content);
             const existing = currentFiles.find((entry) => entry.relativePath === relativePath);
             if (!existing) {
                 currentFiles.push({
@@ -1019,6 +1026,9 @@ export function createMockPluginContext(options = {}) {
                 viewportId: nextId,
             });
         },
+        setContextMenuOpen(nextOpen) {
+            contextMenuOpen = Boolean(nextOpen);
+        },
         setFiles(nextFiles) {
             currentFiles = [...nextFiles];
         },
@@ -1033,6 +1043,7 @@ export function createMockPluginContext(options = {}) {
             const owned = findOwnedViewport();
             owned?.onExternalFileDrop?.(payload);
         },
+        vaultContents,
         viewportHosts,
     };
 }

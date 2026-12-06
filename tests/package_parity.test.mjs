@@ -34,6 +34,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_ops.js",
     "ui/file_browser_pane_view.js",
     "ui/file_browser_paths.js",
+    "ui/file_browser_transfer.js",
     "ui/file_icons.js",
     "ui/fs_adapter.js",
     "ui/fs_adapter_vault.js",
