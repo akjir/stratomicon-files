@@ -321,10 +321,22 @@ export function renderSettingsState(refs, state) {
     refs.hiddenCheckbox.checked = state.config.showHidden;
     refs.startSplitCheckbox.checked = state.config.startSplit;
     refs.resetHiddenButton.disabled = state.config.hiddenPlaces.length === 0;
-    refs.modeNote.textContent =
-        state.capabilities.mode === "system"
-            ? `Backend: Desktop System-FS (${state.capabilities.platform}). Preferences persist in config.nom.`
-            : "Backend: Vault v1 fallback mode (full desktop browsing activates when Stratomicon exposes context.systemFs).";
+    if (state.capabilities.mode === "system") {
+        const grants = ["Read"];
+        if (state.capabilities.canWrite) {
+            grants.push("Write");
+        }
+        if (state.capabilities.canTrash) {
+            grants.push("Trash");
+        }
+        if (state.capabilities.canOpenWith || state.capabilities.canOpenTerminal) {
+            grants.push("Launch");
+        }
+        refs.modeNote.textContent = `Backend: Desktop System-FS (${state.capabilities.platform}; ${grants.join(", ")}). Preferences persist in config.nom.`;
+    } else {
+        refs.modeNote.textContent =
+            "Backend: Vault mode. Approve desktop host permissions in Settings -> Plugins -> Stratomicon files to enable full OS filesystem browsing.";
+    }
 }
 
 /**

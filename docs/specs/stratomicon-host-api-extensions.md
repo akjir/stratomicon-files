@@ -1,9 +1,9 @@
-# Stratomicon Host API and Shell Extensions Specification (Proposal v1)
+# Stratomicon Host API and Shell Extensions Reference (`STRAT-PLUGIN 0.3.0`)
 
-This specification defines the desktop filesystem host capabilities, App Shell UI primitives, and shared UI kit extraction path requested from Stratomicon (`stratomicon-core`, `stratomicon-plugin`, `stratomicon-app`, and `frontend/`) so external desktop file explorer plugins such as `stratomicon-files` can behave as full Windows and Linux system file managers without bypassing Stratomicon's plugin sandbox.
+This document specifies the desktop filesystem host capabilities, App Shell UI primitives, and shared UI kit extraction path implemented in Stratomicon `STRAT-PLUGIN 0.3.0` (`stratomicon-core`, `stratomicon-plugin`, `stratomicon-app`, and `frontend/`) and consumed by `stratomicon-files`.
 
 > [!NOTE]
-> `stratomicon-files` v0.1.0 remains strictly compatible with Stratomicon `STRAT-PLUGIN 0.2.0` and `ScopedPluginTransport` v1 today. Its runtime adapter (`ui/fs_adapter.js`) feature-detects these host APIs and upgrades automatically from Vault v1 fallback mode to full desktop System-FS mode as soon as Stratomicon exposes them.
+> Implemented in Stratomicon `STRAT-PLUGIN 0.3.0`. `stratomicon-files` (`0.1.0`) declares `plugin_spec 0.3.0` and all four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/fs_adapter.js` operates in Vault mode (`ui/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
 
 ## 1. Scope and Design Goals
 
@@ -128,11 +128,12 @@ interface SystemFsCapabilities {
 | `watchDirectory(path)` / `unwatchDirectory(watchId)` | `system_fs:read` | Watches an active tab directory and emits `core:fs:changed` (`{ watchId, path, changeKind }`) through the existing Core event stream. |
 | `cancelJob(jobId)` | `system_fs:read` | Cancels an in-flight copy, move, delete, compress, or recursive search job (`Escape`). |
 
-### 3.3 Recommended Enhancements to Vault v1 APIs (Even Before Full System-FS)
+### 3.3 Vault API Enhancements (`STRAT-PLUGIN 0.3.0`, Implemented)
 
-If Vault-only plugins also benefit from richer metadata, extending `VaultFileEntry` in `crates/stratomicon-core/src/files.rs` and `ScopedPluginTransport` with the following fields improves both `app-base` and `stratomicon-files`:
-- Add `createdAtMs`, `modifiedAtMs`, `isHidden`, and `mimeType` to `VaultFileEntry`.
-- Add `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, and `moveFolder(oldRelativePath, newRelativePath)` to `context.files` (`file:write`).
+Implemented in Stratomicon `crates/stratomicon-core/src/files.rs` and `frontend/plugin_sandbox.js`:
+- `VaultFileEntry` exposes `createdAtMs`, `modifiedAtMs`, `isHidden`, `mimeType`, `entityId`, and `entityDirective`.
+- `context.files` (`file:write`) exposes `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, and `moveFolder(oldRelativePath, newRelativePath)`.
+- Reactive Core events include `core:entity:*` and `core:folder:deleted` alongside legacy `core:document:*` aliases.
 
 ## 4. App Shell UI Extensions (`frontend/`)
 

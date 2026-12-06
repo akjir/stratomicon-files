@@ -9,6 +9,7 @@ import {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
     classifyFileCategory,
+    expandHomeShorthand,
     formatDetailedTimestamp,
     formatEntryTimestamp,
     formatFileKindLabel,
@@ -101,6 +102,12 @@ test("breadcrumbs, parent resolution, and path joining work for vault, Linux, an
     assert.equal(joinDirectoryPath("", "notes.nom", "vault"), "notes.nom");
     assert.equal(joinDirectoryPath("/home/stefan", "Work", "system"), "/home/stefan/Work");
     assert.equal(joinDirectoryPath("C:\\Users", "Stefan", "system", "\\"), "C:\\Users\\Stefan");
+
+    assert.equal(expandHomeShorthand("~", "/home/stefan", "/"), "/home/stefan");
+    assert.equal(expandHomeShorthand("~/Documents/Specs", "/home/stefan", "/"), "/home/stefan/Documents/Specs");
+    assert.equal(expandHomeShorthand("~\\Work", "C:\\Users\\Stefan", "\\"), "C:\\Users\\Stefan\\Work");
+    assert.equal(expandHomeShorthand("/etc/hosts", "/home/stefan", "/"), "/etc/hosts");
+    assert.equal(isSafeSystemPath("~\\Work"), true);
 });
 
 test("parseSearchQuery and matchesSearchFilter handle ext: filters alone and combined with names", () => {
@@ -184,6 +191,11 @@ test("formatters, unique copy naming, and safe SVG placeholder builders produce 
     const doc = new MockDocument();
     const smallIcon = createUiIcon(doc, "folder", "sf-row-icon");
     assert.equal(smallIcon.tagName, "SVG");
+    const docsIcon = createUiIcon(doc, "documents", "sf-sidebar-icon");
+    const fileFallbackIcon = createUiIcon(doc, "unknown-token", "sf-sidebar-icon");
+    assert.notEqual(docsIcon.children.length, fileFallbackIcon.children.length);
+    const musicIcon = createUiIcon(doc, "music", "sf-sidebar-icon");
+    assert.equal(musicIcon.querySelectorAll("circle").length, 2);
 
     const folderPlaceholder = createPreviewPlaceholderSvg(
         doc,

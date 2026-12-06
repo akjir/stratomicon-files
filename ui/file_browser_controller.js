@@ -38,6 +38,7 @@ import {
 } from "./kit/split_workspace.js";
 
 const REFRESH_DEBOUNCE_MS = 60;
+const SEARCH_DEBOUNCE_MS = 80;
 
 /**
  * Clears any queued coalesced reactive refresh timer stored on `state`.
@@ -102,15 +103,20 @@ export function createInitialExplorerState() {
  */
 export function createPaneRuntimeState() {
     return {
+        activeSearchJobId: null,
         editingAddress: false,
         entries: [],
         expandedChildren: new Map(),
         openWithApps: [],
+        openWithAppsPath: null,
         refs: null,
         refreshEpoch: 0,
+        searchTimerId: null,
         selection: createSelectionState(),
+        truncated: false,
         visibleRows: [],
         watchId: null,
+        watchedPath: null,
     };
 }
 
@@ -267,28 +273,85 @@ export function createFileExplorerController(options) {
         }
     };
 
-    const syncDirectoryWatch = async (paneId, location) => {
+    const cancelPaneSearchJob = (paneId) => {
         const paneState = state.panes[paneId];
+        if (paneState.searchTimerId !== null) {
+            clearTimeout(paneState.searchTimerId);
+            paneState.searchTimerId = null;
+        }
+        if (paneState.activeSearchJobId !== null) {
+            const jobId = paneState.activeSearchJobId;
+            paneState.activeSearchJobId = null;
+            void adapter.cancelJob(jobId).catch(() => {});
+        }
+    };
+
+    const schedulePaneSearch = (paneId) => {
+        cancelPaneSearchJob(paneId);
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        state.panes[paneId].searchTimerId = setTimeout(() => {
+            state.panes[paneId].searchTimerId = null;
+            void refreshPane(paneId);
+        }, SEARCH_DEBOUNCE_MS);
+    };
+
+    const syncDirectoryWatch = async (paneId, location, expectedEpoch = null) => {
+        const paneState = state.panes[paneId];
+        const wantsWatch =
+            location.kind === "directory" &&
+            state.capabilities.canWatch &&
+            !lifecycleSignal.aborted &&
+            (paneId === "left" || state.workspace.split);
+        if (wantsWatch && paneState.watchId !== null && paneState.watchedPath === location.path) {
+            return;
+        }
         if (paneState.watchId !== null) {
             const oldWatch = paneState.watchId;
             paneState.watchId = null;
+            paneState.watchedPath = null;
             await adapter.unwatchDirectory(oldWatch).catch(() => {});
         }
-        if (location.kind === "directory" && state.capabilities.canWatch && !lifecycleSignal.aborted) {
-            paneState.watchId = await adapter.watchDirectory(location.path).catch(() => null);
+        if (wantsWatch) {
+            const nextWatchId = await adapter.watchDirectory(location.path).catch(() => null);
+            const stillCurrent =
+                !lifecycleSignal.aborted &&
+                (expectedEpoch === null || paneState.refreshEpoch === expectedEpoch) &&
+                (paneId === "left" || state.workspace.split) &&
+                paneState.watchId === null;
+            if (stillCurrent && nextWatchId) {
+                paneState.watchId = nextWatchId;
+                paneState.watchedPath = location.path;
+            } else if (nextWatchId) {
+                await adapter.unwatchDirectory(nextWatchId).catch(() => {});
+            }
         }
+    };
+
+    const releaseRightPaneResources = async () => {
+        cancelPaneSearchJob("right");
+        await syncDirectoryWatch("right", { kind: "recents", path: "", title: "" });
     };
 
     const refreshInspectorApps = async (paneId) => {
         const paneState = state.panes[paneId];
         const selected = getSelectedEntries(state, paneId);
-        if (selected.length !== 1 || selected[0].isDir || !state.capabilities.canOpenWith) {
+        if (
+            selected.length !== 1 ||
+            selected[0].isDir ||
+            selected[0].trashId !== null ||
+            !state.capabilities.canOpenWith
+        ) {
             paneState.openWithApps = [];
+            paneState.openWithAppsPath = null;
             return;
         }
-        const apps = await adapter.listOpenWithApps(selected[0].path).catch(() => []);
-        if (!lifecycleSignal.aborted) {
+        const targetPath = selected[0].path;
+        const apps = await adapter.listOpenWithApps(targetPath).catch(() => []);
+        if (!lifecycleSignal.aborted && paneState.selection.selectedIds.has(targetPath)) {
             paneState.openWithApps = apps;
+            paneState.openWithAppsPath = targetPath;
         }
     };
 
@@ -363,12 +426,23 @@ export function createFileExplorerController(options) {
         const paneState = state.panes[paneId];
         const epoch = paneState.refreshEpoch + 1;
         paneState.refreshEpoch = epoch;
+        const isSearch = tab.location.kind === "directory" && tab.searchQuery.trim().length > 0;
+        const searchJobId = isSearch ? `sf-search-${paneId}-${epoch}` : null;
+        if (paneState.activeSearchJobId !== null && paneState.activeSearchJobId !== searchJobId) {
+            const previousJobId = paneState.activeSearchJobId;
+            paneState.activeSearchJobId = null;
+            void adapter.cancelJob(previousJobId).catch(() => {});
+        }
+        if (searchJobId !== null) {
+            paneState.activeSearchJobId = searchJobId;
+        }
         try {
-            const entries = await fetchTabEntries(adapter, tab, state.config.showHidden);
+            const fetched = await fetchTabEntries(adapter, tab, state.config.showHidden, searchJobId);
             if (lifecycleSignal.aborted || paneState.refreshEpoch !== epoch) {
                 return;
             }
-            paneState.entries = entries;
+            paneState.entries = fetched.entries;
+            paneState.truncated = fetched.truncated;
             await loadExpandedSubtrees(paneState, tab);
             if (lifecycleSignal.aborted || paneState.refreshEpoch !== epoch) {
                 return;
@@ -378,11 +452,15 @@ export function createFileExplorerController(options) {
             if (lifecycleSignal.aborted || paneState.refreshEpoch !== epoch) {
                 return;
             }
-            await syncDirectoryWatch(paneId, tab.location);
+            await syncDirectoryWatch(paneId, tab.location, epoch);
             syncAllViews();
         } catch (error) {
-            if (!lifecycleSignal.aborted && paneState.refreshEpoch === epoch) {
+            if (!lifecycleSignal.aborted && paneState.refreshEpoch === epoch && !isJobCancelledError(error)) {
                 notifyStatus(formatPluginError(error), "error");
+            }
+        } finally {
+            if (searchJobId !== null && paneState.activeSearchJobId === searchJobId) {
+                paneState.activeSearchJobId = null;
             }
         }
     };
@@ -406,7 +484,25 @@ export function createFileExplorerController(options) {
         }, REFRESH_DEBOUNCE_MS);
     };
 
+    const handleFsChangedEvent = (rawEnvelope) => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        const envelope = /** @type {{ event?: { watchId?: string } } | null} */ (rawEnvelope);
+        const watchId = typeof envelope?.event?.watchId === "string" ? envelope.event.watchId : null;
+        if (!watchId) {
+            scheduleRefresh();
+            return;
+        }
+        for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
+            if (state.panes[paneId].watchId === watchId) {
+                void refreshPane(paneId);
+            }
+        }
+    };
+
     const navigatePane = async (paneId, nextLocation) => {
+        cancelPaneSearchJob(paneId);
         const targetLocation = normalizeTargetLocation(nextLocation, state.capabilities.homeLabel);
         state.panes[paneId].editingAddress = false;
         navigateTab(state.workspace, paneId, targetLocation);
@@ -436,7 +532,7 @@ export function createFileExplorerController(options) {
     const handleToggleSplit = async (optionalRightLocation = null) => {
         if (state.workspace.split) {
             closeSplit(state.workspace, "left");
-            await syncDirectoryWatch("right", { kind: "recents", path: "", title: "" });
+            await releaseRightPaneResources();
             syncSplitWithShell(false, "left");
             syncAllViews();
             return;
@@ -454,12 +550,14 @@ export function createFileExplorerController(options) {
             return;
         }
         closeSplit(state.workspace, paneId === "left" ? "right" : "left");
+        await releaseRightPaneResources();
         syncSplitWithShell(false, "left");
         await refreshPane("left");
     };
 
     const handleActivateTab = async (paneId, tabId) => {
         if (activateTab(state.workspace, paneId, tabId)) {
+            cancelPaneSearchJob(paneId);
             state.panes[paneId].editingAddress = false;
             await refreshPane(paneId);
         }
@@ -479,6 +577,9 @@ export function createFileExplorerController(options) {
             return;
         }
         if (outcome.splitChanged) {
+            if (!state.workspace.split) {
+                await releaseRightPaneResources();
+            }
             syncSplitWithShell(state.workspace.split, state.workspace.focusedPaneId);
         }
         await refreshAllPanes();
@@ -501,6 +602,9 @@ export function createFileExplorerController(options) {
             return;
         }
         if (outcome.splitChanged) {
+            if (!state.workspace.split) {
+                await releaseRightPaneResources();
+            }
             syncSplitWithShell(state.workspace.split, state.workspace.focusedPaneId);
         }
         await refreshAllPanes();
@@ -544,6 +648,7 @@ export function createFileExplorerController(options) {
 
     const builtActions = buildExplorerActions({
         adapter,
+        cancelPaneSearchJob,
         documentObject,
         fileOps,
         focusPane,
@@ -557,6 +662,7 @@ export function createFileExplorerController(options) {
         handleTogglePin,
         handleToggleSplit,
         isActiveOwner,
+        lifecycleSignal,
         navigatePane,
         notifyStatus,
         overlays,
@@ -567,6 +673,7 @@ export function createFileExplorerController(options) {
         refreshPane,
         refreshPlaces,
         resolveViewMode: (paneId) => resolvePaneViewMode(state, paneId),
+        schedulePaneSearch,
         shell,
         state,
         syncAllViews,
@@ -587,13 +694,16 @@ export function createFileExplorerController(options) {
         },
         disposeWatches: async () => {
             for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
+                cancelPaneSearchJob(paneId);
                 const watchId = state.panes[paneId].watchId;
                 state.panes[paneId].watchId = null;
+                state.panes[paneId].watchedPath = null;
                 if (watchId !== null) {
                     await adapter.unwatchDirectory(watchId).catch(() => {});
                 }
             }
         },
+        handleFsChangedEvent,
         initialize: async () => {
             state.capabilities = await adapter.getCapabilities();
             await loadConfigOptions();
@@ -646,20 +756,35 @@ function appendExpandedDescendants(childrenMap, expandedDirs, parentPath, depth,
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
  * @param {import("./kit/split_workspace.js").WorkspaceTab} tab Active tab.
  * @param {boolean} includeHidden Whether hidden entries remain visible.
- * @returns {Promise<Array<import("./fs_adapter.js").ExplorerEntry>>}
+ * @param {string | null} searchJobId Optional active search job identifier for cancellation.
+ * @returns {Promise<{ entries: Array<import("./fs_adapter.js").ExplorerEntry>, truncated: boolean }>}
  */
-async function fetchTabEntries(adapter, tab, includeHidden) {
+async function fetchTabEntries(adapter, tab, includeHidden, searchJobId) {
     if (tab.location.kind === "recents") {
-        return adapter.listRecents();
+        return { entries: await adapter.listRecents(), truncated: false };
     }
     if (tab.location.kind === "trash") {
-        return adapter.listTrash();
+        return { entries: await adapter.listTrash(), truncated: false };
     }
     if (tab.searchQuery.trim().length > 0) {
-        return adapter.searchDirectory(tab.location.path, tab.searchQuery, { includeHidden });
+        const options = searchJobId ? { includeHidden, jobId: searchJobId } : { includeHidden };
+        return { entries: await adapter.searchDirectory(tab.location.path, tab.searchQuery, options), truncated: false };
     }
     const listing = await adapter.listDirectory(tab.location.path, { includeHidden });
-    return listing.entries;
+    return { entries: listing.entries, truncated: Boolean(listing.truncated) };
+}
+
+/**
+ * Returns true when `error` represents an expected cooperative job cancellation.
+ * @param {unknown} error Caught error value.
+ * @returns {boolean}
+ */
+function isJobCancelledError(error) {
+    if (!error || typeof error !== "object") {
+        return false;
+    }
+    const record = /** @type {Record<string, unknown>} */ (error);
+    return record.code === "system_fs_job_cancelled";
 }
 
 /**
@@ -681,15 +806,20 @@ function normalizeTargetLocation(rawLocation, homeLabel) {
 
 /**
  * @typedef {{
+ *   activeSearchJobId: string | null,
  *   editingAddress: boolean,
  *   entries: Array<import("./fs_adapter.js").ExplorerEntry>,
  *   expandedChildren: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>,
  *   openWithApps: Array<SystemAppInfo>,
+ *   openWithAppsPath: string | null,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs | null,
  *   refreshEpoch: number,
+ *   searchTimerId: ReturnType<typeof setTimeout> | null,
  *   selection: import("./kit/selection_engine.js").SelectionState,
+ *   truncated: boolean,
  *   visibleRows: Array<import("./file_browser_pane_view.js").VisiblePaneRow>,
  *   watchId: string | null,
+ *   watchedPath: string | null,
  * }} PaneRuntimeState
  */
 
@@ -721,6 +851,7 @@ function normalizeTargetLocation(rawLocation, homeLabel) {
  *   canGoForward: (paneId: ViewportPaneId) => boolean,
  *   canGoUp: (paneId: ViewportPaneId) => boolean,
  *   disposeWatches: () => Promise<void>,
+ *   handleFsChangedEvent: (envelope: unknown) => void,
  *   initialize: () => Promise<void>,
  *   isActiveOwner: () => boolean,
  *   loadConfigOptions: () => Promise<void>,

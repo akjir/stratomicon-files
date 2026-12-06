@@ -6,10 +6,10 @@ This document describes the desktop architecture of `stratomicon-files` (`0.1.0`
 
 `stratomicon-files` is an external (`origin external`) desktop file explorer plugin for Windows and Linux modeled on Folio, Omafile (`omarchy-omafile`), and Norton Commander dual-pane workflows:
 
-- **Zero WASM, pure vanilla ES modules:** Ships as an inspectable `STRAT-PLUGIN 0.2.0` package (`RiskLevel::Medium`, `inspectable_script`) with zero runtime npm dependencies, zero frontend build step, and zero WASM binary overhead (see [ADR 0001](decisions/0001-desktop-explorer-and-host-boundaries.md)).
-- **Vertical split and tabbed panes:** Uses Stratomicon's native `splittable: true` Viewport (`left` and `right` panes) and pane-aware Shell Titlebar tabs (`setTabsState`), placing each pane's breadcrumb/address bar (`Ctrl+L`), inline search (`/` with `ext:...`), and view controls directly beneath its tabs.
-- **Folio and Norton Commander surfaces:** Provides Left panel places (`HOME` + `VIEWS`: `Recents`, `Trash`), Left panel footer (`?` shortcuts modal, List/Grid/Columns view cycle, Sort popover), List/Expandable-Tree, Grid, and Columns/Details views with safe-DOM SVG placeholders, Right panel Inspector, Status bar summary, and Settings options.
-- **Host-mediated dual-mode I/O:** Auto-detects Stratomicon's proposed desktop System-FS API (`context.systemFs`, specified in [stratomicon-host-api-extensions.md](specs/stratomicon-host-api-extensions.md)) and falls back cleanly to Stratomicon v1 `ScopedPluginTransport` + `context.files` today.
+- **Zero WASM, pure vanilla ES modules:** Ships as an inspectable `STRAT-PLUGIN 0.3.0` package (`RiskLevel::High`, `host_access` due to explicit desktop host permissions; zero WASM binary overhead, zero runtime npm dependencies, zero frontend build step; see [ADR 0001](decisions/0001-desktop-explorer-and-host-boundaries.md) and [ADR 0002](decisions/0002-adopt-strat-plugin-030-and-system-fs.md)).
+- **Vertical split and tabbed panes:** Uses Stratomicon's native `splittable: true` Viewport (`left` and `right` panes), `onExternalFileDrop`, and pane-aware Shell Titlebar tabs (`setTabsState`), placing each pane's breadcrumb/address bar (`Ctrl+L`), inline search (`/` with `ext:...` and cancelable `jobId`), and view controls directly beneath its tabs.
+- **Folio and Norton Commander surfaces:** Provides Left panel places (`HOME` + `VIEWS`: `Recents`, `Trash`), Left panel footer (`?` shortcuts modal, List/Grid/Columns view cycle, Sort popover), List/Expandable-Tree, Grid, and Columns/Details views with safe-DOM SVG placeholders, Right panel Inspector (with `Symlink target` and `Opens with` selector), Status bar summary, and Settings options.
+- **Host-mediated dual-mode I/O:** Auto-detects Stratomicon's desktop System-FS API (`context.systemFs`, [stratomicon-host-api-extensions.md](specs/stratomicon-host-api-extensions.md)) once `system_fs:read` is approved in Settings -> Plugins, and falls back cleanly to Stratomicon Vault mode (`context.transport` + `context.files`) before approval.
 
 ## 2. Host-Mediated Data and UI Flow
 
@@ -71,5 +71,4 @@ Runtime files sit at repository root (`plugin.nom`, `rulesets/config.nom`, `ui/*
 ## 5. Remaining Open Design Boundaries
 
 - **Real file content previews:** Deferred until the preview mechanism (native thumbnails, plugin file handlers, or safe bounded readers) is chosen; SVG placeholders are used meanwhile.
-- **Desktop System-FS host adoption:** `plugin.nom` retains currently valid `STRAT-PLUGIN 0.2.0` permissions (`config:read`, `config:write`, `file:read`, `file:write`) until Stratomicon implements `system_fs:*`, `os:launch`, and Shell dialog/submenu extensions from [stratomicon-host-api-extensions.md](specs/stratomicon-host-api-extensions.md).
 - **Shell Region 7 (`bottom_panel`):** Unused until Stratomicon wires `UiRegion::BottomPanel` into `frontend/shell_plugins.js`.

@@ -283,6 +283,34 @@ test("overlay_service provides safe-DOM prompt, confirm, popover, shortcuts moda
     assert.ok(doc.body.textContent.includes("Keyboard shortcuts"));
     overlay.dispose();
     assert.equal(overlay.isModalOpen(), false);
+
+    // Delegated shell.showPopover clears isPopoverOpen() when Shell dismisses externally.
+    let shellCloseCleanup = null;
+    const delegatedOverlay = createOverlayService({
+        documentObject: doc,
+        shell: {
+            showPopover(spec) {
+                const container = doc.createElement("div");
+                shellCloseCleanup = spec.mount(container, () => {
+                    shellCloseCleanup?.();
+                });
+                return {
+                    close() {
+                        shellCloseCleanup?.();
+                    },
+                };
+            },
+        },
+    });
+    delegatedOverlay.showPopover({
+        anchor,
+        ariaLabel: "Sort order",
+        mount() {},
+    });
+    assert.equal(delegatedOverlay.isPopoverOpen(), true);
+    shellCloseCleanup?.();
+    assert.equal(delegatedOverlay.isPopoverOpen(), false);
+    delegatedOverlay.dispose();
 });
 
 test("shortcut_manager routes active-viewport shortcuts and suspends when modal or input is active", () => {

@@ -229,8 +229,23 @@ export function createOverlayService(options) {
     const showPopover = (spec) => {
         closeActivePopover();
         if (typeof shell.showPopover === "function") {
-            const handle = shell.showPopover(spec);
-            activePopoverClose = () => handle.close();
+            let closeRef = null;
+            const handle = shell.showPopover({
+                ...spec,
+                mount(container, shellClose) {
+                    const userCleanup = spec.mount(container, shellClose);
+                    return () => {
+                        if (activePopoverClose === closeRef) {
+                            activePopoverClose = null;
+                        }
+                        if (typeof userCleanup === "function") {
+                            userCleanup();
+                        }
+                    };
+                },
+            });
+            closeRef = () => handle.close();
+            activePopoverClose = closeRef;
             return {
                 close() {
                     closeActivePopover();

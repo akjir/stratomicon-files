@@ -493,13 +493,25 @@ export function createMockPluginContext(options = {}) {
 
     const pluginDescriptor = {
         active: true,
+        approvedHostPermissions: options.systemFs
+            ? ["os:launch", "system_fs:read", "system_fs:trash", "system_fs:write"]
+            : [],
         enabled: true,
         id: "stratomicon-files",
         name: "Stratomicon files",
         origin: "external",
-        permissions: ["config:read", "config:write", "file:read", "file:write"],
+        permissions: [
+            "config:read",
+            "config:write",
+            "file:read",
+            "file:write",
+            "system_fs:read",
+            "system_fs:write",
+            "system_fs:trash",
+            "os:launch",
+        ],
         required: false,
-        riskLevel: "medium",
+        riskLevel: "high",
         status: options.pluginStatus ?? "active",
         version: "0.1.0",
         wasmDeclared: false,
@@ -1017,6 +1029,10 @@ export function createMockPluginContext(options = {}) {
             modalOpen = Boolean(nextModalOpen);
         },
         statusHistory,
+        triggerExternalFileDrop(payload) {
+            const owned = findOwnedViewport();
+            owned?.onExternalFileDrop?.(payload);
+        },
         viewportHosts,
     };
 }

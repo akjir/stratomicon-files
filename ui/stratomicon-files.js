@@ -40,9 +40,14 @@ const CORE_REFRESH_TOPICS = Object.freeze([
     "core:document:deleted",
     "core:document:moved",
     "core:document:updated",
+    "core:entity:created",
+    "core:entity:deleted",
+    "core:entity:moved",
+    "core:entity:updated",
     "core:file:changed",
     "core:file:moved",
     "core:folder:created",
+    "core:folder:deleted",
     "core:folder:renamed",
     "core:fs:changed",
     "core:plugins:changed",
@@ -321,7 +326,14 @@ function mountRightInspectorSurface(container, documentObject, state, controller
             const path = openBtn.getAttribute("data-sf-inspector-open");
             const row = state.panes[paneId].visibleRows.find((item) => item.entry.path === path);
             if (row) {
-                controller.actions.menuActions.openEntry(paneId, row.entry, null);
+                const selectEl = /** @type {HTMLSelectElement | null} */ (
+                    refs.body.querySelector("[data-sf-opens-with]")
+                );
+                const chosenAppId =
+                    selectEl && typeof selectEl.value === "string" && selectEl.value.length > 0
+                        ? selectEl.value
+                        : null;
+                controller.actions.menuActions.openEntry(paneId, row.entry, chosenAppId);
             }
         },
         { signal: viewController.signal }
@@ -482,6 +494,9 @@ function registerShellContributions(deps) {
                     state,
                 });
             },
+            onExternalFileDrop(payload) {
+                controller.actions.handleExternalFileDrop(payload);
+            },
             onFocusPane(paneId) {
                 state.workspace.focusedPaneId = paneId;
                 renderChromeOnly();
@@ -586,6 +601,7 @@ function renderMountedPane(documentObject, state, controller, paneId) {
         searchQuery: tab.searchQuery,
         selectedEntries: getSelectedEntries(state, paneId),
         selectedIds: paneState.selection.selectedIds,
+        truncated: paneState.truncated,
         viewMode: resolvePaneViewMode(state, paneId),
         visibleRows: paneState.visibleRows,
     });
@@ -632,6 +648,8 @@ function subscribeToShellEvents(shell, state, controller, disposers, renderAllMo
                     renderAllMountedViews();
                 })
             );
+        } else if (topic === "core:fs:changed") {
+            disposers.push(shell.on(topic, (envelope) => controller.handleFsChangedEvent(envelope)));
         } else {
             disposers.push(shell.on(topic, controller.scheduleRefresh));
         }

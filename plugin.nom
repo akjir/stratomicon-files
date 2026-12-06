@@ -1,13 +1,13 @@
 NOM 1.0.0
 
 plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id stratomicon-files
     name "Stratomicon files"
     version 0.1.0
     description "Desktop dual-pane file explorer plugin modeled on Folio, Omafile, and Norton Commander using Stratomicon App Shell splits and tabs."
     origin external
-    permissions config:read config:write file:read file:write
+    permissions config:read config:write file:read file:write system_fs:read system_fs:write system_fs:trash os:launch
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/stratomicon-files.js"

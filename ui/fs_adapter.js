@@ -43,6 +43,7 @@ export function createFsAdapter(context) {
 function createSystemFsAdapter(context, systemFs) {
     const { shell } = context;
     let cachedHomePath = "";
+    let cachedSeparator = /** @type {"/" | "\\"} */ ("/");
 
     /** @returns {Promise<ExplorerCapabilities>} */
     const getCapabilities = async () => {
@@ -55,6 +56,7 @@ function createSystemFsAdapter(context, systemFs) {
         cachedHomePath = homePlace?.path ?? cachedHomePath;
         const platform = rawCaps?.platform || shell.getPlatformCapabilities?.()?.platform || "linux";
         const separator = rawCaps?.pathSeparator === "\\" ? "\\" : "/";
+        cachedSeparator = separator;
         return {
             canChmod: Boolean(rawCaps?.canChmod && typeof systemFs.setExecutable === "function"),
             canCompress: Boolean(rawCaps?.canCompress && typeof systemFs.compressEntries === "function"),
@@ -64,7 +66,7 @@ function createSystemFsAdapter(context, systemFs) {
             canOpenTerminal: Boolean(rawCaps?.canOpenTerminal && typeof systemFs.openTerminal === "function"),
             canOpenWith: Boolean(rawCaps?.canOpenWith && typeof systemFs.listOpenWithApps === "function"),
             canRecents: Boolean(rawCaps?.canRecents && typeof systemFs.listRecents === "function"),
-            canReveal: Boolean(shell.getPlatformCapabilities?.()?.revealInExplorerSupported),
+            canReveal: false,
             canTrash: Boolean(rawCaps?.canTrash && typeof systemFs.trashEntries === "function"),
             canWatch: Boolean(rawCaps?.canWatch && typeof systemFs.watchDirectory === "function"),
             canWrite: Boolean(rawCaps?.canWrite),
@@ -79,32 +81,42 @@ function createSystemFsAdapter(context, systemFs) {
     return {
         async cancelJob(jobId) {
             if (typeof systemFs.cancelJob === "function") {
-                await systemFs.cancelJob(jobId);
+                return Boolean(await systemFs.cancelJob(jobId));
             }
+            return false;
         },
-        async compressEntries(entries, archiveName, parentDir) {
+        async compressEntries(entries, archiveName, parentDir, options = {}) {
             if (typeof systemFs.compressEntries !== "function") {
                 throw new Error("Archive compression requires Stratomicon system_fs:write support.");
             }
             const targetArchive =
                 archiveName.includes("/") || archiveName.includes("\\")
                     ? archiveName
-                    : joinDirectoryPath(parentDir, archiveName, "system");
+                    : joinDirectoryPath(parentDir, archiveName, "system", cachedSeparator);
+            const lowerTarget = targetArchive.toLowerCase();
+            const format =
+                typeof options.format === "string" && options.format.length > 0
+                    ? options.format
+                    : lowerTarget.endsWith(".tar.gz") || lowerTarget.endsWith(".tgz")
+                      ? "tar.gz"
+                      : "zip";
+            const compressOptions = options.jobId ? { format, jobId: options.jobId } : { format };
             await systemFs.compressEntries(
                 entries.map((entry) => entry.path),
                 targetArchive,
-                { format: "zip" }
+                compressOptions
             );
         },
         async copyEntries(entries, targetDir, options = {}) {
             if (typeof systemFs.copyEntries !== "function") {
                 throw new Error("Copying entries requires Stratomicon system_fs:write support.");
             }
-            await systemFs.copyEntries(
+            const rawOutcomes = await systemFs.copyEntries(
                 entries.map((entry) => entry.path),
                 targetDir,
                 options
             );
+            return normalizeTransferOutcomes(rawOutcomes, entries, targetDir, cachedSeparator);
         },
         async createDirectory(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
@@ -124,21 +136,34 @@ function createSystemFsAdapter(context, systemFs) {
             }
             await systemFs.createFile(parentPath, name);
         },
-        async deletePermanently(entries) {
+        async deletePermanently(entries, options = {}) {
             if (typeof systemFs.deletePermanently !== "function") {
                 throw new Error("Permanent deletion requires Stratomicon system_fs:write support.");
             }
-            await systemFs.deletePermanently(entries.map((entry) => entry.path));
+            const deleteOptions = options.jobId ? { jobId: options.jobId } : undefined;
+            await systemFs.deletePermanently(
+                entries.map((entry) => entry.path),
+                deleteOptions
+            );
         },
         async duplicateEntries(entries, parentPath, siblingNames) {
             if (typeof systemFs.copyEntries !== "function") {
                 throw new Error("Duplicating entries requires Stratomicon system_fs:write support.");
             }
-            await systemFs.copyEntries(
+            const rawOutcomes = await systemFs.copyEntries(
                 entries.map((entry) => entry.path),
                 parentPath,
                 { conflictPolicy: "rename" }
             );
+            const result = normalizeTransferOutcomes(rawOutcomes, entries, parentPath, cachedSeparator);
+            if (result.succeeded.length === 0 && result.failed.length > 0) {
+                throw new Error(`Duplicate failed (${result.failed[0].errorCode ?? "operation_failed"}).`);
+            }
+            if (Array.isArray(rawOutcomes)) {
+                return result.succeeded.map(
+                    (outcome) => outcome.destinationPath?.split(/[\\/]/).pop() ?? outcome.sourcePath
+                );
+            }
             return entries.map((entry) => buildUniqueCopyName(entry.name, siblingNames));
         },
         async emptyTrash() {
@@ -226,6 +251,7 @@ function createSystemFsAdapter(context, systemFs) {
                 path: item.trashPath || item.id,
                 permissionsText: null,
                 sizeBytes: Number.isFinite(item.sizeBytes) ? item.sizeBytes : 0,
+                symlinkTarget: null,
                 trashId: item.id,
             }));
         },
@@ -233,11 +259,12 @@ function createSystemFsAdapter(context, systemFs) {
             if (typeof systemFs.moveEntries !== "function") {
                 throw new Error("Moving entries requires Stratomicon system_fs:write support.");
             }
-            await systemFs.moveEntries(
+            const rawOutcomes = await systemFs.moveEntries(
                 entries.map((entry) => entry.path),
                 targetDir,
                 options
             );
+            return normalizeTransferOutcomes(rawOutcomes, entries, targetDir, cachedSeparator);
         },
         async openEntry(entry, appId = null) {
             if (typeof systemFs.openWithApp === "function") {
@@ -259,7 +286,8 @@ function createSystemFsAdapter(context, systemFs) {
             if (typeof systemFs.renameEntry !== "function") {
                 throw new Error("Renaming entries requires Stratomicon system_fs:write support.");
             }
-            await systemFs.renameEntry(entry.path, newName);
+            const updated = await systemFs.renameEntry(entry.path, newName);
+            return updated && typeof updated === "object" ? normalizeSystemEntry(/** @type {SystemFsEntry} */ (updated)) : null;
         },
         async restoreTrashEntries(trashIds) {
             if (typeof systemFs.restoreTrashEntries !== "function") {
@@ -267,20 +295,23 @@ function createSystemFsAdapter(context, systemFs) {
             }
             await systemFs.restoreTrashEntries(trashIds);
         },
-        async revealInExplorer(entry) {
-            if (typeof context.transport?.revealFileInExplorer === "function") {
-                await context.transport.revealFileInExplorer(entry.path);
-            }
+        async revealInExplorer() {
+            throw new Error("Reveal in system explorer is only available for vault-relative entries.");
         },
         async searchDirectory(rootPath, rawQuery, options = {}) {
             const parsed = parseSearchQuery(rawQuery);
             if (typeof systemFs.searchDirectory === "function") {
-                const results = await systemFs.searchDirectory(rootPath, {
+                /** @type {{ extensions: string[], includeHidden: boolean, jobId?: string, maxResults: number, query: string }} */
+                const searchOptions = {
                     extensions: parsed.extensions,
                     includeHidden: Boolean(options.includeHidden),
                     maxResults: 500,
                     query: parsed.nameQuery,
-                });
+                };
+                if (typeof options.jobId === "string" && options.jobId.length > 0) {
+                    searchOptions.jobId = options.jobId;
+                }
+                const results = await systemFs.searchDirectory(rootPath, searchOptions);
                 return (Array.isArray(results) ? results : [])
                     .map((item) => normalizeSystemEntry(item))
                     .filter((item) => item !== null);
@@ -347,8 +378,58 @@ function normalizeSystemEntry(raw) {
         path: raw.path,
         permissionsText: typeof raw.permissionsText === "string" ? raw.permissionsText : null,
         sizeBytes: typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
+        symlinkTarget: typeof raw.symlinkTarget === "string" ? raw.symlinkTarget : null,
         trashId: null,
     };
+}
+
+/**
+ * Classifies host `SystemFsBatchOutcome[]` arrays into succeeded, skipped, and failed buckets.
+ * Synthesizes `"ok"` outcomes when a legacy mock returns `undefined`.
+ * @param {unknown} rawOutcomes Raw host transfer response.
+ * @param {ReadonlyArray<ExplorerEntry>} entries Submitted source entries.
+ * @param {string} targetDir Target directory path.
+ * @param {"/" | "\\"} separator Platform path separator.
+ * @returns {TransferBatchResult}
+ */
+function normalizeTransferOutcomes(rawOutcomes, entries, targetDir, separator) {
+    if (!Array.isArray(rawOutcomes)) {
+        const synthesized = entries.map((entry) => ({
+            destinationPath: joinDirectoryPath(targetDir, entry.name, "system", separator),
+            errorCode: null,
+            sourcePath: entry.path,
+            status: "ok",
+        }));
+        return { failed: [], outcomes: synthesized, skipped: [], succeeded: synthesized };
+    }
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const outcomes = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const succeeded = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const skipped = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const failed = [];
+    for (const raw of rawOutcomes) {
+        if (!raw || typeof raw !== "object" || typeof raw.sourcePath !== "string") {
+            continue;
+        }
+        const item = {
+            destinationPath: typeof raw.destinationPath === "string" ? raw.destinationPath : null,
+            errorCode: typeof raw.errorCode === "string" ? raw.errorCode : null,
+            sourcePath: raw.sourcePath,
+            status: typeof raw.status === "string" ? raw.status : "error",
+        };
+        outcomes.push(item);
+        if (item.status === "ok") {
+            succeeded.push(item);
+        } else if (item.status === "skipped") {
+            skipped.push(item);
+        } else {
+            failed.push(item);
+        }
+    }
+    return { failed, outcomes, skipped, succeeded };
 }
 
 /**
@@ -370,8 +451,18 @@ function normalizeSystemEntry(raw) {
  *   path: string,
  *   permissionsText: string | null,
  *   sizeBytes: number,
+ *   symlinkTarget: string | null,
  *   trashId: string | null,
  * }} ExplorerEntry
+ */
+
+/**
+ * @typedef {{
+ *   failed: Array<SystemFsBatchOutcome>,
+ *   outcomes: Array<SystemFsBatchOutcome>,
+ *   skipped: Array<SystemFsBatchOutcome>,
+ *   succeeded: Array<SystemFsBatchOutcome>,
+ * }} TransferBatchResult
  */
 
 /**
@@ -398,12 +489,12 @@ function normalizeSystemEntry(raw) {
 
 /**
  * @typedef {{
- *   cancelJob: (jobId: string) => Promise<void>,
- *   compressEntries: (entries: ReadonlyArray<ExplorerEntry>, archiveName: string, parentDir: string) => Promise<void>,
- *   copyEntries: (entries: ReadonlyArray<ExplorerEntry>, targetDir: string, options?: Record<string, unknown>) => Promise<void>,
+ *   cancelJob: (jobId: string) => Promise<boolean>,
+ *   compressEntries: (entries: ReadonlyArray<ExplorerEntry>, archiveName: string, parentDir: string, options?: { format?: string, jobId?: string }) => Promise<void>,
+ *   copyEntries: (entries: ReadonlyArray<ExplorerEntry>, targetDir: string, options?: { conflictPolicy?: string, jobId?: string }) => Promise<TransferBatchResult>,
  *   createDirectory: (parentPath: string, name: string) => Promise<void>,
  *   createFile: (parentPath: string, name: string) => Promise<void>,
- *   deletePermanently: (entries: ReadonlyArray<ExplorerEntry>) => Promise<void>,
+ *   deletePermanently: (entries: ReadonlyArray<ExplorerEntry>, options?: { jobId?: string }) => Promise<void>,
  *   duplicateEntries: (entries: ReadonlyArray<ExplorerEntry>, parentPath: string, siblingNames: Iterable<string>) => Promise<Array<string>>,
  *   emptyTrash: () => Promise<void>,
  *   getCapabilities: () => Promise<ExplorerCapabilities>,
@@ -412,13 +503,13 @@ function normalizeSystemEntry(raw) {
  *   listPlaces: () => Promise<Array<SystemPlaceEntry>>,
  *   listRecents: () => Promise<Array<ExplorerEntry>>,
  *   listTrash: () => Promise<Array<ExplorerEntry>>,
- *   moveEntries: (entries: ReadonlyArray<ExplorerEntry>, targetDir: string, options?: Record<string, unknown>) => Promise<void>,
+ *   moveEntries: (entries: ReadonlyArray<ExplorerEntry>, targetDir: string, options?: { conflictPolicy?: string, jobId?: string }) => Promise<TransferBatchResult>,
  *   openEntry: (entry: ExplorerEntry, appId?: string | null) => Promise<void>,
  *   openTerminal: (dirPath: string) => Promise<void>,
- *   renameEntry: (entry: ExplorerEntry, newName: string) => Promise<void>,
+ *   renameEntry: (entry: ExplorerEntry, newName: string) => Promise<ExplorerEntry | null>,
  *   restoreTrashEntries: (trashIds: Array<string>) => Promise<void>,
  *   revealInExplorer: (entry: ExplorerEntry) => Promise<void>,
- *   searchDirectory: (rootPath: string, rawQuery: string, options?: { includeHidden?: boolean }) => Promise<Array<ExplorerEntry>>,
+ *   searchDirectory: (rootPath: string, rawQuery: string, options?: { includeHidden?: boolean, jobId?: string }) => Promise<Array<ExplorerEntry>>,
  *   setExecutable: (entryPath: string, executable: boolean) => Promise<void>,
  *   trashEntries: (entries: ReadonlyArray<ExplorerEntry>) => Promise<void>,
  *   unwatchDirectory: (watchId: string) => Promise<void>,

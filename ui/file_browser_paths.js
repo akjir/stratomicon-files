@@ -57,6 +57,33 @@ export function buildUniqueCopyName(baseName, existingNames) {
 }
 
 /**
+ * Expands a leading `~`, `~/...`, or `~\...` shorthand against `homePath` using `separator`.
+ * @param {string} rawPath Candidate user-entered system path.
+ * @param {string} homePath Resolved absolute home directory path.
+ * @param {"/" | "\\"} [separator] Native platform separator.
+ * @returns {string}
+ */
+export function expandHomeShorthand(rawPath, homePath, separator = "/") {
+    const trimmed = String(rawPath ?? "").trim();
+    const cleanHome = String(homePath ?? "").replace(/[\\/]+$/, "");
+    if (!cleanHome) {
+        return trimmed;
+    }
+    if (trimmed === "~") {
+        return cleanHome;
+    }
+    if (!trimmed.startsWith("~/") && !trimmed.startsWith("~\\")) {
+        return trimmed;
+    }
+    const remainder = trimmed.slice(2).replace(/^[\\/]+/, "");
+    if (remainder.length === 0) {
+        return cleanHome;
+    }
+    const normalizedTail = separator === "\\" ? remainder.replace(/\//g, "\\") : remainder.replace(/\\/g, "/");
+    return `${cleanHome}${separator}${normalizedTail}`;
+}
+
+/**
  * Extracts a lowercase extension without leading dot (`""` for dotfiles or extensionless files).
  * @param {string} fileName Base filename.
  * @returns {string}
@@ -160,7 +187,11 @@ export function isSafeSystemPath(candidate) {
             return false;
         }
     }
-    const isPosix = candidate.startsWith("/") || candidate === "~" || candidate.startsWith("~/");
+    const isPosix =
+        candidate.startsWith("/") ||
+        candidate === "~" ||
+        candidate.startsWith("~/") ||
+        candidate.startsWith("~\\");
     const isWindows = WINDOWS_DRIVE_PATTERN.test(candidate);
     if (!isPosix && !isWindows) {
         return false;

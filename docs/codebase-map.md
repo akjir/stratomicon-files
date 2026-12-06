@@ -7,13 +7,14 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 - `docs/architecture.md`: Desktop architecture, standalone `ui/kit/` split, dual-mode System-FS/Vault flow, DAG, packaging parity, and remaining open boundaries.
 - `docs/codebase-map.md`: This file.
 - `docs/decisions/0001-desktop-explorer-and-host-boundaries.md`: ADR recording confirmed decisions (desktop System-FS spec + Vault fallback, WASM removal, standalone UI kit, dual Inspector + SVG placeholders).
+- `docs/decisions/0002-adopt-strat-plugin-030-and-system-fs.md`: ADR recording adoption of `STRAT-PLUGIN 0.3.0`, desktop host permissions (`system_fs:*`, `os:launch`), `High (Host access)` risk policy, and Linux MIME lookup fix.
 - `docs/specs/plugin-contract.md`: Normative `0.1.0` contract for `plugin.nom`, `rulesets/config.nom`, path security, App Shell slot integration, and UI behavior.
-- `docs/specs/stratomicon-host-api-extensions.md`: Implementation-ready specification for Stratomicon Core / Tauri Host (`context.systemFs`, `system_fs:*`, `os:launch`) and App Shell (`context_menu.js` submenus, Shell dialogs/popovers, icons).
+- `docs/specs/stratomicon-host-api-extensions.md`: Reference specification for Stratomicon Core / Tauri Host (`context.systemFs`, `system_fs:*`, `os:launch`) and App Shell (`context_menu.js` submenus, Shell dialogs/popovers, icons, `onExternalFileDrop`) implemented in `STRAT-PLUGIN 0.3.0`.
 - `docs/guides/development.md`: Testing, `.nomp` packaging, local Stratomicon installation, and manual verification walkthrough.
 
 ## 2. Runtime Package Root
 
-- `plugin.nom`: `NOM Base 1.0.0` / `STRAT-PLUGIN 0.2.0` external plugin manifest (`id stratomicon-files`, `version 0.1.0`, `origin external`, zero WASM, `tabs true`, 7 UI slots).
+- `plugin.nom`: `NOM Base 1.0.0` / `STRAT-PLUGIN 0.3.0` external plugin manifest (`id stratomicon-files`, `version 0.1.0`, `origin external`, zero WASM, `tabs true`, 7 UI slots, Vault + desktop System-FS permissions).
 - `rulesets/config.nom`: `STRAT-RULESET 0.5.0` schema for `stratomicon-files_config` (`sort_by`, `folders_first`, `view_mode`, `show_hidden`, `start_split`, `pinned_paths`, `hidden_places`).
 - `ui/`: Pure vanilla ES-module frontend and scoped stylesheet served directly from directory or `.nomp` package.
 
@@ -46,9 +47,9 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 
 ## 5. Tooling, Type Contracts, and Tests
 
-- `jsconfig.json`, `types/stratomicon-plugin.d.ts`: Static JSDoc/TS ambient contracts (including vertical split, pane-aware tabs, and proposed `SystemFsHostApi`).
+- `jsconfig.json`, `types/stratomicon-plugin.d.ts`: Static JSDoc/TS ambient contracts (including vertical split, pane-aware tabs, `onExternalFileDrop`, and `STRAT-PLUGIN 0.3.0` `SystemFsHostApi`).
 - `scripts/check-rules.py`: Automated hygiene, SPDX header, `AGENTS.md` budget, ES-module DAG cycle detection, forbidden sink, and size advisory checker.
-- `scripts/pack-plugin.sh`: Deterministic `.nomp` archive builder under `dist/plugins/` with `STRAT-PLUGIN 0.2.0` bounds checks and SHA-256 reporting.
+- `scripts/pack-plugin.sh`: Deterministic `.nomp` archive builder under `dist/plugins/` with `STRAT-PLUGIN 0.3.0` bounds checks and SHA-256 reporting.
 - `scripts/verify.sh`: Unified verification runner (`--fast` and full gates).
 - `tests/helpers/mock_dom.mjs`: Shared Mock DOM and mocked `ShellPluginContext` (vertical split, tabs, footers, right panel, optional `systemFs`).
 - `tests/kit_controllers.test.mjs`: Unit tests for all 6 `ui/kit/` modules.

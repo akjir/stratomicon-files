@@ -67,11 +67,18 @@ export function renderDetailsInspector(documentObject, container, model) {
           ? `Open with ${defaultApp.name}`
           : "Open externally";
 
-    const primaryButton = createElement(documentObject, "button", {
-        attrs: { "data-sf-inspector-open": entry.path },
-        className: "sf-inspector-cta",
-        type: "button",
-    });
+    const primaryDisabled =
+        !entry.isDir &&
+        (entry.trashId !== null ||
+            (model.capabilities.mode === "system" && !model.capabilities.canOpenWith));
+    const primaryButton = /** @type {HTMLButtonElement} */ (
+        createElement(documentObject, "button", {
+            attrs: { "data-sf-inspector-open": entry.path },
+            className: "sf-inspector-cta",
+            type: "button",
+        })
+    );
+    primaryButton.disabled = primaryDisabled;
     primaryButton.append(
         createElement(documentObject, "span", { textContent: primaryLabel }),
         createElement(documentObject, "span", { className: "sf-cta-return", textContent: "↵" })
@@ -97,6 +104,9 @@ function buildInspectorMetadataTable(documentObject, entry, model) {
         ["Permissions", entry.permissionsText || (entry.isReadonly ? "r--r--r--" : "Standard")],
         ["Location", entry.originalPath || entry.path || model.capabilities.homeLabel],
     ];
+    if (entry.isSymlink && entry.symlinkTarget) {
+        pairs.push(["Symlink target", entry.symlinkTarget]);
+    }
     for (const [label, value] of pairs) {
         list.append(
             createElement(documentObject, "dt", { textContent: label }),

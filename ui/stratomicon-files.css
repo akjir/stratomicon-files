@@ -202,6 +202,19 @@
     cursor: default;
 }
 
+.sf-truncated-banner {
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--border-subtle, var(--border));
+    background: var(--surface-alt);
+    color: var(--warn, var(--text-muted));
+    font-size: 11.5px;
+}
+
+.sf-inspector-cta:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
 .sf-pane-body {
     position: relative;
     flex: 1 1 auto;

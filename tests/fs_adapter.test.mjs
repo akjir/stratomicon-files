@@ -212,3 +212,165 @@ test("fs_adapter auto-upgrades to desktop System-FS mode when context.systemFs i
         ["copy", "trash", "restoreTrash", "emptyTrash", "terminal", "chmod", "compress"]
     );
 });
+
+test("fs_adapter handles System-FS batch outcomes, tar.gz compression, symlinks, jobId search, and Vault 0.3.0 APIs", async () => {
+    const captured = [];
+    const mockSystemFs = {
+        async cancelJob(jobId) {
+            captured.push({ jobId, op: "cancel" });
+            return true;
+        },
+        async compressEntries(paths, archivePath, options) {
+            captured.push({ archivePath, op: "compress", options, paths });
+            return { isDir: false, name: "bundle.tar.gz", path: archivePath, sizeBytes: 120 };
+        },
+        async copyEntries(sourcePaths, targetDir, options) {
+            captured.push({ op: "copy", options, sourcePaths, targetDir });
+            return [
+                {
+                    destinationPath: `${targetDir}/ok.txt`,
+                    errorCode: null,
+                    sourcePath: sourcePaths[0],
+                    status: "ok",
+                },
+                {
+                    destinationPath: null,
+                    errorCode: "system_fs_conflict",
+                    sourcePath: sourcePaths[1] ?? "/home/stefan/clash.txt",
+                    status: "error",
+                },
+            ];
+        },
+        getCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: true,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            return {
+                entries: [
+                    {
+                        childCount: null,
+                        createdAtMs: null,
+                        extension: "",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: true,
+                        mimeType: "",
+                        modifiedAtMs: 1796551000000,
+                        name: "latest-link",
+                        path: `${dirPath}/latest-link`,
+                        permissionsText: "rwxrwxrwx",
+                        sizeBytes: 12,
+                        symlinkTarget: "/home/stefan/releases/v2",
+                    },
+                ],
+                parentPath: "/",
+                path: dirPath,
+                truncated: true,
+            };
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+        },
+        async moveEntries(sourcePaths, targetDir, options) {
+            captured.push({ op: "move", options, sourcePaths, targetDir });
+            return [
+                {
+                    destinationPath: `${targetDir}/moved.txt`,
+                    errorCode: null,
+                    sourcePath: sourcePaths[0],
+                    status: "ok",
+                },
+            ];
+        },
+        async searchDirectory(rootPath, options) {
+            captured.push({ op: "search", options, rootPath });
+            return [];
+        },
+    };
+
+    const sysHarness = createMockPluginContext({ systemFs: mockSystemFs });
+    const sysAdapter = createFsAdapter(sysHarness.context);
+    const sysCaps = await sysAdapter.getCapabilities();
+    assert.equal(sysCaps.canReveal, false, "system mode must not expose vault-only revealInExplorer");
+
+    const listing = await sysAdapter.listDirectory("/home/stefan");
+    assert.equal(listing.truncated, true);
+    assert.equal(listing.entries[0].isSymlink, true);
+    assert.equal(listing.entries[0].symlinkTarget, "/home/stefan/releases/v2");
+
+    const copyResult = await sysAdapter.copyEntries(
+        [
+            { isDir: false, name: "ok.txt", path: "/home/stefan/ok.txt" },
+            { isDir: false, name: "clash.txt", path: "/home/stefan/clash.txt" },
+        ],
+        "/home/stefan/Target"
+    );
+    assert.equal(copyResult.succeeded.length, 1);
+    assert.equal(copyResult.failed.length, 1);
+    assert.equal(copyResult.failed[0].errorCode, "system_fs_conflict");
+
+    await sysAdapter.compressEntries(
+        [{ isDir: false, name: "ok.txt", path: "/home/stefan/ok.txt" }],
+        "bundle.tar.gz",
+        "/home/stefan"
+    );
+    const compressCall = captured.find((item) => item.op === "compress");
+    assert.equal(compressCall.options.format, "tar.gz");
+
+    await sysAdapter.searchDirectory("/home/stefan", "notes ext:md", { jobId: "search-1" });
+    const searchCall = captured.find((item) => item.op === "search");
+    assert.equal(searchCall.options.jobId, "search-1");
+    assert.equal(await sysAdapter.cancelJob("search-1"), true);
+
+    // Vault v1 0.3.0 entityId and context.files mutation parity.
+    const vaultOps = [];
+    const vaultHarness = createMockPluginContext({
+        files: [
+            { entityId: "ent-1", fileName: "note.nom", isNom: true, relativePath: "docs/note.nom", sizeBytes: 120 },
+            { entityId: null, fileName: "pic.png", isNom: false, relativePath: "pic.png", sizeBytes: 400 },
+        ],
+        folders: ["docs", "archive"],
+    });
+    vaultHarness.context.transport.deleteEntity = async (entityId) => {
+        vaultOps.push({ entityId, op: "deleteEntity" });
+    };
+    vaultHarness.context.files.copyVaultFile = async (source, target) => {
+        vaultOps.push({ op: "copyVaultFile", source, target });
+    };
+    vaultHarness.context.files.deleteVaultFile = async (rel) => {
+        vaultOps.push({ op: "deleteVaultFile", rel });
+    };
+    vaultHarness.context.files.deleteFolder = async (rel, opts) => {
+        vaultOps.push({ op: "deleteFolder", opts, rel });
+    };
+    vaultHarness.context.files.moveFolder = async (oldRel, newRel) => {
+        vaultOps.push({ newRel, oldRel, op: "moveFolder" });
+    };
+
+    const vaultAdapter = createFsAdapter(vaultHarness.context);
+    const docsList = await vaultAdapter.listDirectory("docs");
+    assert.equal(docsList.entries[0].documentId, "ent-1");
+    await vaultAdapter.deletePermanently([docsList.entries[0]]);
+    await vaultAdapter.deletePermanently([{ documentId: null, isDir: false, name: "pic.png", path: "pic.png" }]);
+    await vaultAdapter.deletePermanently([{ documentId: null, isDir: true, name: "archive", path: "archive" }]);
+    await vaultAdapter.moveEntries([{ documentId: null, isDir: true, name: "docs", path: "docs" }], "archive");
+    await vaultAdapter.copyEntries([{ documentId: null, isDir: false, name: "pic.png", path: "pic.png" }], "docs");
+    assert.deepEqual(
+        vaultOps.map((item) => item.op),
+        ["deleteEntity", "deleteVaultFile", "deleteFolder", "moveFolder", "copyVaultFile"]
+    );
+});

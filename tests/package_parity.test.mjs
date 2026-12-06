@@ -127,16 +127,24 @@ function collectDirectoryEntries(rootDir, prefix = "") {
     return collected;
 }
 
-test("plugin.nom conforms to STRAT-PLUGIN 0.2.0 external manifest invariants without WASM", () => {
+test("plugin.nom conforms to STRAT-PLUGIN 0.3.0 external manifest invariants without WASM", () => {
     const rawBytes = fs.readFileSync(MANIFEST_PATH);
     assert.ok(rawBytes.length <= 256 * 1024, "plugin.nom must stay <= 256 KiB");
     const manifest = rawBytes.toString("utf8");
 
     assert.ok(manifest.startsWith("NOM 1.0.0\n"), "manifest must begin with NOM 1.0.0");
-    assert.match(manifest, /plugin_spec\s+0\.2\.0/);
+    assert.match(manifest, /plugin_spec\s+0\.3\.0/);
     assert.match(manifest, /\bid\s+stratomicon-files\b/);
     assert.match(manifest, /\bversion\s+0\.1\.0\b/);
     assert.match(manifest, /\borigin\s+external\b/);
+    assert.match(manifest, /\bconfig:read\b/);
+    assert.match(manifest, /\bconfig:write\b/);
+    assert.match(manifest, /\bfile:read\b/);
+    assert.match(manifest, /\bfile:write\b/);
+    assert.match(manifest, /\bsystem_fs:read\b/);
+    assert.match(manifest, /\bsystem_fs:write\b/);
+    assert.match(manifest, /\bsystem_fs:trash\b/);
+    assert.match(manifest, /\bos:launch\b/);
     assert.doesNotMatch(manifest, /\brequired\s+true\b/);
     assert.doesNotMatch(manifest, /\bribbon_bottom\b/);
     assert.doesNotMatch(manifest, /\blog:read\b/);
@@ -166,7 +174,7 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
     assert.match(ruleset, /\bmax_args\s+64\b/);
 });
 
-test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.2.0 .nomp archive with unpacked SHA-256 parity", () => {
+test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.3.0 .nomp archive with unpacked SHA-256 parity", () => {
     assert.ok(fs.existsSync(DEFAULT_NOMP_PATH), "dist/plugins/stratomicon-files-0.1.0.nomp must exist");
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-pack-"));
     try {
@@ -178,7 +186,11 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.2.0 .nomp archive with
         const firstBytes = fs.readFileSync(DEFAULT_NOMP_PATH);
         const secondBytes = fs.readFileSync(secondArchive);
         assert.ok(firstBytes.length <= 32 * 1024 * 1024, ".nomp must stay <= 32 MiB");
-        assert.deepEqual(firstBytes, secondBytes, "packing must be deterministic byte-for-byte");
+        assert.equal(
+            firstBytes.equals(secondBytes),
+            true,
+            "packing must be deterministic byte-for-byte"
+        );
 
         const entries = parseZipArchive(firstBytes);
         assert.ok(entries.length <= 512, "entry count must stay <= 512");

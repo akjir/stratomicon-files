@@ -32,6 +32,12 @@ export function buildPaneDom(documentObject, paneId) {
     const pathBar = buildPathToolbar(documentObject, paneId);
     const searchBar = buildSearchBar(documentObject, paneId);
     const trashBanner = buildTrashBanner(documentObject, paneId);
+    const truncatedBanner = createElement(documentObject, "div", {
+        attrs: { "data-sf-truncated-banner": paneId },
+        className: "sf-truncated-banner",
+        hidden: true,
+        textContent: "Showing first 10,000 items (directory listing truncated).",
+    });
 
     const body = createElement(documentObject, "div", {
         attrs: { "data-sf-pane-body": paneId },
@@ -47,7 +53,7 @@ export function buildPaneDom(documentObject, paneId) {
     });
     body.append(contentHost, marqueeBox);
 
-    root.append(pathBar.bar, searchBar.bar, trashBanner.banner, body);
+    root.append(pathBar.bar, searchBar.bar, trashBanner.banner, truncatedBanner, body);
     return {
         addressInput: pathBar.addressInput,
         backButton: pathBar.backButton,
@@ -67,6 +73,7 @@ export function buildPaneDom(documentObject, paneId) {
         searchToggleButton: pathBar.searchToggleButton,
         splitButton: pathBar.splitButton,
         trashBanner: trashBanner.banner,
+        truncatedBanner,
         upButton: pathBar.upButton,
     };
 }
@@ -92,6 +99,7 @@ export function renderPane(documentObject, refs, model) {
     const isTrash = model.location.kind === "trash";
     refs.trashBanner.hidden = !isTrash;
     refs.emptyTrashButton.disabled = !model.capabilities.canTrash || model.visibleRows.length === 0;
+    refs.truncatedBanner.hidden = !model.truncated;
 
     if (model.viewMode === "grid") {
         renderGridView(documentObject, refs.contentHost, model);
@@ -624,6 +632,7 @@ function renderSearchStrip(refs, model) {
  *   searchToggleButton: HTMLButtonElement,
  *   splitButton: HTMLButtonElement,
  *   trashBanner: HTMLElement,
+ *   truncatedBanner: HTMLElement,
  *   upButton: HTMLButtonElement,
  * }} PaneDomRefs
  */
@@ -646,6 +655,7 @@ function renderSearchStrip(refs, model) {
  *   searchQuery: string,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   selectedIds: ReadonlySet<string>,
+ *   truncated: boolean,
  *   viewMode: "columns" | "grid" | "list",
  *   visibleRows: ReadonlyArray<VisiblePaneRow>,
  * }} PaneRenderModel

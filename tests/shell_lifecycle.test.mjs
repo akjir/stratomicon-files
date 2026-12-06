@@ -342,3 +342,414 @@ test("desktop System-FS mode exposes Open With submenu, Trash view, and Empty Tr
 
     handle.dispose();
 });
+
+test("desktop System-FS supports async right-click Open With, Inspector app launch, external OS drop, cancelable search, stable watches, and Trash safety", async () => {
+    const launched = [];
+    const copied = [];
+    const watched = [];
+    const unwatched = [];
+    const cancelledJobs = [];
+    const searchCalls = [];
+    const listedDirs = [];
+    const movedCalls = [];
+    /** @type {((error: Error) => void) | null} */
+    let pendingSearchReject = null;
+
+    const mockSystemFs = {
+        async cancelJob(jobId) {
+            cancelledJobs.push(jobId);
+            if (pendingSearchReject) {
+                const reject = pendingSearchReject;
+                pendingSearchReject = null;
+                reject(Object.assign(new Error("Search cancelled"), { code: "system_fs_job_cancelled" }));
+            }
+            return true;
+        },
+        async copyEntries(sourcePaths, targetDir, options) {
+            copied.push({ options, sourcePaths, targetDir });
+            if (sourcePaths.includes("/home/stefan/conflict.txt")) {
+                return [
+                    {
+                        destinationPath: null,
+                        errorCode: "system_fs_conflict",
+                        sourcePath: "/home/stefan/conflict.txt",
+                        status: "error",
+                    },
+                ];
+            }
+            return sourcePaths.map((src) => ({
+                destinationPath: `${targetDir}/${src.split("/").pop()}`,
+                errorCode: null,
+                sourcePath: src,
+                status: "ok",
+            }));
+        },
+        getCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: true,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            listedDirs.push(dirPath);
+            return {
+                entries: [
+                    {
+                        childCount: null,
+                        createdAtMs: 1796550000000,
+                        extension: "txt",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "text/plain; charset=utf-8",
+                        modifiedAtMs: 1796551000000,
+                        name: "notes.txt",
+                        path: `${dirPath}/notes.txt`,
+                        permissionsText: "rw-r--r--",
+                        sizeBytes: 42,
+                        symlinkTarget: null,
+                    },
+                    {
+                        childCount: null,
+                        createdAtMs: null,
+                        extension: "",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: true,
+                        mimeType: "",
+                        modifiedAtMs: 1796551000000,
+                        name: "current",
+                        path: `${dirPath}/current`,
+                        permissionsText: "rwxrwxrwx",
+                        sizeBytes: 12,
+                        symlinkTarget: "/opt/app/v2",
+                    },
+                ],
+                parentPath: "/",
+                path: dirPath,
+                truncated: true,
+            };
+        },
+        async listOpenWithApps(filePath) {
+            return [
+                { id: "org.gnome.TextEditor.desktop", isDefault: true, name: "Text Editor" },
+                { id: "code.desktop", isDefault: false, name: "VS Code" },
+            ].map((app) => ({ ...app, name: `${app.name}` }));
+        },
+        async listPlaces() {
+            return [
+                { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+                { icon: "documents", id: "documents", kind: "user_dir", label: "Documents", path: "/home/stefan/Documents" },
+            ];
+        },
+        async listRecents() {
+            return [];
+        },
+        async listTrash() {
+            return [
+                {
+                    deletedAtMs: 1796550000000,
+                    id: "/home/stefan/.local/share/Trash/info/old.txt.trashinfo",
+                    isDir: false,
+                    name: "old.txt",
+                    originalPath: "/home/stefan/old.txt",
+                    sizeBytes: 100,
+                    trashPath: "/home/stefan/.local/share/Trash/info/old.txt.trashinfo",
+                },
+            ];
+        },
+        async moveEntries(sourcePaths, targetDir) {
+            movedCalls.push({ sourcePaths, targetDir });
+            return sourcePaths.map((src) => ({
+                destinationPath: null,
+                errorCode: "system_fs_conflict",
+                sourcePath: src,
+                status: "error",
+            }));
+        },
+        async openTerminal() {},
+        async openWithApp(filePath, appId) {
+            launched.push({ appId, filePath });
+        },
+        async searchDirectory(rootPath, options) {
+            searchCalls.push({ options, rootPath });
+            if (options?.query === "slow") {
+                return new Promise((_resolve, reject) => {
+                    pendingSearchReject = reject;
+                });
+            }
+            return [];
+        },
+        async trashEntries() {},
+        async unwatchDirectory(watchId) {
+            unwatched.push(watchId);
+            return true;
+        },
+        async watchDirectory(dirPath) {
+            const id = `watch-${watched.length + 1}`;
+            watched.push({ dirPath, id });
+            return id;
+        },
+    };
+
+    const harness = createMockPluginContext({ systemFs: mockSystemFs });
+    const handle = await activate(harness.context);
+    const leftPanelHost = harness.context.documentObject.createElement("div");
+    const rightPanelHost = harness.context.documentObject.createElement("div");
+    harness.context.documentObject.body.append(leftPanelHost, rightPanelHost);
+    harness.registered.leftViews[0].mount(leftPanelHost);
+    harness.registered.rightViews[0].mount(rightPanelHost);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    // Truncated banner renders and watchDirectory is registered once (not torn down on refresh).
+    assert.ok(harness.viewportHosts.left.querySelector("[data-sf-truncated-banner]"));
+    assert.equal(watched.length, 1);
+    assert.equal(unwatched.length, 0);
+
+    // Emit scoped core:fs:changed for watch-1 -> refreshes directory without recreating watcher.
+    const countBeforeFsEvent = listedDirs.length;
+    harness.emitEvent("core:fs:changed", {
+        event: { changeKind: "modified", path: "/home/stefan/notes.txt", type: "system_fs_changed", watchId: "watch-1" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.ok(listedDirs.length > countBeforeFsEvent);
+    assert.equal(watched.length, 1, "unchanged directory must reuse existing OS watcher");
+    assert.equal(unwatched.length, 0);
+
+    // First right-click on unselected file loads Open With apps asynchronously before opening menu.
+    const notesRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
+    assert.ok(notesRow);
+    notesRow.dispatchEvent({ clientX: 50, clientY: 60, type: "contextmenu" });
+    await flushMicrotasks();
+    assert.equal(harness.contextMenus.length, 1);
+    const openWithSubmenu = harness.contextMenus[0].items.find((item) => item.label === "Open with");
+    assert.ok(openWithSubmenu && Array.isArray(openWithSubmenu.children) && openWithSubmenu.children.length === 2);
+
+    // Right panel Inspector honors selected Opens With dropdown value on primary CTA click.
+    const opensWithSelect = rightPanelHost.querySelector("[data-sf-opens-with]");
+    const openCtaBtn = rightPanelHost.querySelector("[data-sf-inspector-open]");
+    assert.ok(opensWithSelect && openCtaBtn);
+    opensWithSelect.value = "code.desktop";
+    openCtaBtn.click();
+    await flushMicrotasks();
+    assert.deepEqual(launched[0], { appId: "code.desktop", filePath: "/home/stefan/notes.txt" });
+
+    // Symlink entry displays Symlink target in Details Inspector.
+    const linkRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/current"]');
+    assert.ok(linkRow);
+    linkRow.click();
+    await flushMicrotasks();
+    assert.ok(rightPanelHost.textContent.includes("/opt/app/v2"));
+
+    // Empty pane context menu includes Open terminal here in System-FS mode.
+    const contentHost = harness.viewportHosts.left.querySelector('[data-sf-content-host="left"]');
+    contentHost.dispatchEvent({ clientX: 80, clientY: 120, type: "contextmenu" });
+    const emptyLabels = harness.contextMenus[harness.contextMenus.length - 1].items
+        .filter((item) => item.type !== "separator")
+        .map((item) => item.label);
+    assert.ok(emptyLabels.includes("Open terminal here"));
+
+    // External OS file drop copies files safely into target pane with conflictPolicy rename.
+    harness.triggerExternalFileDrop({
+        clientX: 100,
+        clientY: 100,
+        paneId: "left",
+        paths: ["/tmp/dropped.pdf"],
+    });
+    await flushMicrotasks();
+    assert.equal(copied.length, 1);
+    assert.deepEqual(copied[0].sourcePaths, ["/tmp/dropped.pdf"]);
+    assert.equal(copied[0].targetDir, "/home/stefan");
+    assert.equal(copied[0].options.conflictPolicy, "rename");
+
+    // Same-directory copy/paste sends conflictPolicy: "rename".
+    const notesRowForCopy = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
+    notesRowForCopy.click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(copied.length, 2);
+    assert.equal(copied[1].options.conflictPolicy, "rename");
+
+    // Cross-pane F6 move with system_fs_conflict reports error and must NOT push Undo.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(watched.length, 2);
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
+    const rightAddrInput = harness.viewportHosts.right.querySelector('[data-sf-address-input="right"]');
+    rightAddrInput.value = "/home/stefan/Documents";
+    rightAddrInput.dispatchEvent({ key: "Enter", type: "keydown" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
+    await flushMicrotasks();
+    const notesForMove = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
+    notesForMove.click();
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ key: "F6", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(movedCalls.length, 1);
+    const conflictStatus = harness.statusHistory[harness.statusHistory.length - 1];
+    assert.equal(conflictStatus.tone, "error");
+    assert.equal(conflictStatus.message, "Move failed (system_fs_conflict).");
+    assert.equal(conflictStatus.undoHandler, null);
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "z", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(movedCalls.length, 1, "failed move conflict must not push an Undo record");
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
+    await flushMicrotasks();
+    assert.ok(unwatched.includes("watch-2") || unwatched.includes("watch-3"), "closing split unwatches right pane");
+
+    // Address bar Escape cancels without navigating, and ~/Documents expands to /home/stefan/Documents.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
+    const addrInput = harness.viewportHosts.left.querySelector('[data-sf-address-input="left"]');
+    assert.ok(addrInput);
+    addrInput.value = "/invalid/should-not-navigate";
+    addrInput.dispatchEvent({ key: "Escape", type: "keydown" });
+    addrInput.dispatchEvent({ type: "blur" });
+    await flushMicrotasks();
+    assert.ok(!listedDirs.includes("/invalid/should-not-navigate"));
+
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
+    addrInput.value = "~/Documents";
+    addrInput.dispatchEvent({ key: "Enter", type: "keydown" });
+    await flushMicrotasks();
+    assert.ok(listedDirs.includes("/home/stefan/Documents"));
+
+    // Search passes jobId and Escape cancels an in-flight search job without error toast.
+    harness.context.documentObject.dispatchEvent({ key: "/", type: "keydown" });
+    const searchInput = harness.viewportHosts.left.querySelector('[data-sf-search-input="left"]');
+    searchInput.value = "slow";
+    searchInput.dispatchEvent({ type: "input" });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.ok(searchCalls.length >= 1 && typeof searchCalls[0].options.jobId === "string");
+    const statusCountBeforeCancel = harness.statusHistory.length;
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(cancelledJobs, [searchCalls[0].options.jobId]);
+    assert.equal(harness.statusHistory.length, statusCountBeforeCancel, "expected cancellation must not toast an error");
+
+    // Trash view omits unsafe Delete... menu item and double-click previews instead of launching .trashinfo.
+    const trashBtn = leftPanelHost.querySelector('[data-sf-view-kind="trash"]');
+    trashBtn.click();
+    await flushMicrotasks();
+    const trashRow = harness.viewportHosts.left.querySelector(
+        '[data-sf-entry-path="/home/stefan/.local/share/Trash/info/old.txt.trashinfo"]'
+    );
+    assert.ok(trashRow);
+    const launchCountBeforeTrashOpen = launched.length;
+    trashRow.dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    assert.equal(launched.length, launchCountBeforeTrashOpen, "double-clicking Trash item must not call openWithApp");
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+
+    trashRow.dispatchEvent({ clientX: 60, clientY: 60, type: "contextmenu" });
+    await flushMicrotasks();
+    const trashMenuLabels = harness.contextMenus[harness.contextMenus.length - 1].items
+        .filter((item) => item.type !== "separator")
+        .map((item) => item.label);
+    assert.ok(trashMenuLabels.includes("Restore"));
+    assert.ok(!trashMenuLabels.includes("Delete..."));
+
+    handle.dispose();
+    assert.ok(unwatched.length >= 1);
+});
+
+test("Vault 0.3.0 reactive entity/folder events refresh panes and partial host permissions gate UI cleanly", async () => {
+    const harness = createMockPluginContext({
+        files: [{ entityId: "ent-1", fileName: "alpha.nom", isNom: true, relativePath: "alpha.nom", sizeBytes: 50 }],
+        folders: ["drafts"],
+    });
+    const handle = await activate(harness.context);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+    assert.ok(harness.viewportHosts.left.textContent.includes("drafts"));
+
+    harness.setFolders([]);
+    harness.setFiles([
+        { entityId: "ent-2", fileName: "beta.nom", isNom: true, relativePath: "beta.nom", sizeBytes: 60 },
+    ]);
+    harness.emitEvent("core:entity:created", { event: { entityId: "ent-2", type: "entity_created" } });
+    harness.emitEvent("core:folder:deleted", { event: { relativePath: "drafts", type: "folder_deleted" } });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.ok(harness.viewportHosts.left.textContent.includes("beta.nom"));
+    assert.ok(!harness.viewportHosts.left.textContent.includes("drafts"));
+    handle.dispose();
+
+    // Partial desktop approval: system_fs:read approved without system_fs:write or os:launch.
+    const readOnlySystemFs = {
+        getCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: false,
+                canRead: true,
+                canRecents: true,
+                canTrash: false,
+                canWatch: false,
+                canWrite: false,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            return {
+                entries: [
+                    {
+                        childCount: null,
+                        createdAtMs: null,
+                        extension: "txt",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: true,
+                        isSymlink: false,
+                        mimeType: "text/plain; charset=utf-8",
+                        modifiedAtMs: null,
+                        name: "readonly.txt",
+                        path: `${dirPath}/readonly.txt`,
+                        permissionsText: "r--r--r--",
+                        sizeBytes: 10,
+                        symlinkTarget: null,
+                    },
+                ],
+                parentPath: "/",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+        },
+    };
+    const roHarness = createMockPluginContext({ systemFs: readOnlySystemFs });
+    const roHandle = await activate(roHarness.context);
+    const settingsHost = roHarness.context.documentObject.createElement("div");
+    roHarness.context.documentObject.body.appendChild(settingsHost);
+    roHarness.registered.settingsSections[0].mount(settingsHost);
+    roHarness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    const roRow = roHarness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/readonly.txt"]');
+    roRow.dispatchEvent({ clientX: 50, clientY: 50, type: "contextmenu" });
+    await flushMicrotasks();
+    const openItem = roHarness.contextMenus[0].items.find((item) => item.label === "Open externally");
+    assert.equal(openItem?.disabled, true);
+    assert.ok(settingsHost.textContent.includes("Read"));
+    roHandle.dispose();
+});

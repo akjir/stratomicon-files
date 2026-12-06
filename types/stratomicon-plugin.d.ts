@@ -18,7 +18,9 @@ interface PlatformCapabilities {
 
 interface VaultFileEntry {
     createdAtMs?: number | null;
-    documentId: string | null;
+    documentId?: string | null;
+    entityDirective?: string | null;
+    entityId?: string | null;
     fileName: string;
     isHidden?: boolean;
     isNom: boolean;
@@ -51,6 +53,7 @@ type ConfigValue = boolean | number | string | string[];
 
 interface PluginDescriptor {
     active: boolean;
+    approvedHostPermissions?: string[];
     description?: string;
     enabled: boolean;
     id: string;
@@ -60,6 +63,8 @@ interface PluginDescriptor {
     packageSha256?: string | null;
     permissions?: string[];
     required: boolean;
+    riskCategory?: string;
+    riskLabel?: string;
     riskLevel: string;
     status: string;
     version?: string;
@@ -78,8 +83,8 @@ interface PluginConfigApi {
 }
 
 interface PluginFilesApi {
-    copyVaultFile?: (sourceRelativePath: string, targetRelativePath: string) => Promise<unknown>;
-    deleteFolder?: (relativePath: string, options?: { recursive?: boolean }) => Promise<unknown>;
+    copyVaultFile?: (sourceRelativePath: string, targetRelativePath: string) => Promise<VaultFileEntry | unknown>;
+    deleteFolder?: (relativePath: string, options?: boolean | { recursive?: boolean }) => Promise<unknown>;
     deleteVaultFile?: (relativePath: string) => Promise<unknown>;
     moveFolder?: (oldRelativePath: string, newRelativePath: string) => Promise<unknown>;
     moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<{
@@ -189,24 +194,31 @@ interface SystemFsCapabilities {
     platform: string;
 }
 
+interface SystemFsBatchOutcome {
+    destinationPath: string | null;
+    errorCode: string | null;
+    sourcePath: string;
+    status: string;
+}
+
 interface SystemFsHostApi {
-    cancelJob?: (jobId: string) => Promise<void>;
+    cancelJob?: (jobId: string) => Promise<boolean | void>;
     compressEntries?: (
         paths: string[],
         targetArchivePath: string,
         options?: { format?: string; jobId?: string }
-    ) => Promise<unknown>;
+    ) => Promise<SystemFsEntry | unknown>;
     copyEntries?: (
         sourcePaths: string[],
         targetDir: string,
         options?: { conflictPolicy?: string; jobId?: string }
-    ) => Promise<unknown>;
+    ) => Promise<SystemFsBatchOutcome[] | unknown>;
     createDirectory?: (parentPath: string, name: string) => Promise<SystemFsEntry | unknown>;
     createFile?: (parentPath: string, name: string) => Promise<SystemFsEntry | unknown>;
-    deletePermanently?: (paths: string[], options?: { jobId?: string }) => Promise<unknown>;
-    emptyTrash?: () => Promise<unknown>;
+    deletePermanently?: (paths: string[], options?: { jobId?: string }) => Promise<null | unknown>;
+    emptyTrash?: () => Promise<null | unknown>;
     getCapabilities?: () => SystemFsCapabilities | Promise<SystemFsCapabilities>;
-    listDirectory: (path: string, options?: { includeHidden?: boolean }) => Promise<SystemDirListing>;
+    listDirectory?: (path: string, options?: { includeHidden?: boolean }) => Promise<SystemDirListing>;
     listOpenWithApps?: (path: string) => Promise<SystemAppInfo[]>;
     listPlaces?: () => Promise<SystemPlaceEntry[]>;
     listRecents?: (options?: { limit?: number }) => Promise<SystemFsEntry[]>;
@@ -215,33 +227,35 @@ interface SystemFsHostApi {
         sourcePaths: string[],
         targetDir: string,
         options?: { conflictPolicy?: string; jobId?: string }
-    ) => Promise<unknown>;
-    openTerminal?: (directoryPath: string) => Promise<unknown>;
-    openWithApp?: (path: string, appId: string | null) => Promise<unknown>;
+    ) => Promise<SystemFsBatchOutcome[] | unknown>;
+    openTerminal?: (directoryPath: string) => Promise<null | unknown>;
+    openWithApp?: (path: string, appId?: string | null) => Promise<null | unknown>;
     renameEntry?: (path: string, newName: string) => Promise<SystemFsEntry | unknown>;
-    restoreTrashEntries?: (ids: string[]) => Promise<unknown>;
+    restoreTrashEntries?: (ids: string[]) => Promise<null | unknown>;
     searchDirectory?: (
         rootPath: string,
-        options: {
+        options?: {
             extensions?: string[];
             includeHidden?: boolean;
             jobId?: string;
             maxResults?: number;
-            query: string;
+            query?: string;
         }
     ) => Promise<SystemFsEntry[]>;
-    setExecutable?: (path: string, executable: boolean) => Promise<unknown>;
+    setExecutable?: (path: string, executable: boolean) => Promise<SystemFsEntry | unknown>;
     statPath?: (path: string) => Promise<SystemFsEntry | null>;
-    trashEntries?: (paths: string[]) => Promise<unknown>;
-    unwatchDirectory?: (watchId: string) => Promise<void>;
-    watchDirectory?: (path: string) => Promise<string>;
+    trashEntries?: (paths: string[]) => Promise<null | unknown>;
+    unwatchDirectory?: (watchId: string) => Promise<boolean | void>;
+    watchDirectory?: (path: string) => Promise<string | null>;
 }
 
 interface ScopedPluginTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
     createDocument?: (request: Record<string, unknown>) => Promise<unknown>;
+    createEntity?: (request: Record<string, unknown>) => Promise<unknown>;
     createFolder?: (relativePath: string) => Promise<string[]>;
     deleteDocument?: (documentId: string) => Promise<unknown>;
+    deleteEntity?: (entityId: string) => Promise<unknown>;
     hasEventStream?: boolean;
     invokePluginCommand?: (
         pluginId: string,

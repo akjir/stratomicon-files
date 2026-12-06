@@ -9,6 +9,7 @@
 import {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
+    expandHomeShorthand,
     extractLocationTitle,
     extractLowercaseExtension,
     getParentPath,
@@ -54,6 +55,7 @@ export const VIEWPORT_ID = "stratomicon-files:files-browser";
 export {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
+    expandHomeShorthand,
     extractLocationTitle,
     extractLowercaseExtension,
     getParentPath,

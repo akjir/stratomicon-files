@@ -255,7 +255,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
             const crumb = target?.closest?.("[data-sf-crumb-path]");
             if (crumb) {
                 const nextPath = crumb.getAttribute("data-sf-crumb-path") ?? "";
-                actions.navigateToPlace(nextPath);
+                actions.navigatePanePath(paneId, nextPath);
                 return;
             }
             actions.openAddressEditor(paneId);
@@ -270,7 +270,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
                 actions.commitAddressBar(paneId, refs.addressInput.value);
             } else if (event.key === "Escape") {
                 event.preventDefault();
-                actions.commitAddressBar(paneId, refs.addressInput.value);
+                actions.cancelAddressEditor(paneId);
             }
         },
         { signal }
@@ -318,7 +318,15 @@ function bindContentDelegationListeners(options) {
                 const path = inspectOpenBtn.getAttribute("data-sf-inspector-open");
                 const row = state.panes[paneId].visibleRows.find((item) => item.entry.path === path);
                 if (row) {
-                    actions.menuActions.openEntry(paneId, row.entry, null);
+                    const inspectorScope = inspectOpenBtn.closest("[data-sf-columns-inspector]") ?? refs.contentHost;
+                    const selectEl = /** @type {HTMLSelectElement | null} */ (
+                        inspectorScope.querySelector("[data-sf-opens-with]")
+                    );
+                    const chosenAppId =
+                        selectEl && typeof selectEl.value === "string" && selectEl.value.length > 0
+                            ? selectEl.value
+                            : null;
+                    actions.menuActions.openEntry(paneId, row.entry, chosenAppId);
                 }
                 return;
             }

@@ -20,9 +20,9 @@ import {
 const MAX_RECENTS = 40;
 const MAX_VAULT_ENTRIES = 20_000;
 const SPECIAL_PLACE_ICONS = Object.freeze({
-    documents: "document",
+    documents: "documents",
     downloads: "download",
-    music: "audio",
+    music: "music",
     pictures: "image",
     videos: "video",
 });
@@ -79,13 +79,17 @@ export function createVaultFallbackAdapter(context) {
     };
 
     return {
-        async cancelJob() {},
+        async cancelJob() {
+            return false;
+        },
         async compressEntries() {
             throw new Error("Compress requires Stratomicon desktop system_fs:write host support.");
         },
         async copyEntries(entries, targetDir) {
             const projection = await loadVaultProjection(true);
             const targetSiblings = collectChildNames(projection, targetDir);
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const outcomes = [];
             for (const entry of entries) {
                 if (entry.isDir) {
                     throw new Error("Copying folders requires Stratomicon system_fs:write support.");
@@ -94,13 +98,16 @@ export function createVaultFallbackAdapter(context) {
                     ? buildUniqueCopyName(entry.name, targetSiblings)
                     : entry.name;
                 targetSiblings.add(targetName.toLowerCase());
-                await copySingleVaultFile(
-                    entry.path,
-                    joinDirectoryPath(targetDir, targetName, "vault"),
-                    files,
-                    transport
-                );
+                const destinationPath = joinDirectoryPath(targetDir, targetName, "vault");
+                await copySingleVaultFile(entry.path, destinationPath, files, transport);
+                outcomes.push({
+                    destinationPath,
+                    errorCode: null,
+                    sourcePath: entry.path,
+                    status: "ok",
+                });
             }
+            return { failed: [], outcomes, skipped: [], succeeded: outcomes };
         },
         async createDirectory(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
@@ -197,9 +204,18 @@ export function createVaultFallbackAdapter(context) {
             if (targetDir !== "" && !isSafeVaultRelativePath(targetDir)) {
                 throw new Error("Invalid target folder path.");
             }
+            /** @type {Array<SystemFsBatchOutcome>} */
+            const outcomes = [];
             for (const entry of entries) {
-                await moveSingleVaultEntry(entry, targetDir, files);
+                const destinationPath = await moveSingleVaultEntry(entry, targetDir, files);
+                outcomes.push({
+                    destinationPath,
+                    errorCode: null,
+                    sourcePath: entry.path,
+                    status: "ok",
+                });
             }
+            return { failed: [], outcomes, skipped: [], succeeded: outcomes };
         },
         async openEntry(entry) {
             recordRecent(entry);
@@ -221,7 +237,7 @@ export function createVaultFallbackAdapter(context) {
                     throw new Error("Folder renaming is unavailable in this host.");
                 }
                 await files.renameFolder(entry.path, newName);
-                return;
+                return null;
             }
             if (typeof files?.moveVaultFile !== "function") {
                 throw new Error("File renaming is unavailable in this host.");
@@ -231,6 +247,7 @@ export function createVaultFallbackAdapter(context) {
             if (nextPath !== entry.path) {
                 await files.moveVaultFile(entry.path, nextPath);
             }
+            return null;
         },
         async restoreTrashEntries() {
             throw new Error("Restoring from Trash requires Stratomicon system_fs:trash host support.");
@@ -348,6 +365,7 @@ function buildVaultDirectoryProjection(rawFiles, rawFolders, includeHidden) {
             path: folderPath,
             permissionsText: null,
             sizeBytes: 0,
+            symlinkTarget: null,
             trashId: null,
         };
         folderEntries.push(folderEntry);
@@ -441,6 +459,10 @@ async function deleteSingleVaultEntry(entry, filesApi, transport) {
         }
         throw new Error("Deleting folders requires Stratomicon deleteFolder or system_fs:write support.");
     }
+    if (entry.documentId && typeof transport?.deleteEntity === "function") {
+        await transport.deleteEntity(entry.documentId);
+        return;
+    }
     if (entry.documentId && typeof transport?.deleteDocument === "function") {
         await transport.deleteDocument(entry.documentId);
         return;
@@ -492,15 +514,16 @@ async function loadRawVaultSnapshot(transport, shell) {
 }
 
 /**
- * Moves one vault file or folder into `targetDir`.
+ * Moves one vault file or folder into `targetDir` and returns the destination vault-relative path.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Entry to move.
  * @param {string} targetDir Target vault-relative folder (`""` for root).
  * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
+ * @returns {Promise<string>}
  */
 async function moveSingleVaultEntry(entry, targetDir, filesApi) {
     const targetPath = joinDirectoryPath(targetDir, entry.name, "vault");
     if (targetPath === entry.path) {
-        return;
+        return targetPath;
     }
     if (entry.isDir) {
         if (targetDir === entry.path || targetDir.startsWith(`${entry.path}/`)) {
@@ -508,7 +531,7 @@ async function moveSingleVaultEntry(entry, targetDir, filesApi) {
         }
         if (typeof filesApi?.moveFolder === "function") {
             await filesApi.moveFolder(entry.path, targetPath);
-            return;
+            return targetPath;
         }
         throw new Error("Moving folders requires Stratomicon moveFolder or system_fs:write support.");
     }
@@ -516,6 +539,7 @@ async function moveSingleVaultEntry(entry, targetDir, filesApi) {
         throw new Error("Moving files is unavailable in this host.");
     }
     await filesApi.moveVaultFile(entry.path, targetPath);
+    return targetPath;
 }
 
 /**
@@ -535,10 +559,16 @@ function normalizeVaultFile(raw, includeHidden) {
     const slashIndex = raw.relativePath.lastIndexOf("/");
     const name = raw.fileName || (slashIndex >= 0 ? raw.relativePath.slice(slashIndex + 1) : raw.relativePath);
     const extension = extractLowercaseExtension(name);
+    const entityId =
+        typeof raw.entityId === "string"
+            ? raw.entityId
+            : typeof raw.documentId === "string"
+              ? raw.documentId
+              : null;
     return {
         childCount: null,
         createdAtMs: typeof raw.createdAtMs === "number" ? raw.createdAtMs : null,
-        documentId: typeof raw.documentId === "string" ? raw.documentId : null,
+        documentId: entityId,
         extension,
         isDir: false,
         isExecutable: false,
@@ -553,6 +583,7 @@ function normalizeVaultFile(raw, includeHidden) {
         path: raw.relativePath,
         permissionsText: null,
         sizeBytes: typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
+        symlinkTarget: null,
         trashId: null,
     };
 }

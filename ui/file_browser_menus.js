@@ -10,8 +10,10 @@
  * Builds the context menu when right-clicking empty space inside a directory pane.
  * @param {{
  *   actions: MenuActionHandlers,
+ *   canOpenTerminal?: boolean,
  *   canPaste: boolean,
  *   canWrite: boolean,
+ *   currentDirPath?: string | null,
  *   isSplit: boolean,
  *   paneId: ViewportPaneId,
  *   showHidden: boolean,
@@ -19,8 +21,18 @@
  * @returns {Array<ContextMenuItem>}
  */
 export function buildEmptyPaneContextMenu(options) {
-    const { actions, canPaste, canWrite, isSplit, paneId, showHidden } = options;
-    return [
+    const {
+        actions,
+        canOpenTerminal = false,
+        canPaste,
+        canWrite,
+        currentDirPath = null,
+        isSplit,
+        paneId,
+        showHidden,
+    } = options;
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
         {
             disabled: !canWrite,
             icon: "folder-plus",
@@ -41,6 +53,18 @@ export function buildEmptyPaneContextMenu(options) {
             onSelect: () => actions.paste(paneId),
             shortcut: "Ctrl+V",
         },
+    ];
+    if (canOpenTerminal && typeof currentDirPath === "string" && currentDirPath.length > 0) {
+        items.push(
+            { type: "separator" },
+            {
+                icon: "terminal",
+                label: "Open terminal here",
+                onSelect: () => actions.openTerminal(currentDirPath),
+            }
+        );
+    }
+    items.push(
         { type: "separator" },
         {
             icon: "split-vertical",
@@ -57,8 +81,9 @@ export function buildEmptyPaneContextMenu(options) {
             icon: "refresh",
             label: "Refresh",
             onSelect: () => actions.refreshPane(paneId),
-        },
-    ];
+        }
+    );
+    return items;
 }
 
 /**
@@ -278,9 +303,12 @@ function buildFileEntryMenu(entry, options) {
     const defaultApp = openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
     const openLabel = defaultApp ? `Open with ${defaultApp.name}` : "Open externally";
 
+    const openDisabled = capabilities.mode === "system" && !capabilities.canOpenWith;
+
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
+            disabled: openDisabled,
             label: openLabel,
             onSelect: () => actions.openEntry(paneId, entry, defaultApp?.id ?? null),
             shortcut: "↵",
@@ -492,22 +520,9 @@ function buildTrashEntryMenu(entry, options) {
         },
         { type: "separator" },
         {
-            label: "Copy",
-            onSelect: () => actions.copyToClipboard(selectedEntries),
-            shortcut: "Ctrl+C",
-        },
-        {
             label: "Copy path",
             onSelect: () => actions.copyPath(entry),
             shortcut: "Ctrl+Shift+C",
-        },
-        { type: "separator" },
-        {
-            danger: true,
-            disabled: !capabilities.canDeleteNonNom,
-            label: "Delete...",
-            onSelect: () => actions.deleteEntriesPermanently(paneId, selectedEntries),
-            shortcut: "Delete",
         },
     ];
 }
