@@ -9,10 +9,6 @@
 
 import { getSelectedEntries, resolvePaneViewMode } from "./file_browser_controller.js";
 import { getParentPath, isSameOrDescendantPath, normalizePathForCompare } from "./file_browser_model.js";
-import { isEditableTarget, readBoundingRect } from "./kit/dom_helpers.js";
-import { computeNormalizedRect, selectByMarqueeRect } from "./kit/selection_engine.js";
-import { createShortcutManager } from "./kit/shortcut_manager.js";
-import { getActiveTab, setTabFocusPath } from "./kit/split_workspace.js";
 
 const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]));
 const MARQUEE_THRESHOLD_PX = 5;
@@ -22,7 +18,7 @@ const MARQUEE_THRESHOLD_PX = 5;
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
- *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   dragController: PointerDragController,
  *   globalObject?: Record<string, unknown>,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
@@ -70,14 +66,17 @@ export function bindPaneInteractions(options) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject?: Document,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
  * }} options Shortcut manager dependencies.
- * @returns {import("./kit/shortcut_manager.js").ShortcutManager}
+ * @returns {ShortcutManager}
  */
 export function createExplorerShortcutManager(options) {
     const { controller, documentObject, overlays, shell, state } = options;
+    const { isEditableTarget } = state.ui.dom;
+    const { createShortcutManager } = state.ui.shortcuts;
+    const { getActiveTab } = state.ui.splitWorkspace;
     const { actions } = controller;
     const focused = () => state.workspace.focusedPaneId;
     const selected = () => getSelectedEntries(state, focused());
@@ -93,7 +92,7 @@ export function createExplorerShortcutManager(options) {
     const canActOnSelectedItem = (event) =>
         !isInteractiveControlTarget(resolveShortcutTarget(event, documentObject)) && primarySelected() !== null;
 
-    /** @type {Array<import("./kit/shortcut_manager.js").ShortcutBinding>} */
+    /** @type {Array<ShortcutBinding>} */
     const bindings = [
         { action: () => actions.moveSelection(focused(), -1, { extend: false }), combo: "ArrowUp", description: "Previous item", section: "MOVING AROUND" },
         { action: () => actions.moveSelection(focused(), 1, { extend: false }), combo: "ArrowDown", description: "Next item", section: "MOVING AROUND" },
@@ -284,10 +283,12 @@ export function createExplorerShortcutManager(options) {
  * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
  * @param {number} pointerX Viewport pointer X coordinate.
  * @param {number} pointerY Viewport pointer Y coordinate.
- * @param {import("./kit/pointer_drag.js").PointerDragSnapshot} session Active drag session.
- * @returns {import("./kit/pointer_drag.js").ResolvedDropTarget | null}
+ * @param {PointerDragSnapshot} session Active drag session.
+ * @returns {ResolvedDropTarget | null}
  */
 export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
+    const { readBoundingRect } = state.ui.dom;
+    const { getActiveTab } = state.ui.splitWorkspace;
     const canDropDirectory = canDropSessionIntoDirectory(state, session);
 
     // 1. Check Trash and Places drop targets in sidebar.
@@ -308,7 +309,8 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
                 pointerX,
                 pointerY,
                 session,
-                state.capabilities
+                state.capabilities,
+                readBoundingRect
             );
             if (sidebarMatch) {
                 return sidebarMatch;
@@ -336,6 +338,7 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
             pointerY,
             session,
             state.capabilities,
+            readBoundingRect,
             scrollContainer
         );
         if (dirMatch) {
@@ -411,7 +414,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
- *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   dragController: PointerDragController,
  *   globalObject?: Record<string, unknown>,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
@@ -591,7 +594,7 @@ function bindSearchBarListeners(refs, paneId, actions, signal) {
 /**
  * Checks whether the current drag session can legally drop into a directory target.
  * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
- * @param {import("./kit/pointer_drag.js").PointerDragSnapshot} session Active drag session.
+ * @param {PointerDragSnapshot} session Active drag session.
  * @returns {boolean}
  */
 function canDropSessionIntoDirectory(state, session) {
@@ -641,9 +644,10 @@ function clampRectToViewport(rect, clipRect) {
  * Collects visible bounding rectangles for `[data-sf-entry-path]` elements clipped to `clipRect`.
  * @param {HTMLElement} container Pane content host.
  * @param {{ bottom: number, left: number, right: number, top: number } | null} clipRect Visible viewport rect.
+ * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
  * @returns {Array<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>}
  */
-function collectVisibleItemRects(container, clipRect) {
+function collectVisibleItemRects(container, clipRect, readBoundingRect) {
     const rects = [];
     for (const node of container.querySelectorAll("[data-sf-entry-path]")) {
         const id = node.getAttribute("data-sf-entry-path");
@@ -664,12 +668,21 @@ function collectVisibleItemRects(container, clipRect) {
  * @param {Element} root Container root to search.
  * @param {number} pointerX Pointer viewport X coordinate.
  * @param {number} pointerY Pointer viewport Y coordinate.
- * @param {import("./kit/pointer_drag.js").PointerDragSnapshot} session Active drag session.
+ * @param {PointerDragSnapshot} session Active drag session.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
+ * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
  * @param {HTMLElement | null} [scrollContainer] Optional scroll container for edge auto-scroll.
- * @returns {import("./kit/pointer_drag.js").ResolvedDropTarget | null}
+ * @returns {ResolvedDropTarget | null}
  */
-function findDropDirectoryInRoot(root, pointerX, pointerY, session, capabilities, scrollContainer = null) {
+function findDropDirectoryInRoot(
+    root,
+    pointerX,
+    pointerY,
+    session,
+    capabilities,
+    readBoundingRect,
+    scrollContainer = null
+) {
     const candidates = root.querySelectorAll("[data-sf-drop-dir]");
     const scrollClips = Boolean(
         scrollContainer &&
@@ -738,7 +751,7 @@ function isPointInside(rect, x, y) {
  * Returns true when `targetPath` is a valid drop target for at least one dragged item in `session`.
  * Blocks dropping onto self/descendant folders and no-op move drops onto the items' current parent.
  * @param {string} targetPath Candidate drop directory path.
- * @param {import("./kit/pointer_drag.js").PointerDragSnapshot} session Active drag session.
+ * @param {PointerDragSnapshot} session Active drag session.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @returns {boolean}
  */
@@ -809,7 +822,7 @@ function resolveShortcutTarget(event, documentObject) {
  * @param {HTMLElement} itemEl Dragged item DOM element.
  * @param {ViewportPaneId} paneId Owning pane ID.
  * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
- * @param {import("./kit/pointer_drag.js").PointerDragController} dragController Pointer drag controller.
+ * @param {PointerDragController} dragController Pointer drag controller.
  */
 function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragController) {
     const entryPath = itemEl.getAttribute("data-sf-entry-path");
@@ -864,6 +877,9 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
  */
 function startMarqueeSelection(startEvent, options) {
     const { controller, documentObject, globalObject, onMarqueeEnd, paneId, refs, signal, state } = options;
+    const { readBoundingRect } = state.ui.dom;
+    const { computeNormalizedRect, selectByMarqueeRect } = state.ui.selection;
+    const { setTabFocusPath } = state.ui.splitWorkspace;
     const startX = Number.isFinite(startEvent.clientX) ? startEvent.clientX : 0;
     const startY = Number.isFinite(startEvent.clientY) ? startEvent.clientY : 0;
     const activePointerId = startEvent.pointerId;
@@ -918,7 +934,7 @@ function startMarqueeSelection(startEvent, options) {
             if (scrollTop !== cachedScrollTop || scrollLeft !== cachedScrollLeft) {
                 cachedScrollTop = scrollTop;
                 cachedScrollLeft = scrollLeft;
-                cachedItemRects = collectVisibleItemRects(refs.contentHost, scrollClipRect);
+                cachedItemRects = collectVisibleItemRects(refs.contentHost, scrollClipRect, readBoundingRect);
             }
             const rawBox = computeNormalizedRect(startX, startY, clientX, clientY);
             const clippedBox = clampRectToViewport(rawBox, scrollClipRect);

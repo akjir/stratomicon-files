@@ -7,6 +7,8 @@
  * context menus, and optional desktop System-FS host capability API.
  */
 
+import { STRATOMICON_UI } from "./stratomicon_ui.mjs";
+
 const WHITESPACE_SPLIT_PATTERN = /\s+/;
 
 /**
@@ -996,6 +998,7 @@ export function createMockPluginContext(options = {}) {
         plugin: pluginDescriptor,
         shell,
         transport,
+        ui: "ui" in options ? options.ui : STRATOMICON_UI,
     };
     if (options.systemFs) {
         contextObject.systemFs = options.systemFs;

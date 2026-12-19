@@ -225,17 +225,17 @@ onExternalFileDrop?: (payload: {
 }) => void;
 ```
 
-## 5. Shared UI Kit Extraction Blueprint (`ui/kit/` -> `stratomicon-ui`)
+## 5. Shared UI Kit Integration (`stratomicon-ui` / `context.ui`)
 
-`stratomicon-files` implements its reusable UI controllers inside `ui/kit/` with zero plugin-specific coupling so they can be promoted into a standalone vanilla ES-module UI kit shared by `app-base`, `stratomicon-files`, and future plugins:
+The six reusable UI controllers incubated in `stratomicon-files` now live inside Stratomicon under `frontend/stratomicon-ui/` (`STRATOMICON_UI`, `version: "1.0.0"`) with companion stylesheet `frontend/stratomicon-ui/stratomicon-ui.css` linked in `frontend/index.html` and injected as deeply frozen `context.ui` across UI plugins, `.nom` handlers, and file handlers (see [ADR 0003](../decisions/0003-host-provided-stratomicon-ui.md)):
 
-| Module (`ui/kit/`) | Shared Responsibility | Overlap with `app-base` |
-| :--- | :--- | :--- |
-| `dom_helpers.js` | Safe DOM factories, SVG namespace builder, accessible button helpers. | `workspace_dom.js`, `shell_icons.js` |
-| `split_workspace.js` | Dual-pane `left`/`right` tab state, `onMoveTab` reorder/cross-pane/drop-to-split, empty-pane collapse with right-to-left promotion, per-pane navigation history. | `workspace_model.js`, `workspace_pane_state.js`, `navigation_controller.js` |
-| `selection_engine.js` | Multi-select state machine (`Click`, `Shift+Click`, `Ctrl+Click`, `Ctrl+Space`, `Ctrl+A`, cursor move without selection change, marquee box hit-test). | Future multi-file selection in `app-base` explorer |
-| `pointer_drag.js` | Pointer-capture drag controller with threshold, floating multi-item ghost, Move vs Ctrl-Copy mode, edge auto-scroll, Escape cancel, click suppression, and arbitrary registered drop zones. | Generalizes `app-base`'s `file_tree_drag.js` |
-| `overlay_service.js` | Unified Dialog / Prompt / Confirm / Popover / Shortcuts Modal facade delegating to `shell.showDialog`/`shell.showPopover` when present and falling back to safe DOM overlays. | Quick Switcher, confirm dialogs, future shortcut cheatsheets |
-| `shortcut_manager.js` | Active-viewport and `isModalOpen()` guarded keyboard dispatcher plus structured keybinding catalog renderer (`<kbd>` badges). | `app-base` global shortcut handler + Raw edit shortcut card |
+| Module (`frontend/stratomicon-ui/`) | `context.ui` Namespace | Shared Responsibility | Overlap with `app-base` |
+| :--- | :--- | :--- | :--- |
+| `dom_helpers.js` | `context.ui.dom` | Safe DOM factories, SVG namespace builder, `<kbd>` badges, editable-target check, bounding-rect helper. | `workspace_dom.js`, `shell_icons.js` |
+| `split_workspace.js` | `context.ui.splitWorkspace` | Dual-pane `left`/`right` tab state (`tabIdPrefix`, `defaultTitle`, generic `location.kind`), `onMoveTab` reorder/cross-pane/drop-to-split, empty-pane collapse with right-to-left promotion, per-pane navigation history. | `workspace_model.js`, `workspace_pane_state.js`, `navigation_controller.js` |
+| `selection_engine.js` | `context.ui.selection` | Multi-select state machine (`Click`, `Shift+Click`, `Ctrl+Click`, `Ctrl+Space`, `Ctrl+A`, cursor move without selection change, marquee box hit-test). | Future multi-file selection in `app-base` explorer |
+| `pointer_drag.js` | `context.ui.pointerDrag` | Pointer-capture drag controller with threshold, floating multi-item ghost, Move vs Ctrl-Copy mode, edge auto-scroll, Escape cancel, click suppression, and arbitrary registered drop zones. | Generalizes `app-base`'s `file_tree_drag.js` |
+| `overlay_service.js` | `context.ui.overlays` | Unified Dialog / Prompt / Confirm / Choice / Popover / Shortcuts Modal facade delegating to `shell.showDialog`/`shell.showPopover` when present and falling back to safe DOM overlays. | Quick Switcher, confirm dialogs, future shortcut cheatsheets |
+| `shortcut_manager.js` | `context.ui.shortcuts` | Active-viewport and `isModalOpen()` guarded keyboard dispatcher plus keycap formatter. | `app-base` global shortcut handler + Raw edit shortcut card |
 
-**Versioning strategy for external plugins:** Once stabilized across `app-base` and `stratomicon-files`, either publish `stratomicon-ui` as a standalone zero-dependency vanilla ES-module package vendored into `.nomp` archives (zero host-version lock-in) or serve it from Stratomicon under an explicitly versioned read-only contract (`/ui-lib/v1/`).
+**Delivered runtime contract:** Stratomicon serves `frontend/stratomicon-ui/stratomicon-ui.css` directly from `frontend/index.html` and injects deeply frozen `context.ui` (`version: "1.0.0"`) so plugins consume shared primitives without bundling duplicate copies inside `.nomp` archives.

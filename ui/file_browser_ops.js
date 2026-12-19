@@ -22,8 +22,6 @@ import {
     partitionTransferEntries,
     runTransferBatch,
 } from "./file_browser_transfer.js";
-import { clearSelection } from "./kit/selection_engine.js";
-import { getActiveTab, getOppositePaneId } from "./kit/split_workspace.js";
 
 const MAX_STAT_CONCURRENCY = 16;
 const MAX_UNDO_HISTORY = 30;
@@ -38,9 +36,9 @@ const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
  *   getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>,
  *   globalObject: Record<string, unknown> | undefined,
  *   lifecycleSignal: AbortSignal,
- *   navigatePane: (paneId: ViewportPaneId, location: import("./kit/split_workspace.js").WorkspaceLocation) => Promise<void>,
+ *   navigatePane: (paneId: ViewportPaneId, location: WorkspaceLocation) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   refreshAllPanes: () => Promise<void>,
  *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
  * }} deps Operation dependencies.
@@ -59,6 +57,9 @@ export function createFileOperations(deps) {
         refreshAllPanes,
         state,
     } = deps;
+    const uiDom = state.ui.dom;
+    const { clearSelection } = state.ui.selection;
+    const { getActiveTab, getOppositePaneId } = state.ui.splitWorkspace;
     let undoInProgress = false;
 
     const pushUndoAction = (action) => {
@@ -262,7 +263,7 @@ export function createFileOperations(deps) {
                         : [];
 
                 const renderPreviewBody = (apps) => {
-                    renderDetailsInspector(documentObject, container, {
+                    renderDetailsInspector(documentObject, uiDom, container, {
                         capabilities: state.capabilities,
                         openWithApps: apps,
                         selectedEntries: [entry],

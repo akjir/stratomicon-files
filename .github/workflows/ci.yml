@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify and package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout stratomicon-files
+        uses: actions/checkout@v4
+        with:
+          path: stratomicon-files
+
+      - name: Checkout Stratomicon (stratomicon-ui host package)
+        uses: actions/checkout@v4
+        with:
+          path: stratomicon
+          repository: akjir/stratomicon
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run verification gates
+        working-directory: stratomicon-files
+        env:
+          STRATOMICON_UI_PATH: ${{ github.workspace }}/stratomicon/frontend/stratomicon-ui/index.js
+        run: ./scripts/verify.sh

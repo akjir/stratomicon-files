@@ -52,7 +52,7 @@ fi
 echo "[2/4] Building deterministic .nomp package..."
 ./scripts/pack-plugin.sh
 
-echo "[3/4] Running Node UI, kit, adapter, and package parity tests..."
+echo "[3/4] Running Node UI, adapter, and package parity tests..."
 node --test tests/*.test.mjs
 
 echo "[4/4] Running static JSDoc/TypeScript check..."

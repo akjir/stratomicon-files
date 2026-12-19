@@ -6,6 +6,7 @@ This guide covers testing, `.nomp` packaging, local Stratomicon installation, an
 
 - Python 3 (for `scripts/check-rules.py` and deterministic `.nomp` packaging).
 - Node.js (uses the built-in `node --test` runner; zero npm packages required).
+- Sibling checkout of `akjir/stratomicon` at `../stratomicon` (or `STRATOMICON_UI_PATH` pointing to `stratomicon/frontend/stratomicon-ui/index.js`) so Node tests load Stratomicon's real `stratomicon-ui` package (`context.ui`).
 - Optional: TypeScript (`tsc`) for static JSDoc checking against `jsconfig.json` and `types/stratomicon-plugin.d.ts`.
 
 ## 2. Packaging a Deterministic `.nomp` Archive
@@ -17,7 +18,7 @@ Build `dist/plugins/stratomicon-files-0.1.0.nomp` (or pass a custom output file 
 ./scripts/pack-plugin.sh /tmp/stratomicon-files-0.1.0.nomp
 ```
 
-The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, `ui/kit/*`), enforces `STRAT-PLUGIN 0.3.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest.
+The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`), enforces `STRAT-PLUGIN 0.3.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest. Shared `stratomicon-ui` modules and `.skit-*` styles come directly from Stratomicon (`context.ui` and `stratomicon-ui.css`).
 
 ## 3. Verification Gates
 

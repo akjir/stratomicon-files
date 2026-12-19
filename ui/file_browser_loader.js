@@ -17,8 +17,6 @@ import {
     sortEntries,
 } from "./file_browser_model.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
-import { clearSelection, reconcileSelection, selectSingle } from "./kit/selection_engine.js";
-import { getActiveTab, setTabFocusPath } from "./kit/split_workspace.js";
 
 const FS_EVENT_DEBOUNCE_MS = 50;
 const MAX_SUBTREE_CONCURRENCY = 6;
@@ -45,6 +43,8 @@ export function createPaneLoader(deps) {
         state,
         syncSelectionView,
     } = deps;
+    const { clearSelection, reconcileSelection, selectSingle } = state.ui.selection;
+    const { getActiveTab, setTabFocusPath } = state.ui.splitWorkspace;
 
     const isPaneStale = (paneId, expectedEpoch) =>
         lifecycleSignal.aborted ||
@@ -290,7 +290,7 @@ export function createPaneLoader(deps) {
                 return "aborted";
             }
             rebuildVisibleRows(paneId);
-            const focusedTarget = applyPendingFocusPath(paneState);
+            const focusedTarget = applyPendingFocusPath(paneState, selectSingle);
             if (focusedTarget !== null) {
                 setTabFocusPath(state.workspace, paneId, focusedTarget);
             }
@@ -485,9 +485,10 @@ function appendExpandedDescendants(childrenMap, expandedDirs, parentPath, depth,
 /**
  * Consumes `paneState.pendingFocusPath` after visible rows rebuild and selects it if present.
  * @param {import("./file_browser_controller.js").PaneRuntimeState} paneState Mutable pane state.
+ * @param {StratomiconUiSelectionApi["selectSingle"]} selectSingle Host selection helper.
  * @returns {string | null}
  */
-function applyPendingFocusPath(paneState) {
+function applyPendingFocusPath(paneState, selectSingle) {
     const targetPath = paneState.pendingFocusPath;
     if (targetPath === null) {
         return null;
@@ -558,7 +559,7 @@ function buildVisiblePlaces(rawPlaces, config, capabilities) {
 
 /**
  * Prunes out-of-tree expanded paths and returns only currently reachable expanded directories.
- * @param {import("./kit/split_workspace.js").WorkspaceTab} tab Active tab.
+ * @param {WorkspaceTab} tab Active tab.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @returns {Array<string>}
  */
@@ -585,7 +586,7 @@ function collectReachableExpandedDirs(tab, capabilities) {
 /**
  * Fetches entries for `tab` depending on whether it shows a directory, Recents, Trash, or Search.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
- * @param {import("./kit/split_workspace.js").WorkspaceTab} tab Active tab.
+ * @param {WorkspaceTab} tab Active tab.
  * @param {boolean} includeHidden Whether hidden entries remain visible.
  * @param {string | null} searchJobId Optional active search job identifier for cancellation.
  * @returns {Promise<{ entries: Array<import("./fs_adapter.js").ExplorerEntry>, truncated: boolean }>}

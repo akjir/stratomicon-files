@@ -1779,3 +1779,19 @@ test("display and handling fixes cover shifted shortcuts, context menu suspensio
 
     handle.dispose();
 });
+
+test("activate rejects cleanly when host-provided context.ui (stratomicon-ui) is missing or incomplete", async () => {
+    const missingUiHarness = createMockPluginContext({ ui: null });
+    await assert.rejects(
+        () => activate(missingUiHarness.context),
+        /context\.ui/i,
+        "activate must reject with a clear error when context.ui is absent"
+    );
+
+    const incompleteUiHarness = createMockPluginContext({ ui: { dom: {} } });
+    await assert.rejects(
+        () => activate(incompleteUiHarness.context),
+        /context\.ui/i,
+        "activate must reject when context.ui lacks required sub-namespaces"
+    );
+});

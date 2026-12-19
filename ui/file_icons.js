@@ -11,7 +11,6 @@ import {
     extractLowercaseExtension,
     stripControlCharacters,
 } from "./file_browser_model.js";
-import { createSvgIcon, SVG_NAMESPACE } from "./kit/dom_helpers.js";
 
 const CATEGORY_TO_ICON = Object.freeze({
     archive: "archive",
@@ -273,27 +272,29 @@ const UI_ICON_TUPLES = buildIconAttributeTuples(UI_ICON_SHAPES);
 /**
  * Creates a small inline SVG icon for an explorer entry based on its file category.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.
  * @param {string} [extraClass] Extra CSS class names.
  * @returns {Element}
  */
-export function createEntryRowIcon(documentObject, entry, extraClass = "") {
+export function createEntryRowIcon(documentObject, uiDom, entry, extraClass = "") {
     const category = classifyFileCategory(entry);
     const token = CATEGORY_TO_ICON[category] ?? "file";
-    return createUiIcon(documentObject, token, `sf-cat-${category} ${extraClass}`.trim());
+    return createUiIcon(documentObject, uiDom, token, `sf-cat-${category} ${extraClass}`.trim());
 }
 
 /**
  * Creates a large Folio-aligned SVG placeholder graphic (folder silhouette or badged file card)
  * used in Grid view, Columns/Details preview, Right panel Inspector, and Quick Preview modal.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.
  * @param {"preview" | "tile"} [variant] Visual sizing preset.
  * @returns {Element}
  */
-export function createPreviewPlaceholderSvg(documentObject, entry, variant = "tile") {
+export function createPreviewPlaceholderSvg(documentObject, uiDom, entry, variant = "tile") {
     const category = classifyFileCategory(entry);
-    const createSvgNode = createSvgNodeFactory(documentObject);
+    const createSvgNode = createSvgNodeFactory(documentObject, uiDom.SVG_NAMESPACE);
     const svg = createSvgNode("svg");
     svg.setAttribute("class", `sf-placeholder-svg sf-placeholder-${variant} sf-cat-${category}`);
     svg.setAttribute("viewBox", "0 0 120 96");
@@ -312,13 +313,14 @@ export function createPreviewPlaceholderSvg(documentObject, entry, variant = "ti
 /**
  * Creates a compact monochrome 24x24 UI icon from the local icon registry.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {string} iconName Canonical UI icon name.
  * @param {string} [extraClass] Optional extra CSS class names.
  * @returns {Element}
  */
-export function createUiIcon(documentObject, iconName, extraClass = "") {
+export function createUiIcon(documentObject, uiDom, iconName, extraClass = "") {
     const shapes = UI_ICON_SHAPES.get(iconName) ?? UI_ICON_SHAPES.get("file");
-    return createSvgIcon(documentObject, shapes, {
+    return uiDom.createSvgIcon(documentObject, shapes, {
         className: `sf-ui-icon ${extraClass}`.trim(),
         fill: "none",
         strokeWidth: "1.75",
@@ -426,11 +428,12 @@ function buildIconAttributeTuples(shapeMap) {
 /**
  * Returns an SVG node factory using `createElementNS` when supported by `documentObject`.
  * @param {Document} documentObject DOM document factory.
+ * @param {string} svgNamespace Canonical SVG XML namespace URI.
  * @returns {(tag: string) => Element}
  */
-function createSvgNodeFactory(documentObject) {
+function createSvgNodeFactory(documentObject, svgNamespace) {
     return typeof documentObject.createElementNS === "function"
-        ? (tag) => documentObject.createElementNS(SVG_NAMESPACE, tag)
+        ? (tag) => documentObject.createElementNS(svgNamespace, tag)
         : (tag) => documentObject.createElement(tag);
 }
 

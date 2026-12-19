@@ -39,12 +39,6 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_icons.js",
     "ui/fs_adapter.js",
     "ui/fs_adapter_vault.js",
-    "ui/kit/dom_helpers.js",
-    "ui/kit/overlay_service.js",
-    "ui/kit/pointer_drag.js",
-    "ui/kit/selection_engine.js",
-    "ui/kit/shortcut_manager.js",
-    "ui/kit/split_workspace.js",
     "ui/stratomicon-files.css",
     "ui/stratomicon-files.js",
 ];
@@ -217,6 +211,7 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.3.0 .nomp archive with
             assert.ok(!entry.name.startsWith("scripts/"), "scripts dir must be excluded");
             assert.ok(!entry.name.startsWith("tests/"), "tests dir must be excluded");
             assert.ok(!entry.name.startsWith("types/"), "types dir must be excluded");
+            assert.ok(!entry.name.startsWith("ui/kit/"), "ui/kit/ must not be bundled; Stratomicon provides context.ui");
             assert.ok(entry.name !== "AGENTS.md", "AGENTS.md must be excluded");
             assert.ok(
                 entry.name !== "stratomicon-files.code-workspace",

@@ -22,26 +22,6 @@ import {
 } from "./file_browser_model.js";
 import { createFileOperations } from "./file_browser_ops.js";
 import { createFsAdapter } from "./fs_adapter.js";
-import { clearSelection, createSelectionState } from "./kit/selection_engine.js";
-import {
-    activateTab,
-    buildShellTabsPayload,
-    canGoBack,
-    canGoForward,
-    closeSplit,
-    closeTab,
-    createSplitWorkspace,
-    getActiveTab,
-    getPane,
-    getTabFocusPath,
-    goBack,
-    goForward,
-    moveTab,
-    navigateTab,
-    openSplit,
-    openTab,
-    setTabFocusPath,
-} from "./kit/split_workspace.js";
 
 /**
  * Clears any queued coalesced reactive refresh timers stored on `state`.
@@ -63,9 +43,10 @@ export function clearRefreshTimer(state) {
 
 /**
  * Creates the monomorphic root state object for one plugin activation lifecycle.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {ExplorerRuntimeState}
  */
-export function createInitialExplorerState() {
+export function createInitialExplorerState(ui) {
     return {
         capabilities: {
             canChmod: false,
@@ -96,8 +77,8 @@ export function createInitialExplorerState() {
         leftRefs: null,
         mountCleanups: new Set(),
         panes: {
-            left: createPaneRuntimeState(),
-            right: createPaneRuntimeState(),
+            left: createPaneRuntimeState(ui),
+            right: createPaneRuntimeState(ui),
         },
         places: [],
         placesEpoch: 0,
@@ -107,16 +88,21 @@ export function createInitialExplorerState() {
         settingsRefs: null,
         startSplitApplied: false,
         statusNode: null,
+        ui,
         undoStack: [],
-        workspace: createSplitWorkspace({ kind: "directory", path: "", title: "Vault" }),
+        workspace: ui.splitWorkspace.createSplitWorkspace(
+            { kind: "directory", path: "", title: "Vault" },
+            { tabIdPrefix: "sf-tab" }
+        ),
     };
 }
 
 /**
  * Creates the monomorphic per-pane runtime state.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {PaneRuntimeState}
  */
-export function createPaneRuntimeState() {
+export function createPaneRuntimeState(ui) {
     return {
         activeSearchJobId: null,
         editingAddress: false,
@@ -131,7 +117,7 @@ export function createPaneRuntimeState() {
         refreshEpoch: 0,
         searchTimerId: null,
         selectedOpenWithAppId: null,
-        selection: createSelectionState(),
+        selection: ui.selection.createSelectionState(),
         truncated: false,
         visibleRows: [],
         watchId: null,
@@ -167,7 +153,7 @@ export function getSelectedEntries(state, paneId) {
  * @returns {"columns" | "grid" | "list"}
  */
 export function resolvePaneViewMode(state, paneId) {
-    const tab = getActiveTab(state.workspace, paneId);
+    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
     return tab?.viewMode ? normalizeViewMode(tab.viewMode) : state.config.viewMode;
 }
 
@@ -177,7 +163,7 @@ export function resolvePaneViewMode(state, paneId) {
  *   context: ShellPluginContext,
  *   documentObject: Document,
  *   lifecycleSignal: AbortSignal,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   pluginId: string,
  *   renderAll: () => void,
  *   renderChromeOnly: () => void,
@@ -201,6 +187,25 @@ export function createFileExplorerController(options) {
         state,
     } = options;
     const { config, globalObject, log, shell } = context;
+    const { clearSelection } = state.ui.selection;
+    const {
+        activateTab,
+        buildShellTabsPayload,
+        canGoBack,
+        canGoForward,
+        closeSplit,
+        closeTab,
+        getActiveTab,
+        getPane,
+        getTabFocusPath,
+        goBack,
+        goForward,
+        moveTab,
+        navigateTab,
+        openSplit,
+        openTab,
+        setTabFocusPath,
+    } = state.ui.splitWorkspace;
     const adapter = createFsAdapter(context);
 
     /** @type {(paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void} */
@@ -230,6 +235,7 @@ export function createFileExplorerController(options) {
         }
         shell.setTabsState(
             buildShellTabsPayload(state.workspace, {
+                defaultTitle: "Files",
                 onActivate: (paneId, tabId) => void handleActivateTab(paneId, tabId),
                 onClose: (paneId, tabId) => void handleCloseTab(paneId, tabId),
                 onContextMenu: (paneId, tabId, event) => tabContextMenuHandler(paneId, tabId, event),
@@ -617,7 +623,7 @@ export function createFileExplorerController(options) {
         }
         for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
             loader.cancelPaneSearchJob(paneId);
-            resetPaneRuntimeState(state.panes[paneId]);
+            resetPaneRuntimeState(state.panes[paneId], clearSelection);
         }
         if (resetTabsToRoot) {
             const rootLocation = state.workspace.defaultLocation;
@@ -731,7 +737,7 @@ export function createFileExplorerController(options) {
  * Normalizes a partial target location into a complete `WorkspaceLocation`.
  * @param {{ kind?: "directory" | "recents" | "trash", path?: string, title?: string, tooltip?: string }} rawLocation Raw location.
  * @param {string} homeLabel Fallback root display label.
- * @returns {import("./kit/split_workspace.js").WorkspaceLocation}
+ * @returns {WorkspaceLocation}
  */
 function normalizeTargetLocation(rawLocation, homeLabel) {
     const kind =
@@ -747,8 +753,9 @@ function normalizeTargetLocation(rawLocation, homeLabel) {
 /**
  * Clears mutable directory/selection/app caches on one pane while bumping async epochs.
  * @param {PaneRuntimeState} paneState Mutable pane runtime state.
+ * @param {StratomiconUiSelectionApi["clearSelection"]} clearSelection Host selection helper.
  */
-function resetPaneRuntimeState(paneState) {
+function resetPaneRuntimeState(paneState, clearSelection) {
     paneState.refreshEpoch += 1;
     paneState.openWithAppsEpoch += 1;
     paneState.editingAddress = false;
@@ -765,7 +772,7 @@ function resetPaneRuntimeState(paneState) {
 
 /**
  * Returns the active cursor path, or the first selected entry path when no cursor is set.
- * @param {import("./kit/selection_engine.js").SelectionState} selection Pane selection state.
+ * @param {SelectionState} selection Pane selection state.
  * @returns {string | null}
  */
 function resolveCurrentFocusPath(selection) {
@@ -780,8 +787,8 @@ function resolveCurrentFocusPath(selection) {
 
 /**
  * Determines which entry should receive focus when navigating from `previousLocation` to `targetLocation`.
- * @param {import("./kit/split_workspace.js").WorkspaceLocation | null} previousLocation Departed location.
- * @param {import("./kit/split_workspace.js").WorkspaceLocation | null} targetLocation Destination location.
+ * @param {WorkspaceLocation | null} previousLocation Departed location.
+ * @param {WorkspaceLocation | null} targetLocation Destination location.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active filesystem capabilities.
  * @param {string | null} fallbackFocusPath Remembered history focus path when not leaving a child folder.
  * @returns {string | null}
@@ -803,7 +810,7 @@ function resolveReturnFocusPath(previousLocation, targetLocation, capabilities, 
 
 /**
  * Restores a previously captured tab and selection snapshot after a failed directory fetch.
- * @param {import("./kit/split_workspace.js").WorkspaceTab | null} tab Target tab.
+ * @param {WorkspaceTab | null} tab Target tab.
  * @param {PaneRuntimeState} paneState Target pane state.
  * @param {NavigationSnapshot | null} snapshot Captured pre-navigation snapshot.
  */
@@ -826,7 +833,7 @@ function restoreTabAndSelection(tab, paneState, snapshot) {
 
 /**
  * Captures a lightweight snapshot of tab history and pane selection for navigation rollback.
- * @param {import("./kit/split_workspace.js").WorkspaceTab | null} tab Active tab.
+ * @param {WorkspaceTab | null} tab Active tab.
  * @param {PaneRuntimeState} paneState Active pane state.
  * @returns {NavigationSnapshot | null}
  */
@@ -853,10 +860,10 @@ function snapshotTabAndSelection(tab, paneState) {
  *   anchorId: string | null,
  *   cursorId: string | null,
  *   expandedDirs: Set<string>,
- *   history: Array<import("./kit/split_workspace.js").WorkspaceLocation>,
+ *   history: Array<WorkspaceLocation>,
  *   historyFocusPaths: Array<string | null>,
  *   historyIndex: number,
- *   location: import("./kit/split_workspace.js").WorkspaceLocation,
+ *   location: WorkspaceLocation,
  *   searchOpen: boolean,
  *   searchQuery: string,
  *   selectedIds: Set<string>,
@@ -878,7 +885,7 @@ function snapshotTabAndSelection(tab, paneState) {
  *   refreshEpoch: number,
  *   searchTimerId: ReturnType<typeof setTimeout> | null,
  *   selectedOpenWithAppId: string | null,
- *   selection: import("./kit/selection_engine.js").SelectionState,
+ *   selection: SelectionState,
  *   truncated: boolean,
  *   visibleRows: Array<import("./file_browser_pane_view.js").VisiblePaneRow>,
  *   watchId: string | null,
@@ -907,8 +914,9 @@ function snapshotTabAndSelection(tab, paneState) {
  *   settingsRefs: import("./file_browser_chrome_view.js").SettingsRefs | null,
  *   startSplitApplied: boolean,
  *   statusNode: HTMLElement | null,
+ *   ui: Readonly<StratomiconUiApi>,
  *   undoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
- *   workspace: import("./kit/split_workspace.js").SplitWorkspaceState,
+ *   workspace: SplitWorkspaceState,
  * }} ExplorerRuntimeState
  */
 

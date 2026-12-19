@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import {
     buildLeftFooterDom,
     buildLeftPanelDom,
@@ -23,6 +24,8 @@ import {
     scrollPaneCursorIntoView,
     syncPaneSelectionDom,
 } from "../ui/file_browser_pane_view.js";
+
+const UI_DOM = STRATOMICON_UI.dom;
 
 function createCapabilities(overrides = {}) {
     return {
@@ -126,7 +129,7 @@ test("inspector disables primary CTA for trashed folders, trashed files, and Sys
     const container = documentObject.createElement("div");
     documentObject.body.appendChild(container);
 
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities(),
         openWithApps: [],
         selectedEntries: [],
@@ -142,7 +145,7 @@ test("inspector disables primary CTA for trashed folders, trashed files, and Sys
         path: "/home/stefan/.local/share/Trash/files/old-folder",
         trashId: "trash-dir-1",
     });
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities(),
         openWithApps: [],
         selectedEntries: [trashedFolder],
@@ -154,7 +157,7 @@ test("inspector disables primary CTA for trashed folders, trashed files, and Sys
 
     // Normal folder remains enabled even when System-FS lacks canOpenWith.
     const normalFolder = createEntry({ childCount: 0, isDir: true, name: "projects", path: "/home/stefan/projects" });
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities({ canOpenWith: false }),
         openWithApps: [],
         selectedEntries: [normalFolder],
@@ -172,7 +175,7 @@ test("inspector disables primary CTA for trashed folders, trashed files, and Sys
         path: "/home/stefan/.local/share/Trash/files/deleted.txt",
         trashId: "trash-file-1",
     });
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities({ canOpenWith: true }),
         openWithApps: [{ id: "nvim", isDefault: true, name: "Neovim" }],
         selectedEntries: [trashedFile],
@@ -188,7 +191,7 @@ test("inspector disables primary CTA for trashed folders, trashed files, and Sys
         permissionsText: null,
         symlinkTarget: "/opt/docs/readme.txt",
     });
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities({ canOpenWith: false }),
         openWithApps: [],
         selectedEntries: [readonlySymlinkFile],
@@ -204,7 +207,7 @@ test("inspector disables primary CTA for trashed folders, trashed files, and Sys
         path: "vault-note.md",
         permissionsText: null,
     });
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities({ canOpenWith: false, homeLabel: "Vault", mode: "vault" }),
         openWithApps: [],
         selectedEntries: [vaultFile],
@@ -233,7 +236,7 @@ test("renderMultiSelectionInspector ignores NaN, Infinity, negative, and non-num
         createEntry({ name: "string-size.txt", path: "/home/stefan/string-size.txt", sizeBytes: /** @type {any} */ ("500") }),
     ];
 
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities(),
         openWithApps: [],
         selectedEntries: entries,
@@ -259,7 +262,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     ];
     const capabilities = createCapabilities({ canOpenWith: true });
 
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: null,
@@ -276,7 +279,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.equal(documentObject.activeElement, originalSelect);
 
     // Changing only selectedAppId must update select & CTA in place without rebuilding DOM or losing focus.
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: "code",
@@ -296,7 +299,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.ok(originalButton.querySelector(".sf-cta-return"), "return arrow badge must stay intact");
 
     // Identical re-render preserves DOM nodes untouched.
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: "code",
@@ -305,7 +308,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.ok(container.querySelector("[data-sf-opens-with]") === originalSelect);
 
     // Changing openWithApps list must rebuild DOM with the new options.
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: [...apps, { id: "gedit", isDefault: false, name: "Text Editor" }],
         selectedAppId: "gedit",
@@ -317,7 +320,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.equal(rebuiltSelect.children.length, 3);
 
     // Changing entry metadata (sizeBytes) must rebuild DOM.
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: "code",
@@ -329,7 +332,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
 
     // Detaching cached CTA or select inside non-empty container invalidates cache cleanly.
     container.querySelector("[data-sf-inspector-open]")?.remove();
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: "code",
@@ -338,7 +341,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.ok(container.querySelector("[data-sf-inspector-open]"), "detached CTA must trigger clean rebuild");
 
     container.querySelector("[data-sf-opens-with]")?.remove();
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: "code",
@@ -347,7 +350,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.ok(container.querySelector("[data-sf-opens-with]"), "detached select must trigger clean rebuild");
 
     // showPrimaryButton: false omits primary CTA footer and preserves <select> across updates.
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         inQuickPreview: true,
         openWithApps: apps,
@@ -358,7 +361,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.equal(container.querySelector("[data-sf-inspector-open]"), null);
     const noCtaSelect = container.querySelector("[data-sf-opens-with]");
     assert.ok(noCtaSelect);
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         inQuickPreview: true,
         openWithApps: apps,
@@ -371,7 +374,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
 
     // External container wipe must not serve stale cached DOM.
     container.replaceChildren();
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: "code",
@@ -381,7 +384,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
 
     // Same-length external replacement when both CTA and <select> are absent still triggers rebuild via rootElement check.
     const dirEntry = createEntry({ isDir: true, name: "quick-dir", path: "/home/stefan/quick-dir" });
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: [],
         selectedEntries: [dirEntry],
@@ -391,7 +394,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.ok(container.querySelector(".sf-inspector-stage"));
     const foreignNode = documentObject.createElement("span");
     container.replaceChildren(foreignNode);
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities,
         openWithApps: [],
         selectedEntries: [dirEntry],
@@ -411,7 +414,7 @@ test("inspector keeps untrusted XSS filenames and metadata inert", () => {
         path: '/home/stefan/<img src=x onerror="alert(1)">.png',
         symlinkTarget: "<script>alert(3)</script>",
     });
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities(),
         openWithApps: [{ id: "evil", isDefault: true, name: "<img src=x onerror=alert(4)>" }],
         selectedEntries: [xssEntry],
@@ -420,7 +423,7 @@ test("inspector keeps untrusted XSS filenames and metadata inert", () => {
     assert.ok(container.textContent.includes('<img src=x onerror="alert(1)">'));
     assert.ok(container.textContent.includes("<script>alert(3)</script>"));
 
-    renderDetailsInspector(documentObject, container, {
+    renderDetailsInspector(documentObject, UI_DOM, container, {
         capabilities: createCapabilities(),
         openWithApps: [],
         selectedEntries: [xssEntry, createEntry({ name: "<script>bad()</script>", path: "/home/stefan/b" })],
@@ -430,7 +433,7 @@ test("inspector keeps untrusted XSS filenames and metadata inert", () => {
 
 test("chrome view guards VIEW_MODE_CYCLE_META against prototype keys and preserves footer SVG across no-op renders", () => {
     const documentObject = new MockDocument();
-    const footerRefs = buildLeftFooterDom(documentObject);
+    const footerRefs = buildLeftFooterDom(documentObject, UI_DOM);
     documentObject.body.appendChild(footerRefs.root);
 
     assert.equal(nextViewModeInCycle("list"), "grid");
@@ -443,39 +446,39 @@ test("chrome view guards VIEW_MODE_CYCLE_META against prototype keys and preserv
             "grid",
             `unsafe mode ${String(unsafeMode)} must fall back to list -> grid`
         );
-        renderLeftFooterState(documentObject, footerRefs, /** @type {any} */ (unsafeMode));
+        renderLeftFooterState(documentObject, UI_DOM, footerRefs, /** @type {any} */ (unsafeMode));
         assert.equal(footerRefs.viewModeButton.title, "Show as grid");
         assert.equal(footerRefs.viewModeButton.getAttribute("aria-label"), "Show as grid");
         assert.equal(footerRefs.viewModeButton.children.length, 1);
     }
 
-    renderLeftFooterState(documentObject, footerRefs, "grid");
+    renderLeftFooterState(documentObject, UI_DOM, footerRefs, "grid");
     assert.equal(footerRefs.viewModeButton.title, "Show as columns");
     const gridIconNode = footerRefs.viewModeButton.children[0];
     assert.ok(gridIconNode);
 
     // Same-mode re-render must preserve the existing SVG icon node.
-    renderLeftFooterState(documentObject, footerRefs, "grid");
+    renderLeftFooterState(documentObject, UI_DOM, footerRefs, "grid");
     assert.ok(
         footerRefs.viewModeButton.children[0] === gridIconNode,
         "unchanged footer view mode must preserve SVG DOM node"
     );
 
     // Switching mode updates icon and label.
-    renderLeftFooterState(documentObject, footerRefs, "columns");
+    renderLeftFooterState(documentObject, UI_DOM, footerRefs, "columns");
     assert.equal(footerRefs.viewModeButton.title, "Show as list");
     assert.ok(footerRefs.viewModeButton.children[0] !== gridIconNode);
 
     // Clearing children or replacing with a foreign node externally forces rebuild on same mode.
     footerRefs.viewModeButton.replaceChildren(documentObject.createElement("span"));
-    renderLeftFooterState(documentObject, footerRefs, "columns");
+    renderLeftFooterState(documentObject, UI_DOM, footerRefs, "columns");
     assert.equal(footerRefs.viewModeButton.children.length, 1);
     assert.equal(footerRefs.viewModeButton.children[0].tagName, "SVG");
 });
 
 test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchanged renders, and gates Trash view", () => {
     const documentObject = new MockDocument();
-    const sidebarRefs = buildLeftPanelDom(documentObject);
+    const sidebarRefs = buildLeftPanelDom(documentObject, UI_DOM);
     documentObject.body.appendChild(sidebarRefs.root);
 
     const places = [
@@ -484,7 +487,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
     ];
 
     // Trailing slash on POSIX path must still highlight matching place without explicit capabilities.
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "directory", path: "/home/stefan/Documents/", title: "Documents" },
         places,
     });
@@ -502,7 +505,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
     assert.equal(trashBtn.getAttribute("data-sf-drop-trash"), "true");
 
     // Unchanged selection-only re-render preserves exact DOM nodes without teardown.
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "directory", path: "/home/stefan/Documents/", title: "Documents" },
         places,
     });
@@ -521,7 +524,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
         documentObject.createElement("span"),
         documentObject.createElement("span")
     );
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "directory", path: "/home/stefan/Documents/", title: "Documents" },
         mode: "system",
         places,
@@ -530,7 +533,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
     assert.equal(sidebarRefs.placesList.children[0].tagName, "BUTTON");
 
     // Empty places array still renders VIEWS cleanly.
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "directory", path: "", title: "Vault" },
         mode: "vault",
         places: [],
@@ -543,7 +546,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
         { icon: "home", id: "win-home", kind: "home", label: "Stefan", path: "C:\\Users\\Stefan" },
         { icon: "documents", id: "win-docs", kind: "user_dir", label: "Documents", path: "C:\\Users\\Stefan\\Documents" },
     ];
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "directory", path: "c:/users/stefan/documents/", title: "Documents" },
         mode: "system",
         places: windowsPlaces,
@@ -557,7 +560,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
     );
 
     // Vault trailing slash normalization.
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "directory", path: "notes/", title: "notes" },
         capabilities: createCapabilities({ mode: "vault" }),
         places: [{ icon: "folder", id: "notes", kind: "pinned", label: "notes", path: "notes" }],
@@ -569,7 +572,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
     );
 
     // Trash view visibility gating via showTrash: false vs true.
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "recents", path: "", title: "Recents" },
         places,
         showTrash: false,
@@ -580,7 +583,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
         true
     );
 
-    renderLeftSidebar(documentObject, sidebarRefs, {
+    renderLeftSidebar(documentObject, UI_DOM, sidebarRefs, {
         activeLocation: { kind: "trash", path: "", title: "Trash" },
         places,
         showTrash: true,
@@ -593,8 +596,8 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
 
 test("chrome view renders Settings card, Sort popover, and Right inspector shell cleanly", () => {
     const documentObject = new MockDocument();
-    const settingsRefs = buildSettingsDom(documentObject);
-    const rightRefs = buildRightInspectorDom(documentObject);
+    const settingsRefs = buildSettingsDom(documentObject, UI_DOM);
+    const rightRefs = buildRightInspectorDom(documentObject, UI_DOM);
     assert.ok(rightRefs.body.getAttribute("data-sf-right-inspector-body") === "true");
 
     renderSettingsState(settingsRefs, {
@@ -648,7 +651,7 @@ test("chrome view renders Settings card, Sort popover, and Right inspector shell
     const popoverHost = documentObject.createElement("div");
     let chosenSort = null;
     let toggledFolders = 0;
-    renderSortPopoverContent(documentObject, popoverHost, {
+    renderSortPopoverContent(documentObject, UI_DOM, popoverHost, {
         foldersFirst: true,
         onSelectSort: (nextSort) => {
             chosenSort = nextSort;
@@ -671,7 +674,7 @@ test("chrome view renders Settings card, Sort popover, and Right inspector shell
 
 test("pane view treats whitespace-only searchQuery as inactive across list chevrons, search strip, and empty state", () => {
     const documentObject = new MockDocument();
-    const refs = buildPaneDom(documentObject, "left");
+    const refs = buildPaneDom(documentObject, UI_DOM, "left");
     documentObject.body.appendChild(refs.root);
 
     const folder = createEntry({ isDir: true, name: "docs", path: "/home/stefan/docs" });
@@ -679,6 +682,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
 
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             searchOpen: true,
@@ -702,6 +706,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
     // Empty folder with whitespace-only query must show folder empty note, not search empty note.
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             searchOpen: true,
@@ -718,6 +723,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
     // Non-empty search query hides chevrons, displays match count, and shows search empty note when empty.
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             searchOpen: true,
@@ -730,6 +736,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
 
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             searchOpen: true,
@@ -743,6 +750,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
     // Empty Trash and Recents empty notes.
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             capabilities: createCapabilities({ canTrash: false }),
@@ -754,6 +762,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
 
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             capabilities: createCapabilities({ canTrash: true }),
@@ -765,6 +774,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
 
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             location: { kind: "recents", path: "", title: "Recents" },
@@ -776,7 +786,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
 
 test("renderPane hoists Date.now() once per render across List and Grid views", () => {
     const documentObject = new MockDocument();
-    const refs = buildPaneDom(documentObject, "left");
+    const refs = buildPaneDom(documentObject, UI_DOM, "left");
     documentObject.body.appendChild(refs.root);
 
     const rows = [];
@@ -800,11 +810,11 @@ test("renderPane hoists Date.now() once per render across List and Grid views", 
             dateNowCalls += 1;
             return 1796552000000;
         };
-        renderPane(documentObject, refs, createPaneModel({ viewMode: "list", visibleRows: rows }));
+        renderPane(documentObject, UI_DOM, refs, createPaneModel({ viewMode: "list", visibleRows: rows }));
         assert.equal(dateNowCalls, 1, "List renderPane must call Date.now() only once for all rows");
 
         dateNowCalls = 0;
-        renderPane(documentObject, refs, createPaneModel({ viewMode: "grid", visibleRows: rows }));
+        renderPane(documentObject, UI_DOM, refs, createPaneModel({ viewMode: "grid", visibleRows: rows }));
         assert.equal(dateNowCalls, 1, "Grid renderPane must call Date.now() only once for all tiles");
         assert.equal(refs.contentHost.querySelectorAll(".sf-grid-tile").length, 20);
         assert.equal(refs.contentHost.querySelectorAll(".sf-placeholder-svg").length, 20);
@@ -813,13 +823,13 @@ test("renderPane hoists Date.now() once per render across List and Grid views", 
     }
 
     // Empty Grid view renders clean empty note.
-    renderPane(documentObject, refs, createPaneModel({ viewMode: "grid", visibleRows: [] }));
+    renderPane(documentObject, UI_DOM, refs, createPaneModel({ viewMode: "grid", visibleRows: [] }));
     assert.ok(refs.contentHost.querySelector(".sf-grid-view .sf-empty-state") || refs.contentHost.querySelector(".sf-empty-state"));
 });
 
 test("renderColumnsView preserves scrollTop on same location and resets to 0 on navigation", () => {
     const documentObject = new MockDocument();
-    const refs = buildPaneDom(documentObject, "left");
+    const refs = buildPaneDom(documentObject, UI_DOM, "left");
     documentObject.body.appendChild(refs.root);
 
     const fileEntry = createEntry({ name: "notes.txt", path: "/home/stefan/notes.txt", sizeBytes: 512 });
@@ -830,7 +840,7 @@ test("renderColumnsView preserves scrollTop on same location and resets to 0 on 
         visibleRows: [{ depth: 0, entry: fileEntry, expanded: false }],
     });
 
-    renderPane(documentObject, refs, baseModel);
+    renderPane(documentObject, UI_DOM, refs, baseModel);
     const listColBefore = refs.contentHost.querySelector(".sf-columns-list");
     const detailColBefore = refs.contentHost.querySelector(".sf-columns-detail");
     assert.ok(listColBefore && detailColBefore);
@@ -838,7 +848,7 @@ test("renderColumnsView preserves scrollTop on same location and resets to 0 on 
     detailColBefore.scrollTop = 72;
 
     // Re-render same location -> scroll positions preserved!
-    renderPane(documentObject, refs, baseModel);
+    renderPane(documentObject, UI_DOM, refs, baseModel);
     const listColSame = refs.contentHost.querySelector(".sf-columns-list");
     const detailColSame = refs.contentHost.querySelector(".sf-columns-detail");
     assert.ok(listColSame && detailColSame);
@@ -849,6 +859,7 @@ test("renderColumnsView preserves scrollTop on same location and resets to 0 on 
     refs.body.scrollTop = 88;
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             location: { kind: "directory", path: "/home/stefan/Documents", title: "Documents" },
@@ -865,7 +876,7 @@ test("renderColumnsView preserves scrollTop on same location and resets to 0 on 
 
 test("renderPane defers breadcrumbs scrollWidth read until after content DOM writes finish", () => {
     const documentObject = new MockDocument();
-    const refs = buildPaneDom(documentObject, "left");
+    const refs = buildPaneDom(documentObject, UI_DOM, "left");
     documentObject.body.appendChild(refs.root);
 
     let scrollWidthReadCount = 0;
@@ -879,7 +890,7 @@ test("renderPane defers breadcrumbs scrollWidth read until after content DOM wri
         },
     });
 
-    renderPane(documentObject, refs, createPaneModel());
+    renderPane(documentObject, UI_DOM, refs, createPaneModel());
     assert.equal(scrollWidthReadCount, 1, "scrollWidth should be read once at end of renderPane");
     assert.equal(
         contentPopulatedWhenRead,
@@ -890,7 +901,7 @@ test("renderPane defers breadcrumbs scrollWidth read until after content DOM wri
 
     // Address editing mode skips breadcrumb rebuild and scrollWidth read.
     scrollWidthReadCount = 0;
-    renderPane(documentObject, refs, createPaneModel({ editingAddress: true }));
+    renderPane(documentObject, UI_DOM, refs, createPaneModel({ editingAddress: true }));
     assert.equal(scrollWidthReadCount, 0);
     assert.equal(refs.breadcrumbs.hidden, true);
     assert.equal(refs.addressInput.hidden, false);
@@ -898,7 +909,7 @@ test("renderPane defers breadcrumbs scrollWidth read until after content DOM wri
 
 test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(delta)/O(1) with fallback", () => {
     const documentObject = new MockDocument();
-    const refs = buildPaneDom(documentObject, "left");
+    const refs = buildPaneDom(documentObject, UI_DOM, "left");
     documentObject.body.appendChild(refs.root);
 
     const entries = [];
@@ -909,6 +920,7 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
 
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             cursorId: entries[0].path,
@@ -934,7 +946,7 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
     };
 
     // Incremental selection, cursor, and cut update must NOT scan via querySelectorAll.
-    syncPaneSelectionDom(documentObject, refs, {
+    syncPaneSelectionDom(documentObject, UI_DOM, refs, {
         capabilities: createCapabilities(),
         cursorId: entries[4].path,
         cutPaths: new Set([entries[3].path]),
@@ -973,6 +985,7 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
     ];
     renderPane(
         documentObject,
+        UI_DOM,
         refs,
         createPaneModel({
             cursorId: entries[0].path,
@@ -987,7 +1000,7 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
     const colSelect = refs.contentHost.querySelector("[data-sf-opens-with]");
     assert.ok(colSelect);
     queryAllCalls = 0;
-    syncPaneSelectionDom(documentObject, refs, {
+    syncPaneSelectionDom(documentObject, UI_DOM, refs, {
         capabilities: createCapabilities(),
         cursorId: entries[0].path,
         cutPaths: new Set(),
@@ -1012,7 +1025,7 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
     };
     refs.contentHost.replaceChildren(externalRow, externalDetail);
     queryAllCalls = 0;
-    syncPaneSelectionDom(documentObject, refs, {
+    syncPaneSelectionDom(documentObject, UI_DOM, refs, {
         capabilities: createCapabilities(),
         cursorId: "/external/a.txt",
         cutPaths: new Set(["/external/a.txt"]),
@@ -1037,7 +1050,7 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
 
 test("pane view renders breadcrumbs safely and keeps XSS payloads inert across views", () => {
     const documentObject = new MockDocument();
-    const refs = buildPaneDom(documentObject, "right");
+    const refs = buildPaneDom(documentObject, UI_DOM, "right");
     documentObject.body.appendChild(refs.root);
 
     const xssFolder = createEntry({
@@ -1054,6 +1067,7 @@ test("pane view renders breadcrumbs safely and keeps XSS payloads inert across v
     for (const viewMode of /** @type {Array<"columns" | "grid" | "list">} */ (["list", "grid", "columns"])) {
         renderPane(
             documentObject,
+            UI_DOM,
             refs,
             createPaneModel({
                 location: {

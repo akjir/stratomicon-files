@@ -31,9 +31,6 @@ import {
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { PLUGIN_ID, VIEWPORT_ID } from "./file_browser_model.js";
 import { buildPaneDom, renderPane, syncPaneSelectionDom } from "./file_browser_pane_view.js";
-import { createOverlayService } from "./kit/overlay_service.js";
-import { createPointerDragController } from "./kit/pointer_drag.js";
-import { closeSplit, getActiveTab, openSplit } from "./kit/split_workspace.js";
 
 const CORE_REFRESH_TOPICS = Object.freeze([
     "core:document:created",
@@ -69,21 +66,22 @@ const STATUS_ITEM_ID = "files-status";
  * @returns {Promise<{ dispose: () => void }>}
  */
 export async function activate(context) {
+    const ui = requireStratomiconUi(context?.ui);
     const documentObject = context.documentObject ?? globalThis.document;
     const globalObject = context.globalObject ?? globalThis;
     const shell = context.shell;
     const pluginId = typeof context.plugin?.id === "string" ? context.plugin.id : PLUGIN_ID;
     const lifecycleController = new AbortController();
     const disposers = [];
-    const state = createInitialExplorerState();
+    const state = createInitialExplorerState(ui);
     /** @type {Set<ViewportPaneId>} */
     const recentlyMountedPanes = new Set();
 
-    const overlays = createOverlayService({ documentObject, globalObject, shell });
+    const overlays = ui.overlays.createOverlayService({ documentObject, globalObject, shell });
     /** @type {import("./file_browser_controller.js").FileExplorerController | null} */
     let controller = null;
 
-    const dragController = createPointerDragController({
+    const dragController = ui.pointerDrag.createPointerDragController({
         documentObject,
         globalObject,
         onDrop: (dropPayload) => controller?.actions.handleDrop(dropPayload),
@@ -105,21 +103,26 @@ export async function activate(context) {
             state.workspace.focusedPaneId === "right"
         );
         const focusedPaneId = state.workspace.focusedPaneId;
-        const activeTab = getActiveTab(state.workspace, focusedPaneId);
+        const activeTab = ui.splitWorkspace.getActiveTab(state.workspace, focusedPaneId);
         if (state.leftRefs && activeTab) {
-            renderLeftSidebar(documentObject, state.leftRefs, {
+            renderLeftSidebar(documentObject, ui.dom, state.leftRefs, {
                 activeLocation: activeTab.location,
                 capabilities: state.capabilities,
                 places: state.places,
             });
         }
         if (state.leftFooterRefs) {
-            renderLeftFooterState(documentObject, state.leftFooterRefs, resolvePaneViewMode(state, focusedPaneId));
+            renderLeftFooterState(
+                documentObject,
+                ui.dom,
+                state.leftFooterRefs,
+                resolvePaneViewMode(state, focusedPaneId)
+            );
         }
         if (state.rightInspectorRefs) {
             const focusedSelected = getSelectedEntries(state, focusedPaneId);
             const focusedPaneState = state.panes[focusedPaneId];
-            renderDetailsInspector(documentObject, state.rightInspectorRefs.body, {
+            renderDetailsInspector(documentObject, ui.dom, state.rightInspectorRefs.body, {
                 capabilities: state.capabilities,
                 openWithApps: resolveMatchedOpenWithApps(focusedPaneState, focusedSelected),
                 selectedAppId: focusedPaneState.selectedOpenWithAppId,
@@ -280,7 +283,7 @@ function buildCutPathsSet(state) {
  */
 function mountLeftFooterSurface(container, documentObject, state, controller, onMounted) {
     const viewController = new AbortController();
-    const refs = buildLeftFooterDom(documentObject);
+    const refs = buildLeftFooterDom(documentObject, state.ui.dom);
     container.replaceChildren(refs.root);
     state.leftFooterRefs = refs;
 
@@ -317,7 +320,7 @@ function mountLeftFooterSurface(container, documentObject, state, controller, on
  */
 function mountLeftPanelSurface(container, documentObject, state, controller, onMounted) {
     const viewController = new AbortController();
-    const refs = buildLeftPanelDom(documentObject);
+    const refs = buildLeftPanelDom(documentObject, state.ui.dom);
     container.replaceChildren(refs.root);
     state.leftRefs = refs;
 
@@ -376,7 +379,7 @@ function mountLeftPanelSurface(container, documentObject, state, controller, onM
  */
 function mountRightInspectorSurface(container, documentObject, state, controller, onMounted) {
     const viewController = new AbortController();
-    const refs = buildRightInspectorDom(documentObject);
+    const refs = buildRightInspectorDom(documentObject, state.ui.dom);
     container.replaceChildren(refs.root);
     state.rightInspectorRefs = refs;
 
@@ -436,7 +439,7 @@ function mountRightInspectorSurface(container, documentObject, state, controller
  */
 function mountSettingsSurface(container, documentObject, state, controller) {
     const viewController = new AbortController();
-    const refs = buildSettingsDom(documentObject);
+    const refs = buildSettingsDom(documentObject, state.ui.dom);
     container.replaceChildren(refs.root);
     state.settingsRefs = refs;
     renderSettingsState(refs, { capabilities: state.capabilities, config: state.config });
@@ -483,7 +486,7 @@ function mountSettingsSurface(container, documentObject, state, controller) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
- *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   dragController: PointerDragController,
  *   globalObject: Record<string, unknown>,
  *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderPaneOnly: (paneId: ViewportPaneId) => void,
@@ -511,7 +514,7 @@ function mountViewportPaneSurface(mountContext, deps) {
     );
 
     const viewController = new AbortController();
-    const refs = buildPaneDom(documentObject, paneId);
+    const refs = buildPaneDom(documentObject, state.ui.dom, paneId);
     container.replaceChildren(refs.root);
     state.panes[paneId].refs = refs;
 
@@ -548,7 +551,7 @@ function mountViewportPaneSurface(mountContext, deps) {
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
  *   documentObject: Document,
- *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   dragController: PointerDragController,
  *   globalObject: Record<string, unknown>,
  *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderChromeOnly: () => void,
@@ -679,13 +682,13 @@ function registerShellContributions(deps) {
  */
 function renderMountedPane(documentObject, state, controller, paneId) {
     const paneState = state.panes[paneId];
-    const tab = getActiveTab(state.workspace, paneId);
+    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
     if (!paneState.refs || !tab) {
         return;
     }
     const cutPaths = buildCutPathsSet(state);
     const selectedEntries = getSelectedEntries(state, paneId);
-    renderPane(documentObject, paneState.refs, {
+    renderPane(documentObject, state.ui.dom, paneState.refs, {
         canGoBack: controller.canGoBack(paneId),
         canGoForward: controller.canGoForward(paneId),
         canGoUp: controller.canGoUp(paneId),
@@ -728,6 +731,32 @@ function renderStatusBadge(state) {
 }
 
 /**
+ * Validates that Stratomicon injected the complete frozen `context.ui` (`stratomicon-ui`) namespace.
+ * @param {unknown} rawUi Candidate `context.ui` value.
+ * @returns {Readonly<StratomiconUiApi>}
+ */
+function requireStratomiconUi(rawUi) {
+    if (!rawUi || typeof rawUi !== "object") {
+        throw new Error("Stratomicon Files requires host-provided context.ui (stratomicon-ui).");
+    }
+    const candidate = /** @type {Record<string, any>} */ (rawUi);
+    if (
+        typeof candidate.dom?.createElement !== "function" ||
+        typeof candidate.dom?.createSvgIcon !== "function" ||
+        typeof candidate.overlays?.createOverlayService !== "function" ||
+        typeof candidate.pointerDrag?.createPointerDragController !== "function" ||
+        typeof candidate.selection?.createSelectionState !== "function" ||
+        typeof candidate.shortcuts?.createShortcutManager !== "function" ||
+        typeof candidate.splitWorkspace?.createSplitWorkspace !== "function"
+    ) {
+        throw new Error(
+            "Stratomicon Files received an incomplete context.ui (stratomicon-ui) host namespace."
+        );
+    }
+    return /** @type {Readonly<StratomiconUiApi>} */ (rawUi);
+}
+
+/**
  * Returns `paneState.openWithApps` strictly when it matches the single currently selected entry path.
  * @param {import("./file_browser_controller.js").PaneRuntimeState} paneState Pane state.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
@@ -745,9 +774,9 @@ function resolveMatchedOpenWithApps(paneState, selectedEntries) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
- *   dragController: import("./kit/pointer_drag.js").PointerDragController,
+ *   dragController: PointerDragController,
  *   lifecycleSignal: AbortSignal,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderAllMountedViews: () => void,
  *   renderChromeOnly: () => void,
@@ -820,7 +849,7 @@ function subscribeToShellEvents(deps) {
                     focusPane: state.workspace.focusedPaneId,
                 });
                 if (!restored) {
-                    closeSplit(state.workspace, "left");
+                    state.ui.splitWorkspace.closeSplit(state.workspace, "left");
                     void controller.releaseRightPaneResources();
                 }
                 controller.syncShellTabs();
@@ -848,7 +877,7 @@ function subscribeToShellEvents(deps) {
             const payload = /** @type {{ focusedPaneId?: ViewportPaneId, split?: boolean } | null} */ (rawPayload);
             if (payload?.split === true) {
                 if (!state.workspace.split) {
-                    openSplit(state.workspace);
+                    state.ui.splitWorkspace.openSplit(state.workspace);
                 }
                 if (payload.focusedPaneId === "left" || payload.focusedPaneId === "right") {
                     state.workspace.focusedPaneId = payload.focusedPaneId;
@@ -858,7 +887,7 @@ function subscribeToShellEvents(deps) {
                 }
                 renderChromeOnly();
             } else if (payload?.split === false && state.workspace.split) {
-                closeSplit(state.workspace, "left");
+                state.ui.splitWorkspace.closeSplit(state.workspace, "left");
                 void controller.releaseRightPaneResources();
                 controller.syncAllViews();
             }
@@ -888,7 +917,7 @@ function syncMountedPaneSelection(documentObject, state, paneId) {
         return;
     }
     const selectedEntries = getSelectedEntries(state, paneId);
-    syncPaneSelectionDom(documentObject, paneState.refs, {
+    syncPaneSelectionDom(documentObject, state.ui.dom, paneState.refs, {
         capabilities: state.capabilities,
         cursorId: paneState.selection.cursorId,
         cutPaths: buildCutPathsSet(state),

@@ -8,6 +8,7 @@ import { resolveExplorerDropTarget } from "../ui/file_browser_interactions.js";
 import { VIEWPORT_ID } from "../ui/file_browser_model.js";
 import { activate } from "../ui/stratomicon-files.js";
 import { createMockPluginContext } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 function flushMicrotasks() {
     return new Promise((resolve) => setTimeout(resolve, 12));
@@ -842,6 +843,7 @@ test("resolveExplorerDropTarget ignores 0x0 hidden rects, omits body scrollConta
             },
             right: { refs: null, visibleRows: [] },
         },
+        ui: STRATOMICON_UI,
         workspace: {
             panes: {
                 left: {
@@ -1182,6 +1184,7 @@ test("resolveExplorerDropTarget matches Sidebar Trash, Sidebar Places, opposite 
                 visibleRows: [],
             },
         },
+        ui: STRATOMICON_UI,
         workspace: {
             panes: {
                 left: { activeTabId: "l1", tabs: [{ id: "l1", location: { kind: "directory", path: "/home/stefan", title: "~" } }] },

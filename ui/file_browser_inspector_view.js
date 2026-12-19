@@ -13,7 +13,6 @@ import {
     formatFolderItemCount,
 } from "./file_browser_model.js";
 import { createPreviewPlaceholderSvg } from "./file_icons.js";
-import { createElement } from "./kit/dom_helpers.js";
 
 /** @type {WeakMap<HTMLElement, InspectorDomCacheEntry>} */
 const INSPECTOR_DOM_CACHE = new WeakMap();
@@ -21,16 +20,17 @@ const INSPECTOR_DOM_CACHE = new WeakMap();
 /**
  * Renders the Details & SVG Placeholder Inspector into `container`.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {HTMLElement} container Destination inspector container.
  * @param {InspectorRenderModel} model Current selection and capability state.
  */
-export function renderDetailsInspector(documentObject, container, model) {
+export function renderDetailsInspector(documentObject, uiDom, container, model) {
     const selected = model.selectedEntries;
     if (selected.length === 0) {
         INSPECTOR_DOM_CACHE.delete(container);
         const fragment = documentObject.createDocumentFragment();
         fragment.appendChild(
-            createElement(documentObject, "div", {
+            uiDom.createElement(documentObject, "div", {
                 className: "sf-inspector-empty",
                 textContent: "Select a file or folder to view details.",
             })
@@ -42,7 +42,7 @@ export function renderDetailsInspector(documentObject, container, model) {
     if (selected.length > 1) {
         INSPECTOR_DOM_CACHE.delete(container);
         const fragment = documentObject.createDocumentFragment();
-        renderMultiSelectionInspector(documentObject, fragment, selected);
+        renderMultiSelectionInspector(documentObject, uiDom, fragment, selected);
         container.replaceChildren(fragment);
         return;
     }
@@ -55,7 +55,7 @@ export function renderDetailsInspector(documentObject, container, model) {
         return;
     }
 
-    const built = buildSingleEntryInspector(documentObject, entry, model, openWithApps, activeApp);
+    const built = buildSingleEntryInspector(documentObject, uiDom, entry, model, openWithApps, activeApp);
     container.replaceChildren(built.fragment);
     INSPECTOR_DOM_CACHE.set(container, {
         appSelect: built.appSelect,
@@ -70,6 +70,7 @@ export function renderDetailsInspector(documentObject, container, model) {
 /**
  * Builds the key-value metadata definition list matching Folio screenshot `10-46-49`.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {InspectorRenderModel} model Inspector render context.
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
@@ -77,8 +78,16 @@ export function renderDetailsInspector(documentObject, container, model) {
  * @param {boolean} primaryDisabled True when launching the file is disabled.
  * @returns {{ appSelect: HTMLSelectElement | null, table: HTMLElement }}
  */
-function buildInspectorMetadataTable(documentObject, entry, model, openWithApps, activeApp, primaryDisabled) {
-    const table = createElement(documentObject, "dl", { className: "sf-inspector-dl" });
+function buildInspectorMetadataTable(
+    documentObject,
+    uiDom,
+    entry,
+    model,
+    openWithApps,
+    activeApp,
+    primaryDisabled
+) {
+    const table = uiDom.createElement(documentObject, "dl", { className: "sf-inspector-dl" });
     const pairs = [
         ["Created", formatDetailedTimestamp(entry.createdAtMs)],
         ["Modified", formatDetailedTimestamp(entry.modifiedAtMs)],
@@ -90,14 +99,14 @@ function buildInspectorMetadataTable(documentObject, entry, model, openWithApps,
     }
     for (const [label, value] of pairs) {
         table.append(
-            createElement(documentObject, "dt", { textContent: label }),
-            createElement(documentObject, "dd", { textContent: value })
+            uiDom.createElement(documentObject, "dt", { textContent: label }),
+            uiDom.createElement(documentObject, "dd", { textContent: value })
         );
     }
     if (entry.isDir) {
         return { appSelect: null, table };
     }
-    const openWithRow = buildOpenWithRow(documentObject, entry, openWithApps, activeApp, primaryDisabled);
+    const openWithRow = buildOpenWithRow(documentObject, uiDom, entry, openWithApps, activeApp, primaryDisabled);
     table.append(openWithRow.dt, openWithRow.dd);
     return { appSelect: openWithRow.select, table };
 }
@@ -147,17 +156,18 @@ function buildInspectorSignature(entry, model, openWithApps) {
 /**
  * Builds the `Opens with` metadata definition term, description, and `<select>` element.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected file entry.
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
  * @param {SystemAppInfo | null} activeApp Currently selected or default launch app.
  * @param {boolean} primaryDisabled True when launching the file is disabled.
  * @returns {{ dd: HTMLElement, dt: HTMLElement, select: HTMLSelectElement }}
  */
-function buildOpenWithRow(documentObject, entry, openWithApps, activeApp, primaryDisabled) {
-    const dt = createElement(documentObject, "dt", { textContent: "Opens with" });
-    const dd = createElement(documentObject, "dd");
+function buildOpenWithRow(documentObject, uiDom, entry, openWithApps, activeApp, primaryDisabled) {
+    const dt = uiDom.createElement(documentObject, "dt", { textContent: "Opens with" });
+    const dd = uiDom.createElement(documentObject, "dd");
     const select = /** @type {HTMLSelectElement} */ (
-        createElement(documentObject, "select", {
+        uiDom.createElement(documentObject, "select", {
             attrs: { "aria-label": "Opens with", "data-sf-opens-with": entry.path },
             className: "sf-opens-with-select",
             disabled: primaryDisabled,
@@ -165,7 +175,7 @@ function buildOpenWithRow(documentObject, entry, openWithApps, activeApp, primar
     );
     if (openWithApps.length === 0) {
         const option = /** @type {HTMLOptionElement} */ (
-            createElement(documentObject, "option", { textContent: "System default" })
+            uiDom.createElement(documentObject, "option", { textContent: "System default" })
         );
         option.value = "";
         select.appendChild(option);
@@ -175,7 +185,7 @@ function buildOpenWithRow(documentObject, entry, openWithApps, activeApp, primar
     }
     for (const app of openWithApps) {
         const option = /** @type {HTMLOptionElement} */ (
-            createElement(documentObject, "option", { textContent: app.name })
+            uiDom.createElement(documentObject, "option", { textContent: app.name })
         );
         option.value = app.id;
         option.selected = Boolean(activeApp && app.id === activeApp.id);
@@ -191,26 +201,27 @@ function buildOpenWithRow(documentObject, entry, openWithApps, activeApp, primar
 /**
  * Builds the primary open CTA button with dynamic label span and return arrow glyph.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {SystemAppInfo | null} activeApp Currently selected launch app.
  * @param {boolean} primaryDisabled True when launching the entry is disabled.
  * @returns {{ primaryButton: HTMLButtonElement, primaryLabelNode: HTMLElement }}
  */
-function buildPrimaryCtaButton(documentObject, entry, activeApp, primaryDisabled) {
+function buildPrimaryCtaButton(documentObject, uiDom, entry, activeApp, primaryDisabled) {
     const primaryButton = /** @type {HTMLButtonElement} */ (
-        createElement(documentObject, "button", {
+        uiDom.createElement(documentObject, "button", {
             attrs: { "data-sf-inspector-open": entry.path },
             className: "sf-inspector-cta",
             type: "button",
         })
     );
     primaryButton.disabled = primaryDisabled;
-    const primaryLabelNode = createElement(documentObject, "span", {
+    const primaryLabelNode = uiDom.createElement(documentObject, "span", {
         textContent: buildPrimaryCtaLabel(entry, activeApp),
     });
     primaryButton.append(
         primaryLabelNode,
-        createElement(documentObject, "span", { className: "sf-cta-return", textContent: "↵" })
+        uiDom.createElement(documentObject, "span", { className: "sf-cta-return", textContent: "↵" })
     );
     return { primaryButton, primaryLabelNode };
 }
@@ -231,6 +242,7 @@ function buildPrimaryCtaLabel(entry, activeApp) {
 /**
  * Builds the full single-entry inspector fragment along with reusable interactive node refs.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {InspectorRenderModel} model Inspector render context.
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
@@ -243,19 +255,19 @@ function buildPrimaryCtaLabel(entry, activeApp) {
  *   rootElement: HTMLElement,
  * }}
  */
-function buildSingleEntryInspector(documentObject, entry, model, openWithApps, activeApp) {
+function buildSingleEntryInspector(documentObject, uiDom, entry, model, openWithApps, activeApp) {
     const fragment = documentObject.createDocumentFragment();
-    const previewStage = createElement(documentObject, "div", { className: "sf-inspector-stage" });
-    previewStage.appendChild(createPreviewPlaceholderSvg(documentObject, entry, "preview"));
+    const previewStage = uiDom.createElement(documentObject, "div", { className: "sf-inspector-stage" });
+    previewStage.appendChild(createPreviewPlaceholderSvg(documentObject, uiDom, entry, "preview"));
 
-    const title = createElement(documentObject, "div", {
+    const title = uiDom.createElement(documentObject, "div", {
         className: "sf-inspector-title",
         textContent: entry.name,
     });
     const metaSubtitle = entry.isDir
         ? `Folder · ${formatFolderItemCount(entry.childCount) || "Directory"}`
         : `${formatFileKindLabel(entry)} · ${formatFileSize(entry.sizeBytes)}`;
-    const subtitle = createElement(documentObject, "div", {
+    const subtitle = uiDom.createElement(documentObject, "div", {
         className: "sf-inspector-subtitle",
         textContent: metaSubtitle,
     });
@@ -265,6 +277,7 @@ function buildSingleEntryInspector(documentObject, entry, model, openWithApps, a
         (!entry.isDir && model.capabilities.mode === "system" && !model.capabilities.canOpenWith);
     const { appSelect, table } = buildInspectorMetadataTable(
         documentObject,
+        uiDom,
         entry,
         model,
         openWithApps,
@@ -276,9 +289,10 @@ function buildSingleEntryInspector(documentObject, entry, model, openWithApps, a
     if (model.showPrimaryButton === false) {
         return { appSelect, fragment, primaryButton: null, primaryLabelNode: null, rootElement: previewStage };
     }
-    const footer = createElement(documentObject, "div", { className: "sf-inspector-footer" });
+    const footer = uiDom.createElement(documentObject, "div", { className: "sf-inspector-footer" });
     const { primaryButton, primaryLabelNode } = buildPrimaryCtaButton(
         documentObject,
+        uiDom,
         entry,
         activeApp,
         primaryDisabled
@@ -312,10 +326,11 @@ function isEntryTrashed(entry) {
 /**
  * Renders multi-selection summary inside the Details inspector.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {DocumentFragment} fragment Destination fragment.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Selected entries.
  */
-function renderMultiSelectionInspector(documentObject, fragment, entries) {
+function renderMultiSelectionInspector(documentObject, uiDom, fragment, entries) {
     let totalBytes = 0;
     let folderCount = 0;
     let fileCount = 0;
@@ -329,11 +344,11 @@ function renderMultiSelectionInspector(documentObject, fragment, entries) {
             totalBytes += entry.sizeBytes;
         }
     }
-    const summaryTitle = createElement(documentObject, "div", {
+    const summaryTitle = uiDom.createElement(documentObject, "div", {
         className: "sf-inspector-title",
         textContent: `${entries.length} items selected`,
     });
-    const detail = createElement(documentObject, "div", {
+    const detail = uiDom.createElement(documentObject, "div", {
         className: "sf-inspector-subtitle",
         textContent: `${folderCount} folders · ${fileCount} files · ${formatFileSize(totalBytes)}`,
     });

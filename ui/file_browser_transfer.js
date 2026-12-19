@@ -183,7 +183,7 @@ export function partitionTransferEntries(entries, targetDir, mode, capabilities)
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   lifecycleSignal: AbortSignal,
  *   mode: "copy" | "move",
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   sameParentEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   targetDir: string,
  * }} options Transfer execution parameters.
@@ -410,7 +410,7 @@ function isNormalizedDestinationReplaced(normalizedDest, replacedDestinationPath
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
  *   entry: import("./fs_adapter.js").ExplorerEntry,
  *   existingTarget: import("./fs_adapter.js").ExplorerEntry | null,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   remainingCount: number,
  *   targetFolderLabel: string,
  * }} options Prompt context.
@@ -778,7 +778,7 @@ async function runCrossDirTransfer(options) {
  *   conflicts: ReadonlyArray<SystemFsBatchOutcome>,
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   lifecycleSignal: AbortSignal,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  * }} ConflictSequenceOptions
  */
 
@@ -787,7 +787,7 @@ async function runCrossDirTransfer(options) {
  *   conflictOutcome: SystemFsBatchOutcome,
  *   entry: import("./fs_adapter.js").ExplorerEntry | null,
  *   lifecycleSignal: AbortSignal,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   remainingCount: number,
  *   rememberedAction: string | null,
  *   targetFolderLabel: string,
@@ -800,7 +800,7 @@ async function runCrossDirTransfer(options) {
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   failed: Array<SystemFsBatchOutcome>,
  *   lifecycleSignal: AbortSignal,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   skipped: Array<SystemFsBatchOutcome>,
  *   succeeded: Array<SystemFsBatchOutcome>,
  * }} CrossDirTransferOptions

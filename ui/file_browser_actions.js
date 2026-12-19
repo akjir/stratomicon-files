@@ -34,21 +34,6 @@ import {
     resolveImmediateChildPath,
 } from "./file_browser_model.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
-import { readBoundingRect } from "./kit/dom_helpers.js";
-import {
-    clearSelection,
-    moveCursor,
-    selectAll,
-    selectRange,
-    selectSingle,
-    toggleItem,
-} from "./kit/selection_engine.js";
-import {
-    getActiveTab,
-    getOppositePaneId,
-    getPane,
-    setTabFocusPath,
-} from "./kit/split_workspace.js";
 
 /**
  * Creates the full UI actions map and tab context menu handler for `createFileExplorerController`.
@@ -91,6 +76,10 @@ export function buildExplorerActions(deps) {
         syncAllViews,
         syncSelectionView,
     } = deps;
+    const uiDom = state.ui.dom;
+    const { clearSelection, moveCursor, selectAll, selectRange, selectSingle, toggleItem } =
+        state.ui.selection;
+    const { getActiveTab, getOppositePaneId, getPane, setTabFocusPath } = state.ui.splitWorkspace;
 
     const syncSelectionAndInspector = (paneId) => {
         syncSelectionView(paneId);
@@ -456,7 +445,8 @@ export function buildExplorerActions(deps) {
             const hoveredFolder = resolveHoveredDropDirPath(
                 state.panes[paneId].refs ?? null,
                 payload.clientX,
-                payload.clientY
+                payload.clientY,
+                uiDom.readBoundingRect
             );
             void fileOps.importExternalDrop(paneId, payload.paths, hoveredFolder);
         },
@@ -644,7 +634,7 @@ export function buildExplorerActions(deps) {
                 anchor: anchorElement,
                 ariaLabel: "Sort order",
                 mount(container, close) {
-                    renderSortPopoverContent(documentObject, container, {
+                    renderSortPopoverContent(documentObject, uiDom, container, {
                         foldersFirst: state.config.foldersFirst,
                         onSelectSort: (nextSort) => {
                             close();
@@ -827,7 +817,7 @@ export function buildExplorerActions(deps) {
 
 /**
  * Resets per-tab `viewMode` overrides across one pane so global Settings take effect.
- * @param {{ tabs: Array<import("./kit/split_workspace.js").WorkspaceTab> } | null} pane Target pane state.
+ * @param {{ tabs: Array<WorkspaceTab> } | null} pane Target pane state.
  */
 function clearPaneTabViewModes(pane) {
     for (const tab of pane?.tabs ?? []) {
@@ -854,7 +844,7 @@ function hasNormalizedPath(paths, targetPath, mode) {
 
 /**
  * Returns true when the pane cursor or any selected item is a strict descendant of `dirPath`.
- * @param {import("./kit/selection_engine.js").SelectionState} selection Pane selection state.
+ * @param {SelectionState} selection Pane selection state.
  * @param {string} dirPath Collapsed folder path.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active filesystem capabilities.
  * @returns {boolean}
@@ -901,9 +891,10 @@ function isPointInPositiveRect(rect, x, y) {
  * @param {import("./file_browser_pane_view.js").PaneDomRefs | null} refs Mounted pane DOM refs.
  * @param {number} clientX Pointer viewport X coordinate.
  * @param {number} clientY Pointer viewport Y coordinate.
+ * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
  * @returns {string | null}
  */
-function resolveHoveredDropDirPath(refs, clientX, clientY) {
+function resolveHoveredDropDirPath(refs, clientX, clientY, readBoundingRect) {
     if (!refs?.root || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
         return null;
     }
@@ -970,15 +961,15 @@ function toPlaceFolderEntry(place) {
  *   handleCloseTab: (paneId: ViewportPaneId, tabId: string) => Promise<void>,
  *   handleHidePlace: (placePath: string) => Promise<void>,
  *   handleMoveTab: (moveRequest: ShellTabMoveRequest) => Promise<void>,
- *   handleNewTab: (paneId: ViewportPaneId, location?: import("./kit/split_workspace.js").WorkspaceLocation | null) => Promise<void>,
+ *   handleNewTab: (paneId: ViewportPaneId, location?: WorkspaceLocation | null) => Promise<void>,
  *   handleTogglePin: (dirPath: string) => Promise<void>,
- *   handleToggleSplit: (optionalRightLocation?: import("./kit/split_workspace.js").WorkspaceLocation | null) => Promise<void>,
+ *   handleToggleSplit: (optionalRightLocation?: WorkspaceLocation | null) => Promise<void>,
  *   isActiveOwner: () => boolean,
  *   lifecycleSignal: AbortSignal,
  *   navigateHistory: (paneId: ViewportPaneId, direction: "back" | "forward") => Promise<void>,
- *   navigatePane: (paneId: ViewportPaneId, location: import("./kit/split_workspace.js").WorkspaceLocation) => Promise<void>,
+ *   navigatePane: (paneId: ViewportPaneId, location: WorkspaceLocation) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
- *   overlays: import("./kit/overlay_service.js").OverlayService,
+ *   overlays: OverlayService,
  *   persistOption: (key: string, value: ConfigValue) => Promise<void>,
  *   rebuildAllRows: () => void,
  *   refreshAllPanes: () => Promise<void>,

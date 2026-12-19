@@ -9,7 +9,7 @@ This specification defines the `0.1.0` manifest, configuration ruleset, path val
 - Forbidden Core-only declarations: MUST NOT declare `required true`, `ribbon_bottom`, `log:read`, or `log:manage`.
 - Zero WASM: Omits any `wasm` block and `wasm:execute` permission (`RiskLevel::High`, `host_access`, `"High (Host access)"` because of desktop host permissions; each desktop permission requires explicit hash-pinned approval in Stratomicon Settings -> Plugins).
 - Permissions: `config:read`, `config:write`, `file:read`, `file:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`.
-- UI entry: `ui/stratomicon-files.js` with scoped stylesheet `ui/stratomicon-files.css` (omits `ui.tag_name`).
+- UI entry: `ui/stratomicon-files.js` with scoped stylesheet `ui/stratomicon-files.css` (omits `ui.tag_name`). Requires Stratomicon's host-injected `context.ui` (`stratomicon-ui` v`1.0.0`, backed by `frontend/stratomicon-ui/` and `stratomicon-ui.css`); `activate(context)` rejects cleanly if `context.ui` is missing or incomplete.
 - Declared UI slots:
   - `files-ribbon` (`ribbon`, icon `folder`, order `35`)
   - `files-browser` (`viewport`, `tabs true`, `default false`, order `35`)

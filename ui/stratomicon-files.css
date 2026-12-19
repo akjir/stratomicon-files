@@ -1,7 +1,8 @@
-/* Plugin-scoped styles for stratomicon-files and ui/kit using Stratomicon CSS custom properties only. */
+/* Plugin-scoped styles for stratomicon-files using Stratomicon CSS custom properties only.
+ * Shared .skit-* overlay, modal, popover, and drag styles come from Stratomicon's stratomicon-ui.css.
+ */
 
-.sf-ui-icon,
-.skit-icon {
+.sf-ui-icon {
     width: 15px;
     height: 15px;
     flex: 0 0 auto;
@@ -666,19 +667,7 @@
     padding: 0;
 }
 
-/* Sort popover (Folio screenshot 10-45-57) */
-.skit-popover {
-    position: fixed;
-    z-index: 1200;
-    min-width: 204px;
-    padding: 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    box-shadow: var(--shadow-popover);
-    font-family: var(--font-mono);
-}
-
+/* Sort popover menu items (popover shell styled by Stratomicon stratomicon-ui.css) */
 .sf-sort-item {
     display: flex;
     align-items: center;
@@ -708,124 +697,7 @@
     background: var(--border-subtle, var(--border));
 }
 
-/* Modals (New Folder, Rename, Delete, Keyboard Shortcuts) */
-.skit-modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 1300;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: rgba(0, 0, 0, 0.56);
-}
-
-.skit-dialog {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    max-width: calc(100vw - 32px);
-    max-height: calc(100vh - 48px);
-    padding: 18px 20px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: var(--shadow-popover);
-    font-family: var(--font-mono);
-}
-
-.skit-dialog-sm {
-    width: 420px;
-}
-
-.skit-dialog-md {
-    width: 540px;
-}
-
-.skit-dialog-lg {
-    width: 680px;
-}
-
-.skit-dialog-header {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-}
-
-.skit-dialog-title {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-}
-
-.skit-dialog-hint {
-    font-size: 11.5px;
-    color: var(--text-muted);
-}
-
-.skit-dialog-body {
-    overflow: auto;
-    min-height: 0;
-}
-
-.skit-dialog-message {
-    margin: 0;
-    font-size: 12.5px;
-    line-height: 1.5;
-    color: var(--text-muted);
-}
-
-.skit-choice-dialog {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    font-family: var(--font-mono);
-}
-
-.skit-choice-lead {
-    margin: 0;
-    font-size: 14.5px;
-    font-weight: 600;
-    line-height: 1.45;
-    color: var(--text);
-    overflow-wrap: anywhere;
-}
-
-.skit-choice-apply-all {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--text-muted);
-    cursor: pointer;
-    user-select: none;
-}
-
-.skit-prompt-input {
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid var(--accent);
-    border-radius: var(--radius-sm);
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: 13px;
-    outline: none;
-}
-
-.skit-dialog-error {
-    font-size: 12px;
-    color: var(--danger);
-}
-
-.skit-dialog-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-}
-
-.skit-btn,
+/* Plugin button and marquee rectangle visuals */
 .sf-btn {
     padding: 7px 14px;
     border: 1px solid var(--border);
@@ -837,142 +709,26 @@
     cursor: pointer;
 }
 
-.skit-btn:hover:not(:disabled),
 .sf-btn:hover:not(:disabled) {
     background: var(--surface-hover);
 }
 
-.skit-btn:focus-visible,
 .sf-btn:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 
-.skit-btn:disabled,
 .sf-btn:disabled {
     opacity: 0.45;
     cursor: default;
 }
 
-.skit-btn-primary {
-    border-color: var(--accent);
-    background: var(--accent);
-    color: var(--bg);
-    font-weight: 600;
-}
-
-.skit-btn-primary:hover:not(:disabled) {
-    background: var(--accent);
-    opacity: 0.92;
-}
-
-.skit-btn-danger {
-    border-color: var(--danger);
-    background: var(--danger);
-    color: var(--bg);
-    font-weight: 600;
-}
-
-.skit-btn-danger:hover:not(:disabled) {
-    background: var(--danger);
-    opacity: 0.92;
-}
-
-/* Keyboard shortcuts modal (Folio screenshot 10-46-27) */
-.skit-shortcuts-section {
-    margin-bottom: 16px;
-}
-
-.skit-shortcuts-heading {
-    margin: 0 0 8px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    color: var(--text-muted);
-}
-
-.skit-shortcuts-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 4px 0;
-    font-size: 12.5px;
-}
-
-.skit-shortcuts-keys {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-}
-
-.skit-kbd {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 24px;
-    padding: 2px 7px;
-    border: 1px solid var(--border);
-    border-radius: 3px;
-    background: var(--surface-alt);
-    color: var(--accent);
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-}
-
-.skit-shortcuts-sep,
-.skit-shortcuts-note {
-    font-size: 11.5px;
-    color: var(--text-muted);
-}
-
-/* Marquee rectangle and pointer drag-and-drop visuals */
 .sf-marquee-box {
     position: absolute;
     pointer-events: none;
     border: 1px solid var(--accent);
     background: var(--accent-soft);
     z-index: 20;
-}
-
-.skit-drag-ghost {
-    position: fixed;
-    z-index: 1400;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    border: 1px solid var(--accent);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: var(--shadow-popover);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    pointer-events: none;
-}
-
-.skit-drag-ghost-mode {
-    padding: 1px 6px;
-    border-radius: 3px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 11px;
-}
-
-.skit-drop-target {
-    outline: 1px solid var(--accent) !important;
-    background: var(--accent-soft) !important;
-}
-
-.skit-dragging-source {
-    opacity: 0.45;
-}
-
-body.skit-is-dragging {
-    cursor: grabbing !important;
-    user-select: none !important;
 }
 
 /* Settings card and status bar */

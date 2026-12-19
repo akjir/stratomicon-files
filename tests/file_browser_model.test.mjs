@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
@@ -225,22 +226,24 @@ test("formatters, unique copy naming, and safe SVG placeholder builders produce 
     assert.equal(formatFileKindLabel(zipEntry), "ZIP archive");
 
     const doc = new MockDocument();
-    const smallIcon = createUiIcon(doc, "folder", "sf-row-icon");
+    const uiDom = STRATOMICON_UI.dom;
+    const smallIcon = createUiIcon(doc, uiDom, "folder", "sf-row-icon");
     assert.equal(smallIcon.tagName, "SVG");
-    const docsIcon = createUiIcon(doc, "documents", "sf-sidebar-icon");
-    const fileFallbackIcon = createUiIcon(doc, "unknown-token", "sf-sidebar-icon");
+    const docsIcon = createUiIcon(doc, uiDom, "documents", "sf-sidebar-icon");
+    const fileFallbackIcon = createUiIcon(doc, uiDom, "unknown-token", "sf-sidebar-icon");
     assert.notEqual(docsIcon.children.length, fileFallbackIcon.children.length);
-    const musicIcon = createUiIcon(doc, "music", "sf-sidebar-icon");
+    const musicIcon = createUiIcon(doc, uiDom, "music", "sf-sidebar-icon");
     assert.equal(musicIcon.querySelectorAll("circle").length, 2);
 
     const folderPlaceholder = createPreviewPlaceholderSvg(
         doc,
+        uiDom,
         { extension: "", isDir: true, name: "pdf-0.1.0", path: "pdf-0.1.0" },
         "tile"
     );
     assert.equal(folderPlaceholder.tagName, "SVG");
 
-    const zipPlaceholder = createPreviewPlaceholderSvg(doc, zipEntry, "preview");
+    const zipPlaceholder = createPreviewPlaceholderSvg(doc, uiDom, zipEntry, "preview");
     assert.equal(zipPlaceholder.tagName, "SVG");
     assert.ok(zipPlaceholder.textContent.includes("ZIP"));
 
@@ -498,19 +501,21 @@ test("model formatters, sorting, root-relative search filter, frozen sets, and i
 
     // SVG placeholder badge strips control/BiDi chars, handles dot-only extensions, and guards non-strings.
     const doc = new MockDocument();
-    const dotExtSvg = createPreviewPlaceholderSvg(doc, { extension: "...", isDir: false, name: "archive.zip" }, "tile");
+    const uiDom = STRATOMICON_UI.dom;
+    const dotExtSvg = createPreviewPlaceholderSvg(doc, uiDom, { extension: "...", isDir: false, name: "archive.zip" }, "tile");
     assert.ok(dotExtSvg.textContent.includes("ZIP"));
     const bidiExtSvg = createPreviewPlaceholderSvg(
         doc,
+        uiDom,
         { extension: "\u202E..png\x00", isDir: false, name: "other.txt" },
         "tile"
     );
     assert.ok(bidiExtSvg.textContent.includes("PNG"));
     assert.equal(bidiExtSvg.textContent.includes("\u202E"), false);
-    const nonStringSvg = createPreviewPlaceholderSvg(doc, { extension: null, isDir: false, name: 123 }, "tile");
+    const nonStringSvg = createPreviewPlaceholderSvg(doc, uiDom, { extension: null, isDir: false, name: 123 }, "tile");
     assert.ok(nonStringSvg.textContent.includes("FILE"));
     assert.ok(nonStringSvg.querySelectorAll("path, polyline, rect, line, circle, polygon").length > 0);
-    const rowIcon = createEntryRowIcon(doc, { extension: "pdf", isDir: false, name: "doc.pdf" }, "sf-extra");
+    const rowIcon = createEntryRowIcon(doc, uiDom, { extension: "pdf", isDir: false, name: "doc.pdf" }, "sf-extra");
     assert.equal(rowIcon.tagName, "SVG");
 
     // Exhaustive category/kind labels, file sizes, location titles, and non-home breadcrumbs.

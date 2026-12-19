@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import { createInitialExplorerState } from "../ui/file_browser_controller.js";
 import {
     buildEmptyPaneContextMenu,
@@ -21,8 +22,9 @@ import {
     partitionTransferEntries,
     runTransferBatch,
 } from "../ui/file_browser_transfer.js";
-import { createOverlayService } from "../ui/kit/overlay_service.js";
-import { navigateTab, openSplit } from "../ui/kit/split_workspace.js";
+
+const { createOverlayService } = STRATOMICON_UI.overlays;
+const { navigateTab, openSplit } = STRATOMICON_UI.splitWorkspace;
 
 function makeEntry(overrides = {}) {
     const path = overrides.path ?? "/home/stefan/file.txt";
@@ -128,7 +130,7 @@ function findMenuItem(items, label) {
 function createOpsHarness(options = {}) {
     const documentObject = new MockDocument();
     const lifecycleController = new AbortController();
-    const state = createInitialExplorerState();
+    const state = createInitialExplorerState(STRATOMICON_UI);
     state.capabilities = makeCapabilities(options.capabilities);
     const initialPath = options.initialPath ?? (state.capabilities.mode === "vault" ? "" : "/home/stefan");
     const defaultLocation = {
