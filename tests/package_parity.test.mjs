@@ -218,6 +218,10 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.3.0 .nomp archive with
             assert.ok(!entry.name.startsWith("tests/"), "tests dir must be excluded");
             assert.ok(!entry.name.startsWith("types/"), "types dir must be excluded");
             assert.ok(entry.name !== "AGENTS.md", "AGENTS.md must be excluded");
+            assert.ok(
+                entry.name !== "stratomicon-files.code-workspace",
+                "stratomicon-files.code-workspace must be excluded"
+            );
         }
 
         const extractedDir = path.join(tempDir, "unpacked");
@@ -230,6 +234,103 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.3.0 .nomp archive with
         const archiveDigest = computeCanonicalPackageSha256(entries);
         const unpackedDigest = computeCanonicalPackageSha256(collectDirectoryEntries(extractedDir));
         assert.equal(archiveDigest, unpackedDigest, "unpacked directory and .nomp SHA-256 must match");
+    } finally {
+        fs.rmSync(tempDir, { force: true, recursive: true });
+    }
+});
+
+test("stratomicon-files.code-workspace stays aligned with repo tooling and check-rules.py detects drift", () => {
+    const workspacePath = path.join(REPOSITORY_ROOT, "stratomicon-files.code-workspace");
+    assert.ok(fs.existsSync(workspacePath), "stratomicon-files.code-workspace must exist");
+
+    const script = [
+        "import importlib.util, json, pathlib, sys",
+        "repo_root = pathlib.Path(sys.argv[1])",
+        "temp_root = pathlib.Path(sys.argv[2])",
+        "spec = importlib.util.spec_from_file_location('check_rules', repo_root / 'scripts' / 'check-rules.py')",
+        "mod = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(mod)",
+        "assert '.code-workspace' in mod.TEXT_EXTENSIONS, '.code-workspace must be hygiene-checked'",
+        "repo_errors = []",
+        "mod.check_workspace_config(repo_errors, root=repo_root)",
+        "assert repo_errors == [], f'unexpected repo workspace errors: {repo_errors}'",
+        "drift_errors = []",
+        "mod.check_workspace_config(drift_errors, root=temp_root)",
+        "print(json.dumps(drift_errors))",
+    ].join("\n");
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-workspace-"));
+    try {
+        fs.mkdirSync(path.join(tempDir, "scripts"), { recursive: true });
+        fs.mkdirSync(path.join(tempDir, "tests"), { recursive: true });
+        fs.writeFileSync(path.join(tempDir, "plugin.nom"), "NOM 1.0.0\nplugin x 2026-12-06T00:00:00Z {\n    id stratomicon-files\n}\n");
+        fs.writeFileSync(path.join(tempDir, ".gitignore"), "/dist\n/coverage\n");
+        const addedScript = path.join(tempDir, "scripts", "new-tool.sh");
+        fs.writeFileSync(addedScript, "#!/usr/bin/env bash\n");
+        fs.chmodSync(addedScript, 0o755);
+
+        const driftedWorkspace = {
+            folders: [{ name: "wrong-name", path: "." }],
+            settings: {
+                "editor.insertSpaces": true,
+                "editor.tabSize": 4,
+                "files.encoding": "utf8",
+                "files.eol": "\r\n",
+                "files.insertFinalNewline": true,
+                "files.trimFinalNewlines": true,
+                "files.trimTrailingWhitespace": true,
+                "[markdown]": { "files.trimTrailingWhitespace": false },
+                "files.watcherExclude": { "**/dist/**": true },
+                "search.exclude": { "**/dist/**": true },
+            },
+            tasks: {
+                version: "2.0.0",
+                tasks: [
+                    {
+                        label: "Stale task",
+                        type: "shell",
+                        command: "bash",
+                        args: ["scripts/missing.sh"],
+                        problemMatcher: [
+                            {
+                                owner: "broken",
+                                pattern: { regexp: "[unclosed" },
+                            },
+                        ],
+                    },
+                ],
+            },
+            launch: {
+                version: "0.2.0",
+                configurations: [
+                    {
+                        name: "Broken launch",
+                        type: "node",
+                        request: "launch",
+                        runtimeArgs: ["--test", "tests/missing.test.mjs"],
+                    },
+                ],
+            },
+        };
+        fs.writeFileSync(
+            path.join(tempDir, "stratomicon-files.code-workspace"),
+            `${JSON.stringify(driftedWorkspace, null, 4)}\n`
+        );
+
+        const stdout = execFileSync("python3", ["-B", "-c", script, REPOSITORY_ROOT, tempDir], {
+            cwd: REPOSITORY_ROOT,
+            encoding: "utf8",
+        });
+        const driftErrors = JSON.parse(stdout);
+        const joined = driftErrors.join("\n");
+        assert.match(joined, /wrong-name/);
+        assert.match(joined, /files\.eol/);
+        assert.match(joined, /\[markdown\]/);
+        assert.match(joined, /scripts\/missing\.sh/);
+        assert.match(joined, /scripts\/new-tool\.sh/);
+        assert.match(joined, /coverage/);
+        assert.match(joined, /tests\/missing\.test\.mjs/);
+        assert.match(joined, /problemMatcher/);
     } finally {
         fs.rmSync(tempDir, { force: true, recursive: true });
     }

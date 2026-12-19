@@ -50,7 +50,8 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 ## 5. Tooling, Type Contracts, and Tests
 
 - `jsconfig.json`, `types/stratomicon-plugin.d.ts`: Static JSDoc/TS ambient contracts (including vertical split, pane-aware tabs, `onExternalFileDrop`, and `STRAT-PLUGIN 0.3.0` `SystemFsHostApi`).
-- `scripts/check-rules.py`: Automated hygiene, SPDX header, `AGENTS.md` budget, ES-module DAG cycle detection, forbidden sink, and size advisory checker.
+- `stratomicon-files.code-workspace`: Project editor settings, hygiene defaults, search/watcher exclusions, verification/packaging tasks, and Node test debug launch configurations (kept in sync by `scripts/check-rules.py`).
+- `scripts/check-rules.py`: Automated hygiene, SPDX header, `AGENTS.md` budget, ES-module DAG cycle detection, forbidden sink, size advisory, and `stratomicon-files.code-workspace` parity checker.
 - `scripts/pack-plugin.sh`: Deterministic `.nomp` archive builder under `dist/plugins/` with `STRAT-PLUGIN 0.3.0` bounds checks and SHA-256 reporting.
 - `scripts/verify.sh`: Unified verification runner (`--fast` and full gates).
 - `tests/helpers/mock_dom.mjs`: Shared Mock DOM and mocked `ShellPluginContext` (vertical split, tabs, footers, right panel, optional `systemFs`).
@@ -61,7 +62,7 @@ Quick-orientation index for documentation, runtime package files, standalone UI 
 - `tests/file_browser_views.test.mjs`: Unit tests for Details Inspector, Left sidebar/footer/Settings chrome, and List/Grid/Columns pane rendering.
 - `tests/file_browser_lifecycle_hardening.test.mjs`: Lifecycle rollback, vault switch/close isolation, async watch/epoch races, shortcut/blur guards, marquee selection, and drop-target geometry tests.
 - `tests/shell_lifecycle.test.mjs`: Full 7-surface lifecycle, vertical split, Norton Commander `F6` move, cross-pane drag-and-drop, modals/popovers, Trash/Open With, XSS, and `dispose()` tests.
-- `tests/package_parity.test.mjs`: `plugin.nom`, `rulesets/config.nom`, deterministic `.nomp` ZIP, and unpacked SHA-256 parity tests.
+- `tests/package_parity.test.mjs`: `plugin.nom`, `rulesets/config.nom`, deterministic `.nomp` ZIP, unpacked SHA-256 parity, and `stratomicon-files.code-workspace` tooling drift tests.
 
 ## 6. Vertical-Slice Change Checklists
 

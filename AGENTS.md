@@ -1,7 +1,7 @@
 # Stratomicon Files AI Agent Rules
 
 > [!IMPORTANT]
-> Place all descriptive documentation under `docs/` (`architecture.md`, `codebase-map.md`, `specs/*.md`, `guides/*.md`, and `decisions/*.md` on demand); only `AGENTS.md`, `.agents/skills/`, root `README.md`/`CHANGELOG.md` (when present), and plugin runtime/build roots (`plugin.nom`, `rulesets/`, `ui/`, `assets/`, `scripts/`, `tests/`, `types/`) stay outside `docs/`. Sync this file and `docs/` when architecture, manifest, host APIs, or UI contracts change. Keep well below `24,000` bytes.
+> Place all descriptive documentation under `docs/` (`architecture.md`, `codebase-map.md`, `specs/*.md`, `guides/*.md`, and `decisions/*.md` on demand); only `AGENTS.md`, `.agents/skills/`, root `README.md`/`CHANGELOG.md` (when present), `jsconfig.json`, `stratomicon-files.code-workspace`, and plugin runtime/build roots (`plugin.nom`, `rulesets/`, `ui/`, `assets/`, `scripts/`, `tests/`, `types/`) stay outside `docs/`. Sync this file, `docs/`, and `stratomicon-files.code-workspace` when architecture, manifest, host APIs, UI contracts, scripts, tests, exclusions, or editor tooling change. Keep well below `24,000` bytes.
 
 ## 1. Core Principles & Workflow
 - **Scope:** External (`origin "external"`) desktop dual-pane file explorer plugin for Stratomicon (`Windows` and `Linux`; mobile and macOS out of scope for now). Modeled on Folio, Omafile (`omarchy-omafile`), and Norton Commander using Stratomicon's vertical viewport split, pane-aware tabs, pure vanilla ES modules (`ui/` and reusable `ui/kit/`), and host-mediated filesystem adapters (zero WASM; see `docs/decisions/0001-desktop-explorer-and-host-boundaries.md` and `docs/decisions/0002-adopt-strat-plugin-030-and-system-fs.md`). Never bundled into Stratomicon Core or its compile-time SHA-256 whitelist.
@@ -19,7 +19,7 @@ Strict unidirectional ES-module DAG (`P-ACYCLIC-DAG`, `0` circular SCCs across `
   - `rulesets/config.nom` for declarative `STRAT-RULESET 0.5.0` configuration validation.
   - `ui/` for vanilla ES-module plugin modules (`ui.entry`), standalone reusable UI kit (`ui/kit/`), and scoped CSS (`ui.styles`).
   - `assets/` (optional) for static read-only runtime assets.
-  - Development trees (`docs/`, `images/`, `scripts/`, `tests/`, `types/`, `dist/`, `node_modules/`, hidden dot-entries, `*.nomp`) stay excluded from packaged `.nomp` archives.
+  - Development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `node_modules/`, hidden dot-entries, `*.nomp`) stay excluded from packaged `.nomp` archives.
   - Package bounds: `.nomp <= 32 MiB`, `<= 512` entries, `plugin.nom <= 256 KiB`, UI asset `<= 4 MiB`, ZIP `Stored` (`0`) or `Deflate` (`8`) only, zero symlinks, zero ASCII case-folded duplicate paths.
 - **External Origin & Trust Invariants:**
   - Declare `origin "external"` and NEVER declare `required true`, `ribbon_bottom`, `log:read`, or `log:manage` (rejected by Stratomicon with `PluginError::OriginMismatch`).
@@ -43,7 +43,7 @@ Activate [`.agents/skills/javascript-standards/SKILL.md`](.agents/skills/javascr
   - `M-PATH-EDGE-TESTS` & `M-DELIM-INJECT-TESTS`: vault + Windows/Linux path traversal, BiDi/control chars, `.stratomicon`, `ext:` search, 5-mode sort, config prototype-pollution safety (`tests/file_browser_model.test.mjs`).
   - `M-ADAPTER-TESTS`: Vault v1 fallback projection + mutations and desktop `context.systemFs` upgrade path (`tests/fs_adapter.test.mjs`).
   - `M-SHELL-LIFECYCLE-TESTS`: 7-surface lifecycle, vertical split, Norton Commander `F5`/`F6`, cross-pane drag-and-drop, modal/owner guards, XSS inertness, and `dispose()` teardown (`tests/shell_lifecycle.test.mjs`).
-  - `M-PACKAGE-PARITY-TESTS`: `plugin.nom`, `rulesets/config.nom`, deterministic `.nomp` ZIP/SHA-256 parity, dev-file exclusion (`tests/package_parity.test.mjs`).
+  - `M-PACKAGE-PARITY-TESTS`: `plugin.nom`, `rulesets/config.nom`, deterministic `.nomp` ZIP/SHA-256 parity, dev-file exclusion, and `stratomicon-files.code-workspace` tooling drift checks (`tests/package_parity.test.mjs`).
 - **Parallel Subagents (`P-SUBAGENT-ISOLATION`):** Disjoint `Write Set`s per concurrent write subagent; verify assigned targets per subagent, then run full gates once at wave barrier.
 - **Gates:** Run `./scripts/verify.sh` after every code change (`./scripts/verify.sh --fast` in inner TDD loops), plus `tsc --noEmit -p jsconfig.json` when available.
 

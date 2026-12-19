@@ -67,7 +67,7 @@ Zero circular ES-module imports exist across `ui/` and `ui/kit/` (enforced autom
 
 ## 4. Packaging Parity
 
-Runtime files sit at repository root (`plugin.nom`, `rulesets/config.nom`, `ui/*`, `ui/kit/*`). `./scripts/pack-plugin.sh` builds a deterministic `.nomp` archive (`dist/plugins/stratomicon-files-0.1.0.nomp`) excluding `docs/`, `images/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`, hidden dot-entries, and `*.nomp`. Unpacked directory and `.nomp` archive produce identical `stratomicon-plugin-sha256-v1` digests.
+Runtime files sit at repository root (`plugin.nom`, `rulesets/config.nom`, `ui/*`, `ui/kit/*`). `./scripts/pack-plugin.sh` builds a deterministic `.nomp` archive (`dist/plugins/stratomicon-files-0.1.0.nomp`) excluding `docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`, hidden dot-entries, and `*.nomp`. Unpacked directory and `.nomp` archive produce identical `stratomicon-plugin-sha256-v1` digests.
 
 ## 5. Remaining Open Design Boundaries
 

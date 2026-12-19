@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import os
 import pathlib
 import re
 import sys
@@ -32,7 +33,21 @@ TEXT_EXTENSIONS = {
     ".toml",
     ".json",
     ".ts",
+    ".code-workspace",
 }
+WORKSPACE_FILENAME = "stratomicon-files.code-workspace"
+REQUIRED_WORKSPACE_SETTINGS: dict[str, object] = {
+    "editor.insertSpaces": True,
+    "editor.tabSize": 4,
+    "files.encoding": "utf8",
+    "files.eol": "\n",
+    "files.insertFinalNewline": True,
+    "files.trimFinalNewlines": True,
+    "files.trimTrailingWhitespace": True,
+}
+WORKSPACE_PATH_PREFIXES = ("scripts/", "tests/", "ui/", "rulesets/", "docs/", "types/")
+WORKSPACE_PATH_EXTENSIONS = (".sh", ".py", ".js", ".mjs", ".json", ".nom")
+GITIGNORE_ROOT_DIR_RE = re.compile(r"^/([A-Za-z0-9._-]+)/?$")
 SPDX_SLASH_HEADER = "// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright (C) 2026 Stefan Stark\n"
 SPDX_HASH_HEADER = "# SPDX-License-Identifier: GPL-3.0-or-later\n# Copyright (C) 2026 Stefan Stark\n"
 SLASH_HEADER_EXTENSIONS = {".rs", ".js", ".mjs", ".ts"}
@@ -311,6 +326,244 @@ def check_manifest_wasm_parity(errors: list[str]) -> None:
         errors.append("parity: PLUGIN_INFO_JSON commands do not match plugin.nom wasm.commands")
 
 
+def is_workspace_repo_path(token: str) -> bool:
+    """Returns True when a task or launch token denotes a repository-relative path."""
+    if not token or token.startswith("-") or "${" in token:
+        return False
+    normalized = token[2:] if token.startswith("./") else token
+    if normalized.startswith(WORKSPACE_PATH_PREFIXES):
+        return True
+    return normalized.endswith(WORKSPACE_PATH_EXTENSIONS)
+
+
+def extract_entry_path_tokens(entry: dict[str, object]) -> list[str]:
+    """Collects normalized repository-relative paths referenced by a task or launch entry."""
+    raw_tokens: list[object] = [entry.get("command"), entry.get("program")]
+    for field in ("args", "runtimeArgs"):
+        values = entry.get(field)
+        if isinstance(values, list):
+            raw_tokens.extend(values)
+    windows_config = entry.get("windows")
+    if isinstance(windows_config, dict):
+        raw_tokens.append(windows_config.get("command"))
+        windows_args = windows_config.get("args")
+        if isinstance(windows_args, list):
+            raw_tokens.extend(windows_args)
+
+    paths: list[str] = []
+    for token in raw_tokens:
+        if isinstance(token, str) and is_workspace_repo_path(token):
+            paths.append(token[2:] if token.startswith("./") else token)
+    return paths
+
+
+def check_workspace_folders(folders: object, root: pathlib.Path, errors: list[str]) -> None:
+    """Validates workspace folders exist and root folder name stays synced with plugin.nom id."""
+    if not isinstance(folders, list) or not folders:
+        errors.append(f"{WORKSPACE_FILENAME}: folders must be a non-empty list")
+        return
+
+    manifest_id: str | None = None
+    manifest_path = root / "plugin.nom"
+    if manifest_path.exists():
+        id_match = MANIFEST_ID_RE.search(manifest_path.read_text(encoding="utf-8"))
+        manifest_id = id_match.group(1) if id_match else None
+
+    for index, folder in enumerate(folders):
+        if not isinstance(folder, dict) or not isinstance(folder.get("path"), str):
+            errors.append(f"{WORKSPACE_FILENAME}: folders[{index}] must declare a string path")
+            continue
+        folder_path = (root / folder["path"]).resolve()
+        if not folder_path.is_dir():
+            errors.append(f"{WORKSPACE_FILENAME}: folder path does not exist: {folder['path']}")
+        if (
+            index == 0
+            and manifest_id
+            and isinstance(folder.get("name"), str)
+            and folder["name"] != manifest_id
+        ):
+            errors.append(
+                f"{WORKSPACE_FILENAME}: root folder name '{folder['name']}' "
+                f"does not match plugin.nom id '{manifest_id}'"
+            )
+
+
+def check_workspace_gitignore_exclusions(
+    settings: dict[str, object], root: pathlib.Path, errors: list[str]
+) -> None:
+    """Ensures rooted build directories in .gitignore stay excluded from search and watchers."""
+    gitignore_path = root / ".gitignore"
+    if not gitignore_path.exists():
+        return
+
+    search_exclude = settings.get("search.exclude")
+    watcher_exclude = settings.get("files.watcherExclude")
+    search_map = search_exclude if isinstance(search_exclude, dict) else {}
+    watcher_map = watcher_exclude if isinstance(watcher_exclude, dict) else {}
+
+    for line in gitignore_path.read_text(encoding="utf-8").splitlines():
+        match = GITIGNORE_ROOT_DIR_RE.match(line.strip())
+        if not match:
+            continue
+        directory_name = match.group(1)
+        candidates = (f"**/{directory_name}/**", f"{directory_name}/**")
+        if not any(search_map.get(pattern) is True for pattern in candidates):
+            errors.append(
+                f"{WORKSPACE_FILENAME}: search.exclude missing .gitignore directory '{directory_name}'"
+            )
+        if not any(watcher_map.get(pattern) is True for pattern in candidates):
+            errors.append(
+                f"{WORKSPACE_FILENAME}: files.watcherExclude missing .gitignore directory '{directory_name}'"
+            )
+
+
+def check_workspace_settings(settings: object, root: pathlib.Path, errors: list[str]) -> None:
+    """Checks required editor hygiene settings and .gitignore exclusion parity."""
+    if not isinstance(settings, dict):
+        errors.append(f"{WORKSPACE_FILENAME}: settings must be a JSON object")
+        return
+
+    for key, expected in REQUIRED_WORKSPACE_SETTINGS.items():
+        if settings.get(key) != expected:
+            errors.append(f"{WORKSPACE_FILENAME}: setting '{key}' must be {expected!r}")
+
+    markdown_settings = settings.get("[markdown]")
+    if (
+        not isinstance(markdown_settings, dict)
+        or markdown_settings.get("files.trimTrailingWhitespace") is not True
+    ):
+        errors.append(
+            f"{WORKSPACE_FILENAME}: [markdown] must set files.trimTrailingWhitespace to true"
+        )
+
+    check_workspace_gitignore_exclusions(settings, root, errors)
+
+
+def check_workspace_problem_matchers(
+    matchers: object, label: str, errors: list[str]
+) -> None:
+    """Validates regular expressions inside custom task problemMatcher entries."""
+    if not isinstance(matchers, list):
+        return
+    for matcher in matchers:
+        if not isinstance(matcher, dict):
+            continue
+        pattern = matcher.get("pattern")
+        if not isinstance(pattern, dict) or not isinstance(pattern.get("regexp"), str):
+            continue
+        try:
+            re.compile(pattern["regexp"])
+        except re.error as exc:
+            errors.append(
+                f"{WORKSPACE_FILENAME}: task '{label}' has invalid problemMatcher regexp: {exc}"
+            )
+
+
+def check_workspace_entry_paths(
+    tokens: list[str],
+    kind: str,
+    label: str,
+    root: pathlib.Path,
+    referenced_scripts: set[str],
+    errors: list[str],
+) -> None:
+    """Verifies referenced repository paths exist and records referenced scripts."""
+    for token in tokens:
+        if token.startswith("scripts/"):
+            referenced_scripts.add(token)
+        if not (root / token).exists():
+            errors.append(
+                f"{WORKSPACE_FILENAME}: {kind} '{label}' references missing path {token}"
+            )
+
+
+def check_workspace_tasks(
+    tasks_section: object, root: pathlib.Path, errors: list[str]
+) -> set[str]:
+    """Checks task path references and problemMatchers and returns referenced scripts."""
+    referenced_scripts: set[str] = set()
+    if not isinstance(tasks_section, dict) or not isinstance(tasks_section.get("tasks"), list):
+        errors.append(f"{WORKSPACE_FILENAME}: tasks.tasks must be a list")
+        return referenced_scripts
+
+    for index, task in enumerate(tasks_section["tasks"]):
+        if not isinstance(task, dict):
+            errors.append(f"{WORKSPACE_FILENAME}: tasks.tasks[{index}] must be an object")
+            continue
+        label = str(task.get("label") or f"#{index}")
+        tokens = extract_entry_path_tokens(task)
+        check_workspace_entry_paths(tokens, "task", label, root, referenced_scripts, errors)
+        check_workspace_problem_matchers(task.get("problemMatcher"), label, errors)
+    return referenced_scripts
+
+
+def check_workspace_launch(
+    launch_section: object, root: pathlib.Path, errors: list[str]
+) -> None:
+    """Checks launch configuration repository path references."""
+    if launch_section is None:
+        return
+    if not isinstance(launch_section, dict) or not isinstance(
+        launch_section.get("configurations"), list
+    ):
+        errors.append(f"{WORKSPACE_FILENAME}: launch.configurations must be a list")
+        return
+
+    unused_scripts: set[str] = set()
+    for index, config in enumerate(launch_section["configurations"]):
+        if not isinstance(config, dict):
+            errors.append(
+                f"{WORKSPACE_FILENAME}: launch.configurations[{index}] must be an object"
+            )
+            continue
+        label = str(config.get("name") or f"#{index}")
+        tokens = extract_entry_path_tokens(config)
+        check_workspace_entry_paths(tokens, "launch", label, root, unused_scripts, errors)
+
+
+def check_workspace_script_coverage(
+    root: pathlib.Path, referenced_scripts: set[str], errors: list[str]
+) -> None:
+    """Ensures every top-level executable script in scripts/ is exposed in workspace tasks."""
+    scripts_dir = root / "scripts"
+    if not scripts_dir.is_dir():
+        return
+    for entry in sorted(scripts_dir.iterdir()):
+        if not entry.is_file() or entry.name.startswith((".", "_")):
+            continue
+        if entry.suffix not in {".sh", ".py"} or not os.access(entry, os.X_OK):
+            continue
+        relative_path = f"scripts/{entry.name}"
+        if relative_path not in referenced_scripts:
+            errors.append(
+                f"{WORKSPACE_FILENAME}: executable script {relative_path} is not referenced by any task"
+            )
+
+
+def check_workspace_config(errors: list[str], root: pathlib.Path = ROOT) -> None:
+    """Keeps stratomicon-files.code-workspace aligned with scripts, tests, .gitignore, and hygiene."""
+    workspace_path = root / WORKSPACE_FILENAME
+    if not workspace_path.exists():
+        errors.append(f"{WORKSPACE_FILENAME}: missing workspace configuration file")
+        return
+
+    try:
+        data = json.loads(workspace_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"{WORKSPACE_FILENAME}: invalid JSON: {exc}")
+        return
+
+    if not isinstance(data, dict):
+        errors.append(f"{WORKSPACE_FILENAME}: root JSON value must be an object")
+        return
+
+    check_workspace_folders(data.get("folders"), root, errors)
+    check_workspace_settings(data.get("settings"), root, errors)
+    referenced_scripts = check_workspace_tasks(data.get("tasks"), root, errors)
+    check_workspace_launch(data.get("launch"), root, errors)
+    check_workspace_script_coverage(root, referenced_scripts, errors)
+
+
 def find_cycles(
     graph: dict[pathlib.Path, list[pathlib.Path]], errors: list[str], label: str
 ) -> None:
@@ -370,6 +623,7 @@ def main() -> int:
     check_rust_rules(files, errors, advisories)
     check_js_rules(files, errors, advisories)
     check_manifest_wasm_parity(errors)
+    check_workspace_config(errors)
 
     if args.show_advisories and advisories:
         print(f"Advisories ({len(advisories)}):")

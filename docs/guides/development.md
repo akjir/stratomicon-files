@@ -17,7 +17,7 @@ Build `dist/plugins/stratomicon-files-0.1.0.nomp` (or pass a custom output file 
 ./scripts/pack-plugin.sh /tmp/stratomicon-files-0.1.0.nomp
 ```
 
-The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, `ui/kit/*`), enforces `STRAT-PLUGIN 0.3.0` bounds, excludes development trees (`docs/`, `images/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest.
+The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, `ui/kit/*`), enforces `STRAT-PLUGIN 0.3.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest.
 
 ## 3. Verification Gates
 
