@@ -7,34 +7,23 @@
  */
 
 import {
-    createExplorerLocation,
-    formatPluginError,
-    getLocationPath,
-    getParentPath,
-    isSafeSingleSegment,
-    isSafeSystemPath,
-    joinDirectoryPath,
+    createExplorerLocation, formatPluginError, getExplorerTabState, getLocationPath, getParentPath,
+    isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, normalizePathForCompare,
 } from "./file_browser_model.js";
 import {
-    appendSelfTargetWarning,
-    buildSiblingNameSet,
-    copyPathText,
-    createMoveUndoAction,
-    createUndoHistoryController,
-    deduplicateValidSystemPaths,
-    emptyTransferResult,
-    groupEntriesByParentDir,
-    openEntryPreviewModal,
-    resolveSiblingNamesForDir,
-    statPathsInChunks,
-    validateCreateCandidate,
+    appendSelfTargetWarning, buildDirectSiblingNameSet, buildEntriesByParentIndex, collectCopyPaths,
+    copyPathText, createMoveUndoAction, createUndoHistoryController, deduplicateValidSystemPaths,
+    emptyTransferResult, formatCopyPathToast, groupEntriesByParentDir, mergeSiblingNames,
+    openEntryPreviewModal, resolveSiblingNamesForDir, statPathsInChunks, validateCreateCandidate,
 } from "./file_browser_ops_helpers.js";
 import {
-    buildUndoMoveRecords,
-    formatTransferStatus,
-    partitionTransferEntries,
-    runTransferBatch,
+    buildUndoMoveRecords, formatTransferStatus, partitionTransferEntries, runTransferBatch,
 } from "./file_browser_transfer.js";
+
+const MAX_COPY_PATHS = 2000;
+const MAX_COPY_PATH_CHARS = 4096;
+const MAX_COPY_TEXT_CHARS = 262_144;
+const MAX_COPY_TOAST_CHARS = 200;
 
 /**
  * Creates the file-operation command handler bundle bound to controller state and adapter.
@@ -43,17 +32,8 @@ import {
  */
 export function createFileOperations(deps) {
     const {
-        adapter,
-        documentObject,
-        getSelected,
-        globalObject,
-        lifecycleSignal,
-        navigatePane,
-        notifyStatus,
-        overlays,
-        refreshAllPanes,
-        shell,
-        state,
+        adapter, documentObject, getSelected, globalObject, lifecycleSignal,
+        navigatePane, notifyStatus, overlays, refreshAllPanes, shell, state,
     } = deps;
     const { clearSelection } = state.ui.selection;
     const { getActiveTab, getOppositePaneId } = state.ui.splitWorkspace;
@@ -61,18 +41,11 @@ export function createFileOperations(deps) {
 
     /** @type {FileOperationsRuntime} */
     const runtime = {
-        adapter,
-        clearSelection,
-        getActiveTab,
-        history,
-        lifecycleSignal,
-        notifyStatus,
-        overlays,
-        refreshAllPanes,
-        state,
+        adapter, clearSelection, getActiveTab, history, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state,
     };
 
     const executeTransfer = async (entries, targetDir, mode, options = {}) => {
+        const expectedEpoch = state.historyEpoch;
         const cleanEntries = entries.filter((entry) => entry && entry.trashId === null);
         if (cleanEntries.length === 0) {
             return emptyTransferResult();
@@ -98,27 +71,21 @@ export function createFileOperations(deps) {
         const entryByPath = new Map(cleanEntries.map((entry) => [entry.path, entry]));
         try {
             const aggregate = await runTransferBatch({
-                adapter,
-                capabilities: state.capabilities,
-                crossDirEntries: partition.crossDirEntries,
-                entryByPath,
-                lifecycleSignal,
-                mode,
-                overlays,
-                sameParentEntries: partition.sameParentEntries,
-                targetDir,
+                adapter, capabilities: state.capabilities, crossDirEntries: partition.crossDirEntries,
+                entryByPath, lifecycleSignal, mode, overlays,
+                sameParentEntries: partition.sameParentEntries, targetDir,
             });
-            if (lifecycleSignal.aborted) {
+            if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 return aggregate;
             }
-            reportTransferOutcome(runtime, aggregate, entryByPath, mode, partition.selfTargetCount, targetDir);
+            reportTransferOutcome(runtime, aggregate, entryByPath, mode, partition.selfTargetCount, targetDir, expectedEpoch);
             if (typeof options?.onBeforeRefresh === "function") {
                 options.onBeforeRefresh(aggregate);
             }
             await refreshAllPanes();
             return aggregate;
         } catch (error) {
-            if (!lifecycleSignal.aborted) {
+            if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 notifyStatus(formatPluginError(error), "error");
                 await refreshAllPanes();
             }
@@ -131,14 +98,7 @@ export function createFileOperations(deps) {
             return;
         }
         openEntryPreviewModal({
-            adapter,
-            documentObject,
-            entry,
-            lifecycleSignal,
-            onOpenEntry: openEntry,
-            overlays,
-            paneId,
-            state,
+            adapter, documentObject, entry, lifecycleSignal, onOpenEntry: openEntry, overlays, paneId, state,
         });
     };
 
@@ -175,14 +135,22 @@ export function createFileOperations(deps) {
 
     return {
         compressEntries: (paneId, entries) => runCompressEntries(runtime, paneId, entries),
-        async copyPath(entry) {
-            if (!entry) {
+        async copyPath(entryOrEntries) {
+            if (lifecycleSignal.aborted) {
                 return;
             }
-            const text =
-                (entry.trashId !== null && entry.originalPath ? entry.originalPath : entry.path) ||
-                state.capabilities.homeLabel;
-            await copyPathText({ globalObject, lifecycleSignal, notifyStatus, shell, text });
+            const resolvedPaths = collectCopyPaths(entryOrEntries, {
+                homeLabel: state.capabilities.homeLabel, maxPathChars: MAX_COPY_PATH_CHARS,
+                maxPaths: MAX_COPY_PATHS, maxTextChars: MAX_COPY_TEXT_CHARS,
+            });
+            if (resolvedPaths.length === 0) {
+                return;
+            }
+            await copyPathText({
+                globalObject, lifecycleSignal, notifyStatus, shell,
+                successMessage: formatCopyPathToast(resolvedPaths, MAX_COPY_TOAST_CHARS),
+                text: resolvedPaths.join("\n"),
+            });
         },
         createFile: (paneId) => runPromptAndCreateEntry(runtime, "file", paneId),
         createFolder: (paneId) => runPromptAndCreateEntry(runtime, "folder", paneId),
@@ -191,6 +159,7 @@ export function createFileOperations(deps) {
         emptyTrash: () => runEmptyTrash(runtime),
         executeTransfer,
         async importExternalDrop(paneId, rawPaths, explicitTargetDir = null) {
+            const expectedEpoch = state.historyEpoch;
             const targetDir = resolveDropTargetDir(runtime, paneId, explicitTargetDir);
             if (targetDir === null || !Array.isArray(rawPaths) || rawPaths.length === 0) {
                 return;
@@ -200,7 +169,7 @@ export function createFileOperations(deps) {
                 return;
             }
             const dropEntries = await statPathsInChunks(adapter, validPaths, lifecycleSignal);
-            if (!dropEntries || lifecycleSignal.aborted) {
+            if (!dropEntries || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 return;
             }
             await executeTransfer(dropEntries, targetDir, "copy");
@@ -252,6 +221,17 @@ export function createFileOperations(deps) {
 }
 
 /**
+ * Returns true when the lifecycle has aborted or the vault/history epoch has advanced.
+ * @param {AbortSignal} lifecycleSignal Plugin lifecycle abort signal.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ * @param {number} expectedEpoch Captured `state.historyEpoch`.
+ * @returns {boolean}
+ */
+function isOperationStale(lifecycleSignal, state, expectedEpoch) {
+    return lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch;
+}
+
+/**
  * Removes successfully moved paths from the clipboard after a Cut paste completes.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {"copy" | "cut"} transferClipboardMode Clipboard mode captured before transfer.
@@ -280,20 +260,20 @@ function pruneCompletedCutClipboardEntries(state, transferClipboardMode, result)
  * @param {"copy" | "move"} mode Transfer mode.
  * @param {number} selfTargetCount Skipped self-target count.
  * @param {string} targetDir Destination directory path.
+ * @param {number} expectedEpoch Captured `state.historyEpoch`.
  */
-function reportTransferOutcome(runtime, aggregate, entryByPath, mode, selfTargetCount, targetDir) {
-    const { adapter, history, notifyStatus, state } = runtime;
+function reportTransferOutcome(runtime, aggregate, entryByPath, mode, selfTargetCount, targetDir, expectedEpoch) {
+    const { adapter, history, lifecycleSignal, notifyStatus, state } = runtime;
     if (mode === "move") {
         const movedRecords = buildUndoMoveRecords(
-            aggregate.succeeded,
-            entryByPath,
-            aggregate.replacedSourcePaths,
-            state.capabilities.mode,
-            aggregate.replacedDestinationPaths
+            aggregate.succeeded, entryByPath, aggregate.replacedSourcePaths,
+            state.capabilities.mode, aggregate.replacedDestinationPaths
         );
         let toastUndoHandler = null;
         if (movedRecords.length > 0) {
-            const moveAction = createMoveUndoAction(adapter, movedRecords, targetDir);
+            const moveAction = createMoveUndoAction(
+                adapter, movedRecords, targetDir, () => !isOperationStale(lifecycleSignal, state, expectedEpoch)
+            );
             history.pushUndoAction(moveAction);
             toastUndoHandler = history.createToastUndoHandler(moveAction);
         }
@@ -333,6 +313,38 @@ function resolveDropTargetDir(runtime, paneId, explicitTargetDir) {
 }
 
 /**
+ * Resolves sibling names for `parentDir`, merging hidden/unloaded Vault entries when the cached listing may be incomplete.
+ * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Active pane state.
+ * @param {string} parentDir Target parent directory.
+ * @param {string} currentDirPath Active tab directory path.
+ * @param {boolean} isSearchActive Whether inline search is active.
+ * @param {Map<string, Array<string>>} entriesByParent Pre-indexed parent-to-names map.
+ * @param {number} expectedEpoch Captured `state.historyEpoch`.
+ * @returns {Promise<Array<string> | null>}
+ */
+async function resolveDuplicateSiblingNames(
+    runtime, paneState, parentDir, currentDirPath, isSearchActive, entriesByParent, expectedEpoch
+) {
+    const { adapter, lifecycleSignal, state } = runtime;
+    const baseNames = resolveSiblingNamesForDir(paneState, parentDir, currentDirPath, state.capabilities.mode, entriesByParent);
+    const parentOutsideLoaded =
+        !paneState.expandedChildren.has(parentDir) &&
+        normalizePathForCompare(parentDir, "vault") !== normalizePathForCompare(currentDirPath, "vault");
+    const needsVaultMerge =
+        state.capabilities.mode === "vault" &&
+        (isSearchActive || !state.config.showHidden || paneState.truncated || parentOutsideLoaded);
+    if (!needsVaultMerge) {
+        return baseNames;
+    }
+    const listing = await adapter.listDirectory(parentDir, { includeHidden: true }).catch(() => null);
+    if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+        return null;
+    }
+    return Array.isArray(listing?.entries) ? mergeSiblingNames(baseNames, listing.entries) : baseNames;
+}
+
+/**
  * Prompts for an archive filename and compresses the selected entries inside the active folder.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
  * @param {ViewportPaneId} paneId Target pane.
@@ -340,6 +352,7 @@ function resolveDropTargetDir(runtime, paneId, explicitTargetDir) {
  */
 async function runCompressEntries(runtime, paneId, entries) {
     const { adapter, getActiveTab, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
     if (!state.capabilities.canCompress) {
         return;
     }
@@ -356,7 +369,7 @@ async function runCompressEntries(runtime, paneId, entries) {
         title: "Compress selection",
         validate: (value) => (isSafeSingleSegment(value) ? null : "Enter a valid archive filename."),
     });
-    if (typeof rawArchiveName !== "string" || lifecycleSignal.aborted) {
+    if (typeof rawArchiveName !== "string" || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
         return;
     }
     const archiveName = rawArchiveName.trim();
@@ -366,13 +379,13 @@ async function runCompressEntries(runtime, paneId, entries) {
     }
     try {
         await adapter.compressEntries(compressible, archiveName, targetDir);
-        if (lifecycleSignal.aborted) {
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
         notifyStatus(`Created ${archiveName}.`, "success");
         await refreshAllPanes();
     } catch (error) {
-        if (!lifecycleSignal.aborted) {
+        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
         }
     }
@@ -386,6 +399,7 @@ async function runCompressEntries(runtime, paneId, entries) {
  */
 async function runDeletePermanently(runtime, paneId, entries) {
     const { adapter, clearSelection, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
     const deletable = entries.filter((entry) => entry && entry.trashId === null);
     if (deletable.length === 0) {
         return;
@@ -412,19 +426,19 @@ async function runDeletePermanently(runtime, paneId, entries) {
         confirmLabel: "Delete permanently",
         title: "Delete permanently",
     });
-    if (!confirmed || lifecycleSignal.aborted) {
+    if (!confirmed || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
         return;
     }
     try {
         await adapter.deletePermanently(deletable);
-        if (lifecycleSignal.aborted) {
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
         clearSelection(state.panes[paneId].selection);
         notifyStatus(`Deleted ${label}.`, "success");
         await refreshAllPanes();
     } catch (error) {
-        if (!lifecycleSignal.aborted) {
+        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
             await refreshAllPanes();
         }
@@ -439,6 +453,7 @@ async function runDeletePermanently(runtime, paneId, entries) {
  */
 async function runDuplicateEntries(runtime, paneId, entries) {
     const { adapter, getActiveTab, lifecycleSignal, notifyStatus, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
     const tab = getActiveTab(state.workspace, paneId);
     const duplicable = entries.filter((entry) => entry && entry.trashId === null);
     if (!tab || tab.location.kind !== "directory" || duplicable.length === 0 || !state.capabilities.canCopy) {
@@ -446,29 +461,31 @@ async function runDuplicateEntries(runtime, paneId, entries) {
     }
     const paneState = state.panes[paneId];
     const currentDirPath = getLocationPath(tab.location);
+    const isSearchActive = getExplorerTabState(tab).searchQuery.trim().length > 0;
+    const entriesByParent = buildEntriesByParentIndex(paneState.entries, state.capabilities.mode);
     const groupsByParent = groupEntriesByParentDir(duplicable, currentDirPath, state.capabilities.mode);
     try {
         let totalCreated = 0;
         for (const [parentDir, group] of groupsByParent) {
-            if (lifecycleSignal.aborted) {
+            if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 return;
             }
-            const siblingNames = resolveSiblingNamesForDir(
-                paneState,
-                parentDir,
-                currentDirPath,
-                state.capabilities.mode
+            const siblingNames = await resolveDuplicateSiblingNames(
+                runtime, paneState, parentDir, currentDirPath, isSearchActive, entriesByParent, expectedEpoch
             );
+            if (siblingNames === null || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+                return;
+            }
             const created = await adapter.duplicateEntries(group, parentDir, siblingNames);
             totalCreated += Array.isArray(created) ? created.length : group.length;
         }
-        if (lifecycleSignal.aborted) {
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
         notifyStatus(`Duplicated ${totalCreated} item${totalCreated === 1 ? "" : "s"}.`, "success");
         await refreshAllPanes();
     } catch (error) {
-        if (!lifecycleSignal.aborted) {
+        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
             await refreshAllPanes();
         }
@@ -481,6 +498,7 @@ async function runDuplicateEntries(runtime, paneId, entries) {
  */
 async function runEmptyTrash(runtime) {
     const { adapter, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
     if (!state.capabilities.canTrash) {
         notifyStatus("OS Trash requires Stratomicon system_fs:trash approval.", "error");
         return;
@@ -491,18 +509,18 @@ async function runEmptyTrash(runtime) {
         confirmLabel: "Empty Trash",
         title: "Empty Trash",
     });
-    if (!confirmed || lifecycleSignal.aborted) {
+    if (!confirmed || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
         return;
     }
     try {
         await adapter.emptyTrash();
-        if (lifecycleSignal.aborted) {
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
         notifyStatus("Trash emptied.", "success");
         await refreshAllPanes();
     } catch (error) {
-        if (!lifecycleSignal.aborted) {
+        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
         }
     }
@@ -516,14 +534,19 @@ async function runEmptyTrash(runtime) {
  */
 async function runPromptAndCreateEntry(runtime, kind, paneId) {
     const { adapter, getActiveTab, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
     const tab = getActiveTab(state.workspace, paneId);
     if (!tab || tab.location.kind !== "directory" || !state.capabilities.canWrite) {
         return;
     }
     const isFile = kind === "file";
     const targetDir = getLocationPath(tab.location);
-    const caseInsensitive = state.capabilities.mode === "vault" || state.capabilities.pathSeparator === "\\";
-    const existingNames = buildSiblingNameSet(state.panes[paneId].entries, caseInsensitive);
+    const mode = state.capabilities.mode;
+    const caseInsensitive = mode === "vault" || state.capabilities.pathSeparator === "\\";
+    const isSearchActive = getExplorerTabState(tab).searchQuery.trim().length > 0;
+    const existingNames = isSearchActive
+        ? new Set()
+        : buildDirectSiblingNameSet(state.panes[paneId].entries, targetDir, mode, caseInsensitive);
     const rawName = await overlays.prompt({
         confirmLabel: isFile ? "Create file" : "New folder",
         defaultValue: isFile ? "untitled.txt" : "Untitled folder",
@@ -532,35 +555,45 @@ async function runPromptAndCreateEntry(runtime, kind, paneId) {
         title: isFile ? "New file" : "New folder",
         validate: (candidate) => validateCreateCandidate(candidate, isFile, existingNames, caseInsensitive),
     });
-    if (typeof rawName !== "string" || lifecycleSignal.aborted) {
+    if (typeof rawName !== "string" || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
         return;
     }
     const name = rawName.trim();
     const activeTab = getActiveTab(state.workspace, paneId);
-    const latestNames =
-        isFile && activeTab?.location.kind === "directory" && getLocationPath(activeTab.location) === targetDir
-            ? buildSiblingNameSet(state.panes[paneId].entries, caseInsensitive)
-            : existingNames;
+    const canReadLiveEntries =
+        isFile &&
+        activeTab?.location.kind === "directory" &&
+        getLocationPath(activeTab.location) === targetDir &&
+        getExplorerTabState(activeTab).searchQuery.trim().length === 0;
+    const latestNames = canReadLiveEntries
+        ? buildDirectSiblingNameSet(state.panes[paneId].entries, targetDir, mode, caseInsensitive)
+        : existingNames;
     const validationError = validateCreateCandidate(name, isFile, latestNames, caseInsensitive);
     if (validationError !== null) {
         notifyStatus(validationError, "error");
         return;
     }
-    try {
-        await (isFile ? adapter.createFile(targetDir, name) : adapter.createDirectory(targetDir, name));
-        if (lifecycleSignal.aborted) {
+    const candidatePath = joinDirectoryPath(targetDir, name, mode, state.capabilities.pathSeparator);
+    if (isFile) {
+        const existing = await adapter.statPath(candidatePath).catch(() => null);
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
-        state.panes[paneId].pendingFocusPath = joinDirectoryPath(
-            targetDir,
-            name,
-            state.capabilities.mode,
-            state.capabilities.pathSeparator
-        );
+        if (existing !== null) {
+            notifyStatus(`"${name}" already exists in this folder.`, "error");
+            return;
+        }
+    }
+    try {
+        await (isFile ? adapter.createFile(targetDir, name) : adapter.createDirectory(targetDir, name));
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+            return;
+        }
+        state.panes[paneId].pendingFocusPath = candidatePath;
         notifyStatus(isFile ? `Created file ${name}.` : `Created folder ${name}.`, "success");
         await refreshAllPanes();
     } catch (error) {
-        if (!lifecycleSignal.aborted) {
+        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
         }
     }
@@ -575,6 +608,7 @@ async function runPromptAndCreateEntry(runtime, kind, paneId) {
  */
 async function runRenameEntry(runtime, paneId, entry) {
     const { adapter, history, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
     if (!entry || entry.trashId !== null || !state.capabilities.canWrite) {
         return null;
     }
@@ -587,7 +621,7 @@ async function runRenameEntry(runtime, paneId, entry) {
         validate: (candidate) =>
             isSafeSingleSegment(candidate) ? null : "Enter a valid name without slashes or traversal.",
     });
-    if (typeof rawNewName !== "string" || lifecycleSignal.aborted) {
+    if (typeof rawNewName !== "string" || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
         return null;
     }
     const newName = rawNewName.trim();
@@ -599,27 +633,18 @@ async function runRenameEntry(runtime, paneId, entry) {
         return null;
     }
     const parentDir = getParentPath(entry.path, state.capabilities.mode) ?? "";
-    const fallbackPath = joinDirectoryPath(
-        parentDir,
-        newName,
-        state.capabilities.mode,
-        state.capabilities.pathSeparator
-    );
+    const fallbackPath = joinDirectoryPath(parentDir, newName, state.capabilities.mode, state.capabilities.pathSeparator);
     try {
         const updated = await adapter.renameEntry(entry, newName);
-        if (lifecycleSignal.aborted) {
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return null;
         }
         const renamedPath = updated?.path || fallbackPath;
         const renamedEntry = { ...entry, name: newName, path: renamedPath };
         const renameAction = {
             label: `rename ${entry.name}`,
-            redo: async () => {
-                await adapter.renameEntry(entry, newName);
-            },
-            undo: async () => {
-                await adapter.renameEntry(renamedEntry, entry.name);
-            },
+            redo: async () => { await adapter.renameEntry(entry, newName); },
+            undo: async () => { await adapter.renameEntry(renamedEntry, entry.name); },
         };
         history.pushUndoAction(renameAction);
         state.panes[paneId].pendingFocusPath = renamedPath;
@@ -627,7 +652,7 @@ async function runRenameEntry(runtime, paneId, entry) {
         await refreshAllPanes();
         return renamedPath;
     } catch (error) {
-        if (!lifecycleSignal.aborted) {
+        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
         }
         return null;
@@ -644,6 +669,7 @@ async function runRenameEntry(runtime, paneId, entry) {
  */
 async function runTrashEntries(runtime, paneId, entries, options) {
     const { adapter, clearSelection, lifecycleSignal, notifyStatus, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
     const trashable = entries.filter((entry) => entry && entry.trashId === null);
     if (trashable.length === 0) {
         return false;
@@ -654,7 +680,7 @@ async function runTrashEntries(runtime, paneId, entries, options) {
     }
     try {
         await adapter.trashEntries(trashable);
-        if (lifecycleSignal.aborted) {
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return false;
         }
         if (!options.preserveSelection) {
@@ -664,7 +690,7 @@ async function runTrashEntries(runtime, paneId, entries, options) {
         await refreshAllPanes();
         return true;
     } catch (error) {
-        if (!lifecycleSignal.aborted) {
+        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
             await refreshAllPanes();
         }
@@ -721,7 +747,7 @@ function validateTransferCapability(capabilities, mode) {
 /**
  * @typedef {{
  *   compressEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
- *   copyPath: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<void>,
+ *   copyPath: (entryOrEntries: import("./fs_adapter.js").ExplorerEntry | ReadonlyArray<import("./fs_adapter.js").ExplorerEntry> | null | undefined) => Promise<void>,
  *   createFile: (paneId: ViewportPaneId) => Promise<void>,
  *   createFolder: (paneId: ViewportPaneId) => Promise<void>,
  *   deletePermanently: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,

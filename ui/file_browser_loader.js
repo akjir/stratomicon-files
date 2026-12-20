@@ -7,19 +7,11 @@
  */
 
 import {
-    createExplorerLocation,
-    extractLocationTitle,
-    formatPluginError,
-    getExplorerTabState,
-    getLocationPath,
-    getParentPath,
-    matchesSearchFilter,
-    normalizePathForCompare,
-    parseSearchQuery,
-    resolveImmediateChildPath,
-    setTabFocusPath,
-    sortEntries,
+    createExplorerLocation, extractLocationTitle, formatPluginError, getExplorerTabState,
+    getLocationPath, getParentPath, matchesSearchFilter, normalizePathForCompare,
+    parseSearchQuery, resolveImmediateChildPath, setTabFocusPath, sortEntries,
 } from "./file_browser_model.js";
+import { isPathCompatibleWithMode } from "./file_browser_navigation_helpers.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
 import { findVisibleEntry, indexVisibleRows, resetPaneRuntimeState } from "./file_browser_state.js";
 
@@ -28,6 +20,7 @@ const MAX_SUBTREE_CONCURRENCY = 6;
 const MAX_TREE_DEPTH = 8;
 const REFRESH_DEBOUNCE_MS = 60;
 const SEARCH_DEBOUNCE_MS = 80;
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 
 /**
  * Creates the async loading and watch coordinator bound to explorer state and FS adapter.
@@ -120,8 +113,7 @@ export function createPaneLoader(deps) {
                 scrollPaneCursorIntoView(paneState.refs, focusedTarget);
             }
             const [appsChanged] = await Promise.all([
-                refreshInspectorApps(paneId),
-                syncDirectoryWatch(paneId, tab.location, epoch),
+                refreshInspectorApps(paneId), syncDirectoryWatch(paneId, tab.location, epoch),
             ]);
             if (isPaneStale(paneId, epoch)) {
                 return "aborted";
@@ -190,6 +182,21 @@ export function createPaneLoader(deps) {
         }, REFRESH_DEBOUNCE_MS);
     };
 
+    const runScheduledPaneRefresh = (paneId) => {
+        state.panes[paneId].fsRefreshTimerId = null;
+        if (!isActiveOwner()) {
+            state.dirtyWhileInactive = true;
+            return;
+        }
+        void refreshPane(paneId);
+    };
+
+    const schedulePaneFsRefresh = (paneState, paneId) => {
+        if (paneState.fsRefreshTimerId === null) {
+            paneState.fsRefreshTimerId = setTimeout(() => runScheduledPaneRefresh(paneId), FS_EVENT_DEBOUNCE_MS);
+        }
+    };
+
     const handleFsChangedEvent = (rawEnvelope) => {
         if (lifecycleSignal.aborted) {
             return;
@@ -204,28 +211,17 @@ export function createPaneLoader(deps) {
             scheduleRefresh();
             return;
         }
-        for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
-            const paneState = state.panes[paneId];
-            if (paneState.watchId === watchId && paneState.fsRefreshTimerId === null) {
-                paneState.fsRefreshTimerId = setTimeout(() => {
-                    paneState.fsRefreshTimerId = null;
-                    if (!isActiveOwner()) {
-                        state.dirtyWhileInactive = true;
-                        return;
-                    }
-                    void refreshPane(paneId);
-                }, FS_EVENT_DEBOUNCE_MS);
-            }
+        if (state.panes.left.watchId === watchId) {
+            schedulePaneFsRefresh(state.panes.left, "left");
+        }
+        if (state.panes.right.watchId === watchId) {
+            schedulePaneFsRefresh(state.panes.right, "right");
         }
     };
 
     const releaseRightPaneResources = async () => {
         const rightState = state.panes.right;
         cancelPaneSearchJob("right");
-        if (rightState.fsRefreshTimerId !== null) {
-            clearTimeout(rightState.fsRefreshTimerId);
-            rightState.fsRefreshTimerId = null;
-        }
         resetPaneRuntimeState(rightState, clearSelection);
         await syncDirectoryWatch("right", createExplorerLocation({ kind: "recents" }));
     };
@@ -271,7 +267,7 @@ export function createPaneLoader(deps) {
  * @param {Set<string>} expandedDirs Expanded folder paths.
  * @param {string} parentPath Parent folder path.
  * @param {number} depth Nesting depth.
- * @param {{ foldersFirst: boolean, sortBy: string }} sortOptions Active sort criteria.
+ * @param {{ foldersFirst: boolean, sortBy: string, sortDirection?: "asc" | "desc" }} sortOptions Active sort criteria.
  * @param {Array<import("./file_browser_pane_view.js").VisiblePaneRow>} rows Destination row list.
  */
 function appendExpandedDescendants(childrenMap, expandedDirs, parentPath, depth, sortOptions, rows) {
@@ -284,7 +280,7 @@ function appendExpandedDescendants(childrenMap, expandedDirs, parentPath, depth,
     }
     const sortedChildren = sortEntries(rawChildren, sortOptions);
     for (const child of sortedChildren) {
-        const expanded = child.isDir && expandedDirs.has(child.path);
+        const expanded = depth < MAX_TREE_DEPTH && child.isDir && expandedDirs.has(child.path);
         rows.push({ depth, entry: child, expanded });
         if (expanded) {
             appendExpandedDescendants(childrenMap, expandedDirs, child.path, depth + 1, sortOptions, rows);
@@ -342,19 +338,18 @@ function areAppListsEqual(first, second) {
  * @returns {Array<SystemPlaceEntry>}
  */
 function buildVisiblePlaces(rawPlaces, config, capabilities) {
-    const hiddenSet = new Set(
-        config.hiddenPlaces.map((item) => normalizePathForCompare(item, capabilities.mode))
-    );
+    const hiddenSet = new Set(config.hiddenPlaces.map((item) => normalizeCompareKey(item, capabilities.mode)));
     const visible = rawPlaces.filter(
-        (place) => place.kind === "home" || !hiddenSet.has(normalizePathForCompare(place.path, capabilities.mode))
+        (place) => place.kind === "home" || !hiddenSet.has(normalizeCompareKey(place.path, capabilities.mode))
     );
-    const seenPaths = new Set(
-        visible.map((place) => normalizePathForCompare(place.path, capabilities.mode))
-    );
+    const seenPinnedPaths = new Set();
     for (const pinnedPath of config.pinnedPaths) {
-        const normalizedPin = normalizePathForCompare(pinnedPath, capabilities.mode);
-        if (!seenPaths.has(normalizedPin)) {
-            seenPaths.add(normalizedPin);
+        if (!isPathCompatibleWithMode(pinnedPath, capabilities.mode)) {
+            continue;
+        }
+        const normalizedPin = normalizeCompareKey(pinnedPath, capabilities.mode);
+        if (!seenPinnedPaths.has(normalizedPin)) {
+            seenPinnedPaths.add(normalizedPin);
             visible.push({
                 icon: "pin",
                 id: `pinned:${pinnedPath}`,
@@ -401,23 +396,20 @@ function clearPaneSearchTimer(paneState) {
 function collectReachableExpandedDirs(tab, capabilities) {
     const tabState = getExplorerTabState(tab);
     const locationPath = getLocationPath(tab.location);
-    const rootNorm = normalizePathForCompare(locationPath, capabilities.mode);
+    const rootNorm = normalizeCompareKey(locationPath, capabilities.mode);
     const expandedNormSet = new Set();
     const validCandidates = [];
     for (const dirPath of [...tabState.expandedDirs]) {
         const isDescendant =
-            resolveImmediateChildPath(dirPath, locationPath, capabilities.mode, capabilities.pathSeparator) !==
-            null;
+            resolveImmediateChildPath(dirPath, locationPath, capabilities.mode, capabilities.pathSeparator) !== null;
         if (!isDescendant) {
             tabState.expandedDirs.delete(dirPath);
             continue;
         }
-        expandedNormSet.add(normalizePathForCompare(dirPath, capabilities.mode));
+        expandedNormSet.add(normalizeCompareKey(dirPath, capabilities.mode));
         validCandidates.push(dirPath);
     }
-    return validCandidates.filter((dirPath) =>
-        isAncestryExpanded(dirPath, rootNorm, expandedNormSet, capabilities.mode)
-    );
+    return validCandidates.filter((dirPath) => isAncestryExpanded(dirPath, rootNorm, expandedNormSet, capabilities.mode));
 }
 
 /**
@@ -440,10 +432,7 @@ async function fetchTabEntries(adapter, tab, includeHidden, searchJobId) {
     }
     if (trimmedQuery.length > 0) {
         const options = searchJobId ? { includeHidden, jobId: searchJobId } : { includeHidden };
-        return {
-            entries: await adapter.searchDirectory(locationPath, trimmedQuery, options),
-            truncated: false,
-        };
+        return { entries: await adapter.searchDirectory(locationPath, trimmedQuery, options), truncated: false };
     }
     const listing = await adapter.listDirectory(locationPath, { includeHidden });
     return { entries: listing.entries, truncated: Boolean(listing.truncated) };
@@ -474,8 +463,8 @@ function filterSpecialViewEntries(entries, trimmedQuery) {
 function isAncestryExpanded(dirPath, rootNorm, expandedNormSet, mode) {
     let current = getParentPath(dirPath, mode);
     let steps = 0;
-    while (current !== null && steps < MAX_TREE_DEPTH + 2) {
-        const currentNorm = normalizePathForCompare(current, mode);
+    while (current !== null && steps < MAX_TREE_DEPTH) {
+        const currentNorm = normalizeCompareKey(current, mode);
         if (currentNorm === rootNorm) {
             return true;
         }
@@ -530,10 +519,8 @@ async function loadPaneExpandedSubtrees(runtime, paneId, paneState, tab, expecte
     paneState.expandedChildren.clear();
     const tabState = getExplorerTabState(tab);
     if (
-        tab.location.kind !== "directory" ||
-        tabState.searchQuery.trim().length > 0 ||
-        resolveViewMode(paneId) !== "list" ||
-        tabState.expandedDirs.size === 0
+        tab.location.kind !== "directory" || tabState.searchQuery.trim().length > 0 ||
+        resolveViewMode(paneId) !== "list" || tabState.expandedDirs.size === 0
     ) {
         return;
     }
@@ -543,9 +530,7 @@ async function loadPaneExpandedSubtrees(runtime, paneId, paneState, tab, expecte
             return;
         }
         const chunk = activeDirs.slice(offset, offset + MAX_SUBTREE_CONCURRENCY);
-        await Promise.all(
-            chunk.map((dirPath) => loadSingleSubtree(runtime, paneId, paneState, tabState, dirPath, expectedEpoch))
-        );
+        await Promise.all(chunk.map((dirPath) => loadSingleSubtree(runtime, paneId, paneState, tabState, dirPath, expectedEpoch)));
     }
 }
 
@@ -577,6 +562,19 @@ async function loadSingleSubtree(runtime, paneId, paneState, tabState, dirPath, 
 }
 
 /**
+ * Normalizes a path for equality checks, folding Windows drive paths case-insensitively.
+ * @param {string} rawPath Candidate path.
+ * @param {"system" | "vault"} mode Path mode.
+ * @returns {string}
+ */
+function normalizeCompareKey(rawPath, mode) {
+    const normalized = normalizePathForCompare(rawPath, mode);
+    return mode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(normalized)
+        ? normalized.toLowerCase()
+        : normalized;
+}
+
+/**
  * Sorts pane entries, flattens expanded tree rows, rebuilds `O(1)` row indexes, and reconciles selection.
  * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
  * @param {ViewportPaneId} paneId Target pane.
@@ -590,25 +588,18 @@ function rebuildPaneVisibleRows(runtime, paneId) {
         return;
     }
     const tabState = getExplorerTabState(tab);
-    const sortOptions = { foldersFirst: state.config.foldersFirst, sortBy: state.config.sortBy };
+    const sortOptions = {
+        foldersFirst: state.config.foldersFirst, sortBy: state.config.sortBy, sortDirection: state.config.sortDirection,
+    };
     const sortedRoot = sortEntries(paneState.entries, sortOptions);
     const allowTree =
-        resolveViewMode(paneId) === "list" &&
-        tab.location.kind === "directory" &&
-        tabState.searchQuery.trim().length === 0;
+        resolveViewMode(paneId) === "list" && tab.location.kind === "directory" && tabState.searchQuery.trim().length === 0;
     const rows = [];
     for (const entry of sortedRoot) {
         const expanded = allowTree && entry.isDir && tabState.expandedDirs.has(entry.path);
         rows.push({ depth: 0, entry, expanded });
         if (expanded) {
-            appendExpandedDescendants(
-                paneState.expandedChildren,
-                tabState.expandedDirs,
-                entry.path,
-                1,
-                sortOptions,
-                rows
-            );
+            appendExpandedDescendants(paneState.expandedChildren, tabState.expandedDirs, entry.path, 1, sortOptions, rows);
         }
     }
     const rowIds = indexVisibleRows(paneState, rows);
@@ -625,16 +616,9 @@ async function refreshPaneInspectorApps(runtime, paneId) {
     const { adapter, getSelected, lifecycleSignal, state } = runtime;
     const paneState = state.panes[paneId];
     const selected = getSelected(paneId);
-    if (
-        selected.length !== 1 ||
-        selected[0].isDir ||
-        selected[0].trashId !== null ||
-        !state.capabilities.canOpenWith
-    ) {
+    if (selected.length !== 1 || selected[0].isDir || selected[0].trashId !== null || !state.capabilities.canOpenWith) {
         const hadState =
-            paneState.openWithApps.length > 0 ||
-            paneState.openWithAppsPath !== null ||
-            paneState.selectedOpenWithAppId !== null;
+            paneState.openWithApps.length > 0 || paneState.openWithAppsPath !== null || paneState.selectedOpenWithAppId !== null;
         paneState.openWithAppsEpoch += 1;
         paneState.openWithApps = [];
         paneState.openWithAppsPath = null;

@@ -187,6 +187,7 @@ export class MockElement extends MockNode {
         this.tabIndex = -1;
         this.scrollTop = 0;
         this.scrollHeight = 400;
+        this.clientWidth = 0;
         this.clientHeight = 400;
         this.selectionStart = 0;
         this.selectionEnd = 0;
@@ -406,6 +407,7 @@ export class MockDocument {
         this.body = new MockElement(this, "body");
         this.documentElement.appendChild(this.body);
         this.activeElement = this.body;
+        this.visibilityState = "visible";
         this.listeners = new Map();
     }
 

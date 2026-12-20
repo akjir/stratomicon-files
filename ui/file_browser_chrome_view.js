@@ -2,11 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM builders and renderers for Left panel places/views (`HOME` + `VIEWS`),
+ * Safe-DOM builders and renderers for Left panel places/views (`HOME`, `PINNED`, `DEVICES`, `VIEWS`),
  * Left panel footer (`?`, view-mode cycle, Sort popover), Right panel Inspector,
  * and Settings options card for `stratomicon-files`.
  */
 
+import { defaultSortDirectionForField } from "./file_browser_model.js";
 import { getLocationPath, normalizePathForCompare } from "./file_browser_paths.js";
 import { getExplorerStyleScope, getFirstElementChild } from "./file_browser_ui_helpers.js";
 import { createUiIcon } from "./file_icons.js";
@@ -69,10 +70,7 @@ export function buildLeftFooterDom(documentObject, ui) {
 
     const sortButton = ui.components.createIconButton(documentObject, {
         ariaLabel: "Sort order",
-        attrs: {
-            "aria-haspopup": "menu",
-            "data-sf-footer-sort": "true",
-        },
+        attrs: { "aria-haspopup": "menu", "data-sf-footer-sort": "true" },
         className: scope.className("footer-btn"),
         icon: createUiIcon(documentObject, ui.dom, "sort"),
         size: "sm",
@@ -84,7 +82,7 @@ export function buildLeftFooterDom(documentObject, ui) {
 }
 
 /**
- * Builds the Left panel (`HOME` + `VIEWS`) container matching Folio screenshot `10-45-47`.
+ * Builds the Left panel (`HOME`, `PINNED`, `DEVICES`, `VIEWS`) container matching Folio layout.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {LeftPanelRefs}
@@ -96,27 +94,32 @@ export function buildLeftPanelDom(documentObject, ui) {
         attrs: { "aria-label": "File explorer places" },
         className: scope.className("sidebar"),
     });
-
-    const homeHeading = uiDom.createElement(documentObject, "div", {
-        className: scope.className("sidebar-heading"),
-        textContent: "HOME",
+    const home = buildSidebarSection(documentObject, uiDom, scope, {
+        headingText: "HOME",
+        listAttrs: { "data-sf-places-list": "true" },
     });
-    const placesList = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-places-list": "true" },
-        className: scope.className("sidebar-list"),
+    const pinned = buildSidebarSection(documentObject, uiDom, scope, {
+        extraListClass: "sidebar-pin-zone",
+        headingAttrs: { "data-sf-drop-pin-zone": "true", "data-sf-pinned-heading": "true" },
+        headingText: "PINNED",
+        listAttrs: { "data-sf-drop-pin-zone": "true", "data-sf-pinned-list": "true" },
     });
-
-    const viewsHeading = uiDom.createElement(documentObject, "div", {
-        className: scope.className("sidebar-heading"),
-        textContent: "VIEWS",
+    const devices = buildSidebarSection(documentObject, uiDom, scope, {
+        headingAttrs: { "data-sf-devices-heading": "true" },
+        headingText: "DEVICES",
+        hidden: true,
+        listAttrs: { "data-sf-devices-list": "true" },
     });
-    const viewsList = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-views-list": "true" },
-        className: scope.className("sidebar-list"),
+    const views = buildSidebarSection(documentObject, uiDom, scope, {
+        headingText: "VIEWS",
+        listAttrs: { "data-sf-views-list": "true" },
     });
-
-    root.append(homeHeading, placesList, viewsHeading, viewsList);
-    return { placesList, root, viewsList };
+    root.append(home.heading, home.list, pinned.heading, pinned.list, devices.heading, devices.list, views.heading, views.list);
+    return {
+        devicesHeading: devices.heading, devicesList: devices.list,
+        pinnedHeading: pinned.heading, pinnedList: pinned.list,
+        placesList: home.list, root, viewsList: views.list,
+    };
 }
 
 /**
@@ -160,43 +163,12 @@ export function buildSettingsDom(documentObject, ui) {
         textContent: "Checking host filesystem capabilities...",
     });
 
-    const sortRow = buildSelectRow(
-        documentObject,
-        ui,
-        scope,
-        "Default sort order",
-        "data-sf-settings-sort",
-        SORT_MENU_OPTIONS
-    );
-    const viewRow = buildSelectRow(
-        documentObject,
-        ui,
-        scope,
-        "Default view mode",
-        "data-sf-settings-view",
-        VIEW_MODE_OPTIONS
-    );
-    const foldersFirstToggle = buildToggleRow(
-        documentObject,
-        ui,
-        scope,
-        "Folders first",
-        "data-sf-settings-folders-first"
-    );
-    const hiddenToggle = buildToggleRow(
-        documentObject,
-        ui,
-        scope,
-        "Show hidden files",
-        "data-sf-settings-hidden"
-    );
-    const startSplitToggle = buildToggleRow(
-        documentObject,
-        ui,
-        scope,
-        "Start with vertical split",
-        "data-sf-settings-split"
-    );
+    const sortRow = buildSelectRow(documentObject, ui, scope, "Default sort order", "data-sf-settings-sort", SORT_MENU_OPTIONS);
+    const viewRow = buildSelectRow(documentObject, ui, scope, "Default view mode", "data-sf-settings-view", VIEW_MODE_OPTIONS);
+    const foldersFirstToggle = buildToggleRow(documentObject, ui, scope, "Folders first", "data-sf-settings-folders-first");
+    const hiddenToggle = buildToggleRow(documentObject, ui, scope, "Show hidden files", "data-sf-settings-hidden");
+    const startSplitToggle = buildToggleRow(documentObject, ui, scope, "Start with vertical split", "data-sf-settings-split");
+    const restoreSessionToggle = buildToggleRow(documentObject, ui, scope, "Restore last session", "data-sf-settings-restore-session");
 
     const resetRow = uiDom.createElement(documentObject, "div", {
         className: scope.className("settings-row"),
@@ -211,27 +183,16 @@ export function buildSettingsDom(documentObject, ui) {
 
     const root = ui.components.createCard(documentObject, {
         children: [
-            heading,
-            modeNote,
-            sortRow.row,
-            viewRow.row,
-            foldersFirstToggle.root,
-            hiddenToggle.root,
-            startSplitToggle.root,
+            heading, modeNote, sortRow.row, viewRow.row,
+            foldersFirstToggle.root, hiddenToggle.root, startSplitToggle.root, restoreSessionToggle.root,
             resetRow,
         ],
         className: scope.className("settings-card"),
     });
 
     return {
-        foldersFirstToggle,
-        hiddenToggle,
-        modeNote,
-        resetHiddenButton,
-        root,
-        sortSelect: sortRow.select,
-        startSplitToggle,
-        viewModeSelect: viewRow.select,
+        foldersFirstToggle, hiddenToggle, modeNote, resetHiddenButton, restoreSessionToggle,
+        root, sortSelect: sortRow.select, startSplitToggle, viewModeSelect: viewRow.select,
     };
 }
 
@@ -273,7 +234,7 @@ export function renderLeftFooterState(documentObject, ui, refs, activeViewMode) 
 }
 
 /**
- * Renders the Left panel `HOME` places and `VIEWS` (`Recents`, `Trash`) lists.
+ * Renders the Left panel `HOME`, `PINNED`, `DEVICES`, and `VIEWS` (`Recents`, `Trash`) sections.
  * Preserves existing DOM and SVG icons across unchanged selection-only chrome renders.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
@@ -281,23 +242,47 @@ export function renderLeftFooterState(documentObject, ui, refs, activeViewMode) 
  * @param {LeftSidebarModel} model Sidebar state snapshot.
  */
 export function renderLeftSidebar(documentObject, ui, refs, model) {
+    const places = Array.isArray(model.places) ? model.places : [];
     const showTrash = model.showTrash !== false;
-    const mode = resolveSidebarPathMode(model);
-    const signature = buildSidebarSignature(model, mode, showTrash);
-    const expectedViewsCount = showTrash ? SIDEBAR_VIEW_ITEMS.length : SIDEBAR_VIEW_ITEMS.length - 1;
-    const cached = SIDEBAR_STATE_CACHE.get(refs.root);
-
-    if (
-        cached &&
-        cached.signature === signature &&
-        hasExpectedSidebarDom(refs, cached, model.places.length, expectedViewsCount)
-    ) {
+    const renderContext = {
+        activeKind: model.activeLocation?.kind ?? "directory",
+        activePath: getLocationPath(model.activeLocation),
+        mode: resolveSidebarPathMode(model, places),
+    };
+    const partitioned = partitionSidebarPlaces(places);
+    const signature = buildSidebarSignature(places, renderContext, showTrash);
+    const expectedCounts = {
+        devices: partitioned.devicePlaces.length,
+        home: partitioned.homePlaces.length,
+        pinned: partitioned.pinnedPlaces.length > 0 ? partitioned.pinnedPlaces.length : 1,
+        views: showTrash ? SIDEBAR_VIEW_ITEMS.length : SIDEBAR_VIEW_ITEMS.length - 1,
+    };
+    const cached = refs.root ? SIDEBAR_STATE_CACHE.get(refs.root) : undefined;
+    if (cached && cached.signature === signature && hasExpectedSidebarDom(refs, cached, expectedCounts)) {
         return;
     }
 
-    const firstPlaceChild = renderSidebarPlaces(documentObject, ui.dom, refs.placesList, model, mode);
-    const firstViewChild = renderSidebarViews(documentObject, ui.dom, refs.viewsList, model.activeLocation.kind, showTrash);
-    SIDEBAR_STATE_CACHE.set(refs.root, { firstPlaceChild, firstViewChild, signature });
+    const firstPlaceChild = refs.placesList
+        ? renderSidebarPlaceButtons(documentObject, ui.dom, refs.placesList, partitioned.homePlaces, renderContext, false)
+        : null;
+    const firstPinnedChild = refs.pinnedList
+        ? renderSidebarPinned(documentObject, ui.dom, refs.pinnedList, partitioned.pinnedPlaces, renderContext)
+        : null;
+    const devicesHidden = partitioned.devicePlaces.length === 0;
+    if (refs.devicesHeading) {
+        refs.devicesHeading.hidden = devicesHidden;
+    }
+    let firstDeviceChild = null;
+    if (refs.devicesList) {
+        refs.devicesList.hidden = devicesHidden;
+        firstDeviceChild = renderSidebarPlaceButtons(documentObject, ui.dom, refs.devicesList, partitioned.devicePlaces, renderContext, false);
+    }
+    const firstViewChild = refs.viewsList
+        ? renderSidebarViews(documentObject, ui.dom, refs.viewsList, renderContext.activeKind, showTrash)
+        : null;
+    if (refs.root) {
+        SIDEBAR_STATE_CACHE.set(refs.root, { firstDeviceChild, firstPinnedChild, firstPlaceChild, firstViewChild, signature });
+    }
 }
 
 /**
@@ -314,18 +299,13 @@ export function renderSettingsState(refs, state) {
     refs.foldersFirstToggle.setChecked(state.config.foldersFirst);
     refs.hiddenToggle.setChecked(state.config.showHidden);
     refs.startSplitToggle.setChecked(state.config.startSplit);
+    refs.restoreSessionToggle.setChecked(Boolean(state.config.restoreSession));
     refs.resetHiddenButton.disabled = state.config.hiddenPlaces.length === 0;
     if (state.capabilities.mode === "system") {
         const grants = ["Read"];
-        if (state.capabilities.canWrite) {
-            grants.push("Write");
-        }
-        if (state.capabilities.canTrash) {
-            grants.push("Trash");
-        }
-        if (state.capabilities.canOpenWith || state.capabilities.canOpenTerminal) {
-            grants.push("Launch");
-        }
+        if (state.capabilities.canWrite) { grants.push("Write"); }
+        if (state.capabilities.canTrash) { grants.push("Trash"); }
+        if (state.capabilities.canOpenWith || state.capabilities.canOpenTerminal) { grants.push("Launch"); }
         refs.modeNote.textContent = `Backend: Desktop System-FS (${state.capabilities.platform}; ${grants.join(", ")}). Preferences persist in config.nom.`;
     } else {
         refs.modeNote.textContent =
@@ -334,17 +314,12 @@ export function renderSettingsState(refs, state) {
 }
 
 /**
- * Mounts the Folio Sort Popover menu items (`Name`, `Kind`, `Newest`, `Oldest`, `Size`, `Folders first`)
+ * Mounts the Folio Sort Popover menu items (`Name`, `Kind`, `Newest`, `Oldest`, `Size`, `Folders first`, direction)
  * matching screenshot `10-45-57`.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} container Popover container element.
- * @param {{
- *   foldersFirst: boolean,
- *   onSelectSort: (nextSort: string) => void,
- *   onToggleFoldersFirst: () => void,
- *   sortBy: string,
- * }} options Current sort options and handlers.
+ * @param {SortPopoverOptions} options Current sort options and handlers.
  */
 export function renderSortPopoverContent(documentObject, ui, container, options) {
     const uiDom = ui.dom;
@@ -352,11 +327,7 @@ export function renderSortPopoverContent(documentObject, ui, container, options)
     for (const option of SORT_MENU_OPTIONS) {
         const isActive = option.value === options.sortBy;
         const item = uiDom.createElement(documentObject, "button", {
-            attrs: {
-                "aria-checked": String(isActive),
-                "data-sf-sort-option": option.value,
-                role: "menuitemradio",
-            },
+            attrs: { "aria-checked": String(isActive), "data-sf-sort-option": option.value, role: "menuitemradio" },
             className: isActive ? "sf-sort-item sf-sort-item-active" : "sf-sort-item",
             type: "button",
         });
@@ -367,25 +338,11 @@ export function renderSortPopoverContent(documentObject, ui, container, options)
         item.addEventListener("click", () => options.onSelectSort(option.value));
         fragment.appendChild(item);
     }
-
-    fragment.appendChild(uiDom.createElement(documentObject, "div", { className: "sf-sort-separator" }));
-
-    const foldersItem = uiDom.createElement(documentObject, "button", {
-        attrs: {
-            "aria-checked": String(Boolean(options.foldersFirst)),
-            "data-sf-sort-folders-first": "true",
-            role: "menuitemcheckbox",
-        },
-        className: "sf-sort-item",
-        type: "button",
-    });
-    foldersItem.appendChild(uiDom.createElement(documentObject, "span", { textContent: "Folders first" }));
-    if (options.foldersFirst) {
-        foldersItem.appendChild(createUiIcon(documentObject, uiDom, "check", "sf-sort-check"));
-    }
-    foldersItem.addEventListener("click", () => options.onToggleFoldersFirst());
-    fragment.appendChild(foldersItem);
-
+    fragment.append(
+        uiDom.createElement(documentObject, "div", { className: "sf-sort-separator" }),
+        buildSortFoldersButton(documentObject, uiDom, options),
+        buildSortDirectionButton(documentObject, uiDom, options)
+    );
     container.replaceChildren(fragment);
 }
 
@@ -435,6 +392,97 @@ function buildSelectRow(documentObject, ui, scope, labelText, markerAttr, items)
 }
 
 /**
+ * Builds one sidebar section heading and list container pair.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
+ * @param {SidebarSectionSpec} spec Section attributes and label.
+ * @returns {{ heading: HTMLElement, list: HTMLElement }}
+ */
+function buildSidebarSection(documentObject, uiDom, scope, spec) {
+    const heading = uiDom.createElement(documentObject, "div", {
+        attrs: spec.headingAttrs,
+        className: scope.className("sidebar-heading"),
+        hidden: spec.hidden,
+        textContent: spec.headingText,
+    });
+    const listClassName = spec.extraListClass
+        ? uiDom.composeClasses(scope.className("sidebar-list"), scope.className(spec.extraListClass))
+        : scope.className("sidebar-list");
+    const list = uiDom.createElement(documentObject, "div", {
+        attrs: spec.listAttrs,
+        className: listClassName,
+        hidden: spec.hidden,
+    });
+    return { heading, list };
+}
+
+/**
+ * Computes a deterministic structural signature for sidebar places (including `kind`), active location, and Trash gating.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Sidebar place entries.
+ * @param {SidebarRenderContext} renderContext Active location and path comparison mode.
+ * @param {boolean} showTrash Whether Trash view is shown.
+ * @returns {string}
+ */
+function buildSidebarSignature(places, renderContext, showTrash) {
+    const placeRows = [];
+    for (const place of places) {
+        const isActive =
+            renderContext.activeKind === "directory" &&
+            areSidebarPathsEqual(renderContext.activePath, place.path, renderContext.mode);
+        placeRows.push([place.kind ?? "", place.path, place.label, place.icon || "folder", isActive]);
+    }
+    return JSON.stringify([renderContext.mode, showTrash, renderContext.activeKind, placeRows]);
+}
+
+/**
+ * Builds the Sort popover ascending/descending direction toggle button.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {SortPopoverOptions} options Sort popover options and handlers.
+ * @returns {HTMLElement}
+ */
+function buildSortDirectionButton(documentObject, uiDom, options) {
+    const activeDirection =
+        options.sortDirection === "desc" || options.sortDirection === "asc"
+            ? options.sortDirection
+            : defaultSortDirectionForField(options.sortBy);
+    const directionLabel = activeDirection === "asc" ? "Ascending" : "Descending";
+    const button = uiDom.createElement(documentObject, "button", {
+        attrs: { "aria-label": `Sort order: ${directionLabel}`, "data-sf-sort-direction": activeDirection, role: "menuitem" },
+        className: "sf-sort-item",
+        type: "button",
+    });
+    button.append(
+        uiDom.createElement(documentObject, "span", { textContent: `Direction: ${directionLabel}` }),
+        createUiIcon(documentObject, uiDom, activeDirection === "asc" ? "chevron-up" : "chevron-down", "sf-sort-check")
+    );
+    button.addEventListener("click", () => options.onToggleSortDirection?.());
+    return button;
+}
+
+/**
+ * Builds the Sort popover `Folders first` toggle button.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {SortPopoverOptions} options Sort popover options and handlers.
+ * @returns {HTMLElement}
+ */
+function buildSortFoldersButton(documentObject, uiDom, options) {
+    const button = uiDom.createElement(documentObject, "button", {
+        attrs: { "aria-checked": String(Boolean(options.foldersFirst)), "data-sf-sort-folders-first": "true", role: "menuitemcheckbox" },
+        className: "sf-sort-item",
+        type: "button",
+    });
+    button.appendChild(uiDom.createElement(documentObject, "span", { textContent: "Folders first" }));
+    if (options.foldersFirst) {
+        button.appendChild(createUiIcon(documentObject, uiDom, "check", "sf-sort-check"));
+    }
+    button.addEventListener("click", () => options.onToggleFoldersFirst());
+    return button;
+}
+
+/**
  * Builds one accessible `role="switch"` toggle setting row using `context.ui.components.createToggle`.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
@@ -454,39 +502,43 @@ function buildToggleRow(documentObject, ui, scope, labelText, markerAttr) {
 }
 
 /**
- * Computes a deterministic structural signature for sidebar places, active location, and Trash gating.
- * @param {LeftSidebarModel} model Sidebar state snapshot.
- * @param {"system" | "vault"} mode Path comparison mode.
- * @param {boolean} showTrash Whether Trash view is shown.
- * @returns {string}
+ * Verifies that one mounted sidebar list still matches its expected child count and cached first element.
+ * @param {HTMLElement | null | undefined} listElement Sidebar list container.
+ * @param {number} expectedCount Expected element count.
+ * @param {HTMLElement | null} cachedFirstChild Previously rendered first element.
+ * @returns {boolean}
  */
-function buildSidebarSignature(model, mode, showTrash) {
-    const activeKind = model.activeLocation?.kind ?? "directory";
-    const activePath = getLocationPath(model.activeLocation);
-    const placeRows = [];
-    for (const place of model.places) {
-        const isActive = activeKind === "directory" && areSidebarPathsEqual(activePath, place.path, mode);
-        placeRows.push([place.path, place.label, place.icon || "folder", isActive]);
+function hasExpectedListDom(listElement, expectedCount, cachedFirstChild) {
+    if (!listElement) {
+        return true;
     }
-    return JSON.stringify([mode, showTrash, activeKind, placeRows]);
+    if (listElement.children.length !== expectedCount) {
+        return false;
+    }
+    return expectedCount === 0 || getFirstElementChild(listElement) === cachedFirstChild;
 }
 
 /**
- * Verifies that `refs.placesList` and `refs.viewsList` still hold the cached first elements and counts.
+ * Verifies that all mounted sidebar lists and Devices section visibility match the cached render.
  * @param {LeftPanelRefs} refs Mounted sidebar refs.
  * @param {SidebarStateCacheEntry} cached Previous sidebar cache record.
- * @param {number} expectedPlacesCount Expected places button count.
- * @param {number} expectedViewsCount Expected views button count.
+ * @param {{ devices: number, home: number, pinned: number, views: number }} expectedCounts Expected counts per list.
  * @returns {boolean}
  */
-function hasExpectedSidebarDom(refs, cached, expectedPlacesCount, expectedViewsCount) {
-    if (refs.placesList.children.length !== expectedPlacesCount || refs.viewsList.children.length !== expectedViewsCount) {
+function hasExpectedSidebarDom(refs, cached, expectedCounts) {
+    const devicesHidden = expectedCounts.devices === 0;
+    if (refs.devicesHeading && Boolean(refs.devicesHeading.hidden) !== devicesHidden) {
         return false;
     }
-    if (expectedPlacesCount > 0 && getFirstElementChild(refs.placesList) !== cached.firstPlaceChild) {
+    if (refs.devicesList && Boolean(refs.devicesList.hidden) !== devicesHidden) {
         return false;
     }
-    return expectedViewsCount === 0 || getFirstElementChild(refs.viewsList) === cached.firstViewChild;
+    return (
+        hasExpectedListDom(refs.placesList, expectedCounts.home, cached.firstPlaceChild) &&
+        hasExpectedListDom(refs.pinnedList, expectedCounts.pinned, cached.firstPinnedChild) &&
+        hasExpectedListDom(refs.devicesList, expectedCounts.devices, cached.firstDeviceChild) &&
+        hasExpectedListDom(refs.viewsList, expectedCounts.views, cached.firstViewChild)
+    );
 }
 
 /**
@@ -502,44 +554,88 @@ function isSystemStylePath(candidatePath) {
 }
 
 /**
- * Renders the `HOME` places button list into `placesList` and returns the first rendered button.
+ * Partitions sidebar places into `HOME`, `PINNED`, and `DEVICES` lists in a single linear pass.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Sidebar place entries.
+ * @returns {{ devicePlaces: Array<SystemPlaceEntry>, homePlaces: Array<SystemPlaceEntry>, pinnedPlaces: Array<SystemPlaceEntry> }}
+ */
+function partitionSidebarPlaces(places) {
+    /** @type {Array<SystemPlaceEntry>} */
+    const homePlaces = [];
+    /** @type {Array<SystemPlaceEntry>} */
+    const pinnedPlaces = [];
+    /** @type {Array<SystemPlaceEntry>} */
+    const devicePlaces = [];
+    for (const place of places) {
+        if (place.kind === "pinned") {
+            pinnedPlaces.push(place);
+        } else if (place.kind === "drive" || place.kind === "mount") {
+            devicePlaces.push(place);
+        } else {
+            homePlaces.push(place);
+        }
+    }
+    return { devicePlaces, homePlaces, pinnedPlaces };
+}
+
+/**
+ * Renders the `PINNED` section buttons or its empty drop-zone hint into `pinnedList`.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
- * @param {HTMLElement} placesList Destination places list element.
- * @param {LeftSidebarModel} model Sidebar state snapshot.
- * @param {"system" | "vault"} mode Path comparison mode.
+ * @param {HTMLElement} pinnedList Destination pinned list element.
+ * @param {ReadonlyArray<SystemPlaceEntry>} pinnedPlaces Pinned place entries.
+ * @param {SidebarRenderContext} renderContext Active location and path comparison mode.
  * @returns {HTMLElement | null}
  */
-function renderSidebarPlaces(documentObject, uiDom, placesList, model, mode) {
-    const placesFrag = documentObject.createDocumentFragment();
-    const activeKind = model.activeLocation.kind;
-    const activePath = getLocationPath(model.activeLocation);
+function renderSidebarPinned(documentObject, uiDom, pinnedList, pinnedPlaces, renderContext) {
+    if (pinnedPlaces.length === 0) {
+        const hintNode = uiDom.createElement(documentObject, "div", {
+            attrs: { "data-sf-drop-pin-zone": "true" },
+            className: "sf-sidebar-pin-hint",
+            textContent: "Drop a folder here to pin",
+        });
+        pinnedList.replaceChildren(hintNode);
+        return hintNode;
+    }
+    return renderSidebarPlaceButtons(documentObject, uiDom, pinnedList, pinnedPlaces, renderContext, true);
+}
+
+/**
+ * Renders a list of place buttons into `listElement` and returns the first rendered button.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {HTMLElement} listElement Destination sidebar list element.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Places to render.
+ * @param {SidebarRenderContext} renderContext Active location and path comparison mode.
+ * @param {boolean} markPinned Whether to attach `data-sf-pinned-path` for pinned reordering.
+ * @returns {HTMLElement | null}
+ */
+function renderSidebarPlaceButtons(documentObject, uiDom, listElement, places, renderContext, markPinned) {
+    const fragment = documentObject.createDocumentFragment();
     /** @type {HTMLElement | null} */
     let firstChild = null;
-    for (const place of model.places) {
-        const isActive = activeKind === "directory" && areSidebarPathsEqual(activePath, place.path, mode);
+    for (const place of places) {
+        const isActive =
+            renderContext.activeKind === "directory" &&
+            areSidebarPathsEqual(renderContext.activePath, place.path, renderContext.mode);
+        /** @type {Record<string, string>} */
+        const attrs = { "data-sf-drop-dir": place.path, "data-sf-place-path": place.path };
+        if (markPinned) {
+            attrs["data-sf-pinned-path"] = place.path;
+        }
         const button = uiDom.createElement(documentObject, "button", {
-            attrs: {
-                "data-sf-drop-dir": place.path,
-                "data-sf-place-path": place.path,
-            },
+            attrs,
             className: isActive ? "sf-sidebar-item sf-sidebar-item-active" : "sf-sidebar-item",
             title: place.path || place.label,
             type: "button",
         });
         button.append(
             createUiIcon(documentObject, uiDom, place.icon || "folder", "sf-sidebar-icon"),
-            uiDom.createElement(documentObject, "span", {
-                className: "sf-sidebar-label",
-                textContent: place.label,
-            })
+            uiDom.createElement(documentObject, "span", { className: "sf-sidebar-label", textContent: place.label })
         );
-        if (firstChild === null) {
-            firstChild = button;
-        }
-        placesFrag.appendChild(button);
+        firstChild ??= button;
+        fragment.appendChild(button);
     }
-    placesList.replaceChildren(placesFrag);
+    listElement.replaceChildren(fragment);
     return firstChild;
 }
 
@@ -553,7 +649,7 @@ function renderSidebarPlaces(documentObject, uiDom, placesList, model, mode) {
  * @returns {HTMLElement | null}
  */
 function renderSidebarViews(documentObject, uiDom, viewsList, activeKind, showTrash) {
-    const viewsFrag = documentObject.createDocumentFragment();
+    const viewsFragment = documentObject.createDocumentFragment();
     /** @type {HTMLElement | null} */
     let firstChild = null;
     for (const view of SIDEBAR_VIEW_ITEMS) {
@@ -573,26 +669,22 @@ function renderSidebarViews(documentObject, uiDom, viewsList, activeKind, showTr
         });
         button.append(
             createUiIcon(documentObject, uiDom, view.icon, "sf-sidebar-icon"),
-            uiDom.createElement(documentObject, "span", {
-                className: "sf-sidebar-label",
-                textContent: view.label,
-            })
+            uiDom.createElement(documentObject, "span", { className: "sf-sidebar-label", textContent: view.label })
         );
-        if (firstChild === null) {
-            firstChild = button;
-        }
-        viewsFrag.appendChild(button);
+        firstChild ??= button;
+        viewsFragment.appendChild(button);
     }
-    viewsList.replaceChildren(viewsFrag);
+    viewsList.replaceChildren(viewsFragment);
     return firstChild;
 }
 
 /**
  * Resolves the path comparison mode (`"system"` or `"vault"`) for `renderLeftSidebar`.
  * @param {LeftSidebarModel} model Sidebar state snapshot.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Normalized sidebar places array.
  * @returns {"system" | "vault"}
  */
-function resolveSidebarPathMode(model) {
+function resolveSidebarPathMode(model, places) {
     if (model.mode === "system" || model.mode === "vault") {
         return model.mode;
     }
@@ -602,7 +694,7 @@ function resolveSidebarPathMode(model) {
     if (isSystemStylePath(getLocationPath(model.activeLocation))) {
         return "system";
     }
-    for (const place of model.places) {
+    for (const place of places) {
         if (isSystemStylePath(place.path)) {
             return "system";
         }
@@ -623,38 +715,17 @@ function resolveViewModeCycleMeta(rawMode) {
 }
 
 /**
+ * @typedef {{ iconNode: Element, signature: string }} FooterModeCacheEntry
+ * @typedef {{ helpButton: HTMLButtonElement, root: HTMLElement, sortButton: HTMLButtonElement, viewModeButton: HTMLButtonElement }} LeftFooterRefs
  * @typedef {{
- *   iconNode: Element,
- *   signature: string,
- * }} FooterModeCacheEntry
- */
-
-/**
- * @typedef {{
- *   firstPlaceChild: HTMLElement | null,
- *   firstViewChild: HTMLElement | null,
- *   signature: string,
- * }} SidebarStateCacheEntry
- */
-
-/**
- * @typedef {{
- *   helpButton: HTMLButtonElement,
- *   root: HTMLElement,
- *   sortButton: HTMLButtonElement,
- *   viewModeButton: HTMLButtonElement,
- * }} LeftFooterRefs
- */
-
-/**
- * @typedef {{
+ *   devicesHeading: HTMLElement,
+ *   devicesList: HTMLElement,
+ *   pinnedHeading: HTMLElement,
+ *   pinnedList: HTMLElement,
  *   placesList: HTMLElement,
  *   root: HTMLElement,
  *   viewsList: HTMLElement,
  * }} LeftPanelRefs
- */
-
-/**
  * @typedef {{
  *   activeLocation: UiWorkspaceLocation,
  *   capabilities?: import("./fs_adapter.js").ExplorerCapabilities,
@@ -662,17 +733,38 @@ function resolveViewModeCycleMeta(rawMode) {
  *   places: ReadonlyArray<SystemPlaceEntry>,
  *   showTrash?: boolean,
  * }} LeftSidebarModel
- */
-
-/**
  * @typedef {{
  *   foldersFirstToggle: UiToggleHandle,
  *   hiddenToggle: UiToggleHandle,
  *   modeNote: HTMLElement,
  *   resetHiddenButton: HTMLButtonElement,
+ *   restoreSessionToggle: UiToggleHandle,
  *   root: HTMLElement,
  *   sortSelect: HTMLSelectElement,
  *   startSplitToggle: UiToggleHandle,
  *   viewModeSelect: HTMLSelectElement,
  * }} SettingsRefs
+ * @typedef {{ activeKind: string, activePath: string, mode: "system" | "vault" }} SidebarRenderContext
+ * @typedef {{
+ *   extraListClass?: string,
+ *   headingAttrs?: Readonly<Record<string, string>>,
+ *   headingText: string,
+ *   hidden?: boolean,
+ *   listAttrs: Readonly<Record<string, string>>,
+ * }} SidebarSectionSpec
+ * @typedef {{
+ *   firstDeviceChild: HTMLElement | null,
+ *   firstPinnedChild: HTMLElement | null,
+ *   firstPlaceChild: HTMLElement | null,
+ *   firstViewChild: HTMLElement | null,
+ *   signature: string,
+ * }} SidebarStateCacheEntry
+ * @typedef {{
+ *   foldersFirst: boolean,
+ *   onSelectSort: (nextSort: string) => void,
+ *   onToggleFoldersFirst: () => void,
+ *   onToggleSortDirection?: () => void,
+ *   sortBy: string,
+ *   sortDirection?: "asc" | "desc",
+ * }} SortPopoverOptions
  */

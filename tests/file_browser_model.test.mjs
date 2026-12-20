@@ -11,8 +11,12 @@ import {
     buildUniqueCopyName,
     classifyFileCategory,
     cloneExplorerTabState,
+    computeEntryDisplaySubpath,
+    computeSearchRelativePath,
+    computeSelectionByteSummary,
     createExplorerLocation,
     createExplorerTabState,
+    defaultSortDirectionForField,
     expandHomeShorthand,
     extractBasename,
     extractLocationTitle,
@@ -31,18 +35,31 @@ import {
     isSafeSystemPath,
     isSafeVaultRelativePath,
     isSameOrDescendantPath,
+    isWithinScalarLimit,
     joinDirectoryPath,
     matchesSearchFilter,
     normalizeConfigOptions,
+    normalizePathCompareKey,
     normalizePathForCompare,
+    normalizeSortDirection,
+    normalizeSortField,
+    OPTION_RESTORE_SESSION,
+    OPTION_SESSION_LEFT_PATH,
+    OPTION_SESSION_RIGHT_PATH,
+    OPTION_SESSION_SPLIT,
+    OPTION_SORT_DIRECTION,
     parseSearchQuery,
     resolveImmediateChildPath,
     setTabFocusPath,
     sortEntries,
+    splitHighlightSegments,
     stripControlCharacters,
+    toggleSortDirection,
+    VALID_SORT_DIRECTIONS,
     VALID_SORT_FIELDS,
     VALID_VIEW_MODES,
 } from "../ui/file_browser_model.js";
+import * as sortModule from "../ui/file_browser_sort.js";
 import {
     createInitialExplorerState,
     findVisibleEntry,
@@ -663,4 +680,586 @@ test("extractBasename and O(1) visible-row state index handle indexed lookups an
     assert.equal(findVisibleEntry(paneState, "/dir/a.txt"), null);
     paneState.selection.selectedIds = new Set(["/dir/c.txt"]);
     assert.deepEqual(getSelectedEntries(state, "left"), [entryC]);
+});
+
+test("natural numeric sorting and explicit asc/desc sortDirection work across all 5 sort fields", () => {
+    // Re-exports from file_browser_model.js match file_browser_sort.js identity.
+    assert.equal(sortEntries, sortModule.sortEntries);
+    assert.equal(classifyFileCategory, sortModule.classifyFileCategory);
+    assert.equal(VALID_SORT_DIRECTIONS, sortModule.VALID_SORT_DIRECTIONS);
+    assert.equal(VALID_SORT_FIELDS, sortModule.VALID_SORT_FIELDS);
+    assert.equal(Object.isFrozen(VALID_SORT_DIRECTIONS), true);
+    assert.equal(VALID_SORT_DIRECTIONS.has("asc"), true);
+    assert.equal(VALID_SORT_DIRECTIONS.has("desc"), true);
+    assert.equal(VALID_SORT_DIRECTIONS.has("up"), false);
+    assert.equal(typeof VALID_SORT_DIRECTIONS.add, "undefined");
+    assert.deepEqual([...VALID_SORT_DIRECTIONS], ["asc", "desc"]);
+
+    // Direction helpers and normalization.
+    assert.equal(defaultSortDirectionForField("name"), "asc");
+    assert.equal(defaultSortDirectionForField("kind"), "asc");
+    assert.equal(defaultSortDirectionForField("oldest"), "asc");
+    assert.equal(defaultSortDirectionForField("newest"), "desc");
+    assert.equal(defaultSortDirectionForField("size"), "desc");
+    assert.equal(normalizeSortField("size"), "size");
+    assert.equal(normalizeSortField("unknown"), "name");
+    assert.equal(normalizeSortDirection("desc", "name"), "desc");
+    assert.equal(normalizeSortDirection("asc", "newest"), "asc");
+    assert.equal(normalizeSortDirection(undefined, "newest"), "desc");
+    assert.equal(normalizeSortDirection("bogus", "size"), "desc");
+    assert.equal(normalizeSortDirection(null, "name"), "asc");
+    assert.equal(toggleSortDirection("asc"), "desc");
+    assert.equal(toggleSortDirection("desc"), "asc");
+    assert.equal(toggleSortDirection(undefined), "asc");
+
+    // Natural alphanumeric ordering: file1, file2, file10, img_02, img_10.
+    const naturalSample = [
+        { extension: "txt", isDir: false, name: "file10.txt", path: "file10.txt" },
+        { extension: "txt", isDir: false, name: "file2.txt", path: "file2.txt" },
+        { extension: "png", isDir: false, name: "img_10.png", path: "img_10.png" },
+        { extension: "txt", isDir: false, name: "file1.txt", path: "file1.txt" },
+        { extension: "png", isDir: false, name: "img_02.png", path: "img_02.png" },
+    ];
+    assert.deepEqual(
+        sortEntries(naturalSample, { foldersFirst: false, sortBy: "name" }).map((item) => item.name),
+        ["file1.txt", "file2.txt", "file10.txt", "img_02.png", "img_10.png"]
+    );
+    assert.deepEqual(
+        sortEntries(naturalSample, { foldersFirst: false, sortBy: "name", sortDirection: "desc" }).map((item) => item.name),
+        ["img_10.png", "img_02.png", "file10.txt", "file2.txt", "file1.txt"]
+    );
+
+    // Deterministic tie-breakers when collator treats names as equal (img_02 vs img_2, same name different paths).
+    const tieEntries = [
+        { extension: "png", isDir: false, name: "img_2.png", path: "b/img_2.png" },
+        { extension: "png", isDir: false, name: "img_02.png", path: "a/img_02.png" },
+        { extension: "png", isDir: false, name: "img_02.png", path: "b/img_02.png" },
+    ];
+    assert.deepEqual(
+        sortEntries(tieEntries, { foldersFirst: false, sortBy: "name", sortDirection: "asc" }).map((item) => item.path),
+        ["a/img_02.png", "b/img_02.png", "b/img_2.png"]
+    );
+    assert.deepEqual(
+        sortEntries(tieEntries, { foldersFirst: false, sortBy: "name", sortDirection: "desc" }).map((item) => item.path),
+        ["b/img_2.png", "a/img_02.png", "b/img_02.png"]
+    );
+
+    // foldersFirst keeps folders before files regardless of asc/desc across all fields.
+    const mixedKindEntries = [
+        { extension: "png", isDir: false, modifiedAtMs: 1000, name: "img2.png", path: "img2.png", sizeBytes: 100 },
+        { extension: "png", isDir: false, modifiedAtMs: 5000, name: "img10.png", path: "img10.png", sizeBytes: 500 },
+        { extension: "js", isDir: false, modifiedAtMs: 3000, name: "app.js", path: "app.js", sizeBytes: 300 },
+        { extension: "", isDir: true, modifiedAtMs: 2000, name: "folder10", path: "folder10", sizeBytes: 0 },
+        { extension: "", isDir: true, modifiedAtMs: 4000, name: "folder2", path: "folder2", sizeBytes: 0 },
+    ];
+    assert.deepEqual(
+        sortEntries(mixedKindEntries, { foldersFirst: true, sortBy: "name", sortDirection: "desc" }).map((item) => item.name),
+        ["folder10", "folder2", "img10.png", "img2.png", "app.js"]
+    );
+    assert.deepEqual(
+        sortEntries(mixedKindEntries, { foldersFirst: true, sortBy: "kind", sortDirection: "asc" }).map((item) => item.name),
+        ["folder2", "folder10", "app.js", "img2.png", "img10.png"]
+    );
+    assert.deepEqual(
+        sortEntries(mixedKindEntries, { foldersFirst: true, sortBy: "kind", sortDirection: "desc" }).map((item) => item.name),
+        ["folder10", "folder2", "img10.png", "img2.png", "app.js"]
+    );
+    assert.deepEqual(
+        sortEntries(mixedKindEntries, { foldersFirst: true, sortBy: "size", sortDirection: "asc" }).map((item) => item.name),
+        ["folder2", "folder10", "img2.png", "app.js", "img10.png"]
+    );
+    assert.deepEqual(
+        sortEntries(mixedKindEntries, { foldersFirst: true, sortBy: "size", sortDirection: "desc" }).map((item) => item.name),
+        ["folder2", "folder10", "img10.png", "app.js", "img2.png"]
+    );
+    assert.deepEqual(
+        sortEntries(mixedKindEntries, { foldersFirst: false, sortBy: "kind", sortDirection: "asc" }).map((item) => item.name),
+        ["app.js", "folder2", "folder10", "img2.png", "img10.png"]
+    );
+    assert.deepEqual(
+        sortEntries(mixedKindEntries, { foldersFirst: false, sortBy: "kind", sortDirection: "desc" }).map((item) => item.name),
+        ["img10.png", "img2.png", "folder10", "folder2", "app.js"]
+    );
+
+    // Missing/non-finite timestamps always sort after valid timestamps in both asc and desc for newest and oldest.
+    const timedEntries = [
+        { extension: "txt", isDir: false, modifiedAtMs: null, name: "no-time-b.txt", path: "no-time-b.txt" },
+        { extension: "txt", isDir: false, modifiedAtMs: 1000, name: "t1.txt", path: "t1.txt" },
+        { extension: "txt", isDir: false, modifiedAtMs: Number.NaN, name: "no-time-a.txt", path: "no-time-a.txt" },
+        { extension: "txt", isDir: false, modifiedAtMs: 3000, name: "t3.txt", path: "t3.txt" },
+        { extension: "txt", isDir: false, modifiedAtMs: 2000, name: "t2.txt", path: "t2.txt" },
+    ];
+    assert.deepEqual(
+        sortEntries(timedEntries, { foldersFirst: false, sortBy: "newest", sortDirection: "desc" }).map((item) => item.name),
+        ["t3.txt", "t2.txt", "t1.txt", "no-time-a.txt", "no-time-b.txt"]
+    );
+    assert.deepEqual(
+        sortEntries(timedEntries, { foldersFirst: false, sortBy: "newest", sortDirection: "asc" }).map((item) => item.name),
+        ["t1.txt", "t2.txt", "t3.txt", "no-time-a.txt", "no-time-b.txt"]
+    );
+    assert.deepEqual(
+        sortEntries(timedEntries, { foldersFirst: false, sortBy: "oldest", sortDirection: "asc" }).map((item) => item.name),
+        ["t1.txt", "t2.txt", "t3.txt", "no-time-a.txt", "no-time-b.txt"]
+    );
+    assert.deepEqual(
+        sortEntries(timedEntries, { foldersFirst: false, sortBy: "oldest", sortDirection: "desc" }).map((item) => item.name),
+        ["t3.txt", "t2.txt", "t1.txt", "no-time-a.txt", "no-time-b.txt"]
+    );
+});
+
+test("normalizeConfigOptions validates sort_direction and session restoration fields safely", () => {
+    assert.equal(OPTION_SORT_DIRECTION, "sort_direction");
+    assert.equal(OPTION_RESTORE_SESSION, "restore_session");
+    assert.equal(OPTION_SESSION_SPLIT, "session_split");
+    assert.equal(OPTION_SESSION_LEFT_PATH, "session_left_path");
+    assert.equal(OPTION_SESSION_RIGHT_PATH, "session_right_path");
+
+    // Non-object inputs return defaults.
+    const emptyDefaults = normalizeConfigOptions(null);
+    assert.equal(emptyDefaults.sortBy, "name");
+    assert.equal(emptyDefaults.sortDirection, "asc");
+    assert.equal(emptyDefaults.restoreSession, false);
+    assert.equal(emptyDefaults.sessionSplit, false);
+    assert.equal(emptyDefaults.sessionLeftPath, null);
+    assert.equal(emptyDefaults.sessionRightPath, null);
+    assert.deepEqual(normalizeConfigOptions(["invalid"]), emptyDefaults);
+
+    // Missing sort_direction derives default from sort_by.
+    assert.equal(normalizeConfigOptions({ sort_by: "newest" }).sortDirection, "desc");
+    assert.equal(normalizeConfigOptions({ sort_by: "size" }).sortDirection, "desc");
+    assert.equal(normalizeConfigOptions({ sort_by: "oldest" }).sortDirection, "asc");
+    assert.equal(normalizeConfigOptions({ sort_by: "kind" }).sortDirection, "asc");
+    assert.equal(normalizeConfigOptions({ sort_by: "name" }).sortDirection, "asc");
+
+    // Explicit valid sort_direction overrides field default; invalid value falls back to field default.
+    assert.equal(normalizeConfigOptions({ sort_by: "newest", sort_direction: "asc" }).sortDirection, "asc");
+    assert.equal(normalizeConfigOptions({ sort_by: "name", sort_direction: "desc" }).sortDirection, "desc");
+    assert.equal(normalizeConfigOptions({ sort_by: "size", sort_direction: "sideways" }).sortDirection, "desc");
+
+    // Valid session paths (vault, Linux, Windows, exact 512-char boundary).
+    const maxLenSystemPath = `/${"a".repeat(511)}`;
+    assert.equal(maxLenSystemPath.length, 512);
+    const validSession = normalizeConfigOptions({
+        restore_session: true,
+        session_left_path: "/home/stefan/Development",
+        session_right_path: "C:\\Users\\Stefan\\Documents",
+        session_split: true,
+        sort_by: "name",
+        sort_direction: "desc",
+    });
+    assert.equal(validSession.restoreSession, true);
+    assert.equal(validSession.sessionSplit, true);
+    assert.equal(validSession.sessionLeftPath, "/home/stefan/Development");
+    assert.equal(validSession.sessionRightPath, "C:\\Users\\Stefan\\Documents");
+    assert.equal(validSession.sortDirection, "desc");
+
+    const vaultAndMaxSession = normalizeConfigOptions({
+        session_left_path: "docs/specs",
+        session_right_path: maxLenSystemPath,
+    });
+    assert.equal(vaultAndMaxSession.sessionLeftPath, "docs/specs");
+    assert.equal(vaultAndMaxSession.sessionRightPath, maxLenSystemPath);
+
+    // Rejects traversal, >512-char, empty, control/BiDi, .stratomicon, non-string, and inherited prototype keys.
+    const oversizedSystemPath = `/${"a".repeat(512)}`;
+    assert.equal(oversizedSystemPath.length, 513);
+    assert.equal(normalizeConfigOptions({ session_left_path: "../escape" }).sessionLeftPath, null);
+    assert.equal(normalizeConfigOptions({ session_left_path: "/home/stefan/../etc" }).sessionLeftPath, null);
+    assert.equal(normalizeConfigOptions({ session_left_path: "C:\\Users\\..\\Windows" }).sessionLeftPath, null);
+    assert.equal(normalizeConfigOptions({ session_left_path: ".stratomicon/config.nom" }).sessionLeftPath, null);
+    assert.equal(normalizeConfigOptions({ session_left_path: "/home/stefan/\u202Eevil" }).sessionLeftPath, null);
+    assert.equal(normalizeConfigOptions({ session_left_path: "" }).sessionLeftPath, null);
+    assert.equal(normalizeConfigOptions({ session_left_path: oversizedSystemPath }).sessionLeftPath, null);
+    assert.equal(normalizeConfigOptions({ session_right_path: 12345 }).sessionRightPath, null);
+
+    const inheritedProto = {
+        restore_session: true,
+        session_left_path: "/home/stefan",
+        session_right_path: "docs",
+        session_split: true,
+        sort_direction: "desc",
+    };
+    const inheritedConfig = Object.create(inheritedProto);
+    const normalizedInherited = normalizeConfigOptions(inheritedConfig);
+    assert.equal(normalizedInherited.restoreSession, false);
+    assert.equal(normalizedInherited.sessionSplit, false);
+    assert.equal(normalizedInherited.sessionLeftPath, null);
+    assert.equal(normalizedInherited.sessionRightPath, null);
+    assert.equal(normalizedInherited.sortDirection, "asc");
+
+    const pollutedPayload = JSON.parse(
+        '{"__proto__":{"pollutedSession":true},"constructor":{"prototype":{"pollutedCtor":true}},"restore_session":true,"session_left_path":"docs"}'
+    );
+    const normalizedPolluted = normalizeConfigOptions(pollutedPayload);
+    assert.equal(normalizedPolluted.restoreSession, true);
+    assert.equal(normalizedPolluted.sessionLeftPath, "docs");
+    assert.equal(({}).pollutedSession, undefined);
+    assert.equal(({}).pollutedCtor, undefined);
+});
+
+test("computeEntryDisplaySubpath and computeSearchRelativePath format directory and Recents subpaths", () => {
+    const linuxCaps = { homeLabel: "~", homePath: "/home/stefan", mode: "system", pathSeparator: "/" };
+    const winCaps = { homeLabel: "~", homePath: "C:\\Users\\Stefan", mode: "system", pathSeparator: "\\" };
+    const vaultCaps = { homeLabel: "Vault", homePath: "", mode: "vault", pathSeparator: "/" };
+
+    assert.equal(computeSearchRelativePath("/home/stefan/docs/sub/a.txt", "/home/stefan"), "docs/sub/a.txt");
+    assert.equal(computeSearchRelativePath("docs/sub/a.txt", "docs"), "sub/a.txt");
+
+    // Directory search: direct child returns "", nested returns parent path relative to root.
+    const linuxRoot = { data: { path: "/home/stefan" }, kind: "directory" };
+    assert.equal(computeEntryDisplaySubpath({ path: "/home/stefan/a.txt" }, linuxRoot, linuxCaps), "");
+    assert.equal(computeEntryDisplaySubpath({ path: "/home/stefan/docs/sub/a.txt" }, linuxRoot, linuxCaps), "docs/sub");
+    assert.equal(computeEntryDisplaySubpath({ path: "/home/stefan" }, linuxRoot, linuxCaps), "");
+    assert.equal(computeEntryDisplaySubpath({ path: "/etc" }, { data: { path: "/" }, kind: "directory" }, linuxCaps), "");
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "/etc/nginx/nginx.conf" }, { data: { path: "/" }, kind: "directory" }, linuxCaps),
+        "etc/nginx"
+    );
+
+    const winRoot = { data: { path: "C:\\Users\\Stefan" }, kind: "directory" };
+    assert.equal(computeEntryDisplaySubpath({ path: "C:\\Users\\Stefan\\a.txt" }, winRoot, winCaps), "");
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "c:\\users\\stefan\\Docs\\Sub\\a.txt" }, winRoot, winCaps),
+        "Docs/Sub"
+    );
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "C:\\Work\\Sub\\a.txt" }, { data: { path: "C:\\" }, kind: "directory" }, winCaps),
+        "Work/Sub"
+    );
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "C:\\a.txt" }, { data: { path: "C:\\" }, kind: "directory" }, winCaps),
+        ""
+    );
+
+    const vaultRoot = { data: { path: "" }, kind: "directory" };
+    const vaultDocs = { data: { path: "docs" }, kind: "directory" };
+    assert.equal(computeEntryDisplaySubpath({ path: "readme.md" }, vaultRoot, vaultCaps), "");
+    assert.equal(computeEntryDisplaySubpath({ path: "docs/sub/readme.md" }, vaultRoot, vaultCaps), "docs/sub");
+    assert.equal(computeEntryDisplaySubpath({ path: "docs/readme.md" }, vaultDocs, vaultCaps), "");
+    assert.equal(computeEntryDisplaySubpath({ path: "docs/sub/readme.md" }, vaultDocs, vaultCaps), "sub");
+
+    // Recents: collapses homePath to capabilities.homeLabel in system mode, parent folder in vault mode.
+    const recentsLoc = { kind: "recents" };
+    assert.equal(computeEntryDisplaySubpath({ path: "/home/stefan/notes.txt" }, recentsLoc, linuxCaps), "~");
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "/home/stefan/Documents/Work/plan.md" }, recentsLoc, linuxCaps),
+        "~/Documents/Work"
+    );
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "/home/stefan2/notes.txt" }, recentsLoc, linuxCaps),
+        "/home/stefan2"
+    );
+    assert.equal(computeEntryDisplaySubpath({ path: "/etc/hosts" }, recentsLoc, linuxCaps), "/etc");
+    assert.equal(computeEntryDisplaySubpath({ path: "/swapfile" }, recentsLoc, linuxCaps), "/");
+
+    assert.equal(computeEntryDisplaySubpath({ path: "C:\\Users\\Stefan\\notes.txt" }, recentsLoc, winCaps), "~");
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "c:\\users\\stefan\\Documents\\Work\\plan.txt" }, recentsLoc, winCaps),
+        "~\\Documents\\Work"
+    );
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "D:\\Projects\\plan.txt" }, recentsLoc, winCaps),
+        "D:\\Projects"
+    );
+
+    assert.equal(computeEntryDisplaySubpath({ path: "docs/specs/plan.md" }, recentsLoc, vaultCaps), "docs/specs");
+    assert.equal(computeEntryDisplaySubpath({ path: "readme.md" }, recentsLoc, vaultCaps), "");
+
+    // Trash, unknown locations, or missing paths return "".
+    assert.equal(computeEntryDisplaySubpath({ path: "/home/stefan/a.txt" }, { kind: "trash" }, linuxCaps), "");
+    assert.equal(computeEntryDisplaySubpath({ path: "" }, recentsLoc, linuxCaps), "");
+    assert.equal(computeEntryDisplaySubpath(null, linuxRoot, linuxCaps), "");
+});
+
+test("splitHighlightSegments highlights single, multiple, multi-token, overlapping, XSS, and capped matches", () => {
+    // Empty inputs and extension-only queries.
+    assert.deepEqual(splitHighlightSegments("", "foo"), []);
+    assert.deepEqual(splitHighlightSegments(null, "foo"), []);
+    assert.deepEqual(splitHighlightSegments("report.pdf", ""), [{ match: false, text: "report.pdf" }]);
+    assert.deepEqual(splitHighlightSegments("report.pdf", "   "), [{ match: false, text: "report.pdf" }]);
+    assert.deepEqual(splitHighlightSegments("report.pdf", "ext:pdf"), [{ match: false, text: "report.pdf" }]);
+
+    // Single case-insensitive match and ext: filter stripping.
+    assert.deepEqual(splitHighlightSegments("Annual_Report.pdf", "REPORT ext:pdf"), [
+        { match: false, text: "Annual_" },
+        { match: true, text: "Report" },
+        { match: false, text: ".pdf" },
+    ]);
+
+    // Multiple occurrences and adjacent range merging.
+    assert.deepEqual(splitHighlightSegments("foo-bar-FOO", "foo"), [
+        { match: true, text: "foo" },
+        { match: false, text: "-bar-" },
+        { match: true, text: "FOO" },
+    ]);
+    assert.deepEqual(splitHighlightSegments("foofoo.txt", "foo"), [
+        { match: true, text: "foofoo" },
+        { match: false, text: ".txt" },
+    ]);
+
+    // Full query with spaces matches directly before token fallback.
+    assert.deepEqual(splitHighlightSegments("my report 2026.pdf", "report 2026"), [
+        { match: false, text: "my " },
+        { match: true, text: "report 2026" },
+        { match: false, text: ".pdf" },
+    ]);
+
+    // Multi-token fallback when full phrase does not match.
+    assert.deepEqual(splitHighlightSegments("my_report_2026.pdf", "report 2026"), [
+        { match: false, text: "my_" },
+        { match: true, text: "report" },
+        { match: false, text: "_" },
+        { match: true, text: "2026" },
+        { match: false, text: ".pdf" },
+    ]);
+
+    // Overlapping and adjacent multi-token matches merge cleanly.
+    assert.deepEqual(splitHighlightSegments("foobar", "foob obar"), [{ match: true, text: "foobar" }]);
+    assert.deepEqual(splitHighlightSegments("foobar", "foo bar"), [{ match: true, text: "foobar" }]);
+
+    // XSS payload preserved verbatim without HTML interpretation.
+    const xssName = "<img src=x onerror=alert(1)>.png";
+    const xssSegments = splitHighlightSegments(xssName, "onerror");
+    assert.deepEqual(xssSegments, [
+        { match: false, text: "<img src=x " },
+        { match: true, text: "onerror" },
+        { match: false, text: "=alert(1)>.png" },
+    ]);
+    assert.equal(xssSegments.map((segment) => segment.text).join(""), xssName);
+
+    // Cap at MAX_HIGHLIGHT_SPANS = 64 while preserving full text concatenation.
+    const manyMatches = "a-".repeat(100);
+    const cappedSegments = splitHighlightSegments(manyMatches, "a");
+    assert.equal(cappedSegments.filter((segment) => segment.match).length, 64);
+    assert.equal(cappedSegments.map((segment) => segment.text).join(""), manyMatches);
+
+    // Unicode length-changing case fold preserves exact source text.
+    const turkishName = "\u0130stanbul_report.txt";
+    const turkishSegments = splitHighlightSegments(turkishName, "report");
+    assert.deepEqual(turkishSegments, [
+        { match: false, text: "\u0130stanbul_" },
+        { match: true, text: "report" },
+        { match: false, text: ".txt" },
+    ]);
+    assert.equal(turkishSegments.map((segment) => segment.text).join(""), turkishName);
+    const expandedMatch = splitHighlightSegments("a\u0130", "ai");
+    assert.deepEqual(expandedMatch, [{ match: true, text: "a\u0130" }]);
+    assert.equal(expandedMatch.map((segment) => segment.text).join(""), "a\u0130");
+});
+
+test("computeSelectionByteSummary counts files/folders and ignores invalid or directory sizeBytes", () => {
+    assert.deepEqual(computeSelectionByteSummary([]), { fileCount: 0, folderCount: 0, totalBytes: 0 });
+    assert.deepEqual(computeSelectionByteSummary(null), { fileCount: 0, folderCount: 0, totalBytes: 0 });
+
+    const summary = computeSelectionByteSummary([
+        { isDir: true, name: "docs", sizeBytes: 4096 },
+        { isDir: true, name: "empty", sizeBytes: 999999 },
+        { isDir: false, name: "a.txt", sizeBytes: 1200 },
+        { isDir: false, name: "b.txt", sizeBytes: 800 },
+        { isDir: false, name: "nan.txt", sizeBytes: Number.NaN },
+        { isDir: false, name: "inf.txt", sizeBytes: Number.POSITIVE_INFINITY },
+        { isDir: false, name: "neg.txt", sizeBytes: -50 },
+        { isDir: false, name: "str.txt", sizeBytes: "500" },
+        { isDir: false, name: "zero.txt", sizeBytes: 0 },
+        { isDir: false, name: "undef.txt" },
+    ]);
+    assert.deepEqual(summary, { fileCount: 8, folderCount: 2, totalBytes: 2000 });
+});
+
+test("path validators block mixed-separator UNC, lone surrogates, and enforce Unicode scalar bounds and compare keys", () => {
+    // Mixed-separator UNC forms are rejected alongside // and \\\\.
+    for (const uncPath of ["/\\server\\share", "\\/server/share", "\\\\server\\share", "//server/share"]) {
+        assert.equal(isSafeSystemPath(uncPath), false, `expected UNC path ${JSON.stringify(uncPath)} to be rejected`);
+    }
+
+    // Unpaired UTF-16 surrogates are rejected across system, vault, and single-segment validators.
+    const loneHigh = "\uD800";
+    const loneLow = "\uDC00";
+    const reversedPair = "\uDC00\uD800";
+    for (const bad of [loneHigh, loneLow, reversedPair]) {
+        assert.equal(isSafeSystemPath(`/home/alice/${bad}`), false);
+        assert.equal(isSafeVaultRelativePath(`docs/${bad}`), false);
+        assert.equal(isSafeSingleSegment(`file_${bad}`), false);
+    }
+    assert.equal(isSafeSystemPath("/home/alice/\u{1F600}"), true);
+    assert.equal(isSafeVaultRelativePath("docs/\u{1F600}.txt"), true);
+    assert.equal(isSafeSingleSegment("\u{10400}.txt"), true);
+
+    // isWithinScalarLimit counts Unicode scalars (surrogate pairs = 1) and rejects lone surrogates.
+    assert.equal(isWithinScalarLimit("", 0), true);
+    assert.equal(isWithinScalarLimit("", 512), true);
+    assert.equal(isWithinScalarLimit("a".repeat(512), 512), true);
+    assert.equal(isWithinScalarLimit("a".repeat(513), 512), false);
+    assert.equal(isWithinScalarLimit("\u{1F600}".repeat(512), 512), true);
+    assert.equal(isWithinScalarLimit("\u{1F600}".repeat(513), 512), false);
+    assert.equal(isWithinScalarLimit(`ok${loneHigh}`, 512), false);
+    assert.equal(isWithinScalarLimit(`ok${loneLow}`, 512), false);
+    assert.equal(isWithinScalarLimit(null, 512), false);
+    assert.equal(isWithinScalarLimit("abc", -1), false);
+    assert.equal(isWithinScalarLimit("abc", Number.NaN), false);
+
+    // normalizePathCompareKey folds Windows drive paths case-insensitively while keeping POSIX/vault case-sensitive.
+    assert.equal(normalizePathCompareKey("C:\\Users\\Alice\\", "system"), "c:/users/alice");
+    assert.equal(normalizePathCompareKey("c:/users/alice/", "system"), "c:/users/alice");
+    assert.equal(normalizePathCompareKey("C:\\", "system"), "c:/");
+    assert.equal(normalizePathCompareKey("c:/", "system"), "c:/");
+    assert.equal(normalizePathCompareKey("/home/Alice/", "system"), "/home/Alice");
+    assert.notEqual(
+        normalizePathCompareKey("/home/Alice", "system"),
+        normalizePathCompareKey("/home/alice", "system")
+    );
+    assert.equal(normalizePathCompareKey("docs/Sub/", "vault"), "docs/Sub");
+});
+
+test("sortEntries, splitHighlightSegments, Recents root labels, and stripCaseInsensitivePrefix handle Unicode and weak-order edge cases", () => {
+    // Shared helpers exported from file_browser_sort.js work directly.
+    const readonlySet = sortModule.createReadonlyStringSet(new Set(["a", "b"]));
+    assert.equal(Object.isFrozen(readonlySet), true);
+    assert.equal(readonlySet.has("a"), true);
+    assert.equal(readonlySet.size, 2);
+    assert.equal(sortModule.resolveLowercaseExtension({ extension: "..TXT", name: "a.md" }), "txt");
+    assert.equal(sortModule.resolveLowercaseExtension({ name: "notes.NOM" }), "nom");
+
+    // Strict weak ordering when entries mix isDir: undefined, false, and true.
+    const forwardUndefinedDirs = [
+        { isDir: undefined, name: "beta.txt", path: "beta.txt" },
+        { isDir: false, name: "alpha.txt", path: "alpha.txt" },
+        { isDir: true, name: "folder", path: "folder" },
+    ];
+    const reverseUndefinedDirs = [...forwardUndefinedDirs].reverse();
+    assert.deepEqual(
+        sortEntries(forwardUndefinedDirs, { foldersFirst: true, sortBy: "name" }).map((item) => item.name),
+        ["folder", "alpha.txt", "beta.txt"]
+    );
+    assert.deepEqual(
+        sortEntries(reverseUndefinedDirs, { foldersFirst: true, sortBy: "name" }).map((item) => item.name),
+        ["folder", "alpha.txt", "beta.txt"]
+    );
+
+    // Turkish İ + Greek final sigma (ΟΣ -> ος) and astral Deseret (\u{10400} -> \u{10428}) match consistently.
+    const greekSource = "\u0130\u039F\u03A3_file.txt";
+    assert.equal(
+        matchesSearchFilter({ isDir: false, name: greekSource, path: greekSource }, parseSearchQuery("\u039F\u03A3")),
+        true
+    );
+    const greekSegments = splitHighlightSegments(greekSource, "\u039F\u03A3");
+    assert.deepEqual(greekSegments, [
+        { match: false, text: "\u0130" },
+        { match: true, text: "\u039F\u03A3" },
+        { match: false, text: "_file.txt" },
+    ]);
+    assert.equal(greekSegments.map((segment) => segment.text).join(""), greekSource);
+
+    const astralSource = "\u0130\u{10400}_report_\u{1F600}.txt";
+    const astralDeseretSegments = splitHighlightSegments(astralSource, "\u{10400}");
+    assert.deepEqual(astralDeseretSegments, [
+        { match: false, text: "\u0130" },
+        { match: true, text: "\u{10400}" },
+        { match: false, text: "_report_\u{1F600}.txt" },
+    ]);
+    assert.equal(astralDeseretSegments.map((segment) => segment.text).join(""), astralSource);
+
+    const emojiSegments = splitHighlightSegments("\u{1F600}notes.txt", "\u{1F600}");
+    assert.deepEqual(emojiSegments, [
+        { match: true, text: "\u{1F600}" },
+        { match: false, text: "notes.txt" },
+    ]);
+
+    // Lone-surrogate queries never split astral pairs in source text.
+    for (const sourceText of ["\u{1F600}alpha", "\u0130\u{1F600}alpha", "\u{10400}beta"]) {
+        for (const loneQuery of ["\uD83D", "\uDE00", "\uD801", "\uDC28", "\uD83D alpha"]) {
+            const segments = splitHighlightSegments(sourceText, loneQuery);
+            assert.equal(segments.map((segment) => segment.text).join(""), sourceText);
+            for (const segment of segments) {
+                assert.equal(
+                    isWithinScalarLimit(segment.text, segment.text.length),
+                    true,
+                    `segment ${JSON.stringify(segment.text)} must not contain lone surrogates`
+                );
+            }
+        }
+    }
+
+    // Recents display subpath omits redundant separator when homeLabel already ends with / or \.
+    const posixRootHomeCaps = { homeLabel: "/", homePath: "/", mode: "system", pathSeparator: "/" };
+    assert.equal(computeEntryDisplaySubpath({ path: "/etc/hosts" }, { kind: "recents" }, posixRootHomeCaps), "/etc");
+    assert.equal(computeEntryDisplaySubpath({ path: "/swapfile" }, { kind: "recents" }, posixRootHomeCaps), "/");
+
+    const winRootHomeCaps = { homeLabel: "C:\\", homePath: "C:\\", mode: "system", pathSeparator: "\\" };
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "C:\\Users\\file.txt" }, { kind: "recents" }, winRootHomeCaps),
+        "C:\\Users"
+    );
+    assert.equal(
+        computeEntryDisplaySubpath({ path: "C:\\boot.ini" }, { kind: "recents" }, winRootHomeCaps),
+        "C:\\"
+    );
+
+    // stripCaseInsensitivePrefix does not strip Windows drive roots from POSIX paths starting with /c:/.
+    assert.equal(computeSearchRelativePath("/c:/foo/bar", "C:\\foo"), "/c:/foo/bar");
+});
+
+test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, and getExplorerTabState validates viewMode", () => {
+    const exact512EmojiSystemPath = `/${"\u{1F600}".repeat(511)}`;
+    const over512EmojiSystemPath = `/${"\u{1F600}".repeat(512)}`;
+    assert.equal(exact512EmojiSystemPath.length, 1023);
+
+    const normalized = normalizeConfigOptions({
+        hidden_places: [
+            "/home/a/",
+            "/home/a",
+            "/home/A",
+            exact512EmojiSystemPath,
+            over512EmojiSystemPath,
+            "/home/\uD800bad",
+        ],
+        pinned_paths: [
+            "C:\\Users\\Alice",
+            "c:/users/alice/",
+            "C:\\Users\\Alice\\",
+            "~/Work",
+            "~/Work/",
+            exact512EmojiSystemPath,
+            over512EmojiSystemPath,
+            "docs/\uDC00bad",
+        ],
+        restore_session: true,
+        session_left_path: exact512EmojiSystemPath,
+        session_right_path: over512EmojiSystemPath,
+    });
+    assert.deepEqual(normalized.hiddenPlaces, ["/home/a/", "/home/A", exact512EmojiSystemPath]);
+    assert.deepEqual(normalized.pinnedPaths, ["C:\\Users\\Alice", "~/Work", exact512EmojiSystemPath]);
+    assert.equal(normalized.sessionLeftPath, exact512EmojiSystemPath);
+    assert.equal(normalized.sessionRightPath, null);
+    assert.equal(normalizeConfigOptions({ session_left_path: "/home/\uD800bad" }).sessionLeftPath, null);
+
+    // getExplorerTabState rejects invalid viewMode on the fast path while preserving valid state identity.
+    const validState = createExplorerTabState();
+    validState.viewMode = "columns";
+    const validTab = { state: validState };
+    assert.equal(getExplorerTabState(validTab), validState);
+
+    const invalidModeTab = {
+        state: {
+            expandedDirs: new Set(["docs"]),
+            searchOpen: true,
+            searchQuery: "abc",
+            viewMode: "bogus",
+        },
+    };
+    const repaired = getExplorerTabState(invalidModeTab);
+    assert.equal(repaired.viewMode, null);
+    assert.equal(invalidModeTab.state, repaired);
+    assert.equal(repaired.expandedDirs.has("docs"), true);
+    assert.equal(repaired.searchQuery, "abc");
+
+    const undefinedModeTab = {
+        state: {
+            expandedDirs: new Set(),
+            searchOpen: false,
+            searchQuery: "",
+            viewMode: undefined,
+        },
+    };
+    assert.equal(getExplorerTabState(undefinedModeTab).viewMode, null);
 });

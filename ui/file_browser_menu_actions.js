@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context-menu command handler builder and entry/empty-pane/sidebar-place/tab
- * context-menu openers delegated by `file_browser_actions.js`.
+ * Context-menu command handler builder and entry/empty-pane/sidebar-place/tab/sort-popover
+ * openers delegated by `file_browser_actions.js`.
  */
 
+import { renderSortPopoverContent } from "./file_browser_chrome_view.js";
 import {
     buildEmptyPaneContextMenu,
     buildEntryContextMenu,
@@ -16,8 +17,10 @@ import {
     createExplorerLocation,
     extractLocationTitle,
     formatPluginError,
+    getExplorerTabState,
     getLocationPath,
-    normalizePathForCompare,
+    getParentPath,
+    normalizePathCompareKey,
     OPTION_PINNED_PATHS,
     setTabFocusPath,
 } from "./file_browser_model.js";
@@ -30,160 +33,33 @@ import { findVisibleEntry } from "./file_browser_state.js";
  * @returns {import("./file_browser_menus.js").MenuActionHandlers}
  */
 export function buildMenuActionHandlers(deps) {
-    const {
-        adapter,
-        fileOps,
-        handleCloseOtherTabs,
-        handleCloseSplitPane,
-        handleCloseTab,
-        handleHidePlace,
-        handleMoveTab,
-        handleNewTab,
-        handleTogglePin,
-        handleToggleSplit,
-        lifecycleSignal,
-        navigatePane,
-        notifyStatus,
-        persistOption,
-        refreshAllPanes,
-        refreshPane,
-        refreshPlaces,
-        setShowHidden,
-        state,
-        syncSelectionView,
-    } = deps;
-    const { getOppositePaneId, getPane } = state.ui.splitWorkspace;
-
-    const syncPinAfterMutation = (previousPath, nextPath) =>
-        syncPinnedPathMutation({
-            lifecycleSignal,
-            nextPath,
-            persistOption,
-            previousPath,
-            refreshPlaces,
-            state,
-            syncSelectionView,
-        });
-
+    const { adapter, fileOps, lifecycleSignal, notifyStatus, refreshAllPanes, state } = deps;
     return {
-        closeOtherTabs: (paneId, tabId) => void handleCloseOtherTabs(paneId, tabId),
-        closeSplitPane: (paneId) => void handleCloseSplitPane(paneId),
-        closeTab: (paneId, tabId) => void handleCloseTab(paneId, tabId),
+        ...buildClipboardMenuHandlers(deps),
+        ...buildNavigationMenuHandlers(deps),
+        ...buildPlaceMenuHandlers(deps),
         compressEntries: (paneId, entries) => void fileOps.compressEntries(paneId, entries),
-        copyPath: (entry) => void fileOps.copyPath(entry),
-        copyToClipboard: (entries) => {
-            if (!state.capabilities.canCopy) {
-                return;
-            }
-            const copyable = entries.filter(
-                (item) =>
-                    Boolean(item) &&
-                    item.trashId === null &&
-                    !(state.capabilities.mode === "vault" && item.isDir)
-            );
-            if (copyable.length === 0) {
-                return;
-            }
-            state.clipboard = { entries: [...copyable], mode: "copy" };
-            notifyStatus(`Copied ${copyable.length} item${copyable.length === 1 ? "" : "s"} to clipboard.`, "info");
-            syncSelectionView(null);
-        },
-        copyToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "copy"),
         createFile: (paneId) => void fileOps.createFile(paneId),
         createFolder: (paneId) => void fileOps.createFolder(paneId),
-        cutToClipboard: (entries) => {
-            if (!state.capabilities.canWrite) {
-                return;
-            }
-            const cuttable = entries.filter(
-                (item) =>
-                    Boolean(item) &&
-                    item.trashId === null &&
-                    (!item.isDir || state.capabilities.canMoveFolder)
-            );
-            if (cuttable.length === 0) {
-                return;
-            }
-            state.clipboard = { entries: [...cuttable], mode: "cut" };
-            notifyStatus(`Cut ${cuttable.length} item${cuttable.length === 1 ? "" : "s"}.`, "info");
-            syncSelectionView(null);
-        },
         deleteEntriesPermanently: (paneId, entries) => {
             const deletable = entries.filter((item) => Boolean(item) && item.trashId === null);
             if (deletable.length > 0) {
                 void fileOps.deletePermanently(paneId, deletable);
             }
         },
-        duplicateEntries: (paneId, entries) => void fileOps.duplicateEntries(paneId, entries),
         emptyTrash: () => void fileOps.emptyTrash(),
-        hidePlace: (path) => void handleHidePlace(path),
-        moveTabToPane: (sourcePaneId, tabId, targetPaneId) =>
-            void handleMoveTab({ sourcePaneId, tabId, targetIndex: 99, targetPaneId }),
-        moveToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "move"),
-        newTab: (paneId) => void handleNewTab(paneId),
-        openEntry: (paneId, entry, appId) => void fileOps.openEntry(paneId, entry, appId),
-        openInNewTab: (path) =>
-            void handleNewTab(
-                state.workspace.focusedPaneId,
-                createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel)
-            ),
-        openInOppositePane: (path) => {
-            const loc = createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel);
-            if (!state.workspace.split) {
-                void handleToggleSplit(loc);
-            } else {
-                void navigatePane(getOppositePaneId(state.workspace.focusedPaneId), loc);
-            }
-        },
-        openTerminal: (dirPath) =>
-            void adapter.openTerminal(dirPath).catch((err) => notifyStatus(formatPluginError(err), "error")),
-        paste: (paneId) => void fileOps.paste(paneId),
-        pasteIntoFolder: (paneId, targetDir) => void fileOps.paste(paneId, targetDir),
-        previewEntry: (paneId, entry) => fileOps.previewEntry(paneId, entry),
-        refreshPane: (paneId) => void refreshPane(paneId),
         renameEntry: (paneId, entry) => void fileOps.renameEntry(paneId, entry),
-        renamePlace: (place) => {
-            void fileOps
-                .renameEntry(state.workspace.focusedPaneId, toPlaceFolderEntry(place))
-                .then((renamedPath) => {
-                    if (renamedPath && !lifecycleSignal.aborted) {
-                        return syncPinAfterMutation(place.path, renamedPath);
-                    }
-                    return undefined;
-                });
-        },
         restoreTrashEntries: (_paneId, entries) => {
             restoreSelectedTrashEntries({ adapter, entries, lifecycleSignal, notifyStatus, refreshAllPanes, state });
-        },
-        revealInExplorer: (entry) =>
-            void adapter.revealInExplorer(entry).catch((err) => notifyStatus(formatPluginError(err), "error")),
-        splitFromTab: (paneId, tabId) => {
-            const tab = getPane(state.workspace, paneId)?.tabs.find((item) => item.id === tabId);
-            void handleToggleSplit(tab?.location ?? null);
         },
         toggleExecutable: (_paneId, entry) => {
             toggleEntryExecutableFlag({ adapter, entry, lifecycleSignal, notifyStatus, refreshAllPanes, state });
         },
-        togglePin: (path) => void handleTogglePin(path),
-        toggleShowHidden: () => void setShowHidden(!state.config.showHidden),
-        toggleSplit: () => void handleToggleSplit(),
         trashEntries: (paneId, entries) => {
             const trashable = entries.filter((item) => Boolean(item) && item.trashId === null);
             if (trashable.length > 0) {
                 void fileOps.trashEntries(paneId, trashable);
             }
-        },
-        trashPlace: (place) => {
-            void fileOps
-                .trashEntries(state.workspace.focusedPaneId, [toPlaceFolderEntry(place)], {
-                    preserveSelection: true,
-                })
-                .then((trashed) => {
-                    if (trashed && !lifecycleSignal.aborted) {
-                        return syncPinAfterMutation(place.path, null);
-                    }
-                    return undefined;
-                });
         },
     };
 }
@@ -261,12 +137,26 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
     const clientX = event.clientX ?? 0;
     const clientY = event.clientY ?? 0;
     const openMenuNow = () => {
+        if (
+            !paneState.selection.selectedIds.has(entryPath) ||
+            overlays.isPopoverOpen() ||
+            paneState.editingAddress
+        ) {
+            return;
+        }
         const currentEntry = findVisibleEntry(paneState, entryPath);
         const selectedEntries = getSelected(paneId);
         if (!currentEntry || selectedEntries.length === 0) {
             return;
         }
         const currentTab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+        const tabSearchQuery = currentTab ? getExplorerTabState(currentTab).searchQuery.trim() : "";
+        const showRevealContainingFolder = Boolean(
+            currentEntry.trashId === null &&
+                (currentTab?.location.kind === "recents" ||
+                    (currentTab?.location.kind === "directory" && tabSearchQuery.length > 0)) &&
+                getParentPath(currentEntry.path, state.capabilities.mode) !== null
+        );
         shell.showContextMenu(
             clientX,
             clientY,
@@ -281,6 +171,7 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
                 openWithApps: paneState.openWithAppsPath === currentEntry.path ? paneState.openWithApps : [],
                 paneId,
                 selectedEntries,
+                showRevealContainingFolder,
             })
         );
     };
@@ -300,7 +191,10 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
             state.entryMenuEpoch !== requestEpoch ||
             !isActiveOwner() ||
             shell.isModalOpen?.() ||
-            overlays.isModalOpen()
+            overlays.isModalOpen() ||
+            overlays.isPopoverOpen() ||
+            paneState.editingAddress ||
+            !paneState.selection.selectedIds.has(entryPath)
         ) {
             return;
         }
@@ -344,6 +238,35 @@ export function openPlaceContextMenuAction(deps, menuActions, placePath, event) 
 }
 
 /**
+ * Toggles the Left panel footer Sort order popover anchored to `anchorElement`.
+ * @param {import("./file_browser_actions.js").ControllerActionsDeps} deps Controller action dependencies.
+ * @param {{ setFoldersFirst: (nextValue: boolean) => Promise<void>, setSortBy: (nextSort: string) => Promise<void>, toggleSortDirection: () => Promise<void> }} actions Bound sort actions.
+ * @param {HTMLElement} anchorElement Triggering footer button.
+ */
+export function openSortPopoverAction(deps, actions, anchorElement) {
+    const { documentObject, overlays, state } = deps;
+    if (overlays.isPopoverOpen()) {
+        overlays.closePopover();
+        return;
+    }
+    overlays.showPopover({
+        anchor: anchorElement,
+        ariaLabel: "Sort order",
+        mount(container, close) {
+            renderSortPopoverContent(documentObject, state.ui, container, {
+                foldersFirst: state.config.foldersFirst,
+                onSelectSort: (nextSort) => { close(); void actions.setSortBy(nextSort); },
+                onToggleFoldersFirst: () => { close(); void actions.setFoldersFirst(!state.config.foldersFirst); },
+                onToggleSortDirection: () => { close(); void actions.toggleSortDirection(); },
+                sortBy: state.config.sortBy,
+                sortDirection: state.config.sortDirection,
+            });
+        },
+        placement: "top",
+    });
+}
+
+/**
  * Opens the context menu for a workspace tab after checking active-owner and modal guards.
  * @param {{
  *   event: MouseEvent,
@@ -376,6 +299,156 @@ export function openTabContextMenuAction(options) {
 }
 
 /**
+ * Opens a system terminal in the sole selected folder or the active directory of `paneId`.
+ * @param {import("./file_browser_actions.js").ControllerActionsDeps} deps Controller action dependencies.
+ * @param {import("./file_browser_menus.js").MenuActionHandlers} menuActions Bound menu handlers.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ */
+export function openTerminalForPaneAction(deps, menuActions, paneId) {
+    const { getSelected, state } = deps;
+    if (!state.capabilities.canOpenTerminal) {
+        return;
+    }
+    const selected = getSelected(paneId);
+    if (selected.length === 1 && selected[0].isDir && selected[0].trashId === null && selected[0].path.length > 0) {
+        menuActions.openTerminal(selected[0].path);
+        return;
+    }
+    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const directoryPath = tab?.location.kind === "directory" ? getLocationPath(tab.location) : "";
+    if (directoryPath.length > 0) {
+        menuActions.openTerminal(directoryPath);
+    }
+}
+
+/**
+ * Builds clipboard, duplicate, and cross-pane transfer handlers for context menus and shortcuts.
+ * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
+ * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "copyPath" | "copyToClipboard" | "copyToOppositePane" | "cutToClipboard" | "duplicateEntries" | "moveToOppositePane" | "paste" | "pasteIntoFolder">}
+ */
+function buildClipboardMenuHandlers(deps) {
+    const { fileOps, notifyStatus, state, syncSelectionView } = deps;
+    return {
+        copyPath: (entryOrEntries) => void fileOps.copyPath(entryOrEntries),
+        copyToClipboard: (entries) => {
+            if (!state.capabilities.canCopy) {
+                return;
+            }
+            const copyable = entries.filter(
+                (item) => Boolean(item) && item.trashId === null && !(state.capabilities.mode === "vault" && item.isDir)
+            );
+            if (copyable.length === 0) {
+                return;
+            }
+            state.clipboard = { entries: [...copyable], mode: "copy" };
+            notifyStatus(`Copied ${copyable.length} item${copyable.length === 1 ? "" : "s"} to clipboard.`, "info");
+            syncSelectionView(null);
+        },
+        copyToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "copy"),
+        cutToClipboard: (entries) => {
+            if (!state.capabilities.canWrite) {
+                return;
+            }
+            const cuttable = entries.filter(
+                (item) => Boolean(item) && item.trashId === null && (!item.isDir || state.capabilities.canMoveFolder)
+            );
+            if (cuttable.length === 0) {
+                return;
+            }
+            state.clipboard = { entries: [...cuttable], mode: "cut" };
+            notifyStatus(`Cut ${cuttable.length} item${cuttable.length === 1 ? "" : "s"}.`, "info");
+            syncSelectionView(null);
+        },
+        duplicateEntries: (paneId, entries) => void fileOps.duplicateEntries(paneId, entries),
+        moveToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "move"),
+        paste: (paneId) => void fileOps.paste(paneId),
+        pasteIntoFolder: (paneId, targetDirectory) => void fileOps.paste(paneId, targetDirectory),
+    };
+}
+
+/**
+ * Builds tab, split-pane, launch, reveal, and view-refresh handlers for context menus and shortcuts.
+ * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
+ * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "closeOtherTabs" | "closeSplitPane" | "closeTab" | "moveTabToPane" | "newTab" | "openContainingFolder" | "openEntry" | "openInNewTab" | "openInOppositePane" | "openTerminal" | "previewEntry" | "refreshPane" | "revealInExplorer" | "splitFromTab" | "toggleShowHidden" | "toggleSplit">}
+ */
+function buildNavigationMenuHandlers(deps) {
+    const {
+        adapter, fileOps, handleCloseOtherTabs, handleCloseSplitPane, handleCloseTab, handleMoveTab,
+        handleNewTab, handleToggleSplit, navigatePane, notifyStatus, refreshPane, setShowHidden, state,
+    } = deps;
+    const { getOppositePaneId, getPane } = state.ui.splitWorkspace;
+    return {
+        closeOtherTabs: (paneId, tabId) => void handleCloseOtherTabs(paneId, tabId),
+        closeSplitPane: (paneId) => void handleCloseSplitPane(paneId),
+        closeTab: (paneId, tabId) => void handleCloseTab(paneId, tabId),
+        moveTabToPane: (sourcePaneId, tabId, targetPaneId) =>
+            void handleMoveTab({ sourcePaneId, tabId, targetIndex: 99, targetPaneId }),
+        newTab: (paneId) => void handleNewTab(paneId),
+        openContainingFolder: (paneId, entry) => openContainingFolderAction(deps, paneId, entry),
+        openEntry: (paneId, entry, appId) => void fileOps.openEntry(paneId, entry, appId),
+        openInNewTab: (path) =>
+            void handleNewTab(
+                state.workspace.focusedPaneId,
+                createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel)
+            ),
+        openInOppositePane: (path) => {
+            const location = createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel);
+            if (!state.workspace.split) {
+                void handleToggleSplit(location);
+            } else {
+                void navigatePane(getOppositePaneId(state.workspace.focusedPaneId), location);
+            }
+        },
+        openTerminal: (directoryPath) =>
+            void adapter.openTerminal(directoryPath).catch((error) => notifyStatus(formatPluginError(error), "error")),
+        previewEntry: (paneId, entry) => fileOps.previewEntry(paneId, entry),
+        refreshPane: (paneId) => void refreshPane(paneId),
+        revealInExplorer: (entry) =>
+            void adapter.revealInExplorer(entry).catch((error) => notifyStatus(formatPluginError(error), "error")),
+        splitFromTab: (paneId, tabId) => {
+            const tab = getPane(state.workspace, paneId)?.tabs.find((item) => item.id === tabId);
+            void handleToggleSplit(tab?.location ?? null);
+        },
+        toggleShowHidden: () => void setShowHidden(!state.config.showHidden),
+        toggleSplit: () => void handleToggleSplit(),
+    };
+}
+
+/**
+ * Builds sidebar place and pin-synchronization menu handlers (`hidePlace`, `renamePlace`, `togglePin`, `trashPlace`).
+ * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
+ * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "hidePlace" | "renamePlace" | "togglePin" | "trashPlace">}
+ */
+function buildPlaceMenuHandlers(deps) {
+    const {
+        fileOps, handleHidePlace, handleTogglePin, lifecycleSignal, persistOption, refreshPlaces,
+        state, syncSelectionView,
+    } = deps;
+    const syncPinAfterMutation = (previousPath, nextPath) =>
+        syncPinnedPathMutation({
+            lifecycleSignal, nextPath, persistOption, previousPath, refreshPlaces, state, syncSelectionView,
+        });
+    return {
+        hidePlace: (path) => void handleHidePlace(path),
+        renamePlace: (place) => {
+            void fileOps
+                .renameEntry(state.workspace.focusedPaneId, toPlaceFolderEntry(place))
+                .then((renamedPath) =>
+                    renamedPath && !lifecycleSignal.aborted ? syncPinAfterMutation(place.path, renamedPath) : undefined
+                );
+        },
+        togglePin: (path) => void handleTogglePin(path),
+        trashPlace: (place) => {
+            void fileOps
+                .trashEntries(state.workspace.focusedPaneId, [toPlaceFolderEntry(place)], { preserveSelection: true })
+                .then((trashed) =>
+                    trashed && !lifecycleSignal.aborted ? syncPinAfterMutation(place.path, null) : undefined
+                );
+        },
+    };
+}
+
+/**
  * Returns true when `paths` contains an entry matching `targetPath` under normalized comparison.
  * @param {ReadonlyArray<string>} paths Candidate path list.
  * @param {string} targetPath Path to match.
@@ -383,13 +456,35 @@ export function openTabContextMenuAction(options) {
  * @returns {boolean}
  */
 function hasNormalizedPath(paths, targetPath, mode) {
-    const targetNorm = normalizePathForCompare(targetPath, mode);
+    const normalizedTarget = normalizePathCompareKey(targetPath, mode);
     for (const candidate of paths) {
-        if (normalizePathForCompare(candidate, mode) === targetNorm) {
+        if (normalizePathCompareKey(candidate, mode) === normalizedTarget) {
             return true;
         }
     }
     return false;
+}
+
+/**
+ * Navigates `paneId` to the parent folder containing `entry` and focuses `entry.path`.
+ * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @param {import("./fs_adapter.js").ExplorerEntry | null | undefined} entry Target entry.
+ */
+function openContainingFolderAction(deps, paneId, entry) {
+    const { navigatePane, state } = deps;
+    if (!entry || entry.trashId !== null) {
+        return;
+    }
+    const parentPath = getParentPath(entry.path, state.capabilities.mode);
+    if (parentPath === null) {
+        return;
+    }
+    void navigatePane(
+        paneId,
+        createExplorerLocation({ kind: "directory", path: parentPath }, state.capabilities.homeLabel),
+        { focusPath: entry.path }
+    );
 }
 
 /**
@@ -445,19 +540,28 @@ async function syncPinnedPathMutation(options) {
     const { lifecycleSignal, nextPath, persistOption, previousPath, refreshPlaces, state, syncSelectionView } =
         options;
     const mode = state.capabilities.mode;
-    const targetNorm = normalizePathForCompare(previousPath, mode);
+    const normalizedTarget = normalizePathCompareKey(previousPath, mode);
     let changed = false;
     /** @type {Array<string>} */
     const updatedPins = [];
+    /** @type {Set<string>} */
+    const seenKeys = new Set();
     for (const pin of state.config.pinnedPaths) {
-        if (normalizePathForCompare(pin, mode) === targetNorm) {
+        const isMatch = normalizePathCompareKey(pin, mode) === normalizedTarget;
+        if (isMatch) {
             changed = true;
-            if (typeof nextPath === "string" && nextPath.length > 0) {
-                updatedPins.push(nextPath);
-            }
-        } else {
-            updatedPins.push(pin);
         }
+        const candidate = isMatch ? nextPath : pin;
+        if (typeof candidate !== "string" || candidate.length === 0) {
+            continue;
+        }
+        const candidateKey = normalizePathCompareKey(candidate, mode);
+        if (seenKeys.has(candidateKey)) {
+            changed = true;
+            continue;
+        }
+        seenKeys.add(candidateKey);
+        updatedPins.push(candidate);
     }
     if (!changed || lifecycleSignal.aborted) {
         return;
@@ -541,7 +645,7 @@ function toPlaceFolderEntry(place) {
  *   handleTogglePin: (dirPath: string) => Promise<void>,
  *   handleToggleSplit: (optionalRightLocation?: UiWorkspaceLocationInput | null) => Promise<void>,
  *   lifecycleSignal: AbortSignal,
- *   navigatePane: (paneId: ViewportPaneId, location: UiWorkspaceLocationInput) => Promise<void>,
+ *   navigatePane: (paneId: ViewportPaneId, location: UiWorkspaceLocationInput, options?: { focusPath?: string | null }) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   persistOption: (key: string, value: ConfigValue) => Promise<void>,
  *   refreshAllPanes: () => Promise<void>,

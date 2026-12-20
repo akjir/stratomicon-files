@@ -4,11 +4,15 @@
 /**
  * App Shell UI entrypoint for `stratomicon-files`.
  * Validates host-provided `context.ui`, creates the explorer controller, wires shortcuts,
- * drag-and-drop, and Shell surfaces, and returns an idempotent `dispose()` handle.
+ * drag-and-drop, visibility memory trimming, and Shell surfaces, and returns `{ dispose, trimMemory }`.
  */
 
 import { createFileExplorerController } from "./file_browser_controller.js";
-import { createExplorerShortcutManager, resolveExplorerDropTarget } from "./file_browser_interactions.js";
+import {
+    clearPinnedReorderIndicator,
+    createExplorerShortcutManager,
+    resolveExplorerDropTarget,
+} from "./file_browser_interactions.js";
 import { PLUGIN_ID } from "./file_browser_model.js";
 import {
     registerShellContributions,
@@ -19,10 +23,14 @@ import {
 } from "./file_browser_shell_surfaces.js";
 import { clearRefreshTimer, createInitialExplorerState } from "./file_browser_state.js";
 
+/** @type {Set<() => void>} */
+const ACTIVE_TRIM_HANDLERS = new Set();
+const VISIBILITY_TRIM_DELAY_MS = 30_000;
+
 /**
  * Activates the `stratomicon-files` desktop file explorer plugin inside Stratomicon's App Shell.
  * @param {ShellPluginContext} context Frozen host-supplied plugin activation context.
- * @returns {Promise<{ dispose: () => void }>}
+ * @returns {Promise<{ dispose: () => void, trimMemory: () => void }>}
  */
 export async function activate(context) {
     const ui = requireStratomiconUi(context?.ui);
@@ -37,8 +45,10 @@ export async function activate(context) {
     const recentlyMountedPanes = new Set();
 
     const overlays = ui.overlays.createOverlayService({ documentObject, globalObject, shell });
-    /** @type {import("./file_browser_controller.js").FileExplorerController | null} */
+    /** @type {(import("./file_browser_controller.js").FileExplorerController & { trimMemory?: () => void }) | null} */
     let controller = null;
+    /** @type {import("./file_browser_shortcuts.js").ExplorerShortcutManager | null} */
+    let shortcutManager = null;
     let disposed = false;
 
     const dragController = ui.pointerDrag.createPointerDragController({
@@ -46,6 +56,11 @@ export async function activate(context) {
         enableCopyMode: true,
         globalObject,
         modeLabels: { copy: "Copy", move: "Move" },
+        onDragStateChange: (active) => {
+            if (!active) {
+                clearPinnedReorderIndicator(state.leftRefs);
+            }
+        },
         onDrop: (dropPayload) => controller?.actions.handleDrop(dropPayload),
         resolveDropTarget: (pointerX, pointerY, session) =>
             resolveExplorerDropTarget(state, pointerX, pointerY, session),
@@ -61,7 +76,7 @@ export async function activate(context) {
         if (lifecycleController.signal.aborted || !controller) {
             return;
         }
-        renderMountedPane(documentObject, state, controller, paneId);
+        renderMountedPane(documentObject, state, controller, paneId, globalObject);
         renderChromeOnly();
     };
 
@@ -84,11 +99,18 @@ export async function activate(context) {
         if (lifecycleController.signal.aborted || !controller) {
             return;
         }
-        renderMountedPane(documentObject, state, controller, "left");
+        renderMountedPane(documentObject, state, controller, "left", globalObject);
         if (state.workspace.split) {
-            renderMountedPane(documentObject, state, controller, "right");
+            renderMountedPane(documentObject, state, controller, "right", globalObject);
         }
         renderChromeOnly();
+    };
+
+    const trimMemory = () => {
+        if (!disposed && !lifecycleController.signal.aborted) {
+            controller?.trimMemory?.();
+            shortcutManager?.resetTypeahead?.();
+        }
     };
 
     const dispose = () => {
@@ -96,8 +118,10 @@ export async function activate(context) {
             return;
         }
         disposed = true;
+        ACTIVE_TRIM_HANDLERS.delete(trimMemory);
         lifecycleController.abort();
         clearRefreshTimer(state);
+        clearPinnedReorderIndicator(state.leftRefs);
         dragController.dispose();
         overlays.dispose();
         void controller?.disposeWatches();
@@ -121,64 +145,67 @@ export async function activate(context) {
     const hostSignal = context.signal;
     if (hostSignal?.aborted) {
         dispose();
-        return { dispose };
+        return { dispose, trimMemory };
     }
-    if (typeof hostSignal?.addEventListener === "function") {
-        hostSignal.addEventListener("abort", dispose, {
-            once: true,
-            signal: lifecycleController.signal,
-        });
-    }
-
-    controller = createFileExplorerController({
-        context,
-        documentObject,
-        lifecycleSignal: lifecycleController.signal,
-        overlays,
-        pluginId,
-        renderAll: renderAllMountedViews,
-        renderChromeOnly,
-        renderPaneOnly,
-        renderSelectionOnly,
-        state,
-    });
-
-    const shortcutManager = createExplorerShortcutManager({
-        controller,
-        documentObject,
-        overlays,
-        shell,
-        state,
-    });
-    shortcutManager.attach(documentObject, lifecycleController.signal);
-
-    registerShellContributions({
-        controller,
-        disposers,
-        documentObject,
-        dragController,
-        globalObject,
-        recentlyMountedPanes,
-        renderChromeOnly,
-        renderPaneOnly,
-        shell,
-        state,
-    });
-
-    subscribeToShellEvents({
-        controller,
-        disposers,
-        dragController,
-        lifecycleSignal: lifecycleController.signal,
-        overlays,
-        recentlyMountedPanes,
-        renderAllMountedViews,
-        renderChromeOnly,
-        shell,
-        state,
-    });
-
     try {
+        ACTIVE_TRIM_HANDLERS.add(trimMemory);
+        if (typeof hostSignal?.addEventListener === "function") {
+            hostSignal.addEventListener("abort", dispose, { once: true, signal: lifecycleController.signal });
+        }
+
+        controller = createFileExplorerController({
+            context,
+            documentObject,
+            lifecycleSignal: lifecycleController.signal,
+            onResetTypeahead: () => shortcutManager?.resetTypeahead?.(),
+            overlays,
+            pluginId,
+            renderAll: renderAllMountedViews,
+            renderChromeOnly,
+            renderPaneOnly,
+            renderSelectionOnly,
+            state,
+        });
+
+        shortcutManager = createExplorerShortcutManager({
+            controller,
+            documentObject,
+            overlays,
+            shell,
+            state,
+        });
+        shortcutManager.attach(documentObject, lifecycleController.signal);
+        bindVisibilityMemoryTrim(documentObject, state, trimMemory, lifecycleController.signal);
+
+        registerShellContributions({
+            controller,
+            disposers,
+            documentObject,
+            dragController,
+            globalObject,
+            recentlyMountedPanes,
+            renderChromeOnly,
+            renderPaneOnly,
+            shell,
+            state,
+        });
+
+        subscribeToShellEvents({
+            controller,
+            disposers,
+            dragController,
+            lifecycleSignal: lifecycleController.signal,
+            onViewportLeave: () => {
+                clearPinnedReorderIndicator(state.leftRefs);
+                shortcutManager?.resetTypeahead?.();
+            },
+            overlays,
+            recentlyMountedPanes,
+            renderChromeOnly,
+            shell,
+            state,
+        });
+
         await controller.initialize();
     } catch (error) {
         dispose();
@@ -186,15 +213,62 @@ export async function activate(context) {
     }
 
     if (!lifecycleController.signal.aborted && typeof context.log?.info === "function") {
-        await context.log
-            .info("files.activated", {
-                backend_mode: state.capabilities.mode,
-                plugin_id: pluginId,
-            })
-            .catch(() => {});
+        try {
+            await Promise.resolve(
+                context.log.info("files.activated", {
+                    backend_mode: state.capabilities.mode,
+                    plugin_id: pluginId,
+                })
+            );
+        } catch {
+            // Diagnostic activation log failures must never leak or reject activation.
+        }
     }
 
-    return { dispose };
+    return { dispose, trimMemory };
+}
+
+/**
+ * Trims transient caches across all active `stratomicon-files` plugin instances.
+ * Safe for Stratomicon's lazy plugin runtime to invoke during idle memory pressure.
+ */
+export function trimPluginMemory() {
+    for (const handler of [...ACTIVE_TRIM_HANDLERS]) {
+        try {
+            handler();
+        } catch {
+            // Ignore individual instance trim failures so sibling instances still trim.
+        }
+    }
+}
+
+/**
+ * Schedules deferred memory trimming when the document hides and cancels pending trims on return.
+ * @param {Document} documentObject DOM document target.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
+ * @param {() => void} trimMemory Active instance trim callback.
+ * @param {AbortSignal} signal Lifecycle abort signal.
+ */
+function bindVisibilityMemoryTrim(documentObject, state, trimMemory, signal) {
+    if (typeof documentObject?.addEventListener !== "function") {
+        return;
+    }
+    documentObject.addEventListener(
+        "visibilitychange",
+        () => {
+            if (state.trimMemoryTimerId !== null) {
+                clearTimeout(state.trimMemoryTimerId);
+                state.trimMemoryTimerId = null;
+            }
+            if (documentObject.visibilityState === "hidden") {
+                state.trimMemoryTimerId = setTimeout(() => {
+                    state.trimMemoryTimerId = null;
+                    trimMemory();
+                }, VISIBILITY_TRIM_DELAY_MS);
+            }
+        },
+        { signal }
+    );
 }
 
 /**

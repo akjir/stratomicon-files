@@ -14,6 +14,7 @@ const SHORTCUTS_CATALOG = Object.freeze(
             items: [
                 { description: "Move the selection", keys: ["←", "↑", "→", "↓"] },
                 { description: "Into a folder / back out", keys: ["→", "/", "←"] },
+                { description: "Expand or collapse inline folder", keys: ["Shift", "→", "/", "←"] },
                 { description: "A screenful up or down", keys: ["Page Up", "/", "Page Down"] },
                 { description: "First or last item", keys: ["Home", "/", "End"] },
                 { description: "Open", keys: ["↵"] },
@@ -21,9 +22,12 @@ const SHORTCUTS_CATALOG = Object.freeze(
                 { description: "Back / forward", keys: ["Alt", "←", "/", "Alt", "→"] },
                 { description: "Go home", keys: ["Alt", "Home"] },
                 { description: "Type a path or location", keys: ["Ctrl", "L", "/", "Alt", "D"] },
+                { description: "Complete path in address bar", keys: ["Tab"], note: "while editing path" },
                 { description: "Search this folder and below", keys: ["/"] },
                 { description: "Search by extension, alone or after a name", keys: ["/"], note: "ext:jpg,png" },
+                { description: "Jump to matching name", keys: [], note: "type characters" },
                 { description: "Switch active split pane", keys: ["Tab", "/", "Shift", "Tab"] },
+                { description: "Next or previous tab", keys: ["Ctrl", "Tab", "/", "Ctrl", "Shift", "Tab"] },
             ],
             title: "MOVING AROUND",
         },
@@ -41,15 +45,17 @@ const SHORTCUTS_CATALOG = Object.freeze(
             items: [
                 { description: "Copy, cut, paste", keys: ["Ctrl", "C", "/", "Ctrl", "X", "/", "Ctrl", "V"] },
                 { description: "Copy / move to opposite pane", keys: ["F5", "/", "F6"] },
-                { description: "Copy the path as text", keys: ["Ctrl", "Shift", "C"] },
+                { description: "Copy selected path(s) as text", keys: ["Ctrl", "Shift", "C"] },
                 { description: "Rename", keys: ["F2"] },
                 { description: "Duplicate", keys: ["Ctrl", "Shift", "D"] },
                 { description: "New folder", keys: ["Ctrl", "Shift", "N", "/", "F7"] },
+                { description: "New file", keys: ["Ctrl", "Alt", "N"] },
                 { description: "Preview the selected file", keys: ["Space"] },
                 { description: "Move to Trash", keys: ["Delete", "/", "F8"] },
                 { description: "Delete permanently (asks first)", keys: ["Shift", "Delete"] },
                 { description: "Undo / redo", keys: ["Ctrl", "Z", "/", "Ctrl", "Shift", "Z"] },
                 { description: "Pin or unpin the folder", keys: ["Ctrl", "P"] },
+                { description: "Open terminal here", keys: ["Ctrl", "Shift", "↵"] },
                 { description: "Stop active search or edit", keys: ["Escape"] },
             ],
             title: "FILES",
@@ -60,6 +66,7 @@ const SHORTCUTS_CATALOG = Object.freeze(
                 { description: "New tab / close tab", keys: ["Ctrl", "T", "/", "Ctrl", "W"] },
                 { description: "Cycle list, grid, and columns view", keys: ["Ctrl", "1", "/", "2", "/", "3"] },
                 { description: "Toggle hidden files", keys: ["Ctrl", "H"] },
+                { description: "Refresh current pane", keys: ["Ctrl", "R"] },
                 { description: "Keyboard shortcuts", keys: ["?"] },
             ],
             title: "VIEW",
@@ -114,6 +121,7 @@ export function buildEmptyPaneContextMenu(options) {
             icon: "file-plus",
             label: "New file",
             onSelect: () => actions.createFile(paneId),
+            shortcut: "Ctrl+Alt+N",
         },
         {
             disabled: !pasteAllowed,
@@ -130,6 +138,7 @@ export function buildEmptyPaneContextMenu(options) {
                 icon: "terminal",
                 label: "Open terminal here",
                 onSelect: () => actions.openTerminal(currentDirPath),
+                shortcut: "Ctrl+Shift+↵",
             }
         );
     }
@@ -150,6 +159,7 @@ export function buildEmptyPaneContextMenu(options) {
             icon: "refresh",
             label: "Refresh",
             onSelect: () => actions.refreshPane(paneId),
+            shortcut: "Ctrl+R",
         }
     );
     return items;
@@ -185,19 +195,11 @@ export function buildShortcutsCatalog() {
 /**
  * Builds the sidebar place context menu matching Folio screenshot `10-49-09` (`Rename...`, `Hide`, `Trash`).
  * @param {SystemPlaceEntry} place Sidebar place descriptor.
- * @param {{
- *   actions: MenuActionHandlers,
- *   canTrash: boolean,
- *   canWrite: boolean,
- *   capabilities?: import("./fs_adapter.js").ExplorerCapabilities,
- *   isHome: boolean,
- *   isPinned: boolean,
- *   mode?: "system" | "vault",
- * }} options Place menu state.
+ * @param {SidebarPlaceMenuOptions} options Place menu state.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildSidebarPlaceContextMenu(place, options) {
-    const { actions, canTrash, canWrite, capabilities, isHome, isPinned, mode } = options;
+    const { actions } = options;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
@@ -208,37 +210,10 @@ export function buildSidebarPlaceContextMenu(place, options) {
             label: "Open in opposite pane",
             onSelect: () => actions.openInOppositePane(place.path),
         },
-        { type: "separator" },
     ];
-    const pathMode = resolvePlacePathMode(place.path, capabilities, mode);
-    const hasParent = getParentPath(place.path, pathMode) !== null;
-    const isMutablePlace = !isHome && place.kind !== "drive" && place.kind !== "mount" && hasParent;
-    if (isMutablePlace && canWrite) {
-        items.push({
-            label: "Rename...",
-            onSelect: () => actions.renamePlace(place),
-        });
-    }
-    if (isPinned) {
-        items.push({
-            label: "Unpin",
-            onSelect: () => actions.togglePin(place.path),
-        });
-    } else if (!isHome) {
-        items.push({
-            label: "Hide",
-            onSelect: () => actions.hidePlace(place.path),
-        });
-    }
-    if (isMutablePlace && canTrash) {
-        items.push(
-            { type: "separator" },
-            {
-                danger: true,
-                label: "Trash",
-                onSelect: () => actions.trashPlace(place),
-            }
-        );
+    const managementItems = buildSidebarManagementItems(place, options);
+    if (managementItems.length > 0) {
+        items.push({ type: "separator" }, ...managementItems);
     }
     return items;
 }
@@ -313,7 +288,7 @@ function buildArchiveAndRevealItems(entry, options) {
     const items = [
         { type: "separator" },
         {
-            disabled: !capabilities.canCompress,
+            disabled: !capabilities.canCompress || selectedEntries.length === 0,
             label: "Compress",
             onSelect: () => actions.compressEntries(paneId, selectedEntries),
         },
@@ -323,6 +298,7 @@ function buildArchiveAndRevealItems(entry, options) {
             disabled: !capabilities.canOpenTerminal,
             label: "Open terminal here",
             onSelect: () => actions.openTerminal(entry.path),
+            shortcut: "Ctrl+Shift+↵",
         });
     } else if (capabilities.platform === "linux") {
         items.push({
@@ -340,6 +316,27 @@ function buildArchiveAndRevealItems(entry, options) {
     }
     items.push({ type: "separator" }, buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions));
     return items;
+}
+
+/**
+ * Builds the single- or multi-selection Copy path(s) menu item.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked entry.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Active selection.
+ * @param {MenuActionHandlers} actions Menu action handlers.
+ * @returns {ContextMenuItem}
+ */
+function buildCopyPathItem(entry, selectedEntries, actions) {
+    const includesEntry =
+        selectedEntries.length > 1 &&
+        selectedEntries.some(
+            (item) => item === entry || (typeof item?.path === "string" && item.path === entry.path)
+        );
+    const copyTargets = includesEntry ? selectedEntries : [entry];
+    return {
+        label: copyTargets.length > 1 ? "Copy paths" : "Copy path",
+        onSelect: () => actions.copyPath(copyTargets.length > 1 ? copyTargets : entry),
+        shortcut: "Ctrl+Shift+C",
+    };
 }
 
 /**
@@ -418,11 +415,7 @@ function buildEditClipboardItems(entry, options, flags) {
             onSelect: () => actions.pasteIntoFolder(paneId, entry.path),
         });
     }
-    items.push({
-        label: "Copy path",
-        onSelect: () => actions.copyPath(entry),
-        shortcut: "Ctrl+Shift+C",
-    });
+    items.push(buildCopyPathItem(entry, selectedEntries, actions));
     return items;
 }
 
@@ -451,13 +444,16 @@ function buildFileEntryMenu(entry, options) {
     if (openWithApps.length > 0) {
         items.push({
             children: openWithApps.map((app) => ({
+                disabled: openDisabled,
                 label: app.isDefault ? `${app.name} (default)` : app.name,
                 onSelect: () => actions.openEntry(paneId, entry, app.id),
             })),
+            disabled: openDisabled,
             label: "Open with",
         });
     }
     items.push(
+        ...buildRevealContainingFolderItems(entry, options),
         {
             label: "Preview",
             onSelect: () => actions.previewEntry(paneId, entry),
@@ -493,6 +489,7 @@ function buildFolderEntryMenu(entry, options) {
             label: isSplit ? "Open in opposite pane" : "Open to the right",
             onSelect: () => actions.openInOppositePane(entry.path),
         },
+        ...buildRevealContainingFolderItems(entry, options),
         {
             label: "Preview",
             onSelect: () => actions.previewEntry(paneId, entry),
@@ -507,6 +504,63 @@ function buildFolderEntryMenu(entry, options) {
         ...buildSplitTransferItems(options, flags),
         ...buildArchiveAndRevealItems(entry, options),
     ];
+}
+
+/**
+ * Builds the optional search/recents "Open containing folder" menu item.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked file or folder entry.
+ * @param {EntryMenuOptions} options Entry menu options.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildRevealContainingFolderItems(entry, options) {
+    const { actions, capabilities, paneId, showRevealContainingFolder } = options;
+    if (
+        showRevealContainingFolder !== true ||
+        typeof actions.openContainingFolder !== "function" ||
+        (entry.trashId !== null && entry.trashId !== undefined)
+    ) {
+        return [];
+    }
+    const pathMode = resolvePlacePathMode(entry.path, capabilities, undefined);
+    if (getParentPath(entry.path, pathMode) === null) {
+        return [];
+    }
+    return [
+        {
+            label: "Open containing folder",
+            onSelect: () => actions.openContainingFolder?.(paneId, entry),
+        },
+    ];
+}
+
+/**
+ * Builds the optional Rename, Unpin/Hide, and Trash management items for a sidebar place menu.
+ * @param {SystemPlaceEntry} place Sidebar place descriptor.
+ * @param {SidebarPlaceMenuOptions} options Place menu state.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildSidebarManagementItems(place, options) {
+    const { actions, canTrash, canWrite, capabilities, isHome, isPinned, mode } = options;
+    const pathMode = resolvePlacePathMode(place.path, capabilities, mode);
+    const hasParent = getParentPath(place.path, pathMode) !== null;
+    const isMutablePlace = !isHome && place.kind !== "drive" && place.kind !== "mount" && hasParent;
+    /** @type {Array<ContextMenuItem>} */
+    const managementItems = [];
+    if (isMutablePlace && canWrite) {
+        managementItems.push({ label: "Rename...", onSelect: () => actions.renamePlace(place) });
+    }
+    if (isPinned) {
+        managementItems.push({ label: "Unpin", onSelect: () => actions.togglePin(place.path) });
+    } else if (!isHome) {
+        managementItems.push({ label: "Hide", onSelect: () => actions.hidePlace(place.path) });
+    }
+    if (isMutablePlace && canTrash) {
+        if (managementItems.length > 0) {
+            managementItems.push({ type: "separator" });
+        }
+        managementItems.push({ danger: true, label: "Trash", onSelect: () => actions.trashPlace(place) });
+    }
+    return managementItems;
 }
 
 /**
@@ -563,11 +617,7 @@ function buildTrashEntryMenu(entry, options) {
             shortcut: "Space",
         },
         { type: "separator" },
-        {
-            label: "Copy path",
-            onSelect: () => actions.copyPath(entry),
-            shortcut: "Ctrl+Shift+C",
-        },
+        buildCopyPathItem(entry, selectedEntries, actions),
     ];
 }
 
@@ -658,10 +708,13 @@ function resolvePlacePathMode(placePath, capabilities, mode) {
  * @returns {{ canCopySelection: boolean, canCutOrMoveSelection: boolean }}
  */
 function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
+    const hasSelection = selectedEntries.length > 0;
     const hasSelectedFolders = entry.isDir || selectedEntries.some((item) => Boolean(item?.isDir));
     return {
-        canCopySelection: capabilities.canCopy && !(hasSelectedFolders && capabilities.mode === "vault"),
-        canCutOrMoveSelection: capabilities.canWrite && (!hasSelectedFolders || capabilities.canMoveFolder),
+        canCopySelection:
+            hasSelection && capabilities.canCopy && !(hasSelectedFolders && capabilities.mode === "vault"),
+        canCutOrMoveSelection:
+            hasSelection && capabilities.canWrite && (!hasSelectedFolders || capabilities.canMoveFolder),
     };
 }
 
@@ -678,7 +731,7 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
  *   closeSplitPane: (paneId: ViewportPaneId) => void,
  *   closeTab: (paneId: ViewportPaneId, tabId: string) => void,
  *   compressEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
- *   copyPath: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
+ *   copyPath: (entryOrEntries: import("./fs_adapter.js").ExplorerEntry | ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   copyToClipboard: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   copyToOppositePane: (paneId: ViewportPaneId) => void,
  *   createFile: (paneId: ViewportPaneId) => void,
@@ -691,6 +744,7 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
  *   moveTabToPane: (sourcePaneId: ViewportPaneId, tabId: string, targetPaneId: ViewportPaneId) => void,
  *   moveToOppositePane: (paneId: ViewportPaneId) => void,
  *   newTab: (paneId: ViewportPaneId) => void,
+ *   openContainingFolder?: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   openEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry, appId: string | null) => void,
  *   openInNewTab: (path: string) => void,
  *   openInOppositePane: (path: string) => void,
@@ -725,5 +779,18 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
  *   openWithApps: ReadonlyArray<SystemAppInfo>,
  *   paneId: ViewportPaneId,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *   showRevealContainingFolder?: boolean,
  * }} EntryMenuOptions
+ */
+
+/**
+ * @typedef {{
+ *   actions: MenuActionHandlers,
+ *   canTrash: boolean,
+ *   canWrite: boolean,
+ *   capabilities?: import("./fs_adapter.js").ExplorerCapabilities,
+ *   isHome: boolean,
+ *   isPinned: boolean,
+ *   mode?: "system" | "vault",
+ * }} SidebarPlaceMenuOptions
  */

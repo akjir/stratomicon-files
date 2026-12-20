@@ -2,14 +2,23 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Folio and Norton Commander keyboard shortcut bindings for `stratomicon-files`,
- * enforcing active-viewport ownership, modal/popover/menu suspension, and native
- * interactive-control target guards.
+ * Folio and Norton Commander keyboard shortcut bindings and incremental type-ahead
+ * dispatch for `stratomicon-files`, enforcing active-viewport ownership,
+ * modal/popover/menu suspension, and native interactive-control target guards.
  */
 
 import { getExplorerTabState, getLocationPath } from "./file_browser_model.js";
-import { findVisibleEntry, getSelectedEntries, resolvePaneViewMode } from "./file_browser_state.js";
+import { createTypeaheadController, isPrintableTypeaheadKey } from "./file_browser_navigation_helpers.js";
+import { getPaneGridColumnCount, getPanePageStepCount } from "./file_browser_pane_view.js";
+import {
+    findVisibleEntry,
+    getSelectedEntries,
+    getVisibleRowIds,
+    resolveCurrentFocusPath,
+    resolvePaneViewMode,
+} from "./file_browser_state.js";
 import { resolveEventElement } from "./file_browser_ui_helpers.js";
+import { computeGridVerticalDelta } from "./file_browser_virtualizer.js";
 
 const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]));
 
@@ -22,7 +31,7 @@ const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", 
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  * }} options Shortcut manager dependencies.
- * @returns {UiShortcutManager}
+ * @returns {ExplorerShortcutManager}
  */
 export function createExplorerShortcutManager(options) {
     const { controller, documentObject, overlays, shell, state } = options;
@@ -30,25 +39,191 @@ export function createExplorerShortcutManager(options) {
     const { createShortcutManager } = state.ui.shortcuts;
     const { getActiveTab } = state.ui.splitWorkspace;
     const { actions } = controller;
+    const typeahead = createTypeaheadController();
+    let activeDocument = documentObject;
+    /** @type {string | null} */
+    let lastTypeaheadMatch = null;
+    const resetTypeaheadState = () => {
+        typeahead.reset();
+        lastTypeaheadMatch = null;
+    };
+
     const focused = () => state.workspace.focusedPaneId;
+    const isGridView = () => resolvePaneViewMode(state, focused()) === "grid";
+    const isSuspended = () =>
+        Boolean(shell.isModalOpen?.()) ||
+        Boolean(shell.isContextMenuOpen?.()) ||
+        overlays.isModalOpen() ||
+        overlays.isPopoverOpen();
+
+    const resolveVerticalDelta = (direction) => {
+        if (!isGridView()) {
+            return direction;
+        }
+        const paneId = focused();
+        const paneState = state.panes[paneId];
+        const visibleIds = getVisibleRowIds(paneState);
+        const cursorIndex = paneState.selection.cursorId
+            ? visibleIds.indexOf(paneState.selection.cursorId)
+            : -1;
+        const columns = getPaneGridColumnCount(paneState.refs, state.ui.dom.readBoundingRect);
+        return computeGridVerticalDelta(cursorIndex, visibleIds.length, columns, direction);
+    };
+
+    const resolvePageStep = () => {
+        const paneId = focused();
+        return getPanePageStepCount(
+            state.panes[paneId].refs,
+            resolvePaneViewMode(state, paneId),
+            state.ui.dom.readBoundingRect
+        );
+    };
+
+    const isListDirectoryWithoutSearch = () => {
+        const paneId = focused();
+        const tab = getActiveTab(state.workspace, paneId);
+        return (
+            resolvePaneViewMode(state, paneId) === "list" &&
+            tab?.location.kind === "directory" &&
+            getExplorerTabState(tab).searchQuery.trim().length === 0
+        );
+    };
+
+    const bindings = buildExplorerShortcutBindings({
+        actions,
+        focused,
+        getActiveDocument: () => activeDocument,
+        getActiveTab,
+        isEditableTarget,
+        isGridView,
+        isListDirectoryWithoutSearch,
+        resolvePageStep,
+        resolveVerticalDelta,
+        resetTypeahead: resetTypeaheadState,
+        state,
+    });
+
+    const baseManager = createShortcutManager({
+        bindings,
+        isActive: () => controller.isActiveOwner(),
+        isSuspended,
+    });
+
+    const handleTypeaheadKeyDown = (event) => {
+        if (
+            !event ||
+            event.defaultPrevented ||
+            !controller.isActiveOwner() ||
+            isSuspended() ||
+            !isPrintableTypeaheadKey(event)
+        ) {
+            return false;
+        }
+        const target = resolveShortcutTarget(event, activeDocument);
+        if (isEditableTarget(target) || isInteractiveControlTarget(target)) {
+            return false;
+        }
+        const paneId = focused();
+        const paneState = state.panes[paneId];
+        if (!paneState) {
+            return false;
+        }
+        const activeTab = getActiveTab(state.workspace, paneId);
+        const scopeKey = `${paneId}:${activeTab?.id ?? ""}:${activeTab?.location.kind ?? ""}:${getLocationPath(activeTab?.location)}:${paneState.refreshEpoch}`;
+        if (lastTypeaheadMatch !== null && paneState.selection.cursorId !== lastTypeaheadMatch) {
+            resetTypeaheadState();
+        }
+        const result = typeahead.handleKey(
+            scopeKey,
+            event.key,
+            paneState.visibleRows,
+            paneState.selection.cursorId
+        );
+        if (result.matchedPath === null) {
+            return false;
+        }
+        lastTypeaheadMatch = result.matchedPath;
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        actions.selectByTypeahead(paneId, result.matchedPath);
+        return true;
+    };
+
+    const handleKeyDown = (event) => {
+        if (baseManager.handleKeyDown(event)) {
+            resetTypeaheadState();
+            return true;
+        }
+        return handleTypeaheadKeyDown(event);
+    };
+
+    return {
+        attach(targetDocument, signal) {
+            activeDocument = targetDocument ?? activeDocument;
+            if (signal?.aborted) {
+                lastTypeaheadMatch = null;
+                typeahead.dispose();
+                return;
+            }
+            targetDocument.addEventListener("keydown", handleKeyDown, { signal });
+            signal?.addEventListener(
+                "abort",
+                () => {
+                    lastTypeaheadMatch = null;
+                    typeahead.dispose();
+                },
+                { once: true }
+            );
+        },
+        getSections: () => baseManager.getSections(),
+        handleKeyDown,
+        resetTypeahead: resetTypeaheadState,
+    };
+}
+
+/**
+ * Builds the declarative Folio and Norton Commander keyboard shortcut bindings array.
+ * @param {ShortcutBindingContext} context Shortcut binding helpers and runtime references.
+ * @returns {Array<UiShortcutBinding>}
+ */
+function buildExplorerShortcutBindings(context) {
+    const {
+        actions,
+        focused,
+        getActiveDocument,
+        getActiveTab,
+        isEditableTarget,
+        isGridView,
+        isListDirectoryWithoutSearch,
+        resetTypeahead,
+        resolvePageStep,
+        resolveVerticalDelta,
+        state,
+    } = context;
     const selected = () => getSelectedEntries(state, focused());
     const primarySelected = () => resolvePrimarySelectedEntry(state, focused());
-    const isGridView = () => resolvePaneViewMode(state, focused()) === "grid";
+    const focusedEntry = () => {
+        const paneId = focused();
+        return findVisibleEntry(state.panes[paneId], resolveCurrentFocusPath(state.panes[paneId].selection));
+    };
     const canActOnSelectedItem = (event) =>
-        !isInteractiveControlTarget(resolveShortcutTarget(event, documentObject)) && primarySelected() !== null;
+        !isInteractiveControlTarget(resolveShortcutTarget(event, getActiveDocument())) && primarySelected() !== null;
 
-    /** @type {Array<UiShortcutBinding>} */
-    const bindings = [
-        { action: () => actions.moveSelection(focused(), -1, { extend: false }), combo: "ArrowUp", description: "Previous item", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), 1, { extend: false }), combo: "ArrowDown", description: "Next item", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), -1, { extend: true }), combo: "Shift+ArrowUp", description: "Extend up", section: "SELECTING" },
-        { action: () => actions.moveSelection(focused(), 1, { extend: true }), combo: "Shift+ArrowDown", description: "Extend down", section: "SELECTING" },
+    return [
+        { action: () => actions.moveSelection(focused(), resolveVerticalDelta(-1), { extend: false }), combo: "ArrowUp", description: "Previous item", section: "MOVING AROUND" },
+        { action: () => actions.moveSelection(focused(), resolveVerticalDelta(1), { extend: false }), combo: "ArrowDown", description: "Next item", section: "MOVING AROUND" },
+        { action: () => actions.moveSelection(focused(), resolveVerticalDelta(-1), { extend: true }), combo: "Shift+ArrowUp", description: "Extend up", section: "SELECTING" },
+        { action: () => actions.moveSelection(focused(), resolveVerticalDelta(1), { extend: true }), combo: "Shift+ArrowDown", description: "Extend down", section: "SELECTING" },
         { action: () => actions.moveSelection(focused(), -1, { extend: true }), combo: "Shift+ArrowLeft", description: "Extend left", section: "SELECTING", when: isGridView },
         { action: () => actions.moveSelection(focused(), 1, { extend: true }), combo: "Shift+ArrowRight", description: "Extend right", section: "SELECTING", when: isGridView },
-        { action: () => actions.moveSelection(focused(), -1, { preserveSelection: true }), combo: "Ctrl+ArrowUp", description: "Move cursor up", section: "SELECTING" },
-        { action: () => actions.moveSelection(focused(), 1, { preserveSelection: true }), combo: "Ctrl+ArrowDown", description: "Move cursor down", section: "SELECTING" },
-        { action: () => actions.moveSelection(focused(), -10, { extend: false }), combo: "PageUp", description: "Page up", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), 10, { extend: false }), combo: "PageDown", description: "Page down", section: "MOVING AROUND" },
+        { action: () => actions.collapseTreeFolderOrParent(focused()), combo: "Shift+ArrowLeft", description: "Collapse folder", section: "MOVING AROUND", when: isListDirectoryWithoutSearch },
+        { action: () => actions.expandTreeFolder(focused(), focusedEntry()), combo: "Shift+ArrowRight", description: "Expand folder", section: "MOVING AROUND", when: isListDirectoryWithoutSearch },
+        { action: () => actions.moveSelection(focused(), resolveVerticalDelta(-1), { preserveSelection: true }), combo: "Ctrl+ArrowUp", description: "Move cursor up", section: "SELECTING" },
+        { action: () => actions.moveSelection(focused(), resolveVerticalDelta(1), { preserveSelection: true }), combo: "Ctrl+ArrowDown", description: "Move cursor down", section: "SELECTING" },
+        { action: () => actions.moveSelection(focused(), -resolvePageStep(), { extend: false }), combo: "PageUp", description: "Page up", section: "MOVING AROUND" },
+        { action: () => actions.moveSelection(focused(), resolvePageStep(), { extend: false }), combo: "PageDown", description: "Page down", section: "MOVING AROUND" },
+        { action: () => actions.moveSelection(focused(), -resolvePageStep(), { extend: true }), combo: "Shift+PageUp", description: "Extend page up", section: "SELECTING" },
+        { action: () => actions.moveSelection(focused(), resolvePageStep(), { extend: true }), combo: "Shift+PageDown", description: "Extend page down", section: "SELECTING" },
         { action: () => actions.moveSelection(focused(), -99999, { extend: false }), combo: "Home", description: "First item", section: "MOVING AROUND" },
         { action: () => actions.moveSelection(focused(), 99999, { extend: false }), combo: "End", description: "Last item", section: "MOVING AROUND" },
         {
@@ -99,6 +274,8 @@ export function createExplorerShortcutManager(options) {
         { action: () => actions.toggleSearch(focused(), true), combo: "/", description: "Search", section: "MOVING AROUND" },
         { action: () => actions.switchFocusedPane(), combo: "Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
         { action: () => actions.switchFocusedPane(), combo: "Shift+Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
+        { action: () => actions.cycleTab(focused(), 1), combo: "Ctrl+Tab", description: "Next tab", section: "MOVING AROUND" },
+        { action: () => actions.cycleTab(focused(), -1), combo: "Ctrl+Shift+Tab", description: "Previous tab", section: "MOVING AROUND" },
         { action: () => actions.selectAllInPane(focused()), combo: "Ctrl+A", description: "Select all", section: "SELECTING" },
         {
             action: () => {
@@ -114,7 +291,15 @@ export function createExplorerShortcutManager(options) {
         { action: () => actions.menuActions.copyToClipboard(selected()), combo: "Ctrl+C", description: "Copy", section: "FILES" },
         { action: () => actions.menuActions.cutToClipboard(selected()), combo: "Ctrl+X", description: "Cut", section: "FILES" },
         { action: () => actions.menuActions.paste(focused()), combo: "Ctrl+V", description: "Paste", section: "FILES" },
-        { action: () => actions.menuActions.copyPath(primarySelected()), combo: "Ctrl+Shift+C", description: "Copy path", section: "FILES" },
+        {
+            action: () => {
+                const items = selected();
+                actions.menuActions.copyPath(items.length > 1 ? items : (items[0] ?? null));
+            },
+            combo: "Ctrl+Shift+C",
+            description: "Copy path",
+            section: "FILES",
+        },
         {
             action: () => {
                 const items = selected();
@@ -129,6 +314,7 @@ export function createExplorerShortcutManager(options) {
         { action: () => actions.menuActions.duplicateEntries(focused(), selected()), combo: "Ctrl+Shift+D", description: "Duplicate", section: "FILES" },
         { action: () => actions.menuActions.createFolder(focused()), combo: "Ctrl+Shift+N", description: "New folder", section: "FILES" },
         { action: () => actions.menuActions.createFolder(focused()), combo: "F7", description: "New folder", section: "FILES" },
+        { action: () => actions.menuActions.createFile(focused()), combo: "Ctrl+Alt+N", description: "New file", section: "FILES" },
         { action: () => actions.menuActions.copyToOppositePane(focused()), combo: "F5", description: "Copy to opposite pane", section: "FILES" },
         { action: () => actions.menuActions.moveToOppositePane(focused()), combo: "F6", description: "Move to opposite pane", section: "FILES" },
         {
@@ -160,6 +346,7 @@ export function createExplorerShortcutManager(options) {
             description: "Pin folder",
             section: "FILES",
         },
+        { action: () => actions.openTerminalForPane(focused()), combo: "Ctrl+Shift+Enter", description: "Open terminal here", section: "FILES" },
         { action: () => actions.menuActions.toggleSplit(), combo: "Ctrl+\\", description: "Toggle split", section: "VIEW" },
         { action: () => actions.menuActions.newTab(focused()), combo: "Ctrl+T", description: "New tab", section: "VIEW" },
         {
@@ -177,9 +364,11 @@ export function createExplorerShortcutManager(options) {
         { action: () => void actions.setViewMode("grid", focused()), combo: "Ctrl+2", description: "Grid view", section: "VIEW" },
         { action: () => void actions.setViewMode("columns", focused()), combo: "Ctrl+3", description: "Columns view", section: "VIEW" },
         { action: () => void actions.setShowHidden(!state.config.showHidden), combo: "Ctrl+H", description: "Toggle hidden", section: "VIEW" },
+        { action: () => actions.menuActions.refreshPane(focused()), combo: "Ctrl+R", description: "Refresh pane", section: "VIEW" },
         { action: () => actions.openShortcutsModal(), combo: "?", description: "Keyboard shortcuts", section: "VIEW" },
         {
             action: () => {
+                resetTypeahead();
                 const paneId = focused();
                 const tab = getActiveTab(state.workspace, paneId);
                 if (state.panes[paneId].editingAddress) {
@@ -198,7 +387,7 @@ export function createExplorerShortcutManager(options) {
                 const paneId = focused();
                 const paneState = state.panes[paneId];
                 const tab = getActiveTab(state.workspace, paneId);
-                const target = resolveShortcutTarget(event, documentObject);
+                const target = resolveShortcutTarget(event, getActiveDocument());
                 if (isEditableTarget(target)) {
                     return Boolean(
                         paneState.refs &&
@@ -213,16 +402,6 @@ export function createExplorerShortcutManager(options) {
             },
         },
     ];
-
-    return createShortcutManager({
-        bindings,
-        isActive: () => controller.isActiveOwner(),
-        isSuspended: () =>
-            Boolean(shell.isModalOpen?.()) ||
-            Boolean(shell.isContextMenuOpen?.()) ||
-            overlays.isModalOpen() ||
-            overlays.isPopoverOpen(),
-    });
 }
 
 /**
@@ -275,3 +454,23 @@ function resolveShortcutTarget(event, documentObject) {
     }
     return documentObject?.activeElement ?? null;
 }
+
+/**
+ * @typedef {UiShortcutManager & { resetTypeahead: () => void }} ExplorerShortcutManager
+ */
+
+/**
+ * @typedef {{
+ *   actions: Record<string, any>,
+ *   focused: () => ViewportPaneId,
+ *   getActiveDocument: () => Document | undefined,
+ *   getActiveTab: StratomiconUiSplitWorkspaceApi["getActiveTab"],
+ *   isEditableTarget: StratomiconUiDomApi["isEditableTarget"],
+ *   isGridView: () => boolean,
+ *   isListDirectoryWithoutSearch: () => boolean,
+ *   resetTypeahead: () => void,
+ *   resolvePageStep: () => number,
+ *   resolveVerticalDelta: (direction: number) => number,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ * }} ShortcutBindingContext
+ */

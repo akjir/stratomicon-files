@@ -8,6 +8,7 @@
 
 const CONSECUTIVE_SLASHES_PATTERN = /\/{2,}/g;
 const INTERNAL_METADATA_DIR = ".stratomicon";
+const LEADING_DOUBLE_SEPARATOR_PATTERN = /^[\\/]{2}/;
 const LEADING_SEPARATORS_PATTERN = /^[\\/]+/;
 const MAX_PATH_BYTES = 256;
 const MAX_PATH_SEGMENTS = 32;
@@ -39,11 +40,9 @@ export function buildBreadcrumbSegments(rawPath, options = {}) {
     const homePath = typeof options.homePath === "string" ? options.homePath : "";
     const homeLabel = options.homeLabel || (mode === "system" ? "~" : "Vault");
     const separator = options.separator === "\\" ? "\\" : "/";
-
-    if (mode === "vault") {
-        return buildVaultBreadcrumbs(rawPath, homeLabel);
-    }
-    return buildSystemBreadcrumbs(rawPath, homePath, homeLabel, separator);
+    return mode === "vault"
+        ? buildBreadcrumbTrail(homeLabel, "", rawPath ? rawPath.split("/").filter(Boolean) : [], "vault", "/")
+        : buildSystemBreadcrumbs(rawPath, homePath, homeLabel, separator);
 }
 
 /**
@@ -55,10 +54,9 @@ export function buildBreadcrumbSegments(rawPath, options = {}) {
  * @returns {string}
  */
 export function buildUniqueCopyName(originalName, existingNames, options = {}) {
-    const occupied =
-        options?.alreadyLowercaseSet === true && existingNames instanceof Set
-            ? existingNames
-            : buildLowercaseNameSet(existingNames);
+    const occupied = options?.alreadyLowercaseSet === true && existingNames instanceof Set
+        ? existingNames
+        : buildLowercaseNameSet(existingNames);
     const { extension, stem } = splitNameStemAndExtension(originalName);
     const suffix = extension ? `.${extension}` : "";
     const firstCandidate = buildBoundedCopyCandidate(stem, " copy", suffix);
@@ -86,16 +84,11 @@ export function buildUniqueCopyName(originalName, existingNames, options = {}) {
 export function expandHomeShorthand(rawPath, homePath, separator = "/") {
     const trimmed = String(rawPath ?? "").trim();
     const cleanHome = stripTrailingSeparatorsPreservingRoot(homePath);
-    if (!cleanHome) {
+    const isTildePath = trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
+    if (!cleanHome || !isTildePath) {
         return trimmed;
     }
-    if (trimmed === "~") {
-        return cleanHome;
-    }
-    if (!trimmed.startsWith("~/") && !trimmed.startsWith("~\\")) {
-        return trimmed;
-    }
-    const remainder = trimmed.slice(2).replace(LEADING_SEPARATORS_PATTERN, "");
+    const remainder = trimmed.length === 1 ? "" : trimmed.slice(2).replace(LEADING_SEPARATORS_PATTERN, "");
     if (remainder.length === 0) {
         return cleanHome;
     }
@@ -138,16 +131,11 @@ export function extractLocationTitle(location, homeLabel = "Vault") {
     if (rawPath.length === 0) {
         return homeLabel;
     }
-    const trimmed = rawPath.replace(TRAILING_SEPARATORS_PATTERN, "");
-    if (trimmed.length === 0) {
-        return "/";
+    const stripped = rawPath.replace(TRAILING_SEPARATORS_PATTERN, "");
+    if (WINDOWS_DRIVE_ONLY_PATTERN.test(stripped)) {
+        return `${stripped}\\`;
     }
-    if (WINDOWS_DRIVE_ONLY_PATTERN.test(trimmed)) {
-        return `${trimmed}\\`;
-    }
-    const lastSeparatorIndex = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-    const lastSegment = lastSeparatorIndex >= 0 ? trimmed.slice(lastSeparatorIndex + 1) : trimmed;
-    return lastSegment.length > 0 ? lastSegment : homeLabel;
+    return extractBasename(rawPath) || homeLabel;
 }
 
 /**
@@ -183,13 +171,8 @@ export function getLocationPath(location) {
     if (typeof legacyPath === "string") {
         return legacyPath;
     }
-    if (
-        (location.kind === undefined || location.kind === "directory") &&
-        typeof location.key === "string"
-    ) {
-        return location.key;
-    }
-    return "";
+    const isDirectoryOrUnset = location.kind === undefined || location.kind === "directory";
+    return isDirectoryOrUnset && typeof location.key === "string" ? location.key : "";
 }
 
 /**
@@ -213,14 +196,14 @@ export function getParentPath(rawPath, mode = "vault") {
     }
     const separator = trimmed.includes("\\") ? "\\" : "/";
     const normalized = trimmed.replace(TRAILING_SEPARATORS_PATTERN, "");
-    const lastSep = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
-    if (lastSep < 0) {
+    const lastSeparatorIndex = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
+    if (lastSeparatorIndex < 0) {
         return null;
     }
-    if (lastSep === 0) {
+    if (lastSeparatorIndex === 0) {
         return "/";
     }
-    const parent = normalized.slice(0, lastSep);
+    const parent = normalized.slice(0, lastSeparatorIndex);
     return WINDOWS_DRIVE_ONLY_PATTERN.test(parent) ? `${parent}${separator}` : parent;
 }
 
@@ -233,62 +216,55 @@ export function isSafeSingleSegment(candidate) {
     if (typeof candidate !== "string" || candidate.length === 0 || candidate.includes("/")) {
         return false;
     }
-    if (exceedsUtf8ByteLimit(candidate, MAX_SEGMENT_BYTES)) {
+    if (hasUnpairedSurrogate(candidate) || exceedsUtf8ByteLimit(candidate, MAX_SEGMENT_BYTES)) {
         return false;
     }
-    if (WINDOWS_ILLEGAL_CHARS_PATTERN.test(candidate)) {
-        return false;
-    }
-    return isSafeVaultRelativePath(candidate);
+    return !WINDOWS_ILLEGAL_CHARS_PATTERN.test(candidate) && isSafeVaultRelativePath(candidate);
 }
 
 /**
- * Validates a desktop Windows or Linux absolute path free of traversal, UNC, ADS, NUL, and BiDi/control chars.
+ * Validates a desktop Windows or Linux absolute path free of traversal, UNC, ADS, NUL, lone surrogates, and BiDi/control chars.
  * @param {unknown} candidate Candidate desktop path.
  * @returns {boolean}
  */
 export function isSafeSystemPath(candidate) {
-    if (typeof candidate !== "string" || candidate.length === 0) {
+    if (typeof candidate !== "string" || candidate.length === 0 || hasUnpairedSurrogate(candidate)) {
         return false;
     }
-    if (exceedsUtf8ByteLimit(candidate, MAX_SYSTEM_PATH_BYTES)) {
-        return false;
-    }
-    if (candidate.trim() !== candidate || candidate.startsWith("//") || hasForbiddenControlOrBidi(candidate)) {
+    if (
+        exceedsUtf8ByteLimit(candidate, MAX_SYSTEM_PATH_BYTES) ||
+        candidate.trim() !== candidate ||
+        LEADING_DOUBLE_SEPARATOR_PATTERN.test(candidate) ||
+        hasForbiddenControlOrBidi(candidate)
+    ) {
         return false;
     }
     const isPosix =
-        candidate.startsWith("/") ||
-        candidate === "~" ||
-        candidate.startsWith("~/") ||
-        candidate.startsWith("~\\");
+        candidate.startsWith("/") || candidate === "~" || candidate.startsWith("~/") || candidate.startsWith("~\\");
     const isWindows = WINDOWS_DRIVE_PATTERN.test(candidate);
     if (!isPosix && !isWindows) {
         return false;
     }
     const remainder = isWindows ? candidate.slice(2) : candidate;
-    if (isWindows && remainder.includes(":")) {
-        return false;
-    }
-    return !remainder.split(/[\\/]/).filter(Boolean).some(isInvalidSystemSegment);
+    return !(isWindows && remainder.includes(":")) && !remainder.split(/[\\/]/).filter(Boolean).some(isInvalidSystemSegment);
 }
 
 /**
- * Validates a clean vault-relative path free of traversal, controls, encoded slashes, reserved devices, and `.stratomicon`.
+ * Validates a clean vault-relative path free of traversal, controls, lone surrogates, encoded slashes, reserved devices, and `.stratomicon`.
  * @param {unknown} candidate Candidate relative path.
  * @returns {boolean}
  */
 export function isSafeVaultRelativePath(candidate) {
-    if (typeof candidate !== "string" || candidate.length === 0) {
+    if (typeof candidate !== "string" || candidate.length === 0 || hasUnpairedSurrogate(candidate)) {
         return false;
     }
-    if (exceedsUtf8ByteLimit(candidate, MAX_PATH_BYTES)) {
-        return false;
-    }
-    if (candidate.trim() !== candidate || candidate.startsWith("/") || candidate.endsWith("/")) {
-        return false;
-    }
-    if (hasUnsafeVaultPathCharacters(candidate)) {
+    if (
+        exceedsUtf8ByteLimit(candidate, MAX_PATH_BYTES) ||
+        candidate.trim() !== candidate ||
+        candidate.startsWith("/") ||
+        candidate.endsWith("/") ||
+        hasUnsafeVaultPathCharacters(candidate)
+    ) {
         return false;
     }
     return areVaultSegmentsSafe(candidate.split("/"));
@@ -306,19 +282,24 @@ export function isSameOrDescendantPath(ancestorPath, candidatePath, mode = "vaul
     if (typeof ancestorPath !== "string" || typeof candidatePath !== "string") {
         return false;
     }
-    const normalizedAncestor = normalizePathForCompare(ancestorPath, mode);
-    const normalizedCandidate = normalizePathForCompare(candidatePath, mode);
-    if (normalizedAncestor === normalizedCandidate) {
-        return true;
-    }
-    if (
-        mode === "system" &&
-        WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedAncestor) &&
-        normalizedAncestor.toLowerCase() === normalizedCandidate.toLowerCase()
-    ) {
+    if (normalizePathCompareKey(ancestorPath, mode) === normalizePathCompareKey(candidatePath, mode)) {
         return true;
     }
     return resolveImmediateChildPath(candidatePath, ancestorPath, mode, separator) !== null;
+}
+
+/**
+ * Returns true when `text` is a well-formed Unicode string with at most `maxScalars` scalar values.
+ * @param {unknown} text Candidate string.
+ * @param {number} maxScalars Maximum inclusive Unicode scalar count.
+ * @returns {boolean}
+ */
+export function isWithinScalarLimit(text, maxScalars) {
+    if (typeof text !== "string" || typeof maxScalars !== "number" || !Number.isFinite(maxScalars) || maxScalars < 0) {
+        return false;
+    }
+    const scalarCount = text.length <= maxScalars * 2 ? countUnicodeScalars(text) : -1;
+    return scalarCount >= 0 && scalarCount <= maxScalars;
 }
 
 /**
@@ -334,10 +315,22 @@ export function joinDirectoryPath(parentPath, childName, mode = "vault", separat
         return parentPath.length > 0 ? `${parentPath}/${childName}` : childName;
     }
     const effectiveSeparator = separator === "\\" || parentPath.includes("\\") ? "\\" : "/";
-    if (parentPath.endsWith("/") || parentPath.endsWith("\\")) {
-        return `${parentPath}${childName}`;
-    }
-    return `${parentPath}${effectiveSeparator}${childName}`;
+    return parentPath.endsWith("/") || parentPath.endsWith("\\")
+        ? `${parentPath}${childName}`
+        : `${parentPath}${effectiveSeparator}${childName}`;
+}
+
+/**
+ * Normalizes a path into a canonical comparison key, folding Windows drive paths case-insensitively.
+ * @param {string} rawPath Raw directory or file path.
+ * @param {"system" | "vault"} [mode] Path mode.
+ * @returns {string}
+ */
+export function normalizePathCompareKey(rawPath, mode = "vault") {
+    const normalized = normalizePathForCompare(rawPath, mode);
+    return mode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(normalized)
+        ? normalized.toLowerCase()
+        : normalized;
 }
 
 /**
@@ -348,10 +341,9 @@ export function joinDirectoryPath(parentPath, childName, mode = "vault", separat
  */
 export function normalizePathForCompare(rawPath, mode = "vault") {
     const trimmed = String(rawPath ?? "").trim();
-    if (mode === "vault") {
-        return trimmed.replace(CONSECUTIVE_SLASHES_PATTERN, "/").replace(/^\/+|\/+$/g, "");
-    }
-    return normalizeSystemComparisonPath(trimmed);
+    return mode === "vault"
+        ? trimmed.replace(CONSECUTIVE_SLASHES_PATTERN, "/").replace(/^\/+|\/+$/g, "")
+        : normalizeSystemComparisonPath(trimmed);
 }
 
 /**
@@ -367,10 +359,9 @@ export function resolveImmediateChildPath(descendantPath, ancestorPath, mode = "
     if (typeof descendantPath !== "string" || typeof ancestorPath !== "string") {
         return null;
     }
-    if (mode === "vault") {
-        return resolveVaultImmediateChild(descendantPath.trim(), ancestorPath.trim());
-    }
-    return resolveSystemImmediateChild(descendantPath.trim(), ancestorPath.trim(), separator);
+    return mode === "vault"
+        ? resolveVaultImmediateChild(descendantPath.trim(), ancestorPath.trim())
+        : resolveSystemImmediateChild(descendantPath.trim(), ancestorPath.trim(), separator);
 }
 
 /**
@@ -381,11 +372,8 @@ export function resolveImmediateChildPath(descendantPath, ancestorPath, mode = "
  * @returns {string}
  */
 export function stripControlCharacters(text, maxLength = Infinity) {
-    if (typeof text !== "string" || text.length === 0) {
-        return "";
-    }
     const limit = typeof maxLength === "number" && !Number.isNaN(maxLength) ? maxLength : Infinity;
-    if (limit <= 0) {
+    if (typeof text !== "string" || text.length === 0 || limit <= 0) {
         return "";
     }
     let result = "";
@@ -406,16 +394,14 @@ function areVaultSegmentsSafe(segments) {
     if (segments.length === 0 || segments.length > MAX_PATH_SEGMENTS) {
         return false;
     }
-    for (let index = 0; index < segments.length; index += 1) {
-        const segment = segments[index];
-        if (segment.length === 0 || segment.endsWith(".") || TRAILING_WHITESPACE_PATTERN.test(segment)) {
+    for (const segment of segments) {
+        if (
+            segment.length === 0 || segment.endsWith(".") || TRAILING_WHITESPACE_PATTERN.test(segment) ||
+            isInvalidSystemSegment(segment) || isWindowsReservedDeviceName(segment)
+        ) {
             return false;
         }
-        if (isInvalidSystemSegment(segment) || isWindowsReservedDeviceName(segment)) {
-            return false;
-        }
-        const stripped = segment.trim().replace(TRAILING_DOTS_AND_SPACES_PATTERN, "");
-        if (stripped.toLowerCase() === INTERNAL_METADATA_DIR) {
+        if (segment.trim().replace(TRAILING_DOTS_AND_SPACES_PATTERN, "").toLowerCase() === INTERNAL_METADATA_DIR) {
             return false;
         }
     }
@@ -438,15 +424,32 @@ function buildBoundedCopyCandidate(stem, copyTag, suffix) {
     const suffixBytes = UTF8_ENCODER.encode(suffix).length;
     if (copyTagBytes + suffixBytes <= MAX_SEGMENT_BYTES) {
         const truncatedStem = truncateUtf8ByCodePoints(stem, MAX_SEGMENT_BYTES - copyTagBytes - suffixBytes);
-        if (truncatedStem.length > 0) {
-            return `${truncatedStem}${copyTag}${suffix}`;
-        }
-        return `${copyTag.trimStart()}${suffix}`;
+        return truncatedStem.length > 0
+            ? `${truncatedStem}${copyTag}${suffix}`
+            : `${copyTag.trimStart()}${suffix}`;
     }
     const cleanTag = copyTag.trimStart();
     const cleanTagBytes = UTF8_ENCODER.encode(cleanTag).length;
-    const truncatedSuffix = truncateUtf8ByCodePoints(suffix, MAX_SEGMENT_BYTES - cleanTagBytes);
-    return `${cleanTag}${truncatedSuffix}`;
+    return `${cleanTag}${truncateUtf8ByCodePoints(suffix, MAX_SEGMENT_BYTES - cleanTagBytes)}`;
+}
+
+/**
+ * Builds a breadcrumb array starting from `(rootLabel, rootPath)` by joining each `segments` entry.
+ * @param {string} rootLabel First breadcrumb label.
+ * @param {string} rootPath First breadcrumb path.
+ * @param {ReadonlyArray<string>} segments Trailing directory segments.
+ * @param {"system" | "vault"} mode Path mode.
+ * @param {"/" | "\\"} separator Platform separator.
+ * @returns {Array<{ label: string, path: string }>}
+ */
+function buildBreadcrumbTrail(rootLabel, rootPath, segments, mode, separator) {
+    const crumbs = [{ label: rootLabel, path: rootPath }];
+    let running = rootPath;
+    for (const segment of segments) {
+        running = joinDirectoryPath(running, segment, mode, separator);
+        crumbs.push({ label: segment, path: running });
+    }
+    return crumbs;
 }
 
 /**
@@ -476,18 +479,11 @@ function buildSystemBreadcrumbs(rawPath, homePath, homeLabel, separator) {
     if (homeCrumbs !== null) {
         return homeCrumbs;
     }
-
     const isWindows = WINDOWS_DRIVE_PATTERN.test(expandedPath);
     const root = isWindows ? `${expandedPath.slice(0, 2)}${separator}` : "/";
     const effectiveSeparator = isWindows ? separator : "/";
     const tail = isWindows ? expandedPath.slice(2) : expandedPath;
-    const crumbs = [{ label: root, path: root }];
-    let running = root;
-    for (const segment of tail.split(/[\\/]/).filter(Boolean)) {
-        running = joinDirectoryPath(running, segment, "system", effectiveSeparator);
-        crumbs.push({ label: segment, path: running });
-    }
-    return crumbs;
+    return buildBreadcrumbTrail(root, root, tail.split(/[\\/]/).filter(Boolean), "system", effectiveSeparator);
 }
 
 /**
@@ -503,45 +499,34 @@ function buildSystemHomeBreadcrumbs(expandedPath, homePath, homeLabel, separator
     if (normalizedHome.length === 0) {
         return null;
     }
-    const compareHome = normalizeSystemComparisonPath(normalizedHome);
-    const comparePath = normalizeSystemComparisonPath(expandedPath);
-    const caseInsensitive = WINDOWS_DRIVE_PREFIX_PATTERN.test(compareHome);
-    const homeSegments = compareHome === "/" ? [] : compareHome.split("/").filter(Boolean);
-    const pathSegments = comparePath === "/" ? [] : comparePath.split("/").filter(Boolean);
-
-    if (compareHome.startsWith("/") !== comparePath.startsWith("/")) {
+    const relativeSegments = resolveRelativeSystemSegments(expandedPath, normalizedHome);
+    if (relativeSegments === null) {
         return null;
     }
-    if (compareHome !== "/" && !matchesSystemPrefixSegments(pathSegments, homeSegments, caseInsensitive)) {
-        return null;
-    }
-    const crumbs = [{ label: homeLabel, path: normalizedHome }];
-    let running = normalizedHome;
-    for (let index = homeSegments.length; index < pathSegments.length; index += 1) {
-        const segment = pathSegments[index];
-        running = joinDirectoryPath(running, segment, "system", separator);
-        crumbs.push({ label: segment, path: running });
-    }
-    return crumbs;
+    return buildBreadcrumbTrail(homeLabel, normalizedHome, relativeSegments, "system", separator);
 }
 
 /**
- * Builds breadcrumbs for vault-relative paths rooted at `Vault`.
- * @param {string} rawPath Vault-relative path.
- * @param {string} homeLabel Root label (`"Vault"`).
- * @returns {Array<{ label: string, path: string }>}
+ * Counts Unicode scalar values in `text`, returning `-1` if any unpaired UTF-16 surrogate appears.
+ * @param {string} text Candidate string.
+ * @returns {number}
  */
-function buildVaultBreadcrumbs(rawPath, homeLabel) {
-    const crumbs = [{ label: homeLabel, path: "" }];
-    if (!rawPath) {
-        return crumbs;
+function countUnicodeScalars(text) {
+    let scalarCount = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code < 0xd800 || code > 0xdfff) {
+            scalarCount += 1;
+            continue;
+        }
+        const nextCode = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+        if (code > 0xdbff || nextCode < 0xdc00 || nextCode > 0xdfff) {
+            return -1;
+        }
+        index += 1;
+        scalarCount += 1;
     }
-    let running = "";
-    for (const segment of rawPath.split("/").filter(Boolean)) {
-        running = running ? `${running}/${segment}` : segment;
-        crumbs.push({ label: segment, path: running });
-    }
-    return crumbs;
+    return scalarCount;
 }
 
 /**
@@ -554,10 +539,7 @@ function exceedsUtf8ByteLimit(text, maxBytes) {
     if (text.length > maxBytes) {
         return true;
     }
-    if (text.length * 3 <= maxBytes) {
-        return false;
-    }
-    return UTF8_ENCODER.encode(text).length > maxBytes;
+    return text.length * 3 > maxBytes && UTF8_ENCODER.encode(text).length > maxBytes;
 }
 
 /**
@@ -575,22 +557,26 @@ function hasForbiddenControlOrBidi(text) {
 }
 
 /**
+ * Returns true when `text` contains any lone UTF-16 high or low surrogate code unit.
+ * @param {string} text Candidate string.
+ * @returns {boolean}
+ */
+function hasUnpairedSurrogate(text) {
+    return countUnicodeScalars(text) < 0;
+}
+
+/**
  * Checks whether a vault-relative path contains disallowed characters or percent-encoded slashes.
  * @param {string} candidate Candidate path.
  * @returns {boolean}
  */
 function hasUnsafeVaultPathCharacters(candidate) {
     const lowered = candidate.toLowerCase();
-    if (lowered.includes("%2f") || lowered.includes("%5c")) {
-        return true;
-    }
-    for (let index = 0; index < candidate.length; index += 1) {
-        const code = candidate.charCodeAt(index);
-        if (code === 0x5c || code === 0x3a || isForbiddenControlOrBidiCode(code)) {
-            return true;
-        }
-    }
-    return false;
+    return (
+        lowered.includes("%2f") || lowered.includes("%5c") ||
+        candidate.includes("\\") || candidate.includes(":") ||
+        hasForbiddenControlOrBidi(candidate)
+    );
 }
 
 /**
@@ -600,13 +586,9 @@ function hasUnsafeVaultPathCharacters(candidate) {
  */
 function isForbiddenControlOrBidiCode(code) {
     return (
-        code <= 0x1f ||
-        (code >= 0x7f && code <= 0x9f) ||
-        code === 0x061c ||
-        code === 0x200e ||
-        code === 0x200f ||
-        (code >= 0x202a && code <= 0x202e) ||
-        (code >= 0x2066 && code <= 0x2069)
+        code <= 0x1f || (code >= 0x7f && code <= 0x9f) ||
+        code === 0x061c || code === 0x200e || code === 0x200f ||
+        (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)
     );
 }
 
@@ -666,10 +648,31 @@ function normalizeSystemComparisonPath(rawPath) {
         return `${slashed[0].toUpperCase()}:/`;
     }
     const trimmed = slashed.replace(TRAILING_SLASHES_PATTERN, "");
-    if (WINDOWS_DRIVE_PREFIX_PATTERN.test(trimmed)) {
-        return `${trimmed[0].toUpperCase()}${trimmed.slice(1)}`;
+    return WINDOWS_DRIVE_PREFIX_PATTERN.test(trimmed) ? `${trimmed[0].toUpperCase()}${trimmed.slice(1)}` : trimmed;
+}
+
+/**
+ * Returns the trailing segments of `candidatePath` relative to `ancestorPath`, or `null` when unrelated.
+ * @param {string} candidatePath Candidate desktop system path.
+ * @param {string} ancestorPath Ancestor desktop system path.
+ * @returns {Array<string> | null}
+ */
+function resolveRelativeSystemSegments(candidatePath, ancestorPath) {
+    const normalizedCandidate = normalizeSystemComparisonPath(candidatePath);
+    const normalizedAncestor = normalizeSystemComparisonPath(ancestorPath);
+    const caseInsensitive = WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedAncestor);
+    if (
+        caseInsensitive !== WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedCandidate) ||
+        normalizedAncestor.startsWith("/") !== normalizedCandidate.startsWith("/")
+    ) {
+        return null;
     }
-    return trimmed;
+    const ancestorSegments = normalizedAncestor.split("/").filter(Boolean);
+    const candidateSegments = normalizedCandidate.split("/").filter(Boolean);
+    if (!matchesSystemPrefixSegments(candidateSegments, ancestorSegments, caseInsensitive)) {
+        return null;
+    }
+    return candidateSegments.slice(ancestorSegments.length);
 }
 
 /**
@@ -683,44 +686,16 @@ function resolveSystemImmediateChild(descendantPath, ancestorPath, separator) {
     if (descendantPath.length === 0 || ancestorPath.length === 0) {
         return null;
     }
+    const relativeSegments = resolveRelativeSystemSegments(descendantPath, ancestorPath);
+    if (!relativeSegments || relativeSegments.length === 0) {
+        return null;
+    }
     const effectiveSeparator =
         separator === "\\" || ancestorPath.includes("\\") || descendantPath.includes("\\") ? "\\" : "/";
-    const normalizedDescendant = normalizeSystemComparisonPath(descendantPath);
-    const normalizedAncestor = normalizeSystemComparisonPath(ancestorPath);
-
-    if (normalizedAncestor === "/") {
-        if (!normalizedDescendant.startsWith("/") || normalizedDescendant.length <= 1) {
-            return null;
-        }
-        const nextSlash = normalizedDescendant.indexOf("/", 1);
-        const firstSegment =
-            nextSlash >= 0 ? normalizedDescendant.slice(1, nextSlash) : normalizedDescendant.slice(1);
-        return firstSegment ? joinDirectoryPath("/", firstSegment, "system", "/") : null;
-    }
-
-    const caseInsensitive = WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedAncestor);
-    if (
-        caseInsensitive !== WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedDescendant) ||
-        normalizedAncestor.startsWith("/") !== normalizedDescendant.startsWith("/")
-    ) {
-        return null;
-    }
-    const ancestorSegments = normalizedAncestor.split("/").filter(Boolean);
-    const descendantSegments = normalizedDescendant.split("/").filter(Boolean);
-    if (
-        descendantSegments.length <= ancestorSegments.length ||
-        !matchesSystemPrefixSegments(descendantSegments, ancestorSegments, caseInsensitive)
-    ) {
-        return null;
-    }
-    const firstSegment = descendantSegments[ancestorSegments.length];
-    if (!firstSegment) {
-        return null;
-    }
-    const cleanedAncestor = WINDOWS_DRIVE_ROOT_PATTERN.test(normalizedAncestor)
+    const cleanedAncestor = WINDOWS_DRIVE_ROOT_PATTERN.test(normalizeSystemComparisonPath(ancestorPath))
         ? `${ancestorPath.slice(0, 2)}${effectiveSeparator}`
         : stripTrailingSeparatorsPreservingRoot(ancestorPath);
-    return joinDirectoryPath(cleanedAncestor, firstSegment, "system", effectiveSeparator);
+    return joinDirectoryPath(cleanedAncestor, relativeSegments[0], "system", effectiveSeparator);
 }
 
 /**
@@ -744,10 +719,7 @@ function resolveVaultImmediateChild(descendantPath, ancestorPath) {
         return null;
     }
     const nextSlash = cleanedDescendant.indexOf("/", prefix.length);
-    const firstSegment =
-        nextSlash >= 0
-            ? cleanedDescendant.slice(prefix.length, nextSlash)
-            : cleanedDescendant.slice(prefix.length);
+    const firstSegment = nextSlash >= 0 ? cleanedDescendant.slice(prefix.length, nextSlash) : cleanedDescendant.slice(prefix.length);
     return firstSegment ? `${cleanedAncestor}/${firstSegment}` : null;
 }
 
@@ -761,10 +733,7 @@ function splitNameStemAndExtension(baseName) {
     if (dotIndex <= 0 || dotIndex === baseName.length - 1) {
         return { extension: "", stem: baseName };
     }
-    return {
-        extension: baseName.slice(dotIndex + 1),
-        stem: baseName.slice(0, dotIndex),
-    };
+    return { extension: baseName.slice(dotIndex + 1), stem: baseName.slice(0, dotIndex) };
 }
 
 /**
@@ -780,10 +749,9 @@ function stripTrailingSeparatorsPreservingRoot(rawPath) {
     if (POSIX_ROOT_ONLY_PATTERN.test(value)) {
         return "/";
     }
-    if (WINDOWS_DRIVE_ROOT_TRAILING_PATTERN.test(value)) {
-        return value.slice(0, 3);
-    }
-    return value.replace(TRAILING_SEPARATORS_PATTERN, "");
+    return WINDOWS_DRIVE_ROOT_TRAILING_PATTERN.test(value)
+        ? value.slice(0, 3)
+        : value.replace(TRAILING_SEPARATORS_PATTERN, "");
 }
 
 /**
@@ -818,11 +786,5 @@ function truncateUtf8ByCodePoints(text, maxBytes) {
  * @returns {number}
  */
 function utf8ByteLengthForCodePoint(codePoint) {
-    if (codePoint <= 0x7f) {
-        return 1;
-    }
-    if (codePoint <= 0x7ff) {
-        return 2;
-    }
-    return codePoint <= 0xffff ? 3 : 4;
+    return codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
 }

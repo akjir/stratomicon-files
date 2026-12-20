@@ -2,21 +2,91 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Indexed pane content renderers (`list`, `grid`, and `columns` modes), incremental
- * `O(delta)` selection DOM synchronization, and `O(1)` cursor scroll targeting.
+ * Indexed pane content renderers (`list`, `grid`, `columns`), sticky sortable List headers,
+ * search/Recents subpaths with safe `<mark>` highlighting, entry state badges, windowed
+ * virtualization, `O(delta)` selection sync, and `O(1)` cursor scroll targeting.
  */
 
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
-import { formatEntryTimestamp, formatFileSize, formatFolderItemCount } from "./file_browser_model.js";
+import {
+    computeEntryDisplaySubpath,
+    defaultSortDirectionForField,
+    formatEntryTimestamp,
+    formatFileSize,
+    formatFolderItemCount,
+    splitHighlightSegments,
+} from "./file_browser_model.js";
 import { EMPTY_STRING_SET } from "./file_browser_ui_helpers.js";
+import {
+    computeGridColumnCount,
+    computePageStepCount,
+    createPaneVirtualizer,
+    measureContainerDimensions,
+    VIRTUALIZE_THRESHOLD,
+} from "./file_browser_virtualizer.js";
 import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "./file_icons.js";
+
+const COLUMNS_ROW_GAP_PX = 2;
+const GRID_ROW_GAP_PX = 18;
+const LIST_HEADER_COLUMNS = Object.freeze([
+    Object.freeze({ alignRight: false, columnKey: "name", label: "Name" }),
+    Object.freeze({ alignRight: true, columnKey: "size", label: "Size" }),
+    Object.freeze({ alignRight: true, columnKey: "modified", label: "Modified" }),
+]);
+const LIST_ROW_GAP_PX = 1;
 
 /** @type {WeakMap<HTMLElement, PaneContentDomIndex>} */
 const PANE_CONTENT_INDEX = new WeakMap();
 
 /**
- * Resolves the active vertical scroll container for `refs` in `O(1)` when indexed (falling back to DOM query).
- * @param {import("./file_browser_pane_view.js").PaneDomRefs} refs Mounted pane DOM refs.
+ * Disposes any active pane virtualizer associated with `host` and clears its DOM index entry.
+ * @param {HTMLElement | null | undefined} host Pane content host element.
+ */
+export function disposePaneVirtualizer(host) {
+    const existing = host ? PANE_CONTENT_INDEX.get(host) : null;
+    if (!existing) {
+        return;
+    }
+    existing.virtualizer?.dispose();
+    existing.virtualizer = null;
+    PANE_CONTENT_INDEX.delete(host);
+}
+
+/**
+ * Resolves the active Grid column count for `refs`, preferring a live Grid virtualizer when mounted.
+ * @param {PaneDomRefs | null | undefined} refs Mounted pane DOM refs.
+ * @param {StratomiconUiDomApi["readBoundingRect"] | null | undefined} readBoundingRect Bounding-rect helper.
+ * @returns {number}
+ */
+export function getPaneGridColumnCount(refs, readBoundingRect) {
+    const index = refs?.contentHost ? getValidContentIndex(refs.contentHost) : null;
+    if (index?.virtualizer && index.viewMode === "grid") {
+        return index.virtualizer.getColumnsPerRow();
+    }
+    const dimensions = measureContainerDimensions(refs ? getPaneScrollContainer(refs) : null, readBoundingRect);
+    return computeGridColumnCount(dimensions.width);
+}
+
+/**
+ * Resolves the viewport-scaled `PageUp`/`PageDown` item step count for `refs`.
+ * @param {PaneDomRefs | null | undefined} refs Mounted pane DOM refs.
+ * @param {"columns" | "grid" | "list"} viewMode Active pane view mode.
+ * @param {StratomiconUiDomApi["readBoundingRect"] | null | undefined} readBoundingRect Bounding-rect helper.
+ * @returns {number}
+ */
+export function getPanePageStepCount(refs, viewMode, readBoundingRect) {
+    const index = refs?.contentHost ? getValidContentIndex(refs.contentHost) : null;
+    if (index?.virtualizer && (!viewMode || index.viewMode === viewMode)) {
+        return index.virtualizer.getPageStepCount();
+    }
+    const dimensions = measureContainerDimensions(refs ? getPaneScrollContainer(refs) : null, readBoundingRect);
+    const columnsPerRow = viewMode === "grid" ? computeGridColumnCount(dimensions.width) : 1;
+    return computePageStepCount({ columnsPerRow, viewMode, viewportHeight: dimensions.height });
+}
+
+/**
+ * Resolves the active vertical scroll container for `refs` in `O(1)` when indexed.
+ * @param {PaneDomRefs} refs Mounted pane DOM refs.
  * @returns {HTMLElement}
  */
 export function getPaneScrollContainer(refs) {
@@ -24,9 +94,7 @@ export function getPaneScrollContainer(refs) {
     if (index) {
         return index.columnsListNode ?? refs.body;
     }
-    const columnsList = /** @type {HTMLElement | null} */ (
-        refs.contentHost?.querySelector?.(".sf-columns-list") ?? null
-    );
+    const columnsList = /** @type {HTMLElement | null} */ (refs.contentHost?.querySelector?.(".sf-columns-list") ?? null);
     return columnsList ?? refs.body;
 }
 
@@ -46,93 +114,77 @@ export function hasActiveSearchQuery(searchQuery) {
  */
 export function readColumnsScrollOffsets(host) {
     const index = getValidContentIndex(host);
-    const listCol = index ? index.columnsListNode : host.querySelector(".sf-columns-list");
-    const detailCol = index ? index.columnsDetailNode : host.querySelector(".sf-columns-detail");
-    return {
-        detailScrollTop:
-            detailCol && Number.isFinite(detailCol.scrollTop) && detailCol.scrollTop > 0
-                ? detailCol.scrollTop
-                : 0,
-        listScrollTop:
-            listCol && Number.isFinite(listCol.scrollTop) && listCol.scrollTop > 0 ? listCol.scrollTop : 0,
-    };
+    const listColumn = index ? index.columnsListNode : host.querySelector(".sf-columns-list");
+    const detailColumn = index ? index.columnsDetailNode : host.querySelector(".sf-columns-detail");
+    const readPositive = (node) => (node && Number.isFinite(node.scrollTop) && node.scrollTop > 0 ? node.scrollTop : 0);
+    return { detailScrollTop: readPositive(detailColumn), listScrollTop: readPositive(listColumn) };
 }
 
 /**
- * Renders the 3rd Folio view mode (`columns`): compact list left + SVG placeholder details right.
- * Restores preserved `scrollTop` values on same-location re-renders.
+ * Renders the Columns view (compact list left + details inspector right) with preserved scroll offsets.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} host Content host element.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @param {{ detailScrollTop: number, listScrollTop: number }} savedScroll Captured scroll offsets.
  */
 export function renderColumnsView(documentObject, ui, host, model, savedScroll) {
+    disposePaneVirtualizer(host);
     const uiDom = ui.dom;
     const splitRoot = uiDom.createElement(documentObject, "div", { className: "sf-columns-view" });
-    const listCol = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-items-container": model.paneId, role: "listbox" },
-        className: "sf-columns-list",
-    });
-    const detailCol = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-columns-inspector": model.paneId },
-        className: "sf-columns-detail",
-    });
-    const index = createContentDomIndex(splitRoot, listCol, detailCol);
-
-    if (model.visibleRows.length === 0) {
-        listCol.appendChild(buildEmptyNote(documentObject, ui, model));
-    } else {
-        const fragment = documentObject.createDocumentFragment();
-        for (const row of model.visibleRows) {
-            const rowElement = buildCompactColumnRow(documentObject, uiDom, row, model);
-            registerIndexedRowNode(index, row.entry.path, rowElement, model);
-            fragment.appendChild(rowElement);
-        }
-        listCol.appendChild(fragment);
-    }
-
-    renderDetailsInspector(documentObject, ui, detailCol, {
-        capabilities: model.capabilities,
-        openWithApps: model.openWithApps,
-        selectedAppId: model.selectedAppId ?? null,
-        selectedEntries: model.selectedEntries,
-    });
-
-    splitRoot.append(listCol, detailCol);
-    host.replaceChildren(splitRoot);
-    listCol.scrollTop = savedScroll.listScrollTop;
-    detailCol.scrollTop = savedScroll.detailScrollTop;
-    PANE_CONTENT_INDEX.set(host, index);
+    const listColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": model.paneId, role: "listbox" }, className: "sf-columns-list" });
+    const detailColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-columns-inspector": model.paneId }, className: "sf-columns-detail" });
+    const index = createContentDomIndex(splitRoot, "columns", model, listColumn, detailColumn);
+    const inspectorState = { capabilities: model.capabilities, openWithApps: model.openWithApps, selectedAppId: model.selectedAppId ?? null, selectedEntries: model.selectedEntries };
+    renderDetailsInspector(documentObject, ui, detailColumn, inspectorState);
+    splitRoot.append(listColumn, detailColumn);
+    const listScrollTop = savedScroll?.listScrollTop ?? 0;
+    const spec = { buildItemNode: buildCompactColumnRow, initialScrollTop: listScrollTop, itemsContainer: listColumn, nowMs: 0, rootElement: splitRoot, scrollContainer: listColumn };
+    mountCollectionItems(documentObject, ui, host, index, model, spec);
+    listColumn.scrollTop = listScrollTop;
+    detailColumn.scrollTop = savedScroll?.detailScrollTop ?? 0;
 }
 
 /**
- * Renders the responsive Folio Grid view with large SVG folder silhouettes and badged file cards.
+ * Renders the responsive Folio Grid view with SVG folder silhouettes and badged file cards.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} host Content host element.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
+ * @param {HTMLElement} [scrollContainer] Vertical scroll container owning `host`.
  */
-export function renderGridView(documentObject, ui, host, model, nowMs) {
-    renderFlatItemCollection(documentObject, ui, host, model, "sf-grid-view", buildGridTile, nowMs);
+export function renderGridView(documentObject, ui, host, model, nowMs, scrollContainer = host) {
+    disposePaneVirtualizer(host);
+    const gridRoot = ui.dom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": model.paneId, role: "listbox" }, className: "sf-grid-view" });
+    const index = createContentDomIndex(gridRoot, "grid", model);
+    const spec = { buildItemNode: buildGridTile, itemsContainer: gridRoot, nowMs, rootElement: gridRoot, scrollContainer };
+    mountCollectionItems(documentObject, ui, host, index, model, spec);
 }
 
 /**
- * Renders the Folio List / Expandable-Tree view.
+ * Renders the Folio List / Expandable-Tree view with a sticky sortable column header.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} host Content host element.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
+ * @param {HTMLElement} [scrollContainer] Vertical scroll container owning `host`.
  */
-export function renderListView(documentObject, ui, host, model, nowMs) {
-    renderFlatItemCollection(documentObject, ui, host, model, "sf-list-view", buildListRow, nowMs);
+export function renderListView(documentObject, ui, host, model, nowMs, scrollContainer = host) {
+    disposePaneVirtualizer(host);
+    const uiDom = ui.dom;
+    const listRoot = uiDom.createElement(documentObject, "div", { className: "sf-list-view" });
+    const itemsContainer = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": model.paneId, role: "listbox" }, className: "sf-list-items" });
+    listRoot.append(buildListColumnHeader(documentObject, uiDom, model), itemsContainer);
+    const index = createContentDomIndex(listRoot, "list", model);
+    const spec = { buildItemNode: buildListRow, itemsContainer, nowMs, rootElement: listRoot, scrollContainer };
+    mountCollectionItems(documentObject, ui, host, index, model, spec);
 }
 
 /**
- * Scrolls the rendered entry matching `cursorId` into view inside the mounted pane in `O(1)` when indexed.
- * @param {import("./file_browser_pane_view.js").PaneDomRefs | null} refs Mounted pane DOM refs.
+ * Scrolls the entry matching `cursorId` into view in `O(1)` when indexed, mounting virtualized rows first.
+ * @param {PaneDomRefs | null} refs Mounted pane DOM refs.
  * @param {string | null} cursorId Active cursor entry path.
  */
 export function scrollPaneCursorIntoView(refs, cursorId) {
@@ -141,31 +193,29 @@ export function scrollPaneCursorIntoView(refs, cursorId) {
     }
     const index = getValidContentIndex(refs.contentHost);
     if (index) {
-        const target = index.rowNodesByPath.get(cursorId);
-        if (target && typeof target.scrollIntoView === "function") {
-            target.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const rowIndex = index.virtualizer ? index.rowIndexByPath.get(cursorId) : undefined;
+        if (typeof rowIndex === "number") {
+            index.virtualizer?.ensureIndexVisible(rowIndex);
+            return;
         }
+        const target = index.rowNodesByPath.get(cursorId);
+        target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
         return;
     }
-    const items = refs.contentHost.querySelectorAll("[data-sf-entry-path]");
-    for (const item of items) {
+    for (const item of refs.contentHost.querySelectorAll("[data-sf-entry-path]")) {
         if (item.getAttribute("data-sf-entry-path") === cursorId) {
-            if (typeof item.scrollIntoView === "function") {
-                item.scrollIntoView({ block: "nearest", inline: "nearest" });
-            }
+            item.scrollIntoView?.({ block: "nearest", inline: "nearest" });
             return;
         }
     }
 }
 
 /**
- * Synchronizes selection, cursor, cut state, and the inline Columns Inspector in place without
- * replacing entry DOM nodes (preserving native browser `dblclick` delivery and scroll position).
- * Uses the `WeakMap` row index in `O(delta)` when mounted via `renderPane`, with clean fallback.
+ * Synchronizes selection, cursor, cut state, and the Columns Inspector in place in `O(delta)`.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {import("./file_browser_pane_view.js").PaneDomRefs} refs Mounted pane DOM refs.
- * @param {import("./file_browser_pane_view.js").PaneSelectionModel} model Selection and inspector state snapshot.
+ * @param {PaneDomRefs} refs Mounted pane DOM refs.
+ * @param {PaneSelectionModel} model Selection and inspector state snapshot.
  */
 export function syncPaneSelectionDom(documentObject, ui, refs, model) {
     const index = getValidContentIndex(refs.contentHost);
@@ -174,49 +224,56 @@ export function syncPaneSelectionDom(documentObject, ui, refs, model) {
     } else {
         syncFallbackSelection(refs.contentHost, model);
     }
-
     if (model.viewMode !== "columns") {
         return;
     }
-    const detailCol = index
+    const detailColumn = index
         ? index.columnsDetailNode
         : /** @type {HTMLElement | null} */ (refs.contentHost.querySelector("[data-sf-columns-inspector]"));
-    if (detailCol) {
-        renderDetailsInspector(documentObject, ui, detailCol, {
-            capabilities: model.capabilities,
-            openWithApps: model.openWithApps,
-            selectedAppId: model.selectedAppId ?? null,
-            selectedEntries: model.selectedEntries,
-        });
+    if (detailColumn) {
+        const inspectorState = { capabilities: model.capabilities, openWithApps: model.openWithApps, selectedAppId: model.selectedAppId ?? null, selectedEntries: model.selectedEntries };
+        renderDetailsInspector(documentObject, ui, detailColumn, inspectorState);
     }
 }
 
 /**
- * Builds one compact item row for the left column of `columns` mode (`screenshot-10-46-49`).
+ * Populates `targetElement` with `text`, wrapping matched search spans in safe `<mark>` nodes.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
- * @param {import("./file_browser_pane_view.js").VisiblePaneRow} row Visible row record.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {HTMLElement} targetElement Destination text element.
+ * @param {string} text Raw text content.
+ * @param {string} rawQuery Raw search query string.
+ */
+function appendHighlightedText(documentObject, uiDom, targetElement, text, rawQuery) {
+    const segments = hasActiveSearchQuery(rawQuery) ? splitHighlightSegments(text, rawQuery) : [];
+    if (segments.length === 0) {
+        targetElement.textContent = text;
+        return;
+    }
+    for (let index = 0; index < segments.length; index += 1) {
+        const segment = segments[index];
+        targetElement.appendChild(
+            segment.match
+                ? uiDom.createElement(documentObject, "mark", { className: "sf-search-mark", textContent: segment.text })
+                : documentObject.createTextNode(segment.text)
+        );
+    }
+}
+
+/**
+ * Builds one compact item row for the left column of `columns` mode.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {VisiblePaneRow} row Visible row record.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @returns {HTMLElement}
  */
 function buildCompactColumnRow(documentObject, uiDom, row, model) {
     const { entry } = row;
-    const rowElement = uiDom.createElement(documentObject, "div", {
-        attrs: buildItemAttrs(entry, model),
-        className: buildRowClassName(
-            "sf-col-row",
-            model.selectedIds.has(entry.path),
-            model.cursorId === entry.path,
-            model.cutPaths.has(entry.path)
-        ),
-    });
+    const rowElement = buildItemElement(documentObject, uiDom, "sf-col-row", entry, model);
     rowElement.append(
         createEntryRowIcon(documentObject, uiDom, entry, "sf-row-icon"),
-        uiDom.createElement(documentObject, "span", {
-            className: "sf-col-name",
-            textContent: entry.name,
-            title: entry.name,
-        })
+        buildNameWrap(documentObject, uiDom, entry, "sf-col-name", entry.name, model)
     );
     return rowElement;
 }
@@ -225,7 +282,7 @@ function buildCompactColumnRow(documentObject, uiDom, row, model) {
  * Builds a clean empty-state note tailored to Trash, Recents, Search, or an empty folder.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @returns {HTMLElement}
  */
 function buildEmptyNote(documentObject, ui, model) {
@@ -233,121 +290,158 @@ function buildEmptyNote(documentObject, ui, model) {
     if (hasActiveSearchQuery(model.searchQuery)) {
         text = "No files match the current search.";
     } else if (model.location.kind === "trash") {
-        text = model.capabilities.canTrash
-            ? "Trash is empty."
-            : "OS Trash requires Stratomicon system_fs:trash host support.";
+        text = model.capabilities.canTrash ? "Trash is empty." : "OS Trash requires Stratomicon system_fs:trash host support.";
     } else if (model.location.kind === "recents") {
         text = "No recent files yet.";
     }
-    return ui.components.createEmptyState(documentObject, {
-        className: "sf-empty-state",
-        title: text,
-    });
+    return ui.components.createEmptyState(documentObject, { className: "sf-empty-state", title: text });
 }
 
 /**
- * Builds one Grid view tile with SVG placeholder card, filename, and metadata subtitle.
+ * Builds inline indicator badges for symlink, executable file, and read-only entry states.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
- * @param {import("./file_browser_pane_view.js").VisiblePaneRow} row Visible row record.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {ExplorerEntry} entry Explorer entry.
+ * @param {string} [className] Wrapper CSS class name.
+ * @returns {HTMLElement | null}
+ */
+function buildEntryFlags(documentObject, uiDom, entry, className = "sf-entry-flags") {
+    /** @type {Array<readonly [string, string, string, string]>} */
+    const badges = [];
+    if (entry.isSymlink === true) {
+        badges.push(["symlink", "link", entry.symlinkTarget ? `Symlink -> ${entry.symlinkTarget}` : "Symlink", ""]);
+    }
+    if (!entry.isDir && entry.isExecutable === true) {
+        badges.push(["executable", "terminal", "Executable", "sf-entry-flag-exec"]);
+    }
+    if (entry.isReadonly === true) {
+        badges.push(["readonly", "lock", "Read-only", ""]);
+    }
+    if (badges.length === 0) {
+        return null;
+    }
+    const container = uiDom.createElement(documentObject, "span", { className });
+    for (let index = 0; index < badges.length; index += 1) {
+        const [flagKind, iconName, title, extraClass] = badges[index];
+        const badge = uiDom.createElement(documentObject, "span", {
+            attrs: { "data-sf-flag": flagKind },
+            className: extraClass ? `sf-entry-flag ${extraClass}` : "sf-entry-flag",
+            title,
+        });
+        badge.appendChild(createUiIcon(documentObject, uiDom, iconName, "sf-entry-flag-icon"));
+        container.appendChild(badge);
+    }
+    return container;
+}
+
+/**
+ * Builds one Grid view tile with SVG placeholder, highlighted name, optional subpath, metadata, and flags.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {VisiblePaneRow} row Visible row record.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
  * @returns {HTMLElement}
  */
 function buildGridTile(documentObject, uiDom, row, model, nowMs) {
     const { entry } = row;
-    const tile = uiDom.createElement(documentObject, "div", {
-        attrs: buildItemAttrs(entry, model),
-        className: buildRowClassName(
-            "sf-grid-tile",
-            model.selectedIds.has(entry.path),
-            model.cursorId === entry.path,
-            model.cutPaths.has(entry.path)
-        ),
-    });
-
+    const tile = buildItemElement(documentObject, uiDom, "sf-grid-tile", entry, model);
     const thumb = uiDom.createElement(documentObject, "div", { className: "sf-grid-thumb" });
     thumb.appendChild(createPreviewPlaceholderSvg(documentObject, uiDom, entry, "tile"));
+    const nameElement = uiDom.createElement(documentObject, "div", { className: "sf-grid-name", title: entry.name });
+    appendHighlightedText(documentObject, uiDom, nameElement, entry.name, model.searchQuery);
+    tile.append(thumb, nameElement);
 
-    const nameElement = uiDom.createElement(documentObject, "div", {
-        className: "sf-grid-name",
-        textContent: entry.name,
-        title: entry.name,
-    });
-    const sizeOrCount = entry.isDir
-        ? formatFolderItemCount(entry.childCount)
-        : formatFileSize(entry.sizeBytes);
+    const subpath = resolveEntrySubpath(entry, model);
+    if (subpath.length > 0) {
+        tile.appendChild(uiDom.createElement(documentObject, "div", { className: "sf-grid-subpath", textContent: subpath, title: subpath }));
+    }
+    const sizeOrCount = entry.isDir ? formatFolderItemCount(entry.childCount) : formatFileSize(entry.sizeBytes);
     const dateLabel = formatEntryTimestamp(entry.modifiedAtMs, nowMs);
-    const metaElement = uiDom.createElement(documentObject, "div", {
-        className: "sf-grid-meta skit-tabular",
-        textContent: dateLabel ? `${sizeOrCount} · ${dateLabel}` : sizeOrCount,
-    });
-
-    tile.append(thumb, nameElement, metaElement);
+    const metaText = sizeOrCount && dateLabel ? `${sizeOrCount} · ${dateLabel}` : sizeOrCount || dateLabel;
+    tile.appendChild(uiDom.createElement(documentObject, "div", { className: "sf-grid-meta skit-tabular", textContent: metaText }));
+    const flags = buildEntryFlags(documentObject, uiDom, entry, "sf-grid-flags");
+    if (flags) {
+        tile.appendChild(flags);
+    }
     return tile;
 }
 
 /**
- * Builds standard ARIA, selection, and folder drop-target data attributes for one rendered item.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Explorer entry.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
- * @returns {Record<string, string>}
+ * Builds the outer selectable `div` with ARIA, folder drop-target, and state classes for one entry.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {string} baseClass View-specific item CSS class name.
+ * @param {ExplorerEntry} entry Explorer entry.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @returns {HTMLElement}
  */
-function buildItemAttrs(entry, model) {
+function buildItemElement(documentObject, uiDom, baseClass, entry, model) {
+    const selected = model.selectedIds.has(entry.path);
     /** @type {Record<string, string>} */
-    const attrs = {
-        "aria-selected": String(model.selectedIds.has(entry.path)),
-        "data-sf-entry-path": entry.path,
-        "data-sf-pane-id": model.paneId,
-        role: "option",
-    };
+    const attrs = { "aria-selected": String(selected), "data-sf-entry-path": entry.path, "data-sf-pane-id": model.paneId, role: "option" };
     if (entry.isDir && entry.trashId === null && model.location.kind !== "trash") {
         attrs["data-sf-drop-dir"] = entry.path;
         attrs["data-sf-drop-pane"] = model.paneId;
     }
-    return attrs;
+    const className = buildRowClassName(baseClass, selected, model.cursorId === entry.path, model.cutPaths.has(entry.path), entry.isHidden === true);
+    return uiDom.createElement(documentObject, "div", { attrs, className });
 }
 
 /**
- * Builds one List / Expandable-Tree row matching Folio screenshots `10-45-47` and `10-48-44`.
+ * Builds the sticky sortable 5-column header row for List view matching `.sf-list-row`.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
- * @param {import("./file_browser_pane_view.js").VisiblePaneRow} row Visible row record.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @returns {HTMLElement}
+ */
+function buildListColumnHeader(documentObject, uiDom, model) {
+    const header = uiDom.createElement(documentObject, "div", { className: "sf-list-header" });
+    const spacer = { attrs: { "aria-hidden": "true" }, className: "sf-chevron-spacer" };
+    header.append(uiDom.createElement(documentObject, "span", spacer), uiDom.createElement(documentObject, "span", spacer));
+    const sortBy = typeof model.sortBy === "string" && model.sortBy.length > 0 ? model.sortBy : "name";
+    const direction = model.sortDirection === "asc" || model.sortDirection === "desc" ? model.sortDirection : defaultSortDirectionForField(sortBy);
+    for (let index = 0; index < LIST_HEADER_COLUMNS.length; index += 1) {
+        const column = LIST_HEADER_COLUMNS[index];
+        const isActive = column.columnKey === "modified" ? sortBy === "newest" || sortBy === "oldest" : sortBy === column.columnKey;
+        const ariaSort = isActive ? (direction === "asc" ? "ascending" : "descending") : "none";
+        const className = uiDom.composeClasses("sf-list-header-btn", column.alignRight && "sf-list-header-btn-right", isActive && "sf-list-header-btn-active");
+        const button = uiDom.createElement(documentObject, "button", {
+            attrs: { "aria-sort": ariaSort, "data-sf-pane-id": model.paneId, "data-sf-sort-column": column.columnKey },
+            className,
+            textContent: column.label,
+            type: "button",
+        });
+        if (isActive) {
+            button.appendChild(createUiIcon(documentObject, uiDom, direction === "asc" ? "chevron-up" : "chevron-down", "sf-list-header-sort-icon"));
+        }
+        header.appendChild(button);
+    }
+    return header;
+}
+
+/**
+ * Builds one List / Expandable-Tree row matching Folio layout.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {VisiblePaneRow} row Visible row record.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
  * @returns {HTMLElement}
  */
 function buildListRow(documentObject, uiDom, row, model, nowMs) {
     const { depth, entry, expanded } = row;
-    const rowElement = uiDom.createElement(documentObject, "div", {
-        attrs: buildItemAttrs(entry, model),
-        className: buildRowClassName(
-            "sf-list-row",
-            model.selectedIds.has(entry.path),
-            model.cursorId === entry.path,
-            model.cutPaths.has(entry.path)
-        ),
-    });
+    const rowElement = buildItemElement(documentObject, uiDom, "sf-list-row", entry, model);
     if (depth > 0) {
         rowElement.style.paddingLeft = `${12 + depth * 18}px`;
     }
-
+    const sizeText = entry.isDir ? formatFolderItemCount(entry.childCount) : formatFileSize(entry.sizeBytes);
     rowElement.append(
         buildListRowChevron(documentObject, uiDom, entry, expanded, model),
         createEntryRowIcon(documentObject, uiDom, entry, "sf-row-icon"),
-        uiDom.createElement(documentObject, "span", {
-            className: "sf-row-name",
-            textContent: entry.name,
-            title: entry.path,
-        }),
-        uiDom.createElement(documentObject, "span", {
-            className: "sf-row-size skit-tabular",
-            textContent: entry.isDir ? formatFolderItemCount(entry.childCount) : formatFileSize(entry.sizeBytes),
-        }),
-        uiDom.createElement(documentObject, "span", {
-            className: "sf-row-date skit-tabular",
-            textContent: formatEntryTimestamp(entry.modifiedAtMs, nowMs),
-        })
+        buildNameWrap(documentObject, uiDom, entry, "sf-row-name", entry.path, model),
+        uiDom.createElement(documentObject, "span", { className: "sf-row-size skit-tabular", textContent: sizeText }),
+        uiDom.createElement(documentObject, "span", { className: "sf-row-date skit-tabular", textContent: formatEntryTimestamp(entry.modifiedAtMs, nowMs) })
     );
     return rowElement;
 }
@@ -356,29 +450,45 @@ function buildListRow(documentObject, uiDom, row, model, nowMs) {
  * Builds the expand/collapse chevron button for directory list rows, or a spacer otherwise.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Explorer entry.
+ * @param {ExplorerEntry} entry Explorer entry.
  * @param {boolean} expanded Whether directory is currently expanded.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @returns {HTMLElement}
  */
 function buildListRowChevron(documentObject, uiDom, entry, expanded, model) {
     if (!entry.isDir || model.location.kind !== "directory" || hasActiveSearchQuery(model.searchQuery)) {
         return uiDom.createElement(documentObject, "span", { className: "sf-chevron-spacer" });
     }
-    const toggle = uiDom.createElement(documentObject, "button", {
-        attrs: {
-            "aria-expanded": String(expanded),
-            "aria-label": expanded ? `Collapse ${entry.name}` : `Expand ${entry.name}`,
-            "data-sf-expand-dir": entry.path,
-            "data-sf-pane-id": model.paneId,
-        },
-        className: "sf-chevron-btn",
-        type: "button",
-    });
-    toggle.appendChild(
-        createUiIcon(documentObject, uiDom, expanded ? "chevron-down" : "chevron-right", "sf-chevron-icon", "sm")
-    );
+    const attrs = { "aria-expanded": String(expanded), "aria-label": expanded ? `Collapse ${entry.name}` : `Expand ${entry.name}`, "data-sf-expand-dir": entry.path, "data-sf-pane-id": model.paneId };
+    const toggle = uiDom.createElement(documentObject, "button", { attrs, className: "sf-chevron-btn", type: "button" });
+    toggle.appendChild(createUiIcon(documentObject, uiDom, expanded ? "chevron-down" : "chevron-right", "sf-chevron-icon", "sm"));
     return toggle;
+}
+
+/**
+ * Builds the flex filename wrapper containing highlighted name, optional subpath, and state badges.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {ExplorerEntry} entry Explorer entry.
+ * @param {string} nameClassName Filename element CSS class (`sf-row-name` or `sf-col-name`).
+ * @param {string} nameTitle Tooltip title on the filename element.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @returns {HTMLElement}
+ */
+function buildNameWrap(documentObject, uiDom, entry, nameClassName, nameTitle, model) {
+    const wrap = uiDom.createElement(documentObject, "div", { className: "sf-row-name-wrap" });
+    const nameElement = uiDom.createElement(documentObject, "span", { className: nameClassName, title: nameTitle });
+    appendHighlightedText(documentObject, uiDom, nameElement, entry.name, model.searchQuery);
+    wrap.appendChild(nameElement);
+    const subpath = resolveEntrySubpath(entry, model);
+    if (subpath.length > 0) {
+        wrap.appendChild(uiDom.createElement(documentObject, "span", { className: "sf-row-subpath", textContent: subpath, title: subpath }));
+    }
+    const flags = buildEntryFlags(documentObject, uiDom, entry);
+    if (flags) {
+        wrap.appendChild(flags);
+    }
+    return wrap;
 }
 
 /**
@@ -387,43 +497,32 @@ function buildListRowChevron(documentObject, uiDom, entry, expanded, model) {
  * @param {boolean} selected Whether item is selected.
  * @param {boolean} isCursor Whether item has focus cursor.
  * @param {boolean} isCut Whether item is queued for Cut.
+ * @param {boolean} [isHidden] Whether entry is hidden.
  * @returns {string}
  */
-function buildRowClassName(baseClass, selected, isCursor, isCut) {
-    const parts = [baseClass];
-    if (selected) {
-        parts.push("sf-item-selected");
-    }
-    if (isCursor) {
-        parts.push("sf-item-cursor");
-    }
-    if (isCut) {
-        parts.push("sf-item-cut");
-    }
-    return parts.join(" ");
+function buildRowClassName(baseClass, selected, isCursor, isCut, isHidden = false) {
+    return `${baseClass}${selected ? " sf-item-selected" : ""}${isCursor ? " sf-item-cursor" : ""}${isCut ? " sf-item-cut" : ""}${isHidden ? " sf-item-hidden" : ""}`;
 }
 
 /**
  * Creates a fresh monomorphic DOM index record for one rendered pane content tree.
  * @param {HTMLElement} rootChild Mounted view root element inside `contentHost`.
+ * @param {"columns" | "grid" | "list"} viewMode Active rendered view mode.
+ * @param {PaneRenderModel} model Pane state snapshot.
  * @param {HTMLElement | null} [columnsListNode] Optional Columns view list container.
  * @param {HTMLElement | null} [columnsDetailNode] Optional Columns view detail inspector container.
  * @returns {PaneContentDomIndex}
  */
-function createContentDomIndex(rootChild, columnsListNode = null, columnsDetailNode = null) {
+function createContentDomIndex(rootChild, viewMode, model, columnsListNode = null, columnsDetailNode = null) {
     return {
-        columnsDetailNode,
-        columnsListNode,
-        cursorNode: null,
-        cutNodes: new Set(),
-        rootChild,
-        rowNodesByPath: new Map(),
-        selectedNodes: new Set(),
+        columnsDetailNode, columnsListNode, cursorNode: null, cutNodes: new Set(),
+        liveSelection: { cursorId: model.cursorId ?? null, cutPaths: model.cutPaths ?? EMPTY_STRING_SET, selectedIds: model.selectedIds ?? EMPTY_STRING_SET },
+        rootChild, rowIndexByPath: new Map(), rowNodesByPath: new Map(), selectedNodes: new Set(), viewMode, virtualizer: null,
     };
 }
 
 /**
- * Returns the cached `PaneContentDomIndex` for `host` if its mounted root is still attached.
+ * Returns the cached `PaneContentDomIndex` for `host` if attached, disposing orphaned virtualizers.
  * @param {HTMLElement} host Pane content host element.
  * @returns {PaneContentDomIndex | null}
  */
@@ -433,10 +532,91 @@ function getValidContentIndex(host) {
         return null;
     }
     if (index.rootChild === null || index.rootChild.parentNode !== host) {
-        PANE_CONTENT_INDEX.delete(host);
+        disposePaneVirtualizer(host);
         return null;
     }
     return index;
+}
+
+/**
+ * Mounts `spec.rootElement` into `host`, rendering directly below `VIRTUALIZE_THRESHOLD` or virtualizing above it.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {HTMLElement} host Content host element.
+ * @param {PaneContentDomIndex} index Fresh pane content index.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {PaneCollectionMountSpec} spec Collection mount targets and row builder.
+ */
+function mountCollectionItems(documentObject, ui, host, index, model, spec) {
+    const { buildItemNode, itemsContainer, nowMs, rootElement } = spec;
+    const visibleRows = model.visibleRows;
+    if (visibleRows.length === 0) {
+        itemsContainer.appendChild(buildEmptyNote(documentObject, ui, model));
+        host.replaceChildren(rootElement);
+        PANE_CONTENT_INDEX.set(host, index);
+        return;
+    }
+    if (visibleRows.length <= VIRTUALIZE_THRESHOLD) {
+        const fragment = documentObject.createDocumentFragment();
+        for (let rowIndex = 0; rowIndex < visibleRows.length; rowIndex += 1) {
+            const row = visibleRows[rowIndex];
+            const itemNode = buildItemNode(documentObject, ui.dom, row, model, nowMs);
+            index.rowIndexByPath.set(row.entry.path, rowIndex);
+            registerIndexedRowNode(index, row.entry.path, itemNode, model);
+            fragment.appendChild(itemNode);
+        }
+        itemsContainer.appendChild(fragment);
+        host.replaceChildren(rootElement);
+        PANE_CONTENT_INDEX.set(host, index);
+        return;
+    }
+    mountVirtualizedCollection(documentObject, ui, host, index, model, spec);
+}
+
+/**
+ * Mounts a virtualized collection in a single pass, reading external scroll metrics before mutating `host`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {HTMLElement} host Content host element.
+ * @param {PaneContentDomIndex} index Fresh pane content index.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {PaneCollectionMountSpec} spec Collection mount targets and row builder.
+ */
+function mountVirtualizedCollection(documentObject, ui, host, index, model, spec) {
+    const { buildItemNode, initialScrollTop, itemsContainer, nowMs, rootElement, scrollContainer } = spec;
+    const visibleRows = model.visibleRows;
+    for (let rowIndex = 0; rowIndex < visibleRows.length; rowIndex += 1) {
+        index.rowIndexByPath.set(visibleRows[rowIndex].entry.path, rowIndex);
+    }
+    const scrollInsideRoot = Boolean(scrollContainer && (scrollContainer === rootElement || rootElement.contains?.(scrollContainer)));
+    let mounted = false;
+    const virtualizer = createPaneVirtualizer({
+        globalObject: model.globalObject,
+        initialScrollTop,
+        onRenderWindow(windowState) {
+            if (mounted && getValidContentIndex(host) !== index) {
+                virtualizer.dispose();
+                return;
+            }
+            renderVirtualWindowSlice(documentObject, ui.dom, itemsContainer, index, model, buildItemNode, nowMs, windowState);
+        },
+        readBoundingRect: ui.dom.readBoundingRect,
+        scrollContainer,
+        totalCount: visibleRows.length,
+        viewMode: index.viewMode,
+    });
+    index.virtualizer = virtualizer;
+    if (scrollInsideRoot) {
+        host.replaceChildren(rootElement);
+        PANE_CONTENT_INDEX.set(host, index);
+        mounted = true;
+        virtualizer.updateWindow(true);
+        return;
+    }
+    virtualizer.updateWindow(true);
+    host.replaceChildren(rootElement);
+    PANE_CONTENT_INDEX.set(host, index);
+    mounted = true;
 }
 
 /**
@@ -444,7 +624,7 @@ function getValidContentIndex(host) {
  * @param {PaneContentDomIndex} index Target pane DOM index.
  * @param {string} entryPath Entry path identifier.
  * @param {HTMLElement} node Rendered row or tile DOM element.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
+ * @param {PaneRenderModel} model Pane state snapshot.
  */
 function registerIndexedRowNode(index, entryPath, node, model) {
     index.rowNodesByPath.set(entryPath, node);
@@ -460,54 +640,72 @@ function registerIndexedRowNode(index, entryPath, node, model) {
 }
 
 /**
- * Renders a flat indexed collection view (`list` or `grid`) into `host` with batched fragment insertion.
+ * Mounts one virtualized `[startIndex, endIndex)` slice with top/bottom spacers using live selection state.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {HTMLElement} host Content host element.
- * @param {import("./file_browser_pane_view.js").PaneRenderModel} model Pane state snapshot.
- * @param {string} containerClassName View container CSS class.
- * @param {(documentObject: Document, uiDom: Readonly<StratomiconUiDomApi>, row: import("./file_browser_pane_view.js").VisiblePaneRow, model: import("./file_browser_pane_view.js").PaneRenderModel, nowMs: number) => HTMLElement} buildItemNode Row or tile element builder.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {HTMLElement} itemsContainer Destination listbox element.
+ * @param {PaneContentDomIndex} index Active pane DOM index.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {PaneItemNodeBuilder} buildItemNode Row or tile element builder.
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
+ * @param {VirtualWindowState} windowState Active virtual window geometry.
  */
-function renderFlatItemCollection(documentObject, ui, host, model, containerClassName, buildItemNode, nowMs) {
-    const uiDom = ui.dom;
-    const container = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-items-container": model.paneId, role: "listbox" },
-        className: containerClassName,
-    });
-    const index = createContentDomIndex(container);
-    if (model.visibleRows.length === 0) {
-        container.appendChild(buildEmptyNote(documentObject, ui, model));
-    } else {
-        const fragment = documentObject.createDocumentFragment();
-        for (const row of model.visibleRows) {
-            const itemNode = buildItemNode(documentObject, uiDom, row, model, nowMs);
-            registerIndexedRowNode(index, row.entry.path, itemNode, model);
-            fragment.appendChild(itemNode);
-        }
-        container.appendChild(fragment);
+function renderVirtualWindowSlice(documentObject, uiDom, itemsContainer, index, model, buildItemNode, nowMs, windowState) {
+    index.rowNodesByPath.clear();
+    index.selectedNodes.clear();
+    index.cutNodes.clear();
+    index.cursorNode = null;
+    const windowModel = { ...model, ...index.liveSelection };
+    const rowGapPx = index.viewMode === "grid" ? GRID_ROW_GAP_PX : index.viewMode === "columns" ? COLUMNS_ROW_GAP_PX : LIST_ROW_GAP_PX;
+    const createSpacer = (markerAttribute, heightPx) => {
+        const spacer = uiDom.createElement(documentObject, "div", { attrs: { "aria-hidden": "true", [markerAttribute]: "true" }, className: "sf-virtual-spacer" });
+        spacer.style.height = `${Math.max(0, heightPx - rowGapPx)}px`;
+        return spacer;
+    };
+    const fragment = documentObject.createDocumentFragment();
+    if (windowState.topSpacerPx > 0) {
+        fragment.appendChild(createSpacer("data-sf-virtual-top", windowState.topSpacerPx));
     }
-    host.replaceChildren(container);
-    PANE_CONTENT_INDEX.set(host, index);
+    const visibleRows = model.visibleRows;
+    const endIndex = Math.min(visibleRows.length, windowState.endIndex);
+    for (let rowIndex = windowState.startIndex; rowIndex < endIndex; rowIndex += 1) {
+        const row = visibleRows[rowIndex];
+        const itemNode = buildItemNode(documentObject, uiDom, row, windowModel, nowMs);
+        registerIndexedRowNode(index, row.entry.path, itemNode, windowModel);
+        fragment.appendChild(itemNode);
+    }
+    if (windowState.bottomSpacerPx > 0) {
+        fragment.appendChild(createSpacer("data-sf-virtual-bottom", windowState.bottomSpacerPx));
+    }
+    itemsContainer.replaceChildren(fragment);
+}
+
+/**
+ * Resolves the relative display subpath shown beside/below entry names in search results and Recents.
+ * @param {ExplorerEntry} entry Explorer entry.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @returns {string}
+ */
+function resolveEntrySubpath(entry, model) {
+    return hasActiveSearchQuery(model.searchQuery) || model.location.kind === "recents"
+        ? computeEntryDisplaySubpath(entry, model.location, model.capabilities)
+        : "";
 }
 
 /**
  * Fallback full scan for externally populated `contentHost` trees without a `WeakMap` index.
  * @param {HTMLElement} host Pane content host element.
- * @param {import("./file_browser_pane_view.js").PaneSelectionModel} model Selection state snapshot.
+ * @param {PaneSelectionModel} model Selection state snapshot.
  */
 function syncFallbackSelection(host, model) {
     const selectedIds = model.selectedIds ?? EMPTY_STRING_SET;
     const cutPaths = model.cutPaths ?? EMPTY_STRING_SET;
-    const items = host.querySelectorAll("[data-sf-entry-path]");
-    for (const item of items) {
+    for (const item of host.querySelectorAll("[data-sf-entry-path]")) {
         const entryPath = item.getAttribute("data-sf-entry-path");
         const isSelected = entryPath !== null && selectedIds.has(entryPath);
-        const isCursor = entryPath !== null && model.cursorId === entryPath;
-        const isCut = entryPath !== null && cutPaths.has(entryPath);
         item.classList.toggle("sf-item-selected", isSelected);
-        item.classList.toggle("sf-item-cursor", isCursor);
-        item.classList.toggle("sf-item-cut", isCut);
+        item.classList.toggle("sf-item-cursor", entryPath !== null && model.cursorId === entryPath);
+        item.classList.toggle("sf-item-cut", entryPath !== null && cutPaths.has(entryPath));
         item.setAttribute("aria-selected", String(isSelected));
     }
 }
@@ -532,51 +730,59 @@ function syncIndexedClassSet(trackedNodes, targetPaths, rowNodesByPath, classNam
         }
         trackedNodes.delete(previousNode);
     }
+    const activateNode = (node) => {
+        node.classList.toggle(className, true);
+        if (syncAriaSelected) {
+            node.setAttribute("aria-selected", "true");
+        }
+        trackedNodes.add(node);
+    };
+    if (targetPaths.size > rowNodesByPath.size) {
+        for (const [entryPath, nextNode] of rowNodesByPath) {
+            if (targetPaths.has(entryPath) && !trackedNodes.has(nextNode)) {
+                activateNode(nextNode);
+            }
+        }
+        return;
+    }
     for (const nextPath of targetPaths) {
         const nextNode = rowNodesByPath.get(nextPath);
-        if (!nextNode || trackedNodes.has(nextNode)) {
-            continue;
+        if (nextNode && !trackedNodes.has(nextNode)) {
+            activateNode(nextNode);
         }
-        nextNode.classList.toggle(className, true);
-        if (syncAriaSelected) {
-            nextNode.setAttribute("aria-selected", "true");
-        }
-        trackedNodes.add(nextNode);
     }
 }
 
 /**
- * Updates selection, cut, and cursor DOM classes incrementally using the pane's `WeakMap` index.
+ * Updates live selection state and mounted selection/cut/cursor DOM classes incrementally via `WeakMap` index.
  * @param {PaneContentDomIndex} index Cached pane content index.
- * @param {import("./file_browser_pane_view.js").PaneSelectionModel} model Selection state snapshot.
+ * @param {PaneSelectionModel} model Selection state snapshot.
  */
 function syncIndexedSelection(index, model) {
     const selectedIds = model.selectedIds ?? EMPTY_STRING_SET;
     const cutPaths = model.cutPaths ?? EMPTY_STRING_SET;
+    index.liveSelection.cursorId = model.cursorId ?? null;
+    index.liveSelection.cutPaths = cutPaths;
+    index.liveSelection.selectedIds = selectedIds;
 
     syncIndexedClassSet(index.selectedNodes, selectedIds, index.rowNodesByPath, "sf-item-selected", true);
     syncIndexedClassSet(index.cutNodes, cutPaths, index.rowNodesByPath, "sf-item-cut", false);
 
     const nextCursorNode = model.cursorId !== null ? (index.rowNodesByPath.get(model.cursorId) ?? null) : null;
     if (index.cursorNode !== nextCursorNode) {
-        if (index.cursorNode) {
-            index.cursorNode.classList.toggle("sf-item-cursor", false);
-        }
-        if (nextCursorNode) {
-            nextCursorNode.classList.toggle("sf-item-cursor", true);
-        }
+        index.cursorNode?.classList.toggle("sf-item-cursor", false);
+        nextCursorNode?.classList.toggle("sf-item-cursor", true);
         index.cursorNode = nextCursorNode;
     }
 }
 
-/**
- * @typedef {{
- *   columnsDetailNode: HTMLElement | null,
- *   columnsListNode: HTMLElement | null,
- *   cursorNode: HTMLElement | null,
- *   cutNodes: Set<HTMLElement>,
- *   rootChild: HTMLElement | null,
- *   rowNodesByPath: Map<string, HTMLElement>,
- *   selectedNodes: Set<HTMLElement>,
- * }} PaneContentDomIndex
- */
+/** @typedef {import("./fs_adapter.js").ExplorerEntry} ExplorerEntry */
+/** @typedef {import("./file_browser_pane_view.js").PaneDomRefs} PaneDomRefs */
+/** @typedef {import("./file_browser_pane_view.js").PaneRenderModel} PaneRenderModel */
+/** @typedef {import("./file_browser_pane_view.js").PaneSelectionModel} PaneSelectionModel */
+/** @typedef {import("./file_browser_pane_view.js").VisiblePaneRow} VisiblePaneRow */
+/** @typedef {import("./file_browser_virtualizer.js").PaneVirtualizerController} PaneVirtualizerController */
+/** @typedef {import("./file_browser_virtualizer.js").VirtualWindowState} VirtualWindowState */
+/** @typedef {{ buildItemNode: PaneItemNodeBuilder, initialScrollTop?: number, itemsContainer: HTMLElement, nowMs: number, rootElement: HTMLElement, scrollContainer: HTMLElement }} PaneCollectionMountSpec */
+/** @typedef {(documentObject: Document, uiDom: Readonly<StratomiconUiDomApi>, row: VisiblePaneRow, model: PaneRenderModel, nowMs: number) => HTMLElement} PaneItemNodeBuilder */
+/** @typedef {{ columnsDetailNode: HTMLElement | null, columnsListNode: HTMLElement | null, cursorNode: HTMLElement | null, cutNodes: Set<HTMLElement>, liveSelection: { cursorId: string | null, cutPaths: ReadonlySet<string>, selectedIds: ReadonlySet<string> }, rootChild: HTMLElement | null, rowIndexByPath: Map<string, number>, rowNodesByPath: Map<string, HTMLElement>, selectedNodes: Set<HTMLElement>, viewMode: "columns" | "grid" | "list", virtualizer: PaneVirtualizerController | null }} PaneContentDomIndex */

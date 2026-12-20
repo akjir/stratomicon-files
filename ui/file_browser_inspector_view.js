@@ -7,6 +7,7 @@
  */
 
 import {
+    computeSelectionByteSummary,
     formatDetailedTimestamp,
     formatFileKindLabel,
     formatFileSize,
@@ -29,23 +30,12 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
     const scope = getExplorerStyleScope(ui);
     const selected = model.selectedEntries;
     if (selected.length === 0) {
-        INSPECTOR_DOM_CACHE.delete(container);
-        const fragment = documentObject.createDocumentFragment();
-        fragment.appendChild(
-            ui.components.createEmptyState(documentObject, {
-                className: scope.className("inspector-empty"),
-                title: "Select a file or folder to view details.",
-            })
-        );
-        container.replaceChildren(fragment);
+        renderEmptyInspector(documentObject, ui, scope, container);
         return;
     }
 
     if (selected.length > 1) {
-        INSPECTOR_DOM_CACHE.delete(container);
-        const fragment = documentObject.createDocumentFragment();
-        renderMultiSelectionInspector(documentObject, ui, scope, fragment, selected);
-        container.replaceChildren(fragment);
+        renderMultiSelectionInspector(documentObject, ui, scope, container, selected);
         return;
     }
 
@@ -64,7 +54,6 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
         primaryButton: built.primaryButton,
         primaryLabelNode: built.primaryLabelNode,
         rootElement: built.rootElement,
-        selectedAppId: activeApp ? activeApp.id : null,
         signature,
     });
 }
@@ -310,6 +299,17 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
 }
 
 /**
+ * Returns true when `container` already holds the mounted DOM matching static cache `signature`.
+ * @param {HTMLElement} container Mounted inspector container.
+ * @param {string} signature Static cache signature (`"empty"` or `"multi:..."`).
+ * @returns {boolean}
+ */
+function hasMatchingStaticCache(container, signature) {
+    const cached = INSPECTOR_DOM_CACHE.get(container);
+    return Boolean(cached && cached.signature === signature && getFirstElementChild(container) === cached.rootElement);
+}
+
+/**
  * Returns true when `entry` represents an item currently inside Trash.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Candidate entry.
  * @returns {boolean}
@@ -319,27 +319,46 @@ function isEntryTrashed(entry) {
 }
 
 /**
- * Renders multi-selection summary inside the Details inspector.
+ * Renders and caches the empty-selection Details inspector state.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {DocumentFragment} fragment Destination fragment.
+ * @param {HTMLElement} container Destination inspector container.
+ */
+function renderEmptyInspector(documentObject, ui, scope, container) {
+    const signature = "empty";
+    if (hasMatchingStaticCache(container, signature)) {
+        return;
+    }
+    const emptyState = ui.components.createEmptyState(documentObject, {
+        className: scope.className("inspector-empty"),
+        title: "Select a file or folder to view details.",
+    });
+    container.replaceChildren(emptyState);
+    INSPECTOR_DOM_CACHE.set(container, {
+        appSelect: null,
+        primaryButton: null,
+        primaryLabelNode: null,
+        rootElement: emptyState,
+        signature,
+    });
+}
+
+/**
+ * Renders and caches the multi-selection summary inside the Details inspector.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
+ * @param {HTMLElement} container Destination inspector container.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Selected entries.
  */
-function renderMultiSelectionInspector(documentObject, ui, scope, fragment, entries) {
-    let totalBytes = 0;
-    let folderCount = 0;
-    let fileCount = 0;
-    for (const entry of entries) {
-        if (entry.isDir) {
-            folderCount += 1;
-            continue;
-        }
-        fileCount += 1;
-        if (typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) && entry.sizeBytes > 0) {
-            totalBytes += entry.sizeBytes;
-        }
+function renderMultiSelectionInspector(documentObject, ui, scope, container, entries) {
+    const { fileCount, folderCount, totalBytes } = computeSelectionByteSummary(entries);
+    const signature = `multi:${entries.length}:${folderCount}:${fileCount}:${totalBytes}`;
+    if (hasMatchingStaticCache(container, signature)) {
+        return;
     }
+    const fragment = documentObject.createDocumentFragment();
     const summaryTitle = ui.dom.createElement(documentObject, "div", {
         className: scope.className("inspector-title"),
         textContent: `${entries.length} items selected`,
@@ -349,6 +368,14 @@ function renderMultiSelectionInspector(documentObject, ui, scope, fragment, entr
         textContent: `${folderCount} folders · ${fileCount} files · ${formatFileSize(totalBytes)}`,
     });
     fragment.append(summaryTitle, detail);
+    container.replaceChildren(fragment);
+    INSPECTOR_DOM_CACHE.set(container, {
+        appSelect: null,
+        primaryButton: null,
+        primaryLabelNode: null,
+        rootElement: summaryTitle,
+        signature,
+    });
 }
 
 /**
@@ -398,8 +425,7 @@ function tryUpdateCachedInspector(container, signature, entry, activeApp) {
     if (cached.appSelect !== null && !container.contains(cached.appSelect)) {
         return false;
     }
-    const nextAppId = activeApp ? activeApp.id : null;
-    const nextSelectValue = nextAppId ?? "";
+    const nextSelectValue = activeApp ? activeApp.id : "";
     if (cached.appSelect !== null && cached.appSelect.value !== nextSelectValue) {
         cached.appSelect.value = nextSelectValue;
         syncSelectOptionsSelection(cached.appSelect, nextSelectValue);
@@ -410,7 +436,6 @@ function tryUpdateCachedInspector(container, signature, entry, activeApp) {
             cached.primaryLabelNode.textContent = nextLabel;
         }
     }
-    cached.selectedAppId = nextAppId;
     return true;
 }
 
@@ -420,7 +445,6 @@ function tryUpdateCachedInspector(container, signature, entry, activeApp) {
  *   primaryButton: HTMLButtonElement | null,
  *   primaryLabelNode: HTMLElement | null,
  *   rootElement: HTMLElement,
- *   selectedAppId: string | null,
  *   signature: string,
  * }} InspectorDomCacheEntry
  */

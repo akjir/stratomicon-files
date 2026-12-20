@@ -7,6 +7,7 @@ import test from "node:test";
 import { MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import { createInitialExplorerState } from "../ui/file_browser_controller.js";
+import { createPaneLoader } from "../ui/file_browser_loader.js";
 import {
     buildEmptyPaneContextMenu,
     buildEntryContextMenu,
@@ -14,8 +15,15 @@ import {
     buildSidebarPlaceContextMenu,
     buildTabContextMenu,
 } from "../ui/file_browser_menus.js";
-import { createExplorerLocation } from "../ui/file_browser_model.js";
+import { createExplorerLocation, getExplorerTabState } from "../ui/file_browser_model.js";
 import { createFileOperations } from "../ui/file_browser_ops.js";
+import { copyPathText, createMoveUndoAction } from "../ui/file_browser_ops_helpers.js";
+import {
+    clearRefreshTimer,
+    createPaneRuntimeState,
+    resetPaneRuntimeState,
+    trimPaneRuntimeCaches,
+} from "../ui/file_browser_state.js";
 import {
     buildStubEntry,
     buildUndoMoveRecords,
@@ -2095,5 +2103,1146 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
     const refreshesBeforeRecentsPaste = opsHarness.getRefreshCount();
     await opsHarness.ops.paste("left");
     assert.equal(opsHarness.getRefreshCount(), refreshesBeforeRecentsPaste);
+});
+
+function assertSectionItemsFrozen(section) {
+    assert.equal(Object.isFrozen(section), true, `section ${section.title} must be frozen`);
+    assert.equal(Object.isFrozen(section.items), true, `section ${section.title} items must be frozen`);
+    for (const item of section.items) {
+        assert.equal(Object.isFrozen(item), true, `shortcut item "${item.description}" must be frozen`);
+        assert.equal(Object.isFrozen(item.keys), true, `shortcut keys for "${item.description}" must be frozen`);
+    }
+}
+
+function findShortcutItem(catalog, sectionTitle, description) {
+    const section = catalog.find((candidate) => candidate.title === sectionTitle);
+    assert.ok(section, `expected shortcut section "${sectionTitle}"`);
+    const item = section.items.find((candidate) => candidate.description === description);
+    assert.ok(item, `expected shortcut "${description}" in section "${sectionTitle}"`);
+    return item;
+}
+
+function assertCopyPathMenuBehavior(entry, isTrashView, selectedPair) {
+    const { actions, calls } = createMenuActionRecorder();
+    const baseOptions = {
+        actions,
+        canPaste: false,
+        capabilities: makeCapabilities(),
+        isPinned: false,
+        isSplit: false,
+        isTrashView,
+        openWithApps: [],
+        paneId: "left",
+    };
+
+    const singleMenu = buildEntryContextMenu(entry, {
+        ...baseOptions,
+        selectedEntries: [entry],
+    });
+    const singleItem = findMenuItem(singleMenu, "Copy path");
+    assert.ok(singleItem, `single-selection menu (trash=${isTrashView}, dir=${entry.isDir}) must show "Copy path"`);
+    assert.equal(findMenuItem(singleMenu, "Copy paths"), null);
+    assert.equal(singleItem.shortcut, "Ctrl+Shift+C");
+    singleItem.onSelect();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].name, "copyPath");
+    assert.strictEqual(calls[0].args[0], entry, "single-selection Copy path must pass the single entry object");
+
+    calls.length = 0;
+    const multiMenu = buildEntryContextMenu(entry, {
+        ...baseOptions,
+        selectedEntries: selectedPair,
+    });
+    const multiItem = findMenuItem(multiMenu, "Copy paths");
+    assert.ok(multiItem, `multi-selection menu (trash=${isTrashView}, dir=${entry.isDir}) must show "Copy paths"`);
+    assert.equal(findMenuItem(multiMenu, "Copy path"), null);
+    assert.equal(multiItem.shortcut, "Ctrl+Shift+C");
+    multiItem.onSelect();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].name, "copyPath");
+    assert.strictEqual(
+        calls[0].args[0],
+        selectedPair,
+        "multi-selection Copy paths must pass the selectedEntries array"
+    );
+}
+
+test("buildShortcutsCatalog includes newly added shortcuts and stays deeply frozen", () => {
+    const catalog = buildShortcutsCatalog();
+    assert.equal(Object.isFrozen(catalog), true);
+    for (const section of catalog) {
+        assertSectionItemsFrozen(section);
+    }
+
+    const inlineExpand = findShortcutItem(catalog, "MOVING AROUND", "Expand or collapse inline folder");
+    assert.deepEqual(inlineExpand.keys, ["Shift", "→", "/", "←"]);
+
+    const addressComplete = findShortcutItem(catalog, "MOVING AROUND", "Complete path in address bar");
+    assert.deepEqual(addressComplete.keys, ["Tab"]);
+    assert.equal(addressComplete.note, "while editing path");
+
+    const typeAhead = findShortcutItem(catalog, "MOVING AROUND", "Jump to matching name");
+    assert.deepEqual(typeAhead.keys, []);
+    assert.equal(typeAhead.note, "type characters");
+
+    const tabSwitch = findShortcutItem(catalog, "MOVING AROUND", "Next or previous tab");
+    assert.deepEqual(tabSwitch.keys, ["Ctrl", "Tab", "/", "Ctrl", "Shift", "Tab"]);
+
+    const newFile = findShortcutItem(catalog, "FILES", "New file");
+    assert.deepEqual(newFile.keys, ["Ctrl", "Alt", "N"]);
+
+    const openTerminal = findShortcutItem(catalog, "FILES", "Open terminal here");
+    assert.deepEqual(openTerminal.keys, ["Ctrl", "Shift", "↵"]);
+
+    const refreshPane = findShortcutItem(catalog, "VIEW", "Refresh current pane");
+    assert.deepEqual(refreshPane.keys, ["Ctrl", "R"]);
+});
+
+test("buildEmptyPaneContextMenu exposes shortcut hints for New file, Open terminal here, and Refresh", () => {
+    const { actions } = createMenuActionRecorder();
+    const menu = buildEmptyPaneContextMenu({
+        actions,
+        canOpenTerminal: true,
+        canPaste: false,
+        canWrite: true,
+        capabilities: makeCapabilities(),
+        currentDirPath: "/home/stefan",
+        isSplit: false,
+        paneId: "left",
+        showHidden: false,
+    });
+
+    assert.equal(findMenuItem(menu, "New file")?.shortcut, "Ctrl+Alt+N");
+    assert.equal(findMenuItem(menu, "Open terminal here")?.shortcut, "Ctrl+Shift+↵");
+    assert.equal(findMenuItem(menu, "Refresh")?.shortcut, "Ctrl+R");
+});
+
+test("buildEntryContextMenu gates Open containing folder on flag, callback, and non-Trash views", () => {
+    const { actions } = createMenuActionRecorder();
+    const revealCalls = [];
+    const actionsWithReveal = {
+        ...actions,
+        openContainingFolder: (paneId, entry) => revealCalls.push({ entry, paneId }),
+    };
+    const fileEntry = makeEntry({ name: "report.md", path: "/home/stefan/docs/report.md" });
+    const folderEntry = makeEntry({ isDir: true, name: "specs", path: "/home/stefan/docs/specs" });
+    const trashedFile = makeEntry({
+        name: "deleted.md",
+        originalPath: "/home/stefan/docs/deleted.md",
+        path: "/trash/deleted.md",
+        trashId: "trash-1",
+    });
+    const baseOptions = {
+        canPaste: false,
+        capabilities: makeCapabilities(),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "right",
+    };
+
+    // File with flag + callback renders and invokes openContainingFolder.
+    const fileWithReveal = buildEntryContextMenu(fileEntry, {
+        ...baseOptions,
+        actions: actionsWithReveal,
+        selectedEntries: [fileEntry],
+        showRevealContainingFolder: true,
+    });
+    const fileRevealItem = findMenuItem(fileWithReveal, "Open containing folder");
+    assert.ok(fileRevealItem, "file menu must include Open containing folder when flag and callback are set");
+    fileRevealItem.onSelect();
+    assert.deepEqual(revealCalls, [{ entry: fileEntry, paneId: "right" }]);
+
+    // Folder with flag + callback renders and invokes openContainingFolder.
+    revealCalls.length = 0;
+    const folderWithReveal = buildEntryContextMenu(folderEntry, {
+        ...baseOptions,
+        actions: actionsWithReveal,
+        selectedEntries: [folderEntry],
+        showRevealContainingFolder: true,
+    });
+    const folderRevealItem = findMenuItem(folderWithReveal, "Open containing folder");
+    assert.ok(folderRevealItem, "folder menu must include Open containing folder when flag and callback are set");
+    folderRevealItem.onSelect();
+    assert.deepEqual(revealCalls, [{ entry: folderEntry, paneId: "right" }]);
+
+    // Flag false or omitted omits Open containing folder for files and folders.
+    const fileFlagFalse = buildEntryContextMenu(fileEntry, {
+        ...baseOptions,
+        actions: actionsWithReveal,
+        selectedEntries: [fileEntry],
+        showRevealContainingFolder: false,
+    });
+    const folderFlagOmitted = buildEntryContextMenu(folderEntry, {
+        ...baseOptions,
+        actions: actionsWithReveal,
+        selectedEntries: [folderEntry],
+    });
+    assert.equal(findMenuItem(fileFlagFalse, "Open containing folder"), null);
+    assert.equal(findMenuItem(folderFlagOmitted, "Open containing folder"), null);
+
+    // Flag true without openContainingFolder callback omits the item.
+    const fileNoCallback = buildEntryContextMenu(fileEntry, {
+        ...baseOptions,
+        actions,
+        selectedEntries: [fileEntry],
+        showRevealContainingFolder: true,
+    });
+    const folderNoCallback = buildEntryContextMenu(folderEntry, {
+        ...baseOptions,
+        actions,
+        selectedEntries: [folderEntry],
+        showRevealContainingFolder: true,
+    });
+    assert.equal(findMenuItem(fileNoCallback, "Open containing folder"), null);
+    assert.equal(findMenuItem(folderNoCallback, "Open containing folder"), null);
+
+    // Trash view always omits Open containing folder even with flag and callback present.
+    const trashWithReveal = buildEntryContextMenu(trashedFile, {
+        ...baseOptions,
+        actions: actionsWithReveal,
+        isTrashView: true,
+        selectedEntries: [trashedFile],
+        showRevealContainingFolder: true,
+    });
+    assert.equal(findMenuItem(trashWithReveal, "Open containing folder"), null);
+});
+
+test("buildEntryContextMenu switches between Copy path and Copy paths across file, folder, and Trash menus", () => {
+    const fileA = makeEntry({ name: "a.txt", path: "/home/stefan/a.txt" });
+    const fileB = makeEntry({ name: "b.txt", path: "/home/stefan/b.txt" });
+    const folderA = makeEntry({ isDir: true, name: "dir-a", path: "/home/stefan/dir-a" });
+    const folderB = makeEntry({ isDir: true, name: "dir-b", path: "/home/stefan/dir-b" });
+    const trashA = makeEntry({
+        name: "old-a.txt",
+        originalPath: "/home/stefan/old-a.txt",
+        path: "/trash/old-a.txt",
+        trashId: "t-a",
+    });
+    const trashB = makeEntry({
+        name: "old-b.txt",
+        originalPath: "/home/stefan/old-b.txt",
+        path: "/trash/old-b.txt",
+        trashId: "t-b",
+    });
+
+    assertCopyPathMenuBehavior(fileA, false, [fileA, fileB]);
+    assertCopyPathMenuBehavior(folderA, false, [folderA, folderB]);
+    assertCopyPathMenuBehavior(trashA, true, [trashA, trashB]);
+});
+
+test("fileOps.copyPath handles single entry, multi-entry arrays, Trash originalPath, and empty/null inputs", async () => {
+    const harness = createOpsHarness();
+    const fileA = makeEntry({ name: "alpha.txt", path: "/home/stefan/alpha.txt" });
+    const fileB = makeEntry({ name: "beta.txt", path: "/home/stefan/beta.txt" });
+    const trashedWithOrigin = makeEntry({
+        name: "gone.txt",
+        originalPath: "/home/stefan/docs/gone.txt",
+        path: "/trash/gone.txt",
+        trashId: "t-1",
+    });
+    const trashedWithoutOrigin = makeEntry({
+        name: "orphan.txt",
+        originalPath: null,
+        path: "/trash/orphan.txt",
+        trashId: "t-2",
+    });
+
+    // Empty, null, undefined, and invalid array inputs are no-ops.
+    await harness.ops.copyPath(null);
+    await harness.ops.copyPath(undefined);
+    await harness.ops.copyPath([]);
+    await harness.ops.copyPath(/** @type {any} */ ([null, undefined, "invalid", []]));
+    assert.equal(harness.clipboardWritten.length, 0);
+    assert.equal(harness.statuses.length, 0);
+
+    // Single entry copies path and emits "Copied path: <path>".
+    await harness.ops.copyPath(fileA);
+    assert.equal(harness.clipboardWritten[0], "/home/stefan/alpha.txt");
+    assert.equal(harness.statuses[0].message, "Copied path: /home/stefan/alpha.txt");
+    assert.equal(harness.statuses[0].tone, "info");
+
+    // Multi-entry array joins resolved paths with "\n" (resolving Trash entries via originalPath) and emits count toast.
+    await harness.ops.copyPath([fileA, fileB, trashedWithOrigin]);
+    assert.equal(
+        harness.clipboardWritten[1],
+        "/home/stefan/alpha.txt\n/home/stefan/beta.txt\n/home/stefan/docs/gone.txt"
+    );
+    assert.equal(harness.statuses[1].message, "Copied 3 paths.");
+    assert.equal(harness.statuses[1].tone, "info");
+
+    // Single Trash entry resolves originalPath when present and falls back to entry.path when absent.
+    await harness.ops.copyPath(trashedWithOrigin);
+    assert.equal(harness.clipboardWritten[2], "/home/stefan/docs/gone.txt");
+    assert.equal(harness.statuses[2].message, "Copied path: /home/stefan/docs/gone.txt");
+
+    await harness.ops.copyPath(trashedWithoutOrigin);
+    assert.equal(harness.clipboardWritten[3], "/trash/orphan.txt");
+    assert.equal(harness.statuses[3].message, "Copied path: /trash/orphan.txt");
+});
+
+test("copyPathText honors custom successMessage across shell.copyText and navigator.clipboard.writeText", async () => {
+    const lifecycleController = new AbortController();
+
+    // 1. shell.copyText path with custom successMessage, default fallback, and false return.
+    const shellStatuses = [];
+    const shellCopies = [];
+    let shellCopyReturn = true;
+    const shellMock = {
+        async copyText(text) {
+            shellCopies.push(text);
+            return shellCopyReturn;
+        },
+    };
+    await copyPathText({
+        globalObject: undefined,
+        lifecycleSignal: lifecycleController.signal,
+        notifyStatus: (message, tone) => shellStatuses.push({ message, tone }),
+        shell: shellMock,
+        successMessage: "Copied 3 paths.",
+        text: "/a\n/b\n/c",
+    });
+    assert.deepEqual(shellCopies, ["/a\n/b\n/c"]);
+    assert.deepEqual(shellStatuses, [{ message: "Copied 3 paths.", tone: "info" }]);
+
+    await copyPathText({
+        globalObject: undefined,
+        lifecycleSignal: lifecycleController.signal,
+        notifyStatus: (message, tone) => shellStatuses.push({ message, tone }),
+        shell: shellMock,
+        text: "/solo",
+    });
+    assert.deepEqual(shellStatuses[1], { message: "Copied path: /solo", tone: "info" });
+
+    shellCopyReturn = false;
+    await copyPathText({
+        globalObject: undefined,
+        lifecycleSignal: lifecycleController.signal,
+        notifyStatus: (message, tone) => shellStatuses.push({ message, tone }),
+        shell: shellMock,
+        successMessage: "Copied 3 paths.",
+        text: "/a\n/b\n/c",
+    });
+    assert.deepEqual(shellStatuses[2], {
+        message: "Clipboard is unavailable in this environment.",
+        tone: "warn",
+    });
+
+    // 2. navigator.clipboard.writeText fallback path with custom successMessage and default fallback.
+    const navigatorStatuses = [];
+    const navigatorCopies = [];
+    const navigatorGlobal = {
+        navigator: {
+            clipboard: {
+                async writeText(text) {
+                    navigatorCopies.push(text);
+                },
+            },
+        },
+    };
+    await copyPathText({
+        globalObject: navigatorGlobal,
+        lifecycleSignal: lifecycleController.signal,
+        notifyStatus: (message, tone) => navigatorStatuses.push({ message, tone }),
+        shell: null,
+        successMessage: "Copied 2 paths.",
+        text: "/x\n/y",
+    });
+    assert.deepEqual(navigatorCopies, ["/x\n/y"]);
+    assert.deepEqual(navigatorStatuses, [{ message: "Copied 2 paths.", tone: "info" }]);
+
+    await copyPathText({
+        globalObject: navigatorGlobal,
+        lifecycleSignal: lifecycleController.signal,
+        notifyStatus: (message, tone) => navigatorStatuses.push({ message, tone }),
+        shell: null,
+        successMessage: "",
+        text: "/only",
+    });
+    assert.deepEqual(navigatorStatuses[1], { message: "Copied path: /only", tone: "info" });
+});
+
+// --- Section D: Wave 6A Track 6A-3 Regression Tests ---
+
+test("buildSidebarPlaceContextMenu omits trailing separator for Home and Vault places", () => {
+    const { actions } = createMenuActionRecorder();
+    const homeMenu = buildSidebarPlaceContextMenu(
+        { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+        {
+            actions,
+            canTrash: true,
+            canWrite: true,
+            capabilities: makeCapabilities(),
+            isHome: true,
+            isPinned: false,
+        }
+    );
+    assert.equal(homeMenu.length, 2);
+    assert.notEqual(homeMenu[homeMenu.length - 1]?.type, "separator", "Home place menu must not end in separator");
+
+    const vaultHomeMenu = buildSidebarPlaceContextMenu(
+        { icon: "home", id: "vault-root", kind: "home", label: "Vault", path: "" },
+        {
+            actions,
+            canTrash: false,
+            canWrite: true,
+            capabilities: makeCapabilities({ mode: "vault" }),
+            isHome: true,
+            isPinned: false,
+        }
+    );
+    assert.equal(vaultHomeMenu.length, 2);
+    assert.notEqual(
+        vaultHomeMenu[vaultHomeMenu.length - 1]?.type,
+        "separator",
+        "Vault place menu must not end in separator"
+    );
+});
+
+test("buildEntryContextMenu guards Copy paths, empty selection batch items, Open with submenu, and Reveal containing folder", () => {
+    const { actions, calls } = createMenuActionRecorder();
+    const actionsWithReveal = {
+        ...actions,
+        openContainingFolder: () => {},
+    };
+    const fileA = makeEntry({ name: "a.txt", path: "/home/stefan/a.txt" });
+    const fileB = makeEntry({ name: "b.txt", path: "/home/stefan/b.txt" });
+    const fileC = makeEntry({ name: "c.txt", path: "/home/stefan/c.txt" });
+
+    // 1. Copy paths targets entry when right-clicked entry is NOT part of multi-selection.
+    const unselectedRightClickMenu = buildEntryContextMenu(fileA, {
+        actions,
+        canPaste: false,
+        capabilities: makeCapabilities(),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "left",
+        selectedEntries: [fileB, fileC],
+    });
+    const copySingleItem = findMenuItem(unselectedRightClickMenu, "Copy path");
+    assert.ok(copySingleItem, "right-clicking unselected entry must show Copy path, not Copy paths");
+    assert.equal(findMenuItem(unselectedRightClickMenu, "Copy paths"), null);
+    copySingleItem.onSelect();
+    assert.strictEqual(calls[0].args[0], fileA);
+
+    // Copy paths matches cloned entry objects by path equality.
+    calls.length = 0;
+    const clonedSelected = [{ ...fileA }, fileB];
+    const matchedByPathMenu = buildEntryContextMenu(fileA, {
+        actions,
+        canPaste: false,
+        capabilities: makeCapabilities(),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "left",
+        selectedEntries: clonedSelected,
+    });
+    const copyMultiItem = findMenuItem(matchedByPathMenu, "Copy paths");
+    assert.ok(copyMultiItem, "matching entry path in multi-selection must show Copy paths");
+    copyMultiItem.onSelect();
+    assert.strictEqual(calls[0].args[0], clonedSelected);
+
+    // 2. Empty selectedEntries disables Duplicate, Copy, Cut, opposite-pane transfers, Compress, and Trash.
+    const emptyBatchMenu = buildEntryContextMenu(fileA, {
+        actions,
+        canPaste: false,
+        capabilities: makeCapabilities(),
+        isPinned: false,
+        isSplit: true,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "left",
+        selectedEntries: [],
+    });
+    assert.equal(findMenuItem(emptyBatchMenu, "Duplicate")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Copy")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Cut")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Copy to opposite pane")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Move to opposite pane")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Compress")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Trash")?.disabled, true);
+
+    // 3. Open with submenu is disabled when canOpenWith is false in system mode.
+    const openDisabledMenu = buildEntryContextMenu(fileA, {
+        actions,
+        canPaste: false,
+        capabilities: makeCapabilities({ canOpenWith: false }),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [{ id: "nvim", isDefault: true, name: "Neovim" }],
+        paneId: "left",
+        selectedEntries: [fileA],
+    });
+    assert.equal(findMenuItem(openDisabledMenu, "Open with Neovim")?.disabled, true);
+    assert.equal(findMenuItem(openDisabledMenu, "Open with")?.disabled, true);
+
+    // 4. Open containing folder rejects trashed entries (even outside Trash view) and rootless entries.
+    const trashedOutsideTrashView = buildEntryContextMenu(
+        makeEntry({ name: "old.txt", originalPath: "/home/stefan/old.txt", path: "/trash/old.txt", trashId: "t-9" }),
+        {
+            actions: actionsWithReveal,
+            canPaste: false,
+            capabilities: makeCapabilities(),
+            isPinned: false,
+            isSplit: false,
+            isTrashView: false,
+            openWithApps: [],
+            paneId: "left",
+            selectedEntries: [],
+            showRevealContainingFolder: true,
+        }
+    );
+    assert.equal(findMenuItem(trashedOutsideTrashView, "Open containing folder"), null);
+
+    const posixRootReveal = buildEntryContextMenu(makeEntry({ isDir: true, name: "/", path: "/" }), {
+        actions: actionsWithReveal,
+        canPaste: false,
+        capabilities: makeCapabilities(),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "left",
+        selectedEntries: [],
+        showRevealContainingFolder: true,
+    });
+    assert.equal(findMenuItem(posixRootReveal, "Open containing folder"), null);
+
+    const winDriveReveal = buildEntryContextMenu(makeEntry({ isDir: true, name: "C:\\", path: "C:\\" }), {
+        actions: actionsWithReveal,
+        canPaste: false,
+        capabilities: makeCapabilities({ pathSeparator: "\\", platform: "windows" }),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "left",
+        selectedEntries: [],
+        showRevealContainingFolder: true,
+    });
+    assert.equal(findMenuItem(winDriveReveal, "Open containing folder"), null);
+
+    const vaultRootReveal = buildEntryContextMenu(makeEntry({ isDir: true, name: "Vault", path: "" }), {
+        actions: actionsWithReveal,
+        canPaste: false,
+        capabilities: makeCapabilities({ mode: "vault" }),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "left",
+        selectedEntries: [],
+        showRevealContainingFolder: true,
+    });
+    assert.equal(findMenuItem(vaultRootReveal, "Open containing folder"), null);
+
+    const vaultTopFileReveal = buildEntryContextMenu(makeEntry({ name: "note.md", path: "note.md" }), {
+        actions: actionsWithReveal,
+        canPaste: false,
+        capabilities: makeCapabilities({ mode: "vault" }),
+        isPinned: false,
+        isSplit: false,
+        isTrashView: false,
+        openWithApps: [],
+        paneId: "left",
+        selectedEntries: [],
+        showRevealContainingFolder: true,
+    });
+    assert.ok(findMenuItem(vaultTopFileReveal, "Open containing folder"), "Vault root file still has parent ''");
+});
+
+test("copyPath strips control/BiDi chars, deduplicates originalPath, rejects {}, bounds toast; copyPathText honors pre-abort", async () => {
+    const harness = createOpsHarness();
+
+    // 1. Malformed {} entry is ignored instead of copying homeLabel.
+    await harness.ops.copyPath(/** @type {any} */ ({}));
+    await harness.ops.copyPath(/** @type {any} */ ([{}, { path: 123 }]));
+    assert.equal(harness.clipboardWritten.length, 0);
+    assert.equal(harness.statuses.length, 0);
+
+    // 2. Genuine Vault root folder preserves homeLabel.
+    const vaultHarness = createOpsHarness({
+        capabilities: makeCapabilities({ homeLabel: "Vault", mode: "vault" }),
+    });
+    await vaultHarness.ops.copyPath(makeEntry({ isDir: true, name: "Vault", path: "" }));
+    assert.deepEqual(vaultHarness.clipboardWritten, ["Vault"]);
+
+    // 3. Strips control/BiDi chars and deduplicates shared originalPath.
+    const dirtyTrashedA = makeEntry({
+        name: "doc.txt",
+        originalPath: "/home/stefan/\u202edoc\u0007.txt\n",
+        path: "/trash/1",
+        trashId: "t-1",
+    });
+    const dirtyTrashedB = makeEntry({
+        name: "doc.txt",
+        originalPath: "/home/stefan/doc.txt",
+        path: "/trash/2",
+        trashId: "t-2",
+    });
+    await harness.ops.copyPath([dirtyTrashedA, dirtyTrashedB, /** @type {any} */ ({})]);
+    assert.equal(harness.clipboardWritten[0], "/home/stefan/doc.txt");
+    assert.equal(harness.statuses[0].message, "Copied path: /home/stefan/doc.txt");
+
+    // 4. Long single path keeps full clipboard text (up to 4096) while bounding toast preview to <= 200 chars.
+    const longPath = `/home/stefan/${"a".repeat(300)}.txt`;
+    await harness.ops.copyPath(makeEntry({ name: "long.txt", path: longPath }));
+    assert.equal(harness.clipboardWritten[1], longPath);
+    assert.equal(harness.statuses[1].message.length <= 200, true, "single-path toast must stay <= 200 chars");
+    assert.ok(harness.statuses[1].message.startsWith("Copied path: /home/stefan/"));
+
+    // 5. Caps count at 2000 paths and total joined text at 262,144 chars.
+    const hugeBatch = Array.from({ length: 2050 }, (_, index) =>
+        makeEntry({ name: `f-${index}.txt`, path: `/p/${index}` })
+    );
+    await harness.ops.copyPath(hugeBatch);
+    assert.equal(harness.clipboardWritten[2].split("\n").length, 2000);
+    assert.equal(harness.statuses[2].message, "Copied 2000 paths.");
+
+    const longBatch = Array.from({ length: 100 }, (_, index) =>
+        makeEntry({ name: `big-${index}.txt`, path: `/long/${index}/${"z".repeat(3000)}` })
+    );
+    await harness.ops.copyPath(longBatch);
+    assert.equal(harness.clipboardWritten[3].length <= 262_144, true, "joined clipboard text must stay <= 262,144 chars");
+    assert.equal(harness.clipboardWritten[3].split("\n").length < 100, true);
+
+    // 6. copyPathText returns immediately when pre-aborted (no clipboard write, no status toast) and sanitizes message.
+    const abortedController = new AbortController();
+    abortedController.abort();
+    let abortedShellCalled = false;
+    const abortedStatuses = [];
+    await copyPathText({
+        globalObject: {},
+        lifecycleSignal: abortedController.signal,
+        notifyStatus: (message, tone) => abortedStatuses.push({ message, tone }),
+        shell: {
+            async copyText() {
+                abortedShellCalled = true;
+                return true;
+            },
+        },
+        text: "/never",
+    });
+    await copyPathText({
+        globalObject: {},
+        lifecycleSignal: abortedController.signal,
+        notifyStatus: (message, tone) => abortedStatuses.push({ message, tone }),
+        shell: null,
+        text: "/never",
+    });
+    assert.equal(abortedShellCalled, false);
+    assert.equal(abortedStatuses.length, 0);
+
+    const cleanStatuses = [];
+    await copyPathText({
+        globalObject: undefined,
+        lifecycleSignal: new AbortController().signal,
+        notifyStatus: (message, tone) => cleanStatuses.push({ message, tone }),
+        shell: { async copyText() { return true; } },
+        successMessage: `Copied\u202e\u0007 ${"x".repeat(300)}`,
+        text: "/ok",
+    });
+    assert.equal(cleanStatuses[0].message.includes("\u202e"), false);
+    assert.equal(cleanStatuses[0].message.includes("\u0007"), false);
+    assert.equal(cleanStatuses[0].message.length <= 240, true);
+});
+
+test("operations abort cleanly when state.historyEpoch changes across await (mid-modal Vault switch)", async () => {
+    const fileA = makeEntry({ name: "a.txt", path: "/home/stefan/a.txt" });
+    let renameCalls = 0;
+    let createCalls = 0;
+    let deleteCalls = 0;
+    let compressCalls = 0;
+    let onBeforeRefreshCalled = false;
+
+    const harness = createOpsHarness({
+        adapter: {
+            async compressEntries() {
+                compressCalls += 1;
+            },
+            async createFile() {
+                createCalls += 1;
+            },
+            async deletePermanently() {
+                deleteCalls += 1;
+            },
+            async moveEntries(entries, targetDir) {
+                harness.state.historyEpoch += 1;
+                const ok = entries.map((entry) => ({
+                    destinationPath: `${targetDir}/${entry.name}`,
+                    errorCode: null,
+                    sourcePath: entry.path,
+                    status: "ok",
+                }));
+                return { failed: [], outcomes: ok, skipped: [], succeeded: ok };
+            },
+            async renameEntry() {
+                renameCalls += 1;
+                harness.state.historyEpoch += 1;
+                return null;
+            },
+        },
+    });
+
+    // 1. executeTransfer mid-await epoch change skips undo push, onBeforeRefresh, status, and refresh.
+    await harness.ops.executeTransfer([fileA], "/dest", "move", {
+        onBeforeRefresh: () => {
+            onBeforeRefreshCalled = true;
+        },
+    });
+    assert.equal(harness.state.undoStack.length, 0);
+    assert.equal(onBeforeRefreshCalled, false);
+    assert.equal(harness.statuses.length, 0);
+    assert.equal(harness.getRefreshCount(), 0);
+
+    // 2. renameEntry epoch change during prompt skips adapter.renameEntry; during renameEntry skips undo/focus/refresh.
+    harness.overlays.prompt = async () => {
+        harness.state.historyEpoch += 1;
+        return "renamed.txt";
+    };
+    assert.equal(await harness.ops.renameEntry("left", fileA), null);
+    assert.equal(renameCalls, 0);
+
+    harness.overlays.prompt = async () => "renamed.txt";
+    assert.equal(await harness.ops.renameEntry("left", fileA), null);
+    assert.equal(renameCalls, 1);
+    assert.equal(harness.state.undoStack.length, 0);
+    assert.equal(harness.state.panes.left.pendingFocusPath, null);
+    assert.equal(harness.getRefreshCount(), 0);
+
+    // 3. createFile epoch change during prompt OR statPath probe skips adapter.createFile.
+    harness.overlays.prompt = async () => {
+        harness.state.historyEpoch += 1;
+        return "fresh.txt";
+    };
+    await harness.ops.createFile("left");
+    assert.equal(createCalls, 0);
+
+    let duplicateEpochCalls = 0;
+    const statEpochHarness = createOpsHarness({
+        adapter: {
+            async createFile() {
+                createCalls += 1;
+            },
+            async duplicateEntries() {
+                duplicateEpochCalls += 1;
+                return ["a copy.txt"];
+            },
+            async listDirectory() {
+                statEpochHarness.state.historyEpoch += 1;
+                return { entries: [], parentPath: null, path: "docs", truncated: false };
+            },
+            async statPath() {
+                statEpochHarness.state.historyEpoch += 1;
+                return null;
+            },
+        },
+        capabilities: makeCapabilities({ mode: "vault" }),
+        initialPath: "docs",
+    });
+    statEpochHarness.overlays.prompt = async () => "after-stat.txt";
+    await statEpochHarness.ops.createFile("left");
+    assert.equal(createCalls, 0, "epoch change during statPath must abort before createFile");
+
+    await statEpochHarness.ops.duplicateEntries("left", [makeEntry({ name: "a.txt", path: "docs/a.txt" })]);
+    assert.equal(duplicateEpochCalls, 0, "epoch change during Vault listDirectory must abort before duplicateEntries");
+
+    // 4. deletePermanently epoch change during confirm skips adapter.deletePermanently.
+    harness.overlays.confirm = async () => {
+        harness.state.historyEpoch += 1;
+        return true;
+    };
+    await harness.ops.deletePermanently("left", [fileA]);
+    assert.equal(deleteCalls, 0);
+
+    // 5. compressEntries epoch change during prompt skips adapter.compressEntries.
+    harness.overlays.prompt = async () => {
+        harness.state.historyEpoch += 1;
+        return "pack.zip";
+    };
+    await harness.ops.compressEntries("left", [fileA]);
+    assert.equal(compressCalls, 0);
+
+    // 6. createMoveUndoAction stops between parentDir groups when shouldContinue returns false.
+    const undoMoveBatches = [];
+    let allowContinue = true;
+    const moveUndoAction = createMoveUndoAction(
+        /** @type {any} */ ({
+            async moveEntries(entries, targetDir) {
+                undoMoveBatches.push({ entries: entries.map((item) => item.path), targetDir });
+                allowContinue = false;
+                const ok = entries.map((item) => ({
+                    destinationPath: `${targetDir}/${item.name}`,
+                    errorCode: null,
+                    sourcePath: item.path,
+                    status: "ok",
+                }));
+                return { failed: [], outcomes: ok, skipped: [], succeeded: ok };
+            },
+        }),
+        [
+            { entry: makeEntry({ name: "a.txt", path: "/s1/a.txt" }), movedPath: "/d/a.txt", parentDir: "/s1" },
+            { entry: makeEntry({ name: "b.txt", path: "/s2/b.txt" }), movedPath: "/d/b.txt", parentDir: "/s2" },
+        ],
+        "/d",
+        () => allowContinue
+    );
+    await moveUndoAction.undo();
+    assert.equal(undoMoveBatches.length, 1, "undo must abort before second parentDir batch when shouldContinue is false");
+
+    // 7. Undo catch suppresses stale error toast when historyEpoch changed before rejection.
+    const statusCountBeforeUndoError = harness.statuses.length;
+    harness.state.undoStack.push({
+        label: "failing-stale",
+        redo: async () => {},
+        undo: async () => {
+            harness.state.historyEpoch += 1;
+            throw new Error("old vault error");
+        },
+    });
+    await harness.ops.runUndo();
+    assert.equal(harness.statuses.length, statusCountBeforeUndoError, "stale epoch undo error must not emit toast");
+});
+
+test("Vault createFile rejects hidden .env via statPath probe, avoids search false collision, and duplicateEntries merges hidden siblings", async () => {
+    const createdFiles = [];
+    const duplicateCalls = [];
+    const hiddenEnv = makeEntry({ isHidden: true, name: ".env", path: "docs/.env" });
+    const hiddenCopy = makeEntry({ isHidden: true, name: "note copy.txt", path: "docs/note copy.txt" });
+    const visibleNote = makeEntry({ name: "note.txt", path: "docs/note.txt" });
+
+    const harness = createOpsHarness({
+        adapter: {
+            async createFile(parent, name) {
+                createdFiles.push({ name, parent });
+            },
+            async duplicateEntries(entries, parentDir, siblingNames) {
+                duplicateCalls.push({ entries: entries.map((item) => item.path), parentDir, siblingNames });
+                return ["note copy 2.txt"];
+            },
+            async listDirectory(dirPath, opts) {
+                if (dirPath === "docs" && opts?.includeHidden) {
+                    return { entries: [visibleNote, hiddenEnv, hiddenCopy], parentPath: "", path: dirPath, truncated: false };
+                }
+                return { entries: [], parentPath: null, path: dirPath, truncated: false };
+            },
+            async statPath(candidatePath) {
+                return candidatePath === "docs/.env" ? hiddenEnv : null;
+            },
+        },
+        capabilities: makeCapabilities({ mode: "vault" }),
+        initialPath: "docs",
+    });
+
+    // 1. Hidden .env is absent from paneState.entries (showHidden: false), yet statPath probe blocks overwrite.
+    harness.state.config.showHidden = false;
+    harness.state.panes.left.entries = [visibleNote];
+    harness.overlays.prompt = async () => ".env";
+    await harness.ops.createFile("left");
+    assert.equal(createdFiles.length, 0, "createFile must not overwrite hidden sibling .env");
+    assert.equal(harness.statuses[harness.statuses.length - 1].message, '".env" already exists in this folder.');
+    assert.equal(harness.statuses[harness.statuses.length - 1].tone, "error");
+
+    // 2. Active search showing sub/report.txt in root "" must NOT block creating root report.txt.
+    navigateTab(
+        harness.state.workspace,
+        "left",
+        createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault")
+    );
+    const rootTab = harness.state.ui.splitWorkspace.getActiveTab(harness.state.workspace, "left");
+    getExplorerTabState(rootTab).searchQuery = "report";
+    harness.state.panes.left.entries = [makeEntry({ name: "report.txt", path: "sub/report.txt" })];
+    let validateError = "not-called";
+    harness.overlays.prompt = async (spec) => {
+        validateError = spec.validate("report.txt");
+        return "report.txt";
+    };
+    await harness.ops.createFile("left");
+    assert.equal(validateError, null, "search result in subfolder must not trigger false collision in root");
+    assert.deepEqual(createdFiles, [{ name: "report.txt", parent: "" }]);
+
+    // 3. Vault duplicateEntries merges hidden siblings from listDirectory({ includeHidden: true }).
+    navigateTab(
+        harness.state.workspace,
+        "left",
+        createExplorerLocation({ kind: "directory", path: "docs", title: "docs" }, "Vault")
+    );
+    harness.state.panes.left.entries = [visibleNote];
+    await harness.ops.duplicateEntries("left", [visibleNote]);
+    assert.equal(duplicateCalls.length, 1);
+    assert.ok(
+        duplicateCalls[0].siblingNames.includes("note copy.txt"),
+        "Vault duplicateEntries must merge hidden siblings to avoid overwrite"
+    );
+});
+
+test("state timers clear searchTimerId and trimPaneRuntimeCaches reports accurate cleared status and prunes mismatched apps", () => {
+    const state = createInitialExplorerState(STRATOMICON_UI);
+    let leftSearchFired = false;
+    let rightFsFired = false;
+    const leftSearchTimer = setTimeout(() => {
+        leftSearchFired = true;
+    }, 60_000);
+    leftSearchTimer.unref?.();
+    const rightFsTimer = setTimeout(() => {
+        rightFsFired = true;
+    }, 60_000);
+    rightFsTimer.unref?.();
+    state.panes.left.searchTimerId = leftSearchTimer;
+    state.panes.right.fsRefreshTimerId = rightFsTimer;
+
+    try {
+        clearRefreshTimer(state);
+        assert.equal(state.panes.left.searchTimerId === null, true, "clearRefreshTimer must clear searchTimerId");
+        assert.equal(state.panes.right.fsRefreshTimerId === null, true);
+        assert.equal(leftSearchFired, false);
+        assert.equal(rightFsFired, false);
+    } finally {
+        clearTimeout(leftSearchTimer);
+        clearTimeout(rightFsTimer);
+    }
+
+    // resetPaneRuntimeState clears both fsRefreshTimerId and searchTimerId.
+    const pane = createPaneRuntimeState(STRATOMICON_UI);
+    const paneSearchTimer = setTimeout(() => {}, 60_000);
+    paneSearchTimer.unref?.();
+    const paneFsTimer = setTimeout(() => {}, 60_000);
+    paneFsTimer.unref?.();
+    pane.searchTimerId = paneSearchTimer;
+    pane.fsRefreshTimerId = paneFsTimer;
+    try {
+        resetPaneRuntimeState(pane, STRATOMICON_UI.selection.clearSelection);
+        assert.equal(pane.searchTimerId === null, true, "resetPaneRuntimeState must clear searchTimerId");
+        assert.equal(pane.fsRefreshTimerId === null, true, "resetPaneRuntimeState must clear fsRefreshTimerId");
+    } finally {
+        clearTimeout(paneSearchTimer);
+        clearTimeout(paneFsTimer);
+    }
+
+    // trimPaneRuntimeCaches returns false when already empty on inactive pane, true when clearing cache.
+    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, "left");
+    assert.equal(trimPaneRuntimeCaches(pane, tab, false), false, "empty inactive pane must return false");
+
+    pane.expandedChildren.set("/dir", [makeEntry({ path: "/dir/a.txt" })]);
+    assert.equal(trimPaneRuntimeCaches(pane, tab, false), true, "populated inactive pane must return true");
+    assert.equal(pane.expandedChildren.size, 0);
+    assert.equal(trimPaneRuntimeCaches(pane, tab, false), false, "second trim on empty inactive pane must return false");
+
+    // Active pane prunes openWithApps* when openWithAppsPath does not match selectedIds, preserves when matching.
+    pane.selection.selectedIds.add("/home/stefan/selected.txt");
+    pane.openWithApps = [{ id: "nvim", isDefault: true, name: "Neovim" }];
+    pane.openWithAppsPath = "/home/stefan/other.txt";
+    pane.selectedOpenWithAppId = "nvim";
+    assert.equal(trimPaneRuntimeCaches(pane, tab, true), true, "mismatched openWithAppsPath must be pruned");
+    assert.equal(pane.openWithApps.length, 0);
+    assert.equal(pane.openWithAppsPath, null);
+    assert.equal(pane.selectedOpenWithAppId, null);
+
+    pane.openWithApps = [{ id: "nvim", isDefault: true, name: "Neovim" }];
+    pane.openWithAppsPath = "/home/stefan/selected.txt";
+    assert.equal(trimPaneRuntimeCaches(pane, tab, true), false, "matching single-selection apps cache must remain");
+    assert.equal(pane.openWithAppsPath, "/home/stefan/selected.txt");
+
+    // Dead pendingRestoreSplit field is removed from initial explorer state.
+    assert.equal(Object.hasOwn(state, "pendingRestoreSplit"), false);
+});
+
+test("createPaneLoader keeps pinned places overlapping host places, filters cross-mode pins, folds Windows case, and aligns MAX_TREE_DEPTH", async () => {
+    // 1. Places: pinning Documents (overlapping rawPlaces), filtering Vault pins in System mode, Windows case-folding.
+    const sysState = createInitialExplorerState(STRATOMICON_UI);
+    sysState.capabilities = makeCapabilities({
+        homeLabel: "Stefan",
+        homePath: "C:\\Users\\Stefan",
+        mode: "system",
+        pathSeparator: "\\",
+        platform: "windows",
+    });
+    sysState.config.hiddenPlaces = ["c:/users/stefan/music"];
+    sysState.config.pinnedPaths = [
+        "C:\\Users\\Stefan\\Documents",
+        "c:/users/stefan/documents",
+        "vault-only-folder",
+    ];
+    const sysListedDirs = [];
+    const sysLoader = createPaneLoader({
+        adapter: /** @type {any} */ ({
+            async cancelJob() {
+                return false;
+            },
+            async listDirectory(dirPath) {
+                sysListedDirs.push(dirPath);
+                if (dirPath === "C:\\Users\\Stefan") {
+                    return {
+                        entries: [makeEntry({ isDir: true, name: "Docs", path: "C:\\Users\\Stefan\\Docs" })],
+                        parentPath: "C:\\Users",
+                        path: dirPath,
+                        truncated: false,
+                    };
+                }
+                return {
+                    entries: [makeEntry({ name: "readme.txt", path: `${dirPath}\\readme.txt` })],
+                    parentPath: "C:\\Users\\Stefan",
+                    path: dirPath,
+                    truncated: false,
+                };
+            },
+            async listOpenWithApps() {
+                return [];
+            },
+            async listPlaces() {
+                return [
+                    { icon: "home", id: "home", kind: "home", label: "Stefan", path: "C:\\Users\\Stefan" },
+                    { icon: "documents", id: "docs", kind: "user_dir", label: "Documents", path: "C:\\Users\\Stefan\\Documents" },
+                    { icon: "music", id: "music", kind: "user_dir", label: "Music", path: "C:\\Users\\Stefan\\Music" },
+                ];
+            },
+            async unwatchDirectory() {},
+            async watchDirectory() {
+                return null;
+            },
+        }),
+        getSelected: () => [],
+        isActiveOwner: () => true,
+        isInitialized: () => true,
+        lifecycleSignal: new AbortController().signal,
+        logWarning: () => {},
+        notifyStatus: () => {},
+        renderPaneOnly: () => {},
+        resolveViewMode: () => "list",
+        state: sysState,
+        syncSelectionView: () => {},
+    });
+
+    await sysLoader.refreshPlaces();
+    assert.equal(
+        sysState.places.some((place) => place.id === "music"),
+        false,
+        "hiddenPlaces must fold Windows drive casing"
+    );
+    const pinnedPlaces = sysState.places.filter((place) => place.kind === "pinned");
+    assert.deepEqual(
+        pinnedPlaces.map((place) => place.path),
+        ["C:\\Users\\Stefan\\Documents"],
+        "pinned Documents must still appear as pinned, deduped case-insensitively, with cross-mode Vault pin filtered out"
+    );
+
+    // Vault mode: pinning a top-level Vault folder still emits kind: "pinned" and filters System pins.
+    const vaultState = createInitialExplorerState(STRATOMICON_UI);
+    vaultState.capabilities = makeCapabilities({ homeLabel: "Vault", homePath: "", mode: "vault" });
+    vaultState.config.pinnedPaths = ["docs", "/home/stefan/Documents"];
+    const vaultLoader = createPaneLoader({
+        adapter: /** @type {any} */ ({
+            async cancelJob() { return false; },
+            async listDirectory() { return { entries: [], parentPath: null, path: "", truncated: false }; },
+            async listOpenWithApps() { return []; },
+            async listPlaces() {
+                return [
+                    { icon: "home", id: "vault-root", kind: "home", label: "Vault", path: "" },
+                    { icon: "folder", id: "folder:docs", kind: "user_dir", label: "docs", path: "docs" },
+                ];
+            },
+            async unwatchDirectory() {},
+            async watchDirectory() { return null; },
+        }),
+        getSelected: () => [],
+        isActiveOwner: () => true,
+        isInitialized: () => true,
+        lifecycleSignal: new AbortController().signal,
+        logWarning: () => {},
+        notifyStatus: () => {},
+        renderPaneOnly: () => {},
+        resolveViewMode: () => "list",
+        state: vaultState,
+        syncSelectionView: () => {},
+    });
+    await vaultLoader.refreshPlaces();
+    assert.deepEqual(
+        vaultState.places.filter((place) => place.kind === "pinned").map((place) => place.path),
+        ["docs"],
+        "pinned Vault top-level folder must emit kind: pinned and filter cross-mode System pin"
+    );
+
+    // Windows drive case-folding in collectReachableExpandedDirs + isAncestryExpanded.
+    navigateTab(
+        sysState.workspace,
+        "left",
+        createExplorerLocation({ kind: "directory", path: "C:\\Users\\Stefan", title: "Stefan" }, "Stefan"),
+        { replaceHistory: true }
+    );
+    const sysTab = sysState.ui.splitWorkspace.getActiveTab(sysState.workspace, "left");
+    getExplorerTabState(sysTab).expandedDirs.add("c:/users/stefan/docs");
+    await sysLoader.refreshPane("left");
+    assert.ok(
+        sysListedDirs.includes("c:/users/stefan/docs"),
+        "expanded Windows subtree with differing case must stay reachable"
+    );
+
+    // 2. MAX_TREE_DEPTH (8): folder at depth 8 is NOT fetched and NOT marked expanded: true.
+    const depthState = createInitialExplorerState(STRATOMICON_UI);
+    depthState.capabilities = makeCapabilities({ mode: "vault" });
+    const depthListed = [];
+    const depthSegments = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];
+    const depthPaths = depthSegments.map((_, index) => depthSegments.slice(0, index + 1).join("/"));
+    const depthLoader = createPaneLoader({
+        adapter: /** @type {any} */ ({
+            async cancelJob() {
+                return false;
+            },
+            async listDirectory(dirPath) {
+                depthListed.push(dirPath);
+                if (dirPath === "") {
+                    return { entries: [makeEntry({ isDir: true, name: "d0", path: "d0" })], parentPath: null, path: "", truncated: false };
+                }
+                const idx = depthPaths.indexOf(dirPath);
+                if (idx >= 0 && idx + 1 < depthPaths.length) {
+                    const nextName = depthSegments[idx + 1];
+                    return {
+                        entries: [makeEntry({ isDir: true, name: nextName, path: depthPaths[idx + 1] })],
+                        parentPath: idx === 0 ? "" : depthPaths[idx - 1],
+                        path: dirPath,
+                        truncated: false,
+                    };
+                }
+                return { entries: [], parentPath: null, path: dirPath, truncated: false };
+            },
+            async listOpenWithApps() {
+                return [];
+            },
+            async listPlaces() {
+                return [];
+            },
+            async unwatchDirectory() {},
+            async watchDirectory() {
+                return null;
+            },
+        }),
+        getSelected: () => [],
+        isActiveOwner: () => true,
+        isInitialized: () => true,
+        lifecycleSignal: new AbortController().signal,
+        logWarning: () => {},
+        notifyStatus: () => {},
+        renderPaneOnly: () => {},
+        resolveViewMode: () => "list",
+        state: depthState,
+        syncSelectionView: () => {},
+    });
+    const depthTab = depthState.ui.splitWorkspace.getActiveTab(depthState.workspace, "left");
+    for (const path of depthPaths) {
+        getExplorerTabState(depthTab).expandedDirs.add(path);
+    }
+    await depthLoader.refreshPane("left");
+    assert.equal(depthListed.includes(depthPaths[7]), true, "depth 7 folder should still expand");
+    assert.equal(depthListed.includes(depthPaths[8]), false, "depth 8 folder must NOT fetch children beyond MAX_TREE_DEPTH");
+    const depth8Row = depthState.panes.left.visibleRows.find((row) => row.entry.path === depthPaths[8]);
+    assert.ok(depth8Row, "depth 8 row should render");
+    assert.equal(depth8Row.depth, 8);
+    assert.equal(depth8Row.expanded, false, "depth 8 row must NOT be marked expanded: true");
 });
 

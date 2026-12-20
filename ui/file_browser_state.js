@@ -3,7 +3,7 @@
 
 /**
  * Monomorphic runtime state constructors, `O(1)` visible-row indexing and selection lookups,
- * tab navigation snapshots/rollback, and focus-path resolution for `stratomicon-files`.
+ * tab navigation snapshots/rollback, cache trimming, and focus-path resolution for `stratomicon-files`.
  */
 
 import {
@@ -18,7 +18,22 @@ import {
 } from "./file_browser_model.js";
 
 /**
- * Clears any queued coalesced reactive refresh timers stored on `state`.
+ * Clears pending per-pane filesystem-watch and search debounce timers on `paneState`.
+ * @param {PaneRuntimeState} paneState Mutable pane runtime state.
+ */
+export function clearPaneTimers(paneState) {
+    if (paneState.fsRefreshTimerId !== null) {
+        clearTimeout(paneState.fsRefreshTimerId);
+        paneState.fsRefreshTimerId = null;
+    }
+    if (paneState.searchTimerId !== null) {
+        clearTimeout(paneState.searchTimerId);
+        paneState.searchTimerId = null;
+    }
+}
+
+/**
+ * Clears queued refresh, session-save, memory-trim, and per-pane watcher/search timers stored on `state`.
  * @param {ExplorerRuntimeState} state Mutable explorer state.
  */
 export function clearRefreshTimer(state) {
@@ -26,13 +41,16 @@ export function clearRefreshTimer(state) {
         clearTimeout(state.refreshTimerId);
         state.refreshTimerId = null;
     }
-    for (const paneId of /** @type {Array<ViewportPaneId>} */ (["left", "right"])) {
-        const timerId = state.panes[paneId].fsRefreshTimerId;
-        if (timerId !== null) {
-            clearTimeout(timerId);
-            state.panes[paneId].fsRefreshTimerId = null;
-        }
+    if (state.sessionSaveTimerId !== null) {
+        clearTimeout(state.sessionSaveTimerId);
+        state.sessionSaveTimerId = null;
     }
+    if (state.trimMemoryTimerId !== null) {
+        clearTimeout(state.trimMemoryTimerId);
+        state.trimMemoryTimerId = null;
+    }
+    clearPaneTimers(state.panes.left);
+    clearPaneTimers(state.panes.right);
 }
 
 /**
@@ -100,9 +118,12 @@ export function createInitialExplorerState(ui) {
         redoStack: [],
         refreshTimerId: null,
         rightInspectorRefs: null,
+        sessionRestoreApplied: false,
+        sessionSaveTimerId: null,
         settingsRefs: null,
         startSplitApplied: false,
         statusNode: null,
+        trimMemoryTimerId: null,
         ui,
         undoStack: [],
         workspace: ui.splitWorkspace.createSplitWorkspace(
@@ -127,6 +148,7 @@ export function createInitialExplorerState(ui) {
 export function createPaneRuntimeState(ui) {
     return {
         activeSearchJobId: null,
+        addressCompletion: createAddressCompletionState(),
         editingAddress: false,
         entries: [],
         expandedChildren: new Map(),
@@ -233,6 +255,17 @@ export function indexVisibleRows(paneState, rows) {
 }
 
 /**
+ * Clears address-bar tab-completion candidates and bumps the completion epoch for `paneState`.
+ * @param {PaneRuntimeState} paneState Mutable pane runtime state.
+ */
+export function resetAddressCompletionState(paneState) {
+    paneState.addressCompletion.epoch += 1;
+    paneState.addressCompletion.candidates = [];
+    paneState.addressCompletion.index = -1;
+    paneState.addressCompletion.seedInput = null;
+}
+
+/**
  * Resets transient explorer tab state when `splitWorkspace` navigates, steps history, or reuses a tab.
  * @param {UiWorkspaceTab} tab Mutated workspace tab.
  * @param {UiWorkspaceLocation} _location Target location.
@@ -254,6 +287,7 @@ export function resetExplorerTabOnNavigate(tab, _location, reason) {
  * @param {StratomiconUiSelectionApi["clearSelection"]} clearSelection Host selection helper.
  */
 export function resetPaneRuntimeState(paneState, clearSelection) {
+    clearPaneTimers(paneState);
     paneState.refreshEpoch += 1;
     paneState.openWithAppsEpoch += 1;
     paneState.editingAddress = false;
@@ -268,6 +302,7 @@ export function resetPaneRuntimeState(paneState, clearSelection) {
     paneState.pendingFocusPath = null;
     paneState.selectedOpenWithAppId = null;
     paneState.truncated = false;
+    resetAddressCompletionState(paneState);
     clearSelection(paneState.selection);
 }
 
@@ -365,6 +400,72 @@ export function snapshotTabAndSelection(tab, paneState) {
 }
 
 /**
+ * Trims transient pane caches on idle or viewport hide while keeping visible active-pane state intact.
+ * @param {PaneRuntimeState} paneState Mutable pane runtime state.
+ * @param {UiWorkspaceTab | null | undefined} tab Active tab for `paneState`, if any.
+ * @param {boolean} isActivePane Whether the plugin currently owns the visible pane.
+ * @returns {boolean}
+ */
+export function trimPaneRuntimeCaches(paneState, tab, isActivePane) {
+    let cleared =
+        paneState.addressCompletion.candidates.length > 0 ||
+        paneState.addressCompletion.seedInput !== null ||
+        paneState.addressCompletion.index !== -1;
+    resetAddressCompletionState(paneState);
+    if (!isActivePane) {
+        const hadAppsCache = clearOpenWithAppsCache(paneState);
+        const hadExpandedCache = paneState.expandedChildren.size > 0;
+        paneState.expandedChildren.clear();
+        return cleared || hadAppsCache || hadExpandedCache;
+    }
+    const expandedDirs = getExplorerTabState(tab).expandedDirs;
+    for (const dirPath of paneState.expandedChildren.keys()) {
+        if (!expandedDirs.has(dirPath)) {
+            paneState.expandedChildren.delete(dirPath);
+            cleared = true;
+        }
+    }
+    const selectionMismatch =
+        paneState.selection.selectedIds.size !== 1 ||
+        (paneState.openWithAppsPath !== null &&
+            !paneState.selection.selectedIds.has(paneState.openWithAppsPath));
+    if (selectionMismatch && clearOpenWithAppsCache(paneState)) {
+        cleared = true;
+    }
+    return cleared;
+}
+
+/**
+ * Clears cached Open With apps for `paneState`, bumps its async epoch, and reports whether cached state existed.
+ * @param {PaneRuntimeState} paneState Mutable pane runtime state.
+ * @returns {boolean}
+ */
+function clearOpenWithAppsCache(paneState) {
+    const hadApps =
+        paneState.openWithApps.length > 0 ||
+        paneState.openWithAppsPath !== null ||
+        paneState.selectedOpenWithAppId !== null;
+    paneState.openWithAppsEpoch += 1;
+    paneState.openWithApps = [];
+    paneState.openWithAppsPath = null;
+    paneState.selectedOpenWithAppId = null;
+    return hadApps;
+}
+
+/**
+ * Creates the monomorphic address-bar tab-completion state for one pane.
+ * @returns {AddressCompletionState}
+ */
+function createAddressCompletionState() {
+    return {
+        candidates: [],
+        epoch: 0,
+        index: -1,
+        seedInput: null,
+    };
+}
+
+/**
  * Returns true when `paneState`'s cached visible-row index matches its current `visibleRows` array.
  * @param {PaneRuntimeState} paneState Candidate pane state.
  * @returns {boolean}
@@ -377,6 +478,15 @@ function isVisibleRowIndexCurrent(paneState) {
         paneState.visibleRowIds.length === paneState.visibleRows.length
     );
 }
+
+/**
+ * @typedef {{
+ *   candidates: Array<string>,
+ *   epoch: number,
+ *   index: number,
+ *   seedInput: string | null,
+ * }} AddressCompletionState
+ */
 
 /**
  * @typedef {{
@@ -394,6 +504,7 @@ function isVisibleRowIndexCurrent(paneState) {
 /**
  * @typedef {{
  *   activeSearchJobId: string | null,
+ *   addressCompletion: AddressCompletionState,
  *   editingAddress: boolean,
  *   entries: Array<import("./fs_adapter.js").ExplorerEntry>,
  *   expandedChildren: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>,
@@ -435,9 +546,12 @@ function isVisibleRowIndexCurrent(paneState) {
  *   redoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
  *   refreshTimerId: ReturnType<typeof setTimeout> | null,
  *   rightInspectorRefs: { body: HTMLElement, root: HTMLElement } | null,
+ *   sessionRestoreApplied: boolean,
+ *   sessionSaveTimerId: ReturnType<typeof setTimeout> | null,
  *   settingsRefs: import("./file_browser_chrome_view.js").SettingsRefs | null,
  *   startSplitApplied: boolean,
  *   statusNode: HTMLElement | null,
+ *   trimMemoryTimerId: ReturnType<typeof setTimeout> | null,
  *   ui: Readonly<StratomiconUiApi>,
  *   undoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
  *   workspace: UiSplitWorkspaceState,

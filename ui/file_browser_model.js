@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure search query parsing (`ext:...`), five-mode sorting, config normalization,
- * file-category classification, and human-readable formatters for `stratomicon-files`.
+ * Explorer location/tab-state helpers, config normalization, selection byte summaries,
+ * human-readable formatters, and explicit re-exports of path and sort helpers for `stratomicon-files`.
  */
 
 import {
@@ -19,51 +19,62 @@ import {
     isSafeSystemPath,
     isSafeVaultRelativePath,
     isSameOrDescendantPath,
+    isWithinScalarLimit,
     joinDirectoryPath,
+    normalizePathCompareKey,
     normalizePathForCompare,
     resolveImmediateChildPath,
     stripControlCharacters,
 } from "./file_browser_paths.js";
+import {
+    classifyFileCategory,
+    computeEntryDisplaySubpath,
+    computeSearchRelativePath,
+    createReadonlyStringSet,
+    defaultSortDirectionForField,
+    matchesSearchFilter,
+    normalizeSortDirection,
+    normalizeSortField,
+    parseSearchQuery,
+    resolveLowercaseExtension,
+    sortEntries,
+    splitHighlightSegments,
+    toggleSortDirection,
+    VALID_SORT_DIRECTIONS,
+    VALID_SORT_FIELDS,
+} from "./file_browser_sort.js";
 
-const ARCHIVE_EXTENSIONS = Object.freeze(new Set(["7z", "bz2", "gz", "nomp", "rar", "tar", "xz", "zip"]));
-const AUDIO_EXTENSIONS = Object.freeze(new Set(["aac", "flac", "m4a", "mp3", "ogg", "opus", "wav"]));
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const BYTES_PER_KB = 1024;
 const BYTES_PER_MB = 1024 * 1024;
-const CODE_EXTENSIONS = Object.freeze(
-    new Set([
-        "c", "cc", "cpp", "css", "go", "h", "hpp", "html", "java", "js", "json", "jsx",
-        "kt", "mjs", "py", "qml", "rs", "sh", "sql", "toml", "ts", "tsx", "xml", "yaml", "yml",
-    ])
-);
-const DOCUMENT_EXTENSIONS = Object.freeze(new Set(["csv", "doc", "docx", "md", "odt", "rtf", "txt"]));
-const IMAGE_EXTENSIONS = Object.freeze(
-    new Set(["avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "svg", "webp"])
-);
-const INTERNAL_SORT_FIELDS = new Set(["name", "kind", "newest", "oldest", "size"]);
 const INTERNAL_VIEW_MODES = new Set(["list", "grid", "columns"]);
+const MAX_CONFIG_PATH_SCALARS = 512;
 const MAX_ERROR_LENGTH = 240;
 const MAX_PINNED_LIST = 64;
-const MAX_QUERY_LENGTH = 160;
-const VIDEO_EXTENSIONS = Object.freeze(new Set(["avi", "mkv", "mov", "mp4", "webm"]));
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
-const WINDOWS_SYSTEM_ROOT_PATTERN = /^[A-Za-z]:[\\/]/;
 
 export const OPTION_FOLDERS_FIRST = "folders_first";
 export const OPTION_HIDDEN_PLACES = "hidden_places";
 export const OPTION_PINNED_PATHS = "pinned_paths";
+export const OPTION_RESTORE_SESSION = "restore_session";
+export const OPTION_SESSION_LEFT_PATH = "session_left_path";
+export const OPTION_SESSION_RIGHT_PATH = "session_right_path";
+export const OPTION_SESSION_SPLIT = "session_split";
 export const OPTION_SHOW_HIDDEN = "show_hidden";
 export const OPTION_SORT_BY = "sort_by";
+export const OPTION_SORT_DIRECTION = "sort_direction";
 export const OPTION_START_SPLIT = "start_split";
 export const OPTION_VIEW_MODE = "view_mode";
 export const PLUGIN_ID = "stratomicon-files";
-export const VALID_SORT_FIELDS = createReadonlyStringSet(INTERNAL_SORT_FIELDS);
 export const VALID_VIEW_MODES = createReadonlyStringSet(INTERNAL_VIEW_MODES);
 export const VIEWPORT_ID = "stratomicon-files:files-browser";
 
 export {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
+    classifyFileCategory,
+    computeEntryDisplaySubpath,
+    computeSearchRelativePath,
+    defaultSortDirectionForField,
     expandHomeShorthand,
     extractBasename,
     extractLocationTitle,
@@ -74,48 +85,22 @@ export {
     isSafeSystemPath,
     isSafeVaultRelativePath,
     isSameOrDescendantPath,
+    isWithinScalarLimit,
     joinDirectoryPath,
+    matchesSearchFilter,
+    normalizePathCompareKey,
     normalizePathForCompare,
+    normalizeSortDirection,
+    normalizeSortField,
+    parseSearchQuery,
     resolveImmediateChildPath,
+    sortEntries,
+    splitHighlightSegments,
     stripControlCharacters,
+    toggleSortDirection,
+    VALID_SORT_DIRECTIONS,
+    VALID_SORT_FIELDS,
 };
-
-/**
- * Classifies an explorer entry into a canonical file-type category for icons and SVG placeholders.
- * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.
- * @returns {"archive" | "audio" | "code" | "document" | "folder" | "generic" | "image" | "nom" | "pdf" | "video"}
- */
-export function classifyFileCategory(entry) {
-    if (entry?.isDir) {
-        return "folder";
-    }
-    const extension = resolveLowercaseExtension(entry);
-    if (extension === "nom") {
-        return "nom";
-    }
-    if (extension === "pdf") {
-        return "pdf";
-    }
-    if (IMAGE_EXTENSIONS.has(extension)) {
-        return "image";
-    }
-    if (ARCHIVE_EXTENSIONS.has(extension)) {
-        return "archive";
-    }
-    if (AUDIO_EXTENSIONS.has(extension)) {
-        return "audio";
-    }
-    if (VIDEO_EXTENSIONS.has(extension)) {
-        return "video";
-    }
-    if (CODE_EXTENSIONS.has(extension)) {
-        return "code";
-    }
-    if (DOCUMENT_EXTENSIONS.has(extension)) {
-        return "document";
-    }
-    return "generic";
-}
 
 /**
  * Creates a deep defensive copy of `ExplorerTabState` for split-tab cloning and rollback snapshots.
@@ -136,6 +121,35 @@ export function cloneExplorerTabState(rawState) {
                 ? /** @type {"columns" | "grid" | "list"} */ (rawViewMode)
                 : null,
     };
+}
+
+/**
+ * Aggregates file count, folder count, and total file byte size across selected entries.
+ * Ignores directory sizes and non-finite, negative, or non-numeric `sizeBytes`.
+ * @param {Iterable<{ isDir?: boolean, sizeBytes?: unknown }> | null | undefined} entries Selected explorer entries.
+ * @returns {{ fileCount: number, folderCount: number, totalBytes: number }}
+ */
+export function computeSelectionByteSummary(entries) {
+    let fileCount = 0;
+    let folderCount = 0;
+    let totalBytes = 0;
+    if (!entries || typeof entries !== "object" || typeof entries[Symbol.iterator] !== "function") {
+        return { fileCount, folderCount, totalBytes };
+    }
+    for (const entry of entries) {
+        if (!entry || typeof entry !== "object") {
+            continue;
+        }
+        if (entry.isDir) {
+            folderCount += 1;
+            continue;
+        }
+        fileCount += 1;
+        if (typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) && entry.sizeBytes > 0) {
+            totalBytes += entry.sizeBytes;
+        }
+    }
+    return { fileCount, folderCount, totalBytes };
 }
 
 /**
@@ -184,57 +198,6 @@ export function createExplorerTabState() {
         searchQuery: "",
         viewMode: null,
     };
-}
-
-/**
- * Returns the typed plugin-owned `ExplorerTabState` on `tab.state`, initializing if missing.
- * @param {UiWorkspaceTab | null | undefined} tab Workspace tab record.
- * @returns {ExplorerTabState}
- */
-export function getExplorerTabState(tab) {
-    if (!tab || typeof tab !== "object") {
-        return createExplorerTabState();
-    }
-    const existing = tab.state;
-    if (
-        existing &&
-        typeof existing === "object" &&
-        existing.expandedDirs instanceof Set &&
-        typeof existing.searchOpen === "boolean" &&
-        typeof existing.searchQuery === "string"
-    ) {
-        return /** @type {ExplorerTabState} */ (existing);
-    }
-    const normalized = cloneExplorerTabState(existing);
-    tab.state = normalized;
-    return normalized;
-}
-
-/**
- * Reads the remembered focused entry path from `splitWorkspace.getHistoryState(workspace, paneId)`.
- * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @returns {string | null}
- */
-export function getTabFocusPath(splitWorkspace, workspace, paneId) {
-    const stored = splitWorkspace.getHistoryState(workspace, paneId);
-    return typeof stored === "string" && stored.length > 0 ? stored : null;
-}
-
-/**
- * Stores the focused entry path in `splitWorkspace.setHistoryState(workspace, paneId, ...)`.
- * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @param {string | null} focusPath Focused item path to remember, or `null` to clear.
- */
-export function setTabFocusPath(splitWorkspace, workspace, paneId, focusPath) {
-    splitWorkspace.setHistoryState(
-        workspace,
-        paneId,
-        typeof focusPath === "string" && focusPath.length > 0 ? focusPath : null
-    );
 }
 
 /**
@@ -375,32 +338,41 @@ export function formatPluginError(error) {
 }
 
 /**
- * Tests whether an entry matches a parsed Folio-style search filter (`name` and `ext:a,b`),
- * excluding `rootPath` ancestor prefixes from path matching when `rootPath` is provided.
- * @param {{ extension?: string, isDir?: boolean, name: string, path: string }} entry Candidate entry.
- * @param {ParsedSearchQuery} parsedQuery Parsed search query.
- * @param {string} [rootPath] Optional active search root path excluded from path matching.
- * @returns {boolean}
+ * Returns the typed plugin-owned `ExplorerTabState` on `tab.state`, initializing if missing.
+ * @param {UiWorkspaceTab | null | undefined} tab Workspace tab record.
+ * @returns {ExplorerTabState}
  */
-export function matchesSearchFilter(entry, parsedQuery, rootPath = "") {
-    if (parsedQuery.extensions.length > 0) {
-        if (entry.isDir) {
-            return false;
-        }
-        const extension = resolveLowercaseExtension(entry);
-        if (!parsedQuery.extensions.includes(extension)) {
-            return false;
-        }
+export function getExplorerTabState(tab) {
+    if (!tab || typeof tab !== "object") {
+        return createExplorerTabState();
     }
-    if (parsedQuery.nameQuery.length > 0) {
-        const nameLower = typeof entry.name === "string" ? entry.name.toLowerCase() : "";
-        if (nameLower.includes(parsedQuery.nameQuery)) {
-            return true;
-        }
-        const relativePath = computeSearchRelativePath(entry.path, rootPath);
-        return relativePath.toLowerCase().includes(parsedQuery.nameQuery);
+    const existing = tab.state;
+    if (
+        existing &&
+        typeof existing === "object" &&
+        existing.expandedDirs instanceof Set &&
+        typeof existing.searchOpen === "boolean" &&
+        typeof existing.searchQuery === "string" &&
+        (existing.viewMode === null ||
+            (typeof existing.viewMode === "string" && INTERNAL_VIEW_MODES.has(existing.viewMode)))
+    ) {
+        return /** @type {ExplorerTabState} */ (existing);
     }
-    return true;
+    const normalized = cloneExplorerTabState(existing);
+    tab.state = normalized;
+    return normalized;
+}
+
+/**
+ * Reads the remembered focused entry path from `splitWorkspace.getHistoryState(workspace, paneId)`.
+ * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
+ * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @returns {string | null}
+ */
+export function getTabFocusPath(splitWorkspace, workspace, paneId) {
+    const stored = splitWorkspace.getHistoryState(workspace, paneId);
+    return typeof stored === "string" && stored.length > 0 ? stored : null;
 }
 
 /**
@@ -414,8 +386,13 @@ export function normalizeConfigOptions(rawConfig) {
         foldersFirst: true,
         hiddenPlaces: [],
         pinnedPaths: [],
+        restoreSession: false,
+        sessionLeftPath: null,
+        sessionRightPath: null,
+        sessionSplit: false,
         showHidden: false,
         sortBy: "name",
+        sortDirection: "asc",
         startSplit: false,
         viewMode: "list",
     };
@@ -423,27 +400,21 @@ export function normalizeConfigOptions(rawConfig) {
         return defaults;
     }
     const record = /** @type {Record<string, unknown>} */ (rawConfig);
+    const sortBy = normalizeSortField(readOwnValue(record, OPTION_SORT_BY));
     return {
         foldersFirst: readOwnBool(record, OPTION_FOLDERS_FIRST, true),
         hiddenPlaces: readOwnSafePathList(record, OPTION_HIDDEN_PLACES),
         pinnedPaths: readOwnSafePathList(record, OPTION_PINNED_PATHS),
+        restoreSession: readOwnBool(record, OPTION_RESTORE_SESSION, false),
+        sessionLeftPath: readOwnSafeSessionPath(record, OPTION_SESSION_LEFT_PATH),
+        sessionRightPath: readOwnSafeSessionPath(record, OPTION_SESSION_RIGHT_PATH),
+        sessionSplit: readOwnBool(record, OPTION_SESSION_SPLIT, false),
         showHidden: readOwnBool(record, OPTION_SHOW_HIDDEN, false),
-        sortBy: normalizeSortField(readOwnValue(record, OPTION_SORT_BY)),
+        sortBy,
+        sortDirection: normalizeSortDirection(readOwnValue(record, OPTION_SORT_DIRECTION), sortBy),
         startSplit: readOwnBool(record, OPTION_START_SPLIT, false),
         viewMode: normalizeViewMode(readOwnValue(record, OPTION_VIEW_MODE)),
     };
-}
-
-/**
- * Normalizes a sort key into one of `"name"`, `"kind"`, `"newest"`, `"oldest"`, or `"size"`.
- * @param {unknown} rawSort Raw sort key.
- * @returns {"kind" | "name" | "newest" | "oldest" | "size"}
- */
-export function normalizeSortField(rawSort) {
-    if (typeof rawSort === "string" && INTERNAL_SORT_FIELDS.has(rawSort)) {
-        return /** @type {"kind" | "name" | "newest" | "oldest" | "size"} */ (rawSort);
-    }
-    return "name";
 }
 
 /**
@@ -459,186 +430,18 @@ export function normalizeViewMode(rawMode) {
 }
 
 /**
- * Parses a Folio-style search query supporting name terms and `ext:jpg,png` extension lists.
- * @param {unknown} rawQuery User search input.
- * @returns {ParsedSearchQuery}
+ * Stores the focused entry path in `splitWorkspace.setHistoryState(workspace, paneId, ...)`.
+ * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
+ * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @param {string | null} focusPath Focused item path to remember, or `null` to clear.
  */
-export function parseSearchQuery(rawQuery) {
-    const cleaned =
-        typeof rawQuery === "string"
-            ? stripControlCharacters(rawQuery.trim(), MAX_QUERY_LENGTH).trim()
-            : "";
-    if (cleaned.length === 0) {
-        return { extensions: [], nameQuery: "", raw: "" };
-    }
-    const nameTokens = [];
-    const extensionSet = new Set();
-    for (const token of cleaned.split(/\s+/)) {
-        if (token.toLowerCase().startsWith("ext:")) {
-            collectExtensionTokens(token.slice(4), extensionSet);
-        } else if (token.length > 0) {
-            nameTokens.push(token.toLowerCase());
-        }
-    }
-    return {
-        extensions: [...extensionSet],
-        nameQuery: nameTokens.join(" "),
-        raw: cleaned,
-    };
-}
-
-/**
- * Returns a new deterministically sorted copy of `entries` respecting `sortBy` and `foldersFirst`.
- * Precomputes sort keys once per entry (`O(N)`) before sorting to avoid repeated allocations.
- * @template {{ extension?: string, isDir: boolean, modifiedAtMs?: number | null, name: string, path: string, sizeBytes?: number }} T
- * @param {ReadonlyArray<T>} entries Input directory entries.
- * @param {{ foldersFirst?: boolean, sortBy?: string }} [options] Sort options.
- * @returns {Array<T>}
- */
-export function sortEntries(entries, options = {}) {
-    if (entries.length <= 1) {
-        return [...entries];
-    }
-    const foldersFirst = options.foldersFirst !== false;
-    const sortBy = normalizeSortField(options.sortBy);
-    const decorated = new Array(entries.length);
-    for (let index = 0; index < entries.length; index += 1) {
-        decorated[index] = decorateEntryForSort(entries[index], sortBy);
-    }
-    decorated.sort((left, right) => compareDecoratedEntries(left, right, sortBy, foldersFirst));
-    const sorted = new Array(decorated.length);
-    for (let index = 0; index < decorated.length; index += 1) {
-        sorted[index] = decorated[index].entry;
-    }
-    return sorted;
-}
-
-/**
- * Adds sanitized comma-separated extension filters into `targetSet`.
- * @param {string} rawList Comma-separated extension list after `ext:`.
- * @param {Set<string>} targetSet Destination extension set.
- */
-function collectExtensionTokens(rawList, targetSet) {
-    for (const part of rawList.split(",")) {
-        const normalized = part.replace(/^\.+/, "").trim().toLowerCase();
-        if (normalized.length > 0 && normalized.length <= 32) {
-            targetSet.add(normalized);
-        }
-    }
-}
-
-/**
- * Compares two pre-decorated sort records using `sortBy`, `foldersFirst`, and deterministic tie-breakers.
- * @template {{ isDir: boolean, path: string }} T
- * @param {DecoratedSortEntry<T>} left Left sort record.
- * @param {DecoratedSortEntry<T>} right Right sort record.
- * @param {"kind" | "name" | "newest" | "oldest" | "size"} sortBy Active sort field.
- * @param {boolean} foldersFirst Whether folders always precede files.
- * @returns {number}
- */
-function compareDecoratedEntries(left, right, sortBy, foldersFirst) {
-    if (foldersFirst && left.entry.isDir !== right.entry.isDir) {
-        return left.entry.isDir ? -1 : 1;
-    }
-    if (sortBy === "size" && right.sortSize !== left.sortSize) {
-        return right.sortSize - left.sortSize;
-    }
-    if (sortBy === "newest" || sortBy === "oldest") {
-        if (left.hasTime !== right.hasTime) {
-            return left.hasTime ? -1 : 1;
-        }
-        if (left.hasTime && left.sortTime !== right.sortTime) {
-            return sortBy === "newest" ? right.sortTime - left.sortTime : left.sortTime - right.sortTime;
-        }
-    }
-    if (sortBy === "kind" && left.kindKey !== right.kindKey) {
-        return left.kindKey < right.kindKey ? -1 : 1;
-    }
-    if (left.lowerName !== right.lowerName) {
-        return left.lowerName < right.lowerName ? -1 : 1;
-    }
-    const leftPath = typeof left.entry.path === "string" ? left.entry.path : "";
-    const rightPath = typeof right.entry.path === "string" ? right.entry.path : "";
-    return leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0;
-}
-
-/**
- * Computes the search-relative portion of `entryPath` after stripping an optional `rootPath` ancestor prefix.
- * @param {string} entryPath Candidate entry path.
- * @param {string} rootPath Active search root directory path.
- * @returns {string}
- */
-function computeSearchRelativePath(entryPath, rootPath) {
-    if (typeof entryPath !== "string" || entryPath.length === 0) {
-        return "";
-    }
-    if (typeof rootPath !== "string" || rootPath.length === 0) {
-        return entryPath;
-    }
-    const mode = rootPath.startsWith("/") || WINDOWS_SYSTEM_ROOT_PATTERN.test(rootPath) ? "system" : "vault";
-    const normalizedRoot = normalizePathForCompare(rootPath, mode);
-    const normalizedEntry = normalizePathForCompare(entryPath, mode);
-    if (normalizedRoot.length === 0) {
-        return normalizedEntry;
-    }
-    if (mode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedRoot)) {
-        return stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot);
-    }
-    if (normalizedEntry === normalizedRoot) {
-        return "";
-    }
-    const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : `${normalizedRoot}/`;
-    if (normalizedEntry.startsWith(prefix)) {
-        return normalizedEntry.slice(prefix.length);
-    }
-    return normalizedEntry;
-}
-
-/**
- * Wraps an internal `Set<string>` in a frozen read-only facade preventing external mutation.
- * @param {Set<string>} sourceSet Backing string set.
- * @returns {Readonly<{ has: (value: string) => boolean, size: number, values: () => IterableIterator<string>, [Symbol.iterator]: () => IterableIterator<string> }>}
- */
-function createReadonlyStringSet(sourceSet) {
-    return Object.freeze({
-        get size() {
-            return sourceSet.size;
-        },
-        has(value) {
-            return sourceSet.has(value);
-        },
-        values() {
-            return sourceSet.values();
-        },
-        [Symbol.iterator]() {
-            return sourceSet.values();
-        },
-    });
-}
-
-/**
- * Precomputes a monomorphic sort record for one explorer entry.
- * @template {{ extension?: string, isDir: boolean, modifiedAtMs?: number | null, name: string, path: string, sizeBytes?: number }} T
- * @param {T} entry Source entry.
- * @param {"kind" | "name" | "newest" | "oldest" | "size"} sortBy Active sort field.
- * @returns {DecoratedSortEntry<T>}
- */
-function decorateEntryForSort(entry, sortBy) {
-    const hasTime = typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs);
-    const sortSize =
-        typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) && entry.sizeBytes >= 0
-            ? entry.sizeBytes
-            : 0;
-    const kindKey =
-        sortBy === "kind" ? `${classifyFileCategory(entry)}:${resolveLowercaseExtension(entry)}` : "";
-    return {
-        entry,
-        hasTime,
-        kindKey,
-        lowerName: typeof entry.name === "string" ? entry.name.toLowerCase() : "",
-        sortSize,
-        sortTime: hasTime ? /** @type {number} */ (entry.modifiedAtMs) : 0,
-    };
+export function setTabFocusPath(splitWorkspace, workspace, paneId, focusPath) {
+    splitWorkspace.setHistoryState(
+        workspace,
+        paneId,
+        typeof focusPath === "string" && focusPath.length > 0 ? focusPath : null
+    );
 }
 
 /**
@@ -692,15 +495,39 @@ function readOwnSafePathList(record, key) {
     const limit = Math.min(raw.length, MAX_PINNED_LIST);
     for (let index = 0; index < limit; index += 1) {
         const item = raw[index];
-        if (typeof item !== "string" || seen.has(item)) {
+        if (typeof item !== "string" || !isWithinScalarLimit(item, MAX_CONFIG_PATH_SCALARS)) {
             continue;
         }
-        if (isSafeVaultRelativePath(item) || isSafeSystemPath(item)) {
-            seen.add(item);
-            result.push(item);
+        const isSystem = isSafeSystemPath(item);
+        const isVault = !isSystem && isSafeVaultRelativePath(item);
+        if (!isSystem && !isVault) {
+            continue;
         }
+        const compareKey = normalizePathCompareKey(item, isSystem ? "system" : "vault");
+        if (seen.has(compareKey)) {
+            continue;
+        }
+        seen.add(compareKey);
+        result.push(item);
     }
     return result;
+}
+
+/**
+ * Reads a bounded safe vault or system directory path for session restoration, or `null` when absent/invalid.
+ * @param {Record<string, unknown>} record Source config object.
+ * @param {string} key Option key.
+ * @returns {string | null}
+ */
+function readOwnSafeSessionPath(record, key) {
+    const raw = readOwnValue(record, key);
+    if (typeof raw !== "string" || raw.length === 0 || !isWithinScalarLimit(raw, MAX_CONFIG_PATH_SCALARS)) {
+        return null;
+    }
+    if (isSafeVaultRelativePath(raw) || isSafeSystemPath(raw)) {
+        return raw;
+    }
+    return null;
 }
 
 /**
@@ -712,61 +539,6 @@ function readOwnSafePathList(record, key) {
 function readOwnValue(record, key) {
     return Object.hasOwn(record, key) ? record[key] : undefined;
 }
-
-/**
- * Resolves a normalized lowercase extension from an entry object.
- * @param {{ extension?: string, name?: string }} entry Explorer entry.
- * @returns {string}
- */
-function resolveLowercaseExtension(entry) {
-    if (typeof entry?.extension === "string") {
-        const cleaned = entry.extension.replace(/^\.+/, "").toLowerCase();
-        if (cleaned.length > 0) {
-            return cleaned;
-        }
-    }
-    return typeof entry?.name === "string" ? extractLowercaseExtension(entry.name) : "";
-}
-
-/**
- * Strips a Windows drive-path `normalizedRoot` prefix from `normalizedEntry` case-insensitively by segments.
- * @param {string} normalizedEntry Forward-slash normalized entry path.
- * @param {string} normalizedRoot Forward-slash normalized root path.
- * @returns {string}
- */
-function stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot) {
-    const rootParts = normalizedRoot.split("/").filter(Boolean);
-    const entryParts = normalizedEntry.split("/").filter(Boolean);
-    if (entryParts.length < rootParts.length) {
-        return normalizedEntry;
-    }
-    for (let index = 0; index < rootParts.length; index += 1) {
-        if (entryParts[index].toLowerCase() !== rootParts[index].toLowerCase()) {
-            return normalizedEntry;
-        }
-    }
-    return entryParts.slice(rootParts.length).join("/");
-}
-
-/**
- * @template T
- * @typedef {{
- *   entry: T,
- *   hasTime: boolean,
- *   kindKey: string,
- *   lowerName: string,
- *   sortSize: number,
- *   sortTime: number,
- * }} DecoratedSortEntry
- */
-
-/**
- * @typedef {{
- *   extensions: Array<string>,
- *   nameQuery: string,
- *   raw: string,
- * }} ParsedSearchQuery
- */
 
 /**
  * @typedef {{
@@ -782,8 +554,13 @@ function stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot) {
  *   foldersFirst: boolean,
  *   hiddenPlaces: Array<string>,
  *   pinnedPaths: Array<string>,
+ *   restoreSession: boolean,
+ *   sessionLeftPath: string | null,
+ *   sessionRightPath: string | null,
+ *   sessionSplit: boolean,
  *   showHidden: boolean,
  *   sortBy: "kind" | "name" | "newest" | "oldest" | "size",
+ *   sortDirection: "asc" | "desc",
  *   startSplit: boolean,
  *   viewMode: "columns" | "grid" | "list",
  * }} NormalizedPluginConfig

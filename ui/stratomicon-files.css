@@ -256,8 +256,77 @@
 .sf-list-view {
     display: flex;
     flex-direction: column;
-    padding: 8px 12px 16px;
+    padding: 0 12px 16px;
     gap: 1px;
+}
+
+.sf-list-items {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.sf-list-header {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: grid;
+    grid-template-columns: 20px 20px minmax(0, 1fr) 88px 86px;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--border-subtle, var(--border));
+    background: var(--workspace-bg, var(--bg));
+}
+
+.sf-list-header-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 0;
+    padding: 2px 4px;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+}
+
+.sf-list-header-btn-right {
+    justify-content: flex-end;
+    width: 100%;
+}
+
+.sf-list-header-btn:hover:not(:disabled) {
+    color: var(--text);
+}
+
+.sf-list-header-btn-active {
+    color: var(--accent);
+}
+
+.sf-list-header-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.sf-list-header-sort-icon,
+.sf-ui-icon.sf-list-header-sort-icon {
+    width: 12px;
+    height: 12px;
+    flex: 0 0 auto;
+}
+
+.sf-virtual-spacer {
+    grid-column: 1 / -1;
+    width: 100%;
+    pointer-events: none;
+    flex: 0 0 auto;
 }
 
 .sf-list-row {
@@ -265,7 +334,9 @@
     grid-template-columns: 20px 20px minmax(0, 1fr) 88px 86px;
     align-items: center;
     gap: 8px;
+    flex: 0 0 auto;
     height: 30px;
+    scroll-margin-top: 34px;
     padding: 0 10px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
@@ -309,9 +380,37 @@
 
 .sf-row-name,
 .sf-col-name {
+    flex: 0 1 auto;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.sf-row-name-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.sf-row-subpath {
+    flex: 0 100 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--text-muted);
+    opacity: 0.85;
+}
+
+.sf-search-mark {
+    background: var(--warn-soft, var(--accent-soft));
+    color: var(--text);
+    border-radius: var(--radius-sm);
+    padding: 0 1px;
 }
 
 .sf-row-size,
@@ -345,6 +444,40 @@
 
 .sf-item-cut {
     opacity: 0.48;
+}
+
+.sf-item-hidden .sf-row-name,
+.sf-item-hidden .sf-col-name,
+.sf-item-hidden .sf-grid-name,
+.sf-item-hidden .sf-row-icon,
+.sf-item-hidden .sf-grid-thumb {
+    opacity: 0.65;
+}
+
+.sf-entry-flags {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: 0 0 auto;
+    margin-left: 4px;
+}
+
+.sf-entry-flag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    opacity: 0.85;
+}
+
+.sf-entry-flag-exec {
+    color: var(--accent);
+}
+
+.sf-entry-flag-icon,
+.sf-ui-icon.sf-entry-flag-icon {
+    width: 12px;
+    height: 12px;
 }
 
 /* Grid view with SVG folder silhouettes and badged file cards (Folio screenshots 10-47-42, 10-47-51) */
@@ -399,6 +532,22 @@
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     color: var(--text-muted);
+}
+
+.sf-grid-subpath {
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10.5px;
+    color: var(--text-muted);
+}
+
+.sf-grid-flags {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
 }
 
 /* SVG Placeholder graphics */
@@ -473,6 +622,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex: 0 0 auto;
     height: 30px;
     padding: 0 8px;
     border-radius: var(--radius-sm);
@@ -530,7 +680,7 @@
 
 .sf-inspector-dl {
     display: grid;
-    grid-template-columns: auto 1fr;
+    grid-template-columns: auto minmax(0, 1fr);
     gap: 8px 16px;
     margin: 0;
     font-size: 12px;
@@ -618,6 +768,7 @@
 .sf-sidebar-list {
     display: flex;
     flex-direction: column;
+    flex: 0 0 auto;
     gap: 2px;
 }
 
@@ -625,6 +776,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    flex: 0 0 auto;
     width: 100%;
     height: 30px;
     padding: 0 10px;
@@ -661,6 +813,28 @@
     white-space: nowrap;
 }
 
+.sf-sidebar-pin-zone {
+    min-height: 28px;
+    border: 1px dashed transparent;
+    border-radius: var(--radius-sm);
+}
+
+.sf-sidebar-pin-hint {
+    padding: 6px 10px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    opacity: 0.8;
+    user-select: none;
+}
+
+.sf-sidebar-item-drop-before {
+    box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.sf-sidebar-item-drop-after {
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
 .sf-left-footer {
     display: flex;
     align-items: center;
@@ -686,6 +860,10 @@
 
 .sf-sort-item:hover:not(:disabled) {
     background: var(--surface-hover);
+}
+
+.sf-sort-item-active {
+    color: var(--accent);
 }
 
 .sf-sort-check {
@@ -776,6 +954,7 @@
     .sf-icon-btn,
     .sf-footer-btn,
     .sf-chevron-btn,
+    .sf-list-header-btn,
     .sf-sidebar-item,
     .sf-sort-item,
     .sf-btn,

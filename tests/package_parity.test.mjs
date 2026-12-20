@@ -33,16 +33,20 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_menu_actions.js",
     "ui/file_browser_menus.js",
     "ui/file_browser_model.js",
+    "ui/file_browser_navigation_helpers.js",
     "ui/file_browser_ops.js",
     "ui/file_browser_ops_helpers.js",
     "ui/file_browser_pane_content.js",
     "ui/file_browser_pane_view.js",
     "ui/file_browser_paths.js",
+    "ui/file_browser_session.js",
     "ui/file_browser_shell_surfaces.js",
     "ui/file_browser_shortcuts.js",
+    "ui/file_browser_sort.js",
     "ui/file_browser_state.js",
     "ui/file_browser_transfer.js",
     "ui/file_browser_ui_helpers.js",
+    "ui/file_browser_virtualizer.js",
     "ui/file_icons.js",
     "ui/fs_adapter.js",
     "ui/fs_adapter_system_codec.js",
@@ -177,6 +181,37 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
     assert.match(ruleset, /\bvalues\s+list\s+grid\s+columns\b/);
     assert.match(ruleset, /\bmin_args\s+1\b/);
     assert.match(ruleset, /\bmax_args\s+64\b/);
+
+    const sortDirectionBlock = ruleset.match(/field\s+sort-direction\s*\{[^{}]*arg\s+1\s*\{[^{}]*\}[^{}]*\}/);
+    assert.ok(sortDirectionBlock, "sort_direction field block must exist");
+    assert.match(sortDirectionBlock[0], /\bname\s+sort_direction\b/);
+    assert.match(sortDirectionBlock[0], /\btype\s+enum\b/);
+    assert.match(sortDirectionBlock[0], /\bvalues\s+asc\s+desc\b/);
+    assert.match(sortDirectionBlock[0], /\bdefault\s+asc\b/);
+
+    const restoreSessionBlock = ruleset.match(/field\s+restore-session\s*\{[^{}]*arg\s+1\s*\{[^{}]*\}[^{}]*\}/);
+    assert.ok(restoreSessionBlock, "restore_session field block must exist");
+    assert.match(restoreSessionBlock[0], /\bname\s+restore_session\b/);
+    assert.match(restoreSessionBlock[0], /\btype\s+bool\b/);
+    assert.match(restoreSessionBlock[0], /\bdefault\s+false\b/);
+
+    const sessionSplitBlock = ruleset.match(/field\s+session-split\s*\{[^{}]*arg\s+1\s*\{[^{}]*\}[^{}]*\}/);
+    assert.ok(sessionSplitBlock, "session_split field block must exist");
+    assert.match(sessionSplitBlock[0], /\bname\s+session_split\b/);
+    assert.match(sessionSplitBlock[0], /\btype\s+bool\b/);
+    assert.match(sessionSplitBlock[0], /\bdefault\s+false\b/);
+
+    const sessionLeftPathBlock = ruleset.match(/field\s+session-left-path\s*\{[^{}]*arg\s+1\s*\{[^{}]*\}[^{}]*\}/);
+    assert.ok(sessionLeftPathBlock, "session_left_path field block must exist");
+    assert.match(sessionLeftPathBlock[0], /\bname\s+session_left_path\b/);
+    assert.match(sessionLeftPathBlock[0], /\btype\s+string\b/);
+    assert.match(sessionLeftPathBlock[0], /\blength\s+1\s+512\b/);
+
+    const sessionRightPathBlock = ruleset.match(/field\s+session-right-path\s*\{[^{}]*arg\s+1\s*\{[^{}]*\}[^{}]*\}/);
+    assert.ok(sessionRightPathBlock, "session_right_path field block must exist");
+    assert.match(sessionRightPathBlock[0], /\bname\s+session_right_path\b/);
+    assert.match(sessionRightPathBlock[0], /\btype\s+string\b/);
+    assert.match(sessionRightPathBlock[0], /\blength\s+1\s+512\b/);
 });
 
 test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.3.0 .nomp archive with unpacked SHA-256 parity", () => {

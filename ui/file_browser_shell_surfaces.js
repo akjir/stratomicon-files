@@ -7,20 +7,17 @@
  */
 
 import {
-    buildLeftFooterDom,
-    buildLeftPanelDom,
-    buildRightInspectorDom,
-    buildSettingsDom,
-    renderLeftFooterState,
-    renderLeftSidebar,
-    renderSettingsState,
+    buildLeftFooterDom, buildLeftPanelDom, buildRightInspectorDom, buildSettingsDom,
+    renderLeftFooterState, renderLeftSidebar, renderSettingsState,
 } from "./file_browser_chrome_view.js";
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { bindPaneInteractions } from "./file_browser_interactions.js";
-import { getExplorerTabState, VIEWPORT_ID } from "./file_browser_model.js";
-import { buildPaneDom, renderPane, syncPaneSelectionDom } from "./file_browser_pane_view.js";
+import {
+    computeSelectionByteSummary, formatFileSize, getExplorerTabState, VIEWPORT_ID,
+} from "./file_browser_model.js";
+import { buildPaneDom, disposePaneVirtualizer, renderPane, syncPaneSelectionDom } from "./file_browser_pane_view.js";
 import { findVisibleEntry, getSelectedEntries, resolvePaneViewMode } from "./file_browser_state.js";
-import { EMPTY_STRING_SET } from "./file_browser_ui_helpers.js";
+import { EMPTY_STRING_SET, resolveEventElement } from "./file_browser_ui_helpers.js";
 
 const CORE_REFRESH_TOPICS = Object.freeze([
     "core:document:created",
@@ -57,46 +54,30 @@ const STATUS_ITEM_ID = "files-status";
  */
 export function registerShellContributions(deps) {
     const {
-        controller,
-        disposers,
-        documentObject,
-        dragController,
-        globalObject,
-        recentlyMountedPanes,
-        renderChromeOnly,
-        renderPaneOnly,
-        shell,
-        state,
+        controller, disposers, documentObject, dragController, globalObject,
+        recentlyMountedPanes, renderChromeOnly, renderPaneOnly, shell, state,
     } = deps;
     disposers.push(
         shell.registerRibbonAction({
             icon: "folder",
             id: RIBBON_ACTION_ID,
             isActive: () => shell.getActiveViewportId() === VIEWPORT_ID,
-            onClick: () => {
-                shell.activateViewport(VIEWPORT_ID);
-            },
+            onClick: () => shell.activateViewport(VIEWPORT_ID),
             order: 35,
             title: "Files",
             tooltip: "Open Stratomicon files",
-        }),
+        })
+    );
+    disposers.push(
         shell.registerViewport({
             default: false,
             id: VIEWPORT_ID,
-            mount(mountContext) {
-                return mountViewportPaneSurface(mountContext, {
-                    controller,
-                    documentObject,
-                    dragController,
-                    globalObject,
-                    recentlyMountedPanes,
-                    renderPaneOnly,
-                    state,
-                });
-            },
-            onExternalFileDrop(payload) {
-                controller.actions.handleExternalFileDrop(payload);
-            },
+            mount: (mountContext) =>
+                mountViewportPaneSurface(mountContext, {
+                    controller, documentObject, dragController, globalObject,
+                    recentlyMountedPanes, renderPaneOnly, state,
+                }),
+            onExternalFileDrop: (payload) => controller.actions.handleExternalFileDrop(payload),
             onFocusPane(paneId) {
                 state.workspace.focusedPaneId = paneId;
                 renderChromeOnly();
@@ -105,40 +86,37 @@ export function registerShellContributions(deps) {
             splittable: true,
             tabs: true,
             title: "Stratomicon files",
-        }),
+        })
+    );
+    disposers.push(
         shell.registerPanelView("left", {
             default: true,
             icon: "folder",
             id: LEFT_PANEL_VIEW_ID,
-            mount(container) {
-                return mountLeftPanelSurface(container, documentObject, state, controller, renderChromeOnly);
-            },
+            mount: (container) =>
+                mountLeftPanelSurface(container, documentObject, state, controller, dragController, renderChromeOnly),
             order: 10,
             title: "Places",
-        }),
+        })
+    );
+    disposers.push(
         shell.registerPanelFooter("left", {
             id: LEFT_FOOTER_ID,
-            mount(container) {
-                return mountLeftFooterSurface(container, documentObject, state, controller, renderChromeOnly);
-            },
+            mount: (container) => mountLeftFooterSurface(container, documentObject, state, controller, renderChromeOnly),
             order: 10,
-        }),
+        })
+    );
+    disposers.push(
         shell.registerPanelView("right", {
             default: true,
             icon: "file-text",
             id: RIGHT_PANEL_VIEW_ID,
-            mount(container) {
-                return mountRightInspectorSurface(
-                    container,
-                    documentObject,
-                    state,
-                    controller,
-                    renderChromeOnly
-                );
-            },
+            mount: (container) => mountRightInspectorSurface(container, documentObject, state, controller, renderChromeOnly),
             order: 10,
             title: "Details",
-        }),
+        })
+    );
+    disposers.push(
         shell.registerStatusItem({
             align: "right",
             id: STATUS_ITEM_ID,
@@ -153,16 +131,18 @@ export function registerShellContributions(deps) {
                     if (state.statusNode === badge) {
                         state.statusNode = null;
                     }
-                    container.replaceChildren();
+                    if (badge.parentNode === container) {
+                        container.replaceChildren();
+                    }
                 });
             },
             order: 40,
-        }),
+        })
+    );
+    disposers.push(
         shell.registerSettingsSection({
             id: SETTINGS_SECTION_ID,
-            mount(container) {
-                return mountSettingsSurface(container, documentObject, state, controller);
-            },
+            mount: (container) => mountSettingsSurface(container, documentObject, state, controller),
             order: 40,
             title: "Stratomicon files",
         })
@@ -223,8 +203,9 @@ export function renderChromeViews(documentObject, state) {
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
  * @param {ViewportPaneId} paneId Pane identifier.
+ * @param {Record<string, unknown>} [globalObject] Optional host global object for virtualizer observers.
  */
-export function renderMountedPane(documentObject, state, controller, paneId) {
+export function renderMountedPane(documentObject, state, controller, paneId, globalObject = undefined) {
     const paneState = state.panes[paneId];
     const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
     if (!paneState.refs || !tab) {
@@ -240,6 +221,7 @@ export function renderMountedPane(documentObject, state, controller, paneId) {
         cursorId: paneState.selection.cursorId,
         cutPaths: buildCutPathsSet(state),
         editingAddress: paneState.editingAddress,
+        globalObject,
         isFocused: state.workspace.focusedPaneId === paneId,
         isSplit: state.workspace.split,
         location: tab.location,
@@ -250,6 +232,8 @@ export function renderMountedPane(documentObject, state, controller, paneId) {
         selectedAppId: paneState.selectedOpenWithAppId,
         selectedEntries,
         selectedIds: paneState.selection.selectedIds,
+        sortBy: state.config.sortBy,
+        sortDirection: state.config.sortDirection,
         truncated: paneState.truncated,
         viewMode: resolvePaneViewMode(state, paneId),
         visibleRows: paneState.visibleRows,
@@ -263,9 +247,9 @@ export function renderMountedPane(documentObject, state, controller, paneId) {
  *   disposers: Array<() => void>,
  *   dragController: UiPointerDragController,
  *   lifecycleSignal: AbortSignal,
+ *   onViewportLeave?: () => void,
  *   overlays: UiOverlayService,
  *   recentlyMountedPanes: Set<ViewportPaneId>,
- *   renderAllMountedViews: () => void,
  *   renderChromeOnly: () => void,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
@@ -273,16 +257,8 @@ export function renderMountedPane(documentObject, state, controller, paneId) {
  */
 export function subscribeToShellEvents(deps) {
     const {
-        controller,
-        disposers,
-        dragController,
-        lifecycleSignal,
-        overlays,
-        recentlyMountedPanes,
-        renderAllMountedViews,
-        renderChromeOnly,
-        shell,
-        state,
+        controller, disposers, dragController, lifecycleSignal, onViewportLeave,
+        overlays, recentlyMountedPanes, renderChromeOnly, shell, state,
     } = deps;
     for (const topic of CORE_REFRESH_TOPICS) {
         if (topic === "core:vault:closed") {
@@ -292,7 +268,7 @@ export function subscribeToShellEvents(deps) {
                         return;
                     }
                     controller.resetForVaultChange({ clearPlaces: true, resetTabsToRoot: true });
-                    renderAllMountedViews();
+                    controller.syncAllViews();
                 })
             );
         } else if (topic === "core:vault:opened" || topic === "vault:opened") {
@@ -322,11 +298,14 @@ export function subscribeToShellEvents(deps) {
                 }
                 void controller.refreshAllPanes();
             });
-        }),
+        })
+    );
+    disposers.push(
         shell.on("viewport:changed", () => {
             if (!controller.isActiveOwner()) {
                 dragController.cancel();
                 overlays.closeAll();
+                onViewportLeave?.();
                 return;
             }
             const needsDirtyFlush = state.dirtyWhileInactive;
@@ -345,7 +324,12 @@ export function subscribeToShellEvents(deps) {
                 }
                 return;
             }
-            if (state.config.startSplit && !state.startSplitApplied && !state.workspace.split) {
+            if (
+                state.config.startSplit &&
+                !state.startSplitApplied &&
+                !state.sessionRestoreApplied &&
+                !state.workspace.split
+            ) {
                 state.startSplitApplied = true;
                 void controller.actions.menuActions.toggleSplit();
                 return;
@@ -356,20 +340,24 @@ export function subscribeToShellEvents(deps) {
             } else if (state.workspace.split && !recentlyMountedPanes.has("right")) {
                 void controller.refreshPane("right");
             }
-        }),
+        })
+    );
+    disposers.push(
         shell.on("viewport:split-changed", (rawPayload) => {
             if (!controller.isActiveOwner()) {
                 return;
             }
             const payload = /** @type {{ focusedPaneId?: ViewportPaneId, split?: boolean } | null} */ (rawPayload);
             if (payload?.split === true) {
-                if (!state.workspace.split) {
+                const openedSplit = !state.workspace.split;
+                if (openedSplit) {
                     state.ui.splitWorkspace.openSplit(state.workspace);
                 }
                 if (payload.focusedPaneId === "left" || payload.focusedPaneId === "right") {
                     state.workspace.focusedPaneId = payload.focusedPaneId;
                 }
-                if (!recentlyMountedPanes.has("right")) {
+                if (openedSplit || !recentlyMountedPanes.has("right")) {
+                    controller.syncShellTabs();
                     void controller.refreshPane("right");
                 }
                 renderChromeOnly();
@@ -378,7 +366,9 @@ export function subscribeToShellEvents(deps) {
                 void controller.releaseRightPaneResources();
                 controller.syncAllViews();
             }
-        }),
+        })
+    );
+    disposers.push(
         shell.on("viewport:focus-changed", (rawPayload) => {
             if (!controller.isActiveOwner()) {
                 return;
@@ -417,6 +407,42 @@ export function syncMountedPaneSelection(documentObject, state, paneId) {
 }
 
 /**
+ * Delegates `click` and `contextmenu` place actions on one sidebar place list container.
+ * @param {HTMLElement | null | undefined} listElement Sidebar place list element.
+ * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
+ * @param {AbortSignal} signal Cleanup abort signal.
+ * @param {UiPointerDragController | null} [dragController] Optional drag controller for click suppression.
+ */
+function bindSidebarPlaceList(listElement, controller, signal, dragController = null) {
+    if (!listElement) {
+        return;
+    }
+    listElement.addEventListener(
+        "click",
+        (event) => {
+            if (dragController?.shouldSuppressClick() || controller.isInteractionBlocked()) {
+                return;
+            }
+            const item = resolveEventElement(event.target)?.closest?.("[data-sf-place-path]");
+            if (item) {
+                controller.actions.navigateToPlace(item.getAttribute("data-sf-place-path") ?? "");
+            }
+        },
+        { signal }
+    );
+    listElement.addEventListener(
+        "contextmenu",
+        (event) => {
+            const item = resolveEventElement(event.target)?.closest?.("[data-sf-place-path]");
+            if (item) {
+                controller.actions.openPlaceContextMenu(item.getAttribute("data-sf-place-path") ?? "", event);
+            }
+        },
+        { signal }
+    );
+}
+
+/**
  * Returns the set of entry paths currently queued for Cut, reusing frozen `EMPTY_STRING_SET` otherwise.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @returns {ReadonlySet<string>}
@@ -443,15 +469,21 @@ function mountLeftFooterSurface(container, documentObject, state, controller, on
     container.replaceChildren(refs.root);
     state.leftFooterRefs = refs;
 
-    refs.helpButton.addEventListener("click", () => controller.actions.openShortcutsModal(), {
-        signal: viewController.signal,
-    });
-    refs.viewModeButton.addEventListener("click", () => controller.actions.cycleViewMode(), {
-        signal: viewController.signal,
-    });
-    refs.sortButton.addEventListener("click", () => controller.actions.openSortPopover(refs.sortButton), {
-        signal: viewController.signal,
-    });
+    refs.helpButton.addEventListener("click", () => {
+        if (!controller.isInteractionBlocked()) {
+            controller.actions.openShortcutsModal();
+        }
+    }, { signal: viewController.signal });
+    refs.viewModeButton.addEventListener("click", () => {
+        if (!controller.isInteractionBlocked()) {
+            controller.actions.cycleViewMode();
+        }
+    }, { signal: viewController.signal });
+    refs.sortButton.addEventListener("click", () => {
+        if (!controller.isInteractionBlocked()) {
+            controller.actions.openSortPopover(refs.sortButton);
+        }
+    }, { signal: viewController.signal });
 
     onMounted();
     return trackMountCleanup(state, () => {
@@ -459,52 +491,61 @@ function mountLeftFooterSurface(container, documentObject, state, controller, on
         if (state.leftFooterRefs === refs) {
             state.leftFooterRefs = null;
         }
-        container.replaceChildren();
+        if (refs.root.parentNode === container) {
+            container.replaceChildren();
+        }
     });
 }
 
 /**
- * Mounts the Left panel (`HOME` places and `VIEWS` Recents/Trash) surface.
+ * Mounts the Left panel (`HOME`, `PINNED`, `DEVICES`, and `VIEWS` Recents/Trash) surface.
  * @param {HTMLElement} container Host container.
  * @param {Document} documentObject DOM document factory.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
+ * @param {UiPointerDragController} dragController Pointer drag controller for pinned reorder and click suppression.
  * @param {() => void} onMounted Post-mount render callback.
  * @returns {() => void}
  */
-function mountLeftPanelSurface(container, documentObject, state, controller, onMounted) {
+function mountLeftPanelSurface(container, documentObject, state, controller, dragController, onMounted) {
     const viewController = new AbortController();
     const refs = buildLeftPanelDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.leftRefs = refs;
 
-    refs.placesList.addEventListener(
-        "click",
+    bindSidebarPlaceList(refs.placesList, controller, viewController.signal, dragController);
+    bindSidebarPlaceList(refs.pinnedList, controller, viewController.signal, dragController);
+    bindSidebarPlaceList(refs.devicesList, controller, viewController.signal, dragController);
+    refs.pinnedList?.addEventListener(
+        "pointerdown",
         (event) => {
-            const target = /** @type {Element | null} */ (event.target);
-            const item = target?.closest?.("[data-sf-place-path]");
-            if (item) {
-                controller.actions.navigateToPlace(item.getAttribute("data-sf-place-path") ?? "");
+            const pointerEvent = /** @type {PointerEvent} */ (event);
+            if (controller.isInteractionBlocked() || pointerEvent.button !== 0) {
+                return;
             }
-        },
-        { signal: viewController.signal }
-    );
-    refs.placesList.addEventListener(
-        "contextmenu",
-        (event) => {
-            const target = /** @type {Element | null} */ (event.target);
-            const item = target?.closest?.("[data-sf-place-path]");
-            if (item) {
-                controller.actions.openPlaceContextMenu(item.getAttribute("data-sf-place-path") ?? "", event);
+            const pinnedButton = /** @type {HTMLElement | null} */ (
+                resolveEventElement(pointerEvent.target)?.closest?.("[data-sf-pinned-path]") ?? null
+            );
+            const pinnedPath = pinnedButton?.getAttribute("data-sf-pinned-path");
+            if (!pinnedPath) {
+                return;
             }
+            dragController.beginDrag(pointerEvent, {
+                items: [pinnedPath],
+                label: pinnedButton.textContent?.trim() || pinnedPath,
+                sourceElement: pinnedButton,
+                sourceZone: "sidebar-pins",
+            });
         },
         { signal: viewController.signal }
     );
     refs.viewsList.addEventListener(
         "click",
         (event) => {
-            const target = /** @type {Element | null} */ (event.target);
-            const item = target?.closest?.("[data-sf-view-kind]");
+            if (dragController.shouldSuppressClick() || controller.isInteractionBlocked()) {
+                return;
+            }
+            const item = resolveEventElement(event.target)?.closest?.("[data-sf-view-kind]");
             if (item) {
                 controller.actions.navigateToSpecialView(item.getAttribute("data-sf-view-kind"));
             }
@@ -518,7 +559,9 @@ function mountLeftPanelSurface(container, documentObject, state, controller, onM
         if (state.leftRefs === refs) {
             state.leftRefs = null;
         }
-        container.replaceChildren();
+        if (refs.root.parentNode === container) {
+            container.replaceChildren();
+        }
     });
 }
 
@@ -540,9 +583,11 @@ function mountRightInspectorSurface(container, documentObject, state, controller
     refs.body.addEventListener(
         "change",
         (event) => {
-            const target = /** @type {Element | null} */ (event.target);
+            if (controller.isInteractionBlocked()) {
+                return;
+            }
             const selectElement = /** @type {HTMLSelectElement | null} */ (
-                target?.closest?.("[data-sf-opens-with]")
+                resolveEventElement(event.target)?.closest?.("[data-sf-opens-with]")
             );
             if (selectElement) {
                 controller.actions.setInspectorSelectedApp(state.workspace.focusedPaneId, selectElement.value);
@@ -553,8 +598,10 @@ function mountRightInspectorSurface(container, documentObject, state, controller
     refs.body.addEventListener(
         "click",
         (event) => {
-            const target = /** @type {Element | null} */ (event.target);
-            const openButton = target?.closest?.("[data-sf-inspector-open]");
+            if (controller.isInteractionBlocked()) {
+                return;
+            }
+            const openButton = resolveEventElement(event.target)?.closest?.("[data-sf-inspector-open]");
             if (!openButton) {
                 return;
             }
@@ -580,7 +627,9 @@ function mountRightInspectorSurface(container, documentObject, state, controller
         if (state.rightInspectorRefs === refs) {
             state.rightInspectorRefs = null;
         }
-        container.replaceChildren();
+        if (refs.root.parentNode === container) {
+            container.replaceChildren();
+        }
     });
 }
 
@@ -594,44 +643,28 @@ function mountRightInspectorSurface(container, documentObject, state, controller
  */
 function mountSettingsSurface(container, documentObject, state, controller) {
     const viewController = new AbortController();
+    const listenerOptions = { signal: viewController.signal };
     const refs = buildSettingsDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.settingsRefs = refs;
     renderSettingsState(refs, { capabilities: state.capabilities, config: state.config });
 
-    refs.sortSelect.addEventListener("change", () => void controller.actions.setSortBy(refs.sortSelect.value), {
-        signal: viewController.signal,
-    });
-    refs.viewModeSelect.addEventListener(
-        "change",
-        () => void controller.actions.setViewMode(refs.viewModeSelect.value),
-        { signal: viewController.signal }
-    );
-    refs.foldersFirstToggle.button.addEventListener(
-        "click",
-        () => void controller.actions.setFoldersFirst(refs.foldersFirstToggle.isChecked()),
-        { signal: viewController.signal }
-    );
-    refs.hiddenToggle.button.addEventListener(
-        "click",
-        () => void controller.actions.setShowHidden(refs.hiddenToggle.isChecked()),
-        { signal: viewController.signal }
-    );
-    refs.startSplitToggle.button.addEventListener(
-        "click",
-        () => void controller.actions.setStartSplit(refs.startSplitToggle.isChecked()),
-        { signal: viewController.signal }
-    );
-    refs.resetHiddenButton.addEventListener("click", () => void controller.actions.resetHiddenPlaces(), {
-        signal: viewController.signal,
-    });
+    refs.sortSelect.addEventListener("change", () => void controller.actions.setSortBy(refs.sortSelect.value), listenerOptions);
+    refs.viewModeSelect.addEventListener("change", () => void controller.actions.setViewMode(refs.viewModeSelect.value), listenerOptions);
+    refs.foldersFirstToggle.button.addEventListener("click", () => void controller.actions.setFoldersFirst(refs.foldersFirstToggle.isChecked()), listenerOptions);
+    refs.hiddenToggle.button.addEventListener("click", () => void controller.actions.setShowHidden(refs.hiddenToggle.isChecked()), listenerOptions);
+    refs.startSplitToggle.button.addEventListener("click", () => void controller.actions.setStartSplit(refs.startSplitToggle.isChecked()), listenerOptions);
+    refs.restoreSessionToggle.button.addEventListener("click", () => void controller.actions.setRestoreSession(refs.restoreSessionToggle.isChecked()), listenerOptions);
+    refs.resetHiddenButton.addEventListener("click", () => void controller.actions.resetHiddenPlaces(), listenerOptions);
 
     return trackMountCleanup(state, () => {
         viewController.abort();
         if (state.settingsRefs === refs) {
             state.settingsRefs = null;
         }
-        container.replaceChildren();
+        if (refs.root.parentNode === container) {
+            container.replaceChildren();
+        }
     });
 }
 
@@ -651,13 +684,8 @@ function mountSettingsSurface(container, documentObject, state, controller) {
  */
 function mountViewportPaneSurface(mountContext, deps) {
     const {
-        controller,
-        documentObject,
-        dragController,
-        globalObject,
-        recentlyMountedPanes,
-        renderPaneOnly,
-        state,
+        controller, documentObject, dragController, globalObject,
+        recentlyMountedPanes, renderPaneOnly, state,
     } = deps;
     const isModernContext =
         mountContext && typeof mountContext === "object" && "container" in mountContext;
@@ -672,14 +700,8 @@ function mountViewportPaneSurface(mountContext, deps) {
     state.panes[paneId].refs = refs;
 
     bindPaneInteractions({
-        controller,
-        documentObject,
-        dragController,
-        globalObject,
-        paneId,
-        refs,
-        signal: viewController.signal,
-        state,
+        controller, documentObject, dragController, globalObject,
+        paneId, refs, signal: viewController.signal, state,
     });
 
     controller.syncShellTabs();
@@ -690,10 +712,13 @@ function mountViewportPaneSurface(mountContext, deps) {
 
     return trackMountCleanup(state, () => {
         viewController.abort();
+        disposePaneVirtualizer(refs.contentHost);
         if (state.panes[paneId].refs === refs) {
             state.panes[paneId].refs = null;
         }
-        container.replaceChildren();
+        if (refs.root.parentNode === container) {
+            container.replaceChildren();
+        }
     });
 }
 
@@ -705,14 +730,21 @@ function renderStatusBadge(state) {
     if (!state.statusNode) {
         return;
     }
-    const paneState = state.panes[state.workspace.focusedPaneId];
+    const focusedPaneId = state.workspace.focusedPaneId;
+    const paneState = state.panes[focusedPaneId];
     const itemCount = paneState.visibleRows.length;
     const selectedCount = paneState.selection.selectedIds.size;
     const modeTag = state.capabilities.mode === "system" ? "System" : "Vault";
+    if (selectedCount === 0) {
+        state.statusNode.textContent = `Files (${modeTag}): ${itemCount} items`;
+        return;
+    }
+    const selectedEntries = getSelectedEntries(state, focusedPaneId);
+    const summary = computeSelectionByteSummary(selectedEntries);
     state.statusNode.textContent =
-        selectedCount > 0
-            ? `Files (${modeTag}): ${selectedCount} selected / ${itemCount} items`
-            : `Files (${modeTag}): ${itemCount} items`;
+        summary.fileCount > 0
+            ? `Files (${modeTag}): ${selectedCount} selected (${formatFileSize(summary.totalBytes)}) / ${itemCount} items`
+            : `Files (${modeTag}): ${selectedCount} selected / ${itemCount} items`;
 }
 
 /**
