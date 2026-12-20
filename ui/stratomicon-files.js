@@ -29,7 +29,7 @@ import {
     resolveExplorerDropTarget,
 } from "./file_browser_interactions.js";
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
-import { PLUGIN_ID, VIEWPORT_ID } from "./file_browser_model.js";
+import { getExplorerTabState, PLUGIN_ID, VIEWPORT_ID } from "./file_browser_model.js";
 import { buildPaneDom, renderPane, syncPaneSelectionDom } from "./file_browser_pane_view.js";
 
 const CORE_REFRESH_TOPICS = Object.freeze([
@@ -80,10 +80,13 @@ export async function activate(context) {
     const overlays = ui.overlays.createOverlayService({ documentObject, globalObject, shell });
     /** @type {import("./file_browser_controller.js").FileExplorerController | null} */
     let controller = null;
+    let disposed = false;
 
     const dragController = ui.pointerDrag.createPointerDragController({
         documentObject,
+        enableCopyMode: true,
         globalObject,
+        modeLabels: { copy: "Copy", move: "Move" },
         onDrop: (dropPayload) => controller?.actions.handleDrop(dropPayload),
         resolveDropTarget: (pointerX, pointerY, session) =>
             resolveExplorerDropTarget(state, pointerX, pointerY, session),
@@ -105,7 +108,7 @@ export async function activate(context) {
         const focusedPaneId = state.workspace.focusedPaneId;
         const activeTab = ui.splitWorkspace.getActiveTab(state.workspace, focusedPaneId);
         if (state.leftRefs && activeTab) {
-            renderLeftSidebar(documentObject, ui.dom, state.leftRefs, {
+            renderLeftSidebar(documentObject, ui, state.leftRefs, {
                 activeLocation: activeTab.location,
                 capabilities: state.capabilities,
                 places: state.places,
@@ -114,7 +117,7 @@ export async function activate(context) {
         if (state.leftFooterRefs) {
             renderLeftFooterState(
                 documentObject,
-                ui.dom,
+                ui,
                 state.leftFooterRefs,
                 resolvePaneViewMode(state, focusedPaneId)
             );
@@ -122,7 +125,7 @@ export async function activate(context) {
         if (state.rightInspectorRefs) {
             const focusedSelected = getSelectedEntries(state, focusedPaneId);
             const focusedPaneState = state.panes[focusedPaneId];
-            renderDetailsInspector(documentObject, ui.dom, state.rightInspectorRefs.body, {
+            renderDetailsInspector(documentObject, ui, state.rightInspectorRefs.body, {
                 capabilities: state.capabilities,
                 openWithApps: resolveMatchedOpenWithApps(focusedPaneState, focusedSelected),
                 selectedAppId: focusedPaneState.selectedOpenWithAppId,
@@ -172,6 +175,10 @@ export async function activate(context) {
     };
 
     const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
         lifecycleController.abort();
         clearRefreshTimer(state);
         dragController.dispose();
@@ -193,6 +200,18 @@ export async function activate(context) {
         }
         disposers.length = 0;
     };
+
+    const hostSignal = context.signal;
+    if (hostSignal?.aborted) {
+        dispose();
+        return { dispose };
+    }
+    if (typeof hostSignal?.addEventListener === "function") {
+        hostSignal.addEventListener("abort", dispose, {
+            once: true,
+            signal: lifecycleController.signal,
+        });
+    }
 
     controller = createFileExplorerController({
         context,
@@ -283,7 +302,7 @@ function buildCutPathsSet(state) {
  */
 function mountLeftFooterSurface(container, documentObject, state, controller, onMounted) {
     const viewController = new AbortController();
-    const refs = buildLeftFooterDom(documentObject, state.ui.dom);
+    const refs = buildLeftFooterDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.leftFooterRefs = refs;
 
@@ -320,7 +339,7 @@ function mountLeftFooterSurface(container, documentObject, state, controller, on
  */
 function mountLeftPanelSurface(container, documentObject, state, controller, onMounted) {
     const viewController = new AbortController();
-    const refs = buildLeftPanelDom(documentObject, state.ui.dom);
+    const refs = buildLeftPanelDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.leftRefs = refs;
 
@@ -379,7 +398,7 @@ function mountLeftPanelSurface(container, documentObject, state, controller, onM
  */
 function mountRightInspectorSurface(container, documentObject, state, controller, onMounted) {
     const viewController = new AbortController();
-    const refs = buildRightInspectorDom(documentObject, state.ui.dom);
+    const refs = buildRightInspectorDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.rightInspectorRefs = refs;
 
@@ -439,7 +458,7 @@ function mountRightInspectorSurface(container, documentObject, state, controller
  */
 function mountSettingsSurface(container, documentObject, state, controller) {
     const viewController = new AbortController();
-    const refs = buildSettingsDom(documentObject, state.ui.dom);
+    const refs = buildSettingsDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.settingsRefs = refs;
     renderSettingsState(refs, { capabilities: state.capabilities, config: state.config });
@@ -452,19 +471,19 @@ function mountSettingsSurface(container, documentObject, state, controller) {
         () => void controller.actions.setViewMode(refs.viewModeSelect.value),
         { signal: viewController.signal }
     );
-    refs.foldersFirstCheckbox.addEventListener(
-        "change",
-        () => void controller.actions.setFoldersFirst(refs.foldersFirstCheckbox.checked),
+    refs.foldersFirstToggle.button.addEventListener(
+        "click",
+        () => void controller.actions.setFoldersFirst(refs.foldersFirstToggle.isChecked()),
         { signal: viewController.signal }
     );
-    refs.hiddenCheckbox.addEventListener(
-        "change",
-        () => void controller.actions.setShowHidden(refs.hiddenCheckbox.checked),
+    refs.hiddenToggle.button.addEventListener(
+        "click",
+        () => void controller.actions.setShowHidden(refs.hiddenToggle.isChecked()),
         { signal: viewController.signal }
     );
-    refs.startSplitCheckbox.addEventListener(
-        "change",
-        () => void controller.actions.setStartSplit(refs.startSplitCheckbox.checked),
+    refs.startSplitToggle.button.addEventListener(
+        "click",
+        () => void controller.actions.setStartSplit(refs.startSplitToggle.isChecked()),
         { signal: viewController.signal }
     );
     refs.resetHiddenButton.addEventListener("click", () => void controller.actions.resetHiddenPlaces(), {
@@ -486,7 +505,7 @@ function mountSettingsSurface(container, documentObject, state, controller) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
- *   dragController: PointerDragController,
+ *   dragController: UiPointerDragController,
  *   globalObject: Record<string, unknown>,
  *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderPaneOnly: (paneId: ViewportPaneId) => void,
@@ -514,7 +533,7 @@ function mountViewportPaneSurface(mountContext, deps) {
     );
 
     const viewController = new AbortController();
-    const refs = buildPaneDom(documentObject, state.ui.dom, paneId);
+    const refs = buildPaneDom(documentObject, state.ui, paneId);
     container.replaceChildren(refs.root);
     state.panes[paneId].refs = refs;
 
@@ -551,7 +570,7 @@ function mountViewportPaneSurface(mountContext, deps) {
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
  *   documentObject: Document,
- *   dragController: PointerDragController,
+ *   dragController: UiPointerDragController,
  *   globalObject: Record<string, unknown>,
  *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderChromeOnly: () => void,
@@ -648,8 +667,9 @@ function registerShellContributions(deps) {
             align: "right",
             id: STATUS_ITEM_ID,
             mount(container) {
-                const badge = documentObject.createElement("span");
-                badge.className = "sf-status-text";
+                const badge = state.ui.dom.createElement(documentObject, "span", {
+                    className: "sf-status-text skit-tabular",
+                });
                 container.replaceChildren(badge);
                 state.statusNode = badge;
                 renderStatusBadge(state);
@@ -686,9 +706,10 @@ function renderMountedPane(documentObject, state, controller, paneId) {
     if (!paneState.refs || !tab) {
         return;
     }
+    const tabState = getExplorerTabState(tab);
     const cutPaths = buildCutPathsSet(state);
     const selectedEntries = getSelectedEntries(state, paneId);
-    renderPane(documentObject, state.ui.dom, paneState.refs, {
+    renderPane(documentObject, state.ui, paneState.refs, {
         canGoBack: controller.canGoBack(paneId),
         canGoForward: controller.canGoForward(paneId),
         canGoUp: controller.canGoUp(paneId),
@@ -701,8 +722,8 @@ function renderMountedPane(documentObject, state, controller, paneId) {
         location: tab.location,
         openWithApps: resolveMatchedOpenWithApps(paneState, selectedEntries),
         paneId,
-        searchOpen: tab.searchOpen,
-        searchQuery: tab.searchQuery,
+        searchOpen: tabState.searchOpen,
+        searchQuery: tabState.searchQuery,
         selectedAppId: paneState.selectedOpenWithAppId,
         selectedEntries,
         selectedIds: paneState.selection.selectedIds,
@@ -741,13 +762,29 @@ function requireStratomiconUi(rawUi) {
     }
     const candidate = /** @type {Record<string, any>} */ (rawUi);
     if (
+        typeof candidate.version !== "string" ||
+        candidate.version.length === 0 ||
+        typeof candidate.components?.createButton !== "function" ||
+        typeof candidate.components?.createCard !== "function" ||
+        typeof candidate.components?.createEmptyState !== "function" ||
+        typeof candidate.components?.createIconButton !== "function" ||
+        typeof candidate.components?.createSelect !== "function" ||
+        typeof candidate.components?.createSurface !== "function" ||
+        typeof candidate.components?.createToggle !== "function" ||
         typeof candidate.dom?.createElement !== "function" ||
         typeof candidate.dom?.createSvgIcon !== "function" ||
         typeof candidate.overlays?.createOverlayService !== "function" ||
         typeof candidate.pointerDrag?.createPointerDragController !== "function" ||
         typeof candidate.selection?.createSelectionState !== "function" ||
+        typeof candidate.selection?.getSelectedIds !== "function" ||
         typeof candidate.shortcuts?.createShortcutManager !== "function" ||
-        typeof candidate.splitWorkspace?.createSplitWorkspace !== "function"
+        typeof candidate.splitWorkspace?.createSplitWorkspace !== "function" ||
+        typeof candidate.splitWorkspace?.closeOtherTabs !== "function" ||
+        typeof candidate.splitWorkspace?.getHistoryState !== "function" ||
+        typeof candidate.splitWorkspace?.setHistoryState !== "function" ||
+        typeof candidate.theme?.createStyleScope !== "function" ||
+        !candidate.theme?.UI_TOKENS ||
+        !candidate.theme?.UI_Z_INDEX
     ) {
         throw new Error(
             "Stratomicon Files received an incomplete context.ui (stratomicon-ui) host namespace."
@@ -774,9 +811,9 @@ function resolveMatchedOpenWithApps(paneState, selectedEntries) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
- *   dragController: PointerDragController,
+ *   dragController: UiPointerDragController,
  *   lifecycleSignal: AbortSignal,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderAllMountedViews: () => void,
  *   renderChromeOnly: () => void,
@@ -917,7 +954,7 @@ function syncMountedPaneSelection(documentObject, state, paneId) {
         return;
     }
     const selectedEntries = getSelectedEntries(state, paneId);
-    syncPaneSelectionDom(documentObject, state.ui.dom, paneState.refs, {
+    syncPaneSelectionDom(documentObject, state.ui, paneState.refs, {
         capabilities: state.capabilities,
         cursorId: paneState.selection.cursorId,
         cutPaths: buildCutPathsSet(state),

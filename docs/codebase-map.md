@@ -21,10 +21,10 @@ Quick-orientation index for documentation, runtime package files, explorer modul
 
 ## 3. Explorer Domain, Adapters, and App Shell Views (`ui/`)
 
-Shared UI kit modules (`dom_helpers.js`, `split_workspace.js`, `selection_engine.js`, `pointer_drag.js`, `overlay_service.js`, `shortcut_manager.js`, `stratomicon-ui.css`) now live in Stratomicon (`stratomicon/frontend/stratomicon-ui/`) and are injected via frozen `context.ui`.
+Shared UI kit modules (`components.js`, `dom_helpers.js`, `theme_helpers.js`, `split_workspace.js`, `selection_engine.js`, `pointer_drag.js`, `overlay_service.js`, `shortcut_manager.js`, `stratomicon-ui.css`) live in Stratomicon (`stratomicon/frontend/stratomicon-ui/`) and are injected via frozen 8-namespace `context.ui` (`STRAT-UIKIT 0.1.0-draft`).
 
-- `ui/file_browser_paths.js`: Vault and Windows/Linux system path security validators, breadcrumbs, parent/join helpers, duplicate naming, control/BiDi stripping.
-- `ui/file_browser_model.js`: Search query parser (`ext:...`), five-mode sorter (`name`, `kind`, `newest`, `oldest`, `size` + `foldersFirst`), config normalizer, file categories, formatters.
+- `ui/file_browser_paths.js`: Vault and Windows/Linux system path security validators, `UiWorkspaceLocation` path extraction (`getLocationPath`), breadcrumbs, parent/join helpers, duplicate naming, control/BiDi stripping.
+- `ui/file_browser_model.js`: Explorer location/tab-state/history-focus helpers (`createExplorerLocation`, `createExplorerTabState`, `cloneExplorerTabState`, `getExplorerTabState`, `getTabFocusPath`, `setTabFocusPath`), search query parser (`ext:...`), five-mode sorter (`name`, `kind`, `newest`, `oldest`, `size` + `foldersFirst`), config normalizer, file categories, formatters.
 - `ui/file_icons.js`: Safe-DOM monochrome UI icons and Folio-style SVG preview placeholders (folder silhouettes and extension-badged file cards).
 - `ui/fs_adapter_vault.js`: Stratomicon Vault v1 directory projection fallback adapter.
 - `ui/fs_adapter.js`: Dual-mode adapter selector and desktop `context.systemFs` adapter.

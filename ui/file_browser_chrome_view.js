@@ -7,7 +7,7 @@
  * and Settings options card for `stratomicon-files`.
  */
 
-import { normalizePathForCompare } from "./file_browser_paths.js";
+import { getLocationPath, normalizePathForCompare } from "./file_browser_paths.js";
 import { createUiIcon } from "./file_icons.js";
 
 /** @type {WeakMap<HTMLElement, FooterModeCacheEntry>} */
@@ -41,45 +41,42 @@ const WINDOWS_DRIVE_START_PATTERN = /^[A-Za-z]:/;
  * Builds the Left panel footer (`?` shortcuts, view-mode cycle, Sort popover trigger)
  * matching Folio screenshots `10-45-47`, `10-45-57`, `10-46-49`, and `10-47-34`.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {LeftFooterRefs}
  */
-export function buildLeftFooterDom(documentObject, uiDom) {
-    const root = uiDom.createElement(documentObject, "div", { className: "sf-left-footer" });
+export function buildLeftFooterDom(documentObject, ui) {
+    const scope = ui.theme.createStyleScope("sf");
+    const root = ui.dom.createElement(documentObject, "div", { className: scope.className("left-footer") });
 
-    const helpButton = /** @type {HTMLButtonElement} */ (
-        uiDom.createElement(documentObject, "button", {
-            attrs: { "aria-label": "Keyboard shortcuts", "data-sf-footer-help": "true" },
-            className: "sf-footer-btn",
-            title: "Keyboard shortcuts (?)",
-            type: "button",
-        })
-    );
-    helpButton.appendChild(createUiIcon(documentObject, uiDom, "help"));
+    const helpButton = ui.components.createIconButton(documentObject, {
+        ariaLabel: "Keyboard shortcuts",
+        attrs: { "data-sf-footer-help": "true" },
+        className: scope.className("footer-btn"),
+        icon: createUiIcon(documentObject, ui.dom, "help"),
+        size: "sm",
+        title: "Keyboard shortcuts (?)",
+    });
 
-    const viewModeButton = /** @type {HTMLButtonElement} */ (
-        uiDom.createElement(documentObject, "button", {
-            attrs: { "aria-label": "Show as grid", "data-sf-footer-view-mode": "true" },
-            className: "sf-footer-btn",
-            title: "Show as grid",
-            type: "button",
-        })
-    );
-    viewModeButton.appendChild(createUiIcon(documentObject, uiDom, "list"));
+    const viewModeButton = ui.components.createIconButton(documentObject, {
+        ariaLabel: "Show as grid",
+        attrs: { "data-sf-footer-view-mode": "true" },
+        className: scope.className("footer-btn"),
+        icon: createUiIcon(documentObject, ui.dom, "list"),
+        size: "sm",
+        title: "Show as grid",
+    });
 
-    const sortButton = /** @type {HTMLButtonElement} */ (
-        uiDom.createElement(documentObject, "button", {
-            attrs: {
-                "aria-haspopup": "menu",
-                "aria-label": "Sort order",
-                "data-sf-footer-sort": "true",
-            },
-            className: "sf-footer-btn",
-            title: "Sort order",
-            type: "button",
-        })
-    );
-    sortButton.appendChild(createUiIcon(documentObject, uiDom, "sort"));
+    const sortButton = ui.components.createIconButton(documentObject, {
+        ariaLabel: "Sort order",
+        attrs: {
+            "aria-haspopup": "menu",
+            "data-sf-footer-sort": "true",
+        },
+        className: scope.className("footer-btn"),
+        icon: createUiIcon(documentObject, ui.dom, "sort"),
+        size: "sm",
+        title: "Sort order",
+    });
 
     root.append(helpButton, viewModeButton, sortButton);
     return { helpButton, root, sortButton, viewModeButton };
@@ -88,31 +85,33 @@ export function buildLeftFooterDom(documentObject, uiDom) {
 /**
  * Builds the Left panel (`HOME` + `VIEWS`) container matching Folio screenshot `10-45-47`.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {LeftPanelRefs}
  */
-export function buildLeftPanelDom(documentObject, uiDom) {
+export function buildLeftPanelDom(documentObject, ui) {
+    const scope = ui.theme.createStyleScope("sf");
+    const uiDom = ui.dom;
     const root = uiDom.createElement(documentObject, "nav", {
         attrs: { "aria-label": "File explorer places" },
-        className: "sf-sidebar",
+        className: scope.className("sidebar"),
     });
 
     const homeHeading = uiDom.createElement(documentObject, "div", {
-        className: "sf-sidebar-heading",
+        className: scope.className("sidebar-heading"),
         textContent: "HOME",
     });
     const placesList = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-places-list": "true" },
-        className: "sf-sidebar-list",
+        className: scope.className("sidebar-list"),
     });
 
     const viewsHeading = uiDom.createElement(documentObject, "div", {
-        className: "sf-sidebar-heading",
+        className: scope.className("sidebar-heading"),
         textContent: "VIEWS",
     });
     const viewsList = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-views-list": "true" },
-        className: "sf-sidebar-list",
+        className: scope.className("sidebar-list"),
     });
 
     root.append(homeHeading, placesList, viewsHeading, viewsList);
@@ -122,78 +121,115 @@ export function buildLeftPanelDom(documentObject, uiDom) {
 /**
  * Builds the Right panel Details Inspector host container.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {{ body: HTMLElement, root: HTMLElement }}
  */
-export function buildRightInspectorDom(documentObject, uiDom) {
+export function buildRightInspectorDom(documentObject, ui) {
+    const scope = ui.theme.createStyleScope("sf");
+    const uiDom = ui.dom;
     const root = uiDom.createElement(documentObject, "aside", {
         attrs: { "aria-label": "File details" },
-        className: "sf-right-inspector",
+        className: scope.className("right-inspector"),
     });
     const body = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-right-inspector-body": "true" },
-        className: "sf-right-inspector-body",
+        className: scope.className("right-inspector-body"),
     });
     root.appendChild(body);
     return { body, root };
 }
 
 /**
- * Builds the Settings -> Plugin options -> Stratomicon files card DOM tree.
+ * Builds the Settings -> Plugin options -> Stratomicon files card DOM tree using `context.ui.components`.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {SettingsRefs}
  */
-export function buildSettingsDom(documentObject, uiDom) {
-    const root = uiDom.createElement(documentObject, "div", { className: "sf-settings-card" });
+export function buildSettingsDom(documentObject, ui) {
+    const scope = ui.theme.createStyleScope("sf");
+    const uiDom = ui.dom;
 
     const heading = uiDom.createElement(documentObject, "div", {
-        className: "sf-settings-heading",
+        className: scope.className("settings-heading"),
         textContent: "Stratomicon files options",
     });
     const modeNote = uiDom.createElement(documentObject, "p", {
         attrs: { "data-sf-settings-mode": "true" },
-        className: "sf-muted",
+        className: scope.className("muted"),
         textContent: "Checking host filesystem capabilities...",
     });
 
-    const sortRow = buildSelectRow(documentObject, uiDom, "Default sort order", "data-sf-settings-sort", SORT_MENU_OPTIONS);
-    const viewRow = buildSelectRow(documentObject, uiDom, "Default view mode", "data-sf-settings-view", VIEW_MODE_OPTIONS);
-    const foldersFirstRow = buildCheckboxRow(documentObject, uiDom, "Folders first", "data-sf-settings-folders-first");
-    const hiddenRow = buildCheckboxRow(documentObject, uiDom, "Show hidden files", "data-sf-settings-hidden");
-    const splitRow = buildCheckboxRow(documentObject, uiDom, "Start with vertical split", "data-sf-settings-split");
-
-    const resetRow = uiDom.createElement(documentObject, "div", { className: "sf-settings-row" });
-    const resetLabel = uiDom.createElement(documentObject, "span", { textContent: "Sidebar places" });
-    const resetHiddenButton = /** @type {HTMLButtonElement} */ (
-        uiDom.createElement(documentObject, "button", {
-            attrs: { "data-sf-settings-reset-places": "true" },
-            className: "sf-btn",
-            textContent: "Restore hidden places",
-            type: "button",
-        })
+    const sortRow = buildSelectRow(
+        documentObject,
+        ui,
+        scope,
+        "Default sort order",
+        "data-sf-settings-sort",
+        SORT_MENU_OPTIONS
     );
+    const viewRow = buildSelectRow(
+        documentObject,
+        ui,
+        scope,
+        "Default view mode",
+        "data-sf-settings-view",
+        VIEW_MODE_OPTIONS
+    );
+    const foldersFirstToggle = buildToggleRow(
+        documentObject,
+        ui,
+        scope,
+        "Folders first",
+        "data-sf-settings-folders-first"
+    );
+    const hiddenToggle = buildToggleRow(
+        documentObject,
+        ui,
+        scope,
+        "Show hidden files",
+        "data-sf-settings-hidden"
+    );
+    const startSplitToggle = buildToggleRow(
+        documentObject,
+        ui,
+        scope,
+        "Start with vertical split",
+        "data-sf-settings-split"
+    );
+
+    const resetRow = uiDom.createElement(documentObject, "div", {
+        className: scope.className("settings-row"),
+    });
+    const resetLabel = uiDom.createElement(documentObject, "span", { textContent: "Sidebar places" });
+    const resetHiddenButton = ui.components.createButton(documentObject, {
+        attrs: { "data-sf-settings-reset-places": "true" },
+        className: scope.className("btn"),
+        label: "Restore hidden places",
+    });
     resetRow.append(resetLabel, resetHiddenButton);
 
-    root.append(
-        heading,
-        modeNote,
-        sortRow.row,
-        viewRow.row,
-        foldersFirstRow.row,
-        hiddenRow.row,
-        splitRow.row,
-        resetRow
-    );
+    const root = ui.components.createCard(documentObject, {
+        children: [
+            heading,
+            modeNote,
+            sortRow.row,
+            viewRow.row,
+            foldersFirstToggle.root,
+            hiddenToggle.root,
+            startSplitToggle.root,
+            resetRow,
+        ],
+        className: scope.className("settings-card"),
+    });
 
     return {
-        foldersFirstCheckbox: foldersFirstRow.checkbox,
-        hiddenCheckbox: hiddenRow.checkbox,
+        foldersFirstToggle,
+        hiddenToggle,
         modeNote,
         resetHiddenButton,
         root,
         sortSelect: sortRow.select,
-        startSplitCheckbox: splitRow.checkbox,
+        startSplitToggle,
         viewModeSelect: viewRow.select,
     };
 }
@@ -211,11 +247,11 @@ export function nextViewModeInCycle(currentMode) {
  * Updates the Left panel footer view-mode icon and hover tooltip (`Show as grid` / `Show as list`).
  * Preserves the existing SVG DOM node when the resolved mode has not changed.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {LeftFooterRefs} refs Left footer DOM refs.
  * @param {"columns" | "grid" | "list"} activeViewMode Focused pane view mode.
  */
-export function renderLeftFooterState(documentObject, uiDom, refs, activeViewMode) {
+export function renderLeftFooterState(documentObject, ui, refs, activeViewMode) {
     const meta = resolveViewModeCycleMeta(activeViewMode);
     const signature = `${meta.icon}|${meta.nextLabel}`;
     const cached = FOOTER_MODE_CACHE.get(refs.viewModeButton);
@@ -230,7 +266,7 @@ export function renderLeftFooterState(documentObject, uiDom, refs, activeViewMod
     }
     refs.viewModeButton.title = meta.nextLabel;
     refs.viewModeButton.setAttribute("aria-label", meta.nextLabel);
-    const iconNode = createUiIcon(documentObject, uiDom, meta.icon);
+    const iconNode = createUiIcon(documentObject, ui.dom, meta.icon);
     refs.viewModeButton.replaceChildren(iconNode);
     FOOTER_MODE_CACHE.set(refs.viewModeButton, { iconNode, signature });
 }
@@ -239,11 +275,11 @@ export function renderLeftFooterState(documentObject, uiDom, refs, activeViewMod
  * Renders the Left panel `HOME` places and `VIEWS` (`Recents`, `Trash`) lists.
  * Preserves existing DOM and SVG icons across unchanged selection-only chrome renders.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {LeftPanelRefs} refs Left panel DOM refs.
  * @param {LeftSidebarModel} model Sidebar state snapshot.
  */
-export function renderLeftSidebar(documentObject, uiDom, refs, model) {
+export function renderLeftSidebar(documentObject, ui, refs, model) {
     const showTrash = model.showTrash !== false;
     const mode = resolveSidebarPathMode(model);
     const signature = buildSidebarSignature(model, mode, showTrash);
@@ -258,8 +294,8 @@ export function renderLeftSidebar(documentObject, uiDom, refs, model) {
         return;
     }
 
-    const firstPlaceChild = renderSidebarPlaces(documentObject, uiDom, refs.placesList, model, mode);
-    const firstViewChild = renderSidebarViews(documentObject, uiDom, refs.viewsList, model.activeLocation.kind, showTrash);
+    const firstPlaceChild = renderSidebarPlaces(documentObject, ui.dom, refs.placesList, model, mode);
+    const firstViewChild = renderSidebarViews(documentObject, ui.dom, refs.viewsList, model.activeLocation.kind, showTrash);
     SIDEBAR_STATE_CACHE.set(refs.root, { firstPlaceChild, firstViewChild, signature });
 }
 
@@ -274,9 +310,9 @@ export function renderLeftSidebar(documentObject, uiDom, refs, model) {
 export function renderSettingsState(refs, state) {
     refs.sortSelect.value = state.config.sortBy;
     refs.viewModeSelect.value = state.config.viewMode;
-    refs.foldersFirstCheckbox.checked = state.config.foldersFirst;
-    refs.hiddenCheckbox.checked = state.config.showHidden;
-    refs.startSplitCheckbox.checked = state.config.startSplit;
+    refs.foldersFirstToggle.setChecked(state.config.foldersFirst);
+    refs.hiddenToggle.setChecked(state.config.showHidden);
+    refs.startSplitToggle.setChecked(state.config.startSplit);
     refs.resetHiddenButton.disabled = state.config.hiddenPlaces.length === 0;
     if (state.capabilities.mode === "system") {
         const grants = ["Read"];
@@ -300,7 +336,7 @@ export function renderSettingsState(refs, state) {
  * Mounts the Folio Sort Popover menu items (`Name`, `Kind`, `Newest`, `Oldest`, `Size`, `Folders first`)
  * matching screenshot `10-45-57`.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} container Popover container element.
  * @param {{
  *   foldersFirst: boolean,
@@ -309,7 +345,8 @@ export function renderSettingsState(refs, state) {
  *   sortBy: string,
  * }} options Current sort options and handlers.
  */
-export function renderSortPopoverContent(documentObject, uiDom, container, options) {
+export function renderSortPopoverContent(documentObject, ui, container, options) {
+    const uiDom = ui.dom;
     const fragment = documentObject.createDocumentFragment();
     for (const option of SORT_MENU_OPTIONS) {
         const isActive = option.value === options.sortBy;
@@ -372,53 +409,47 @@ function areSidebarPathsEqual(leftPath, rightPath, mode) {
 }
 
 /**
- * Builds one checkbox setting row.
+ * Builds one themed `<select>` setting row using `context.ui.components.createSelect`.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {string} labelText Row label.
  * @param {string} markerAttr Data marker attribute.
- * @returns {{ checkbox: HTMLInputElement, row: HTMLElement }}
+ * @param {ReadonlyArray<UiSelectOption>} items Option items.
+ * @returns {{ row: HTMLElement, select: HTMLSelectElement }}
  */
-function buildCheckboxRow(documentObject, uiDom, labelText, markerAttr) {
-    const row = uiDom.createElement(documentObject, "label", { className: "sf-settings-row" });
-    const label = uiDom.createElement(documentObject, "span", { textContent: labelText });
-    const checkbox = /** @type {HTMLInputElement} */ (
-        uiDom.createElement(documentObject, "input", {
-            attrs: { [markerAttr]: "true" },
-            type: "checkbox",
-        })
-    );
-    row.append(label, checkbox);
-    return { checkbox, row };
+function buildSelectRow(documentObject, ui, scope, labelText, markerAttr, items) {
+    const row = ui.dom.createElement(documentObject, "label", {
+        className: scope.className("settings-row"),
+    });
+    const label = ui.dom.createElement(documentObject, "span", { textContent: labelText });
+    const select = ui.components.createSelect(documentObject, {
+        ariaLabel: labelText,
+        attrs: { [markerAttr]: "true" },
+        className: scope.className("select"),
+        options: items,
+    });
+    row.append(label, select);
+    return { row, select };
 }
 
 /**
- * Builds one `<select>` setting row.
+ * Builds one accessible `role="switch"` toggle setting row using `context.ui.components.createToggle`.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {string} labelText Row label.
- * @param {string} markerAttr Data marker attribute.
- * @param {ReadonlyArray<{ label: string, value: string }>} items Option items.
- * @returns {{ row: HTMLElement, select: HTMLSelectElement }}
+ * @param {string} markerAttr Data marker attribute placed on the interactive switch button.
+ * @returns {UiToggleHandle}
  */
-function buildSelectRow(documentObject, uiDom, labelText, markerAttr, items) {
-    const row = uiDom.createElement(documentObject, "label", { className: "sf-settings-row" });
-    const label = uiDom.createElement(documentObject, "span", { textContent: labelText });
-    const select = /** @type {HTMLSelectElement} */ (
-        uiDom.createElement(documentObject, "select", {
-            attrs: { "aria-label": labelText, [markerAttr]: "true" },
-            className: "sf-select",
-        })
-    );
-    for (const item of items) {
-        const option = /** @type {HTMLOptionElement} */ (
-            uiDom.createElement(documentObject, "option", { textContent: item.label })
-        );
-        option.value = item.value;
-        select.appendChild(option);
-    }
-    row.append(label, select);
-    return { row, select };
+function buildToggleRow(documentObject, ui, scope, labelText, markerAttr) {
+    const toggle = ui.components.createToggle(documentObject, {
+        ariaLabel: labelText,
+        className: scope.className("settings-row"),
+        label: labelText,
+    });
+    toggle.button.setAttribute(markerAttr, "true");
+    return toggle;
 }
 
 /**
@@ -430,7 +461,7 @@ function buildSelectRow(documentObject, uiDom, labelText, markerAttr, items) {
  */
 function buildSidebarSignature(model, mode, showTrash) {
     const activeKind = model.activeLocation?.kind ?? "directory";
-    const activePath = typeof model.activeLocation?.path === "string" ? model.activeLocation.path : "";
+    const activePath = getLocationPath(model.activeLocation);
     const placeRows = [];
     for (const place of model.places) {
         const isActive = activeKind === "directory" && areSidebarPathsEqual(activePath, place.path, mode);
@@ -493,7 +524,7 @@ function isSystemStylePath(candidatePath) {
 function renderSidebarPlaces(documentObject, uiDom, placesList, model, mode) {
     const placesFrag = documentObject.createDocumentFragment();
     const activeKind = model.activeLocation.kind;
-    const activePath = model.activeLocation.path;
+    const activePath = getLocationPath(model.activeLocation);
     /** @type {HTMLElement | null} */
     let firstChild = null;
     for (const place of model.places) {
@@ -579,7 +610,7 @@ function resolveSidebarPathMode(model) {
     if (model.capabilities?.mode === "system" || model.capabilities?.mode === "vault") {
         return model.capabilities.mode;
     }
-    if (isSystemStylePath(model.activeLocation?.path)) {
+    if (isSystemStylePath(getLocationPath(model.activeLocation))) {
         return "system";
     }
     for (const place of model.places) {
@@ -636,7 +667,7 @@ function resolveViewModeCycleMeta(rawMode) {
 
 /**
  * @typedef {{
- *   activeLocation: WorkspaceLocation,
+ *   activeLocation: UiWorkspaceLocation,
  *   capabilities?: import("./fs_adapter.js").ExplorerCapabilities,
  *   mode?: "system" | "vault",
  *   places: ReadonlyArray<SystemPlaceEntry>,
@@ -646,13 +677,13 @@ function resolveViewModeCycleMeta(rawMode) {
 
 /**
  * @typedef {{
- *   foldersFirstCheckbox: HTMLInputElement,
- *   hiddenCheckbox: HTMLInputElement,
+ *   foldersFirstToggle: UiToggleHandle,
+ *   hiddenToggle: UiToggleHandle,
  *   modeNote: HTMLElement,
  *   resetHiddenButton: HTMLButtonElement,
  *   root: HTMLElement,
  *   sortSelect: HTMLSelectElement,
- *   startSplitCheckbox: HTMLInputElement,
+ *   startSplitToggle: UiToggleHandle,
  *   viewModeSelect: HTMLSelectElement,
  * }} SettingsRefs
  */

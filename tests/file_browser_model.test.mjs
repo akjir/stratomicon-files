@@ -10,6 +10,9 @@ import {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
     classifyFileCategory,
+    cloneExplorerTabState,
+    createExplorerLocation,
+    createExplorerTabState,
     expandHomeShorthand,
     extractLocationTitle,
     extractLowercaseExtension,
@@ -19,7 +22,10 @@ import {
     formatFileSize,
     formatFolderItemCount,
     formatPluginError,
+    getExplorerTabState,
+    getLocationPath,
     getParentPath,
+    getTabFocusPath,
     isSafeSingleSegment,
     isSafeSystemPath,
     isSafeVaultRelativePath,
@@ -30,6 +36,7 @@ import {
     normalizePathForCompare,
     parseSearchQuery,
     resolveImmediateChildPath,
+    setTabFocusPath,
     sortEntries,
     stripControlCharacters,
     VALID_SORT_FIELDS,
@@ -556,4 +563,53 @@ test("model formatters, sorting, root-relative search filter, frozen sets, and i
     assert.equal(hugeExtCopy.startsWith(" "), false);
     const twoThreeByteCopy = buildUniqueCopyName(`${"é".repeat(40)}${"中".repeat(60)}.txt`, []);
     assert.ok(new TextEncoder().encode(twoThreeByteCopy).length <= 255);
+});
+
+test("STRAT-UIKIT location, tab-state, and history-focus helpers normalize and isolate explorer state", () => {
+    const dirLoc = createExplorerLocation({ kind: "directory", path: "/home/stefan/docs" }, "Home");
+    assert.deepEqual(dirLoc, {
+        data: { path: "/home/stefan/docs" },
+        icon: null,
+        key: "/home/stefan/docs",
+        kind: "directory",
+        title: "docs",
+        tooltip: "/home/stefan/docs",
+    });
+    assert.equal(getLocationPath(dirLoc), "/home/stefan/docs");
+    assert.equal(getLocationPath({ kind: "directory", key: "notes/work" }), "notes/work");
+    assert.equal(getLocationPath({ kind: "directory", path: "legacy/path" }), "legacy/path");
+
+    const recentsLoc = createExplorerLocation({ kind: "recents" }, "Home");
+    assert.equal(recentsLoc.key, "recents");
+    assert.equal(recentsLoc.title, "Recents");
+    assert.equal(getLocationPath(recentsLoc), "");
+
+    const initialState = createExplorerTabState();
+    initialState.expandedDirs.add("/home/stefan/docs");
+    initialState.searchOpen = true;
+    initialState.searchQuery = "ext:md";
+    initialState.viewMode = "grid";
+
+    const clonedState = cloneExplorerTabState(initialState);
+    assert.notEqual(clonedState.expandedDirs, initialState.expandedDirs);
+    assert.equal(clonedState.expandedDirs.has("/home/stefan/docs"), true);
+    assert.equal(clonedState.searchOpen, true);
+    assert.equal(clonedState.searchQuery, "ext:md");
+    assert.equal(clonedState.viewMode, "grid");
+    assert.equal(cloneExplorerTabState({ viewMode: "invalid" }).viewMode, null);
+
+    const workspace = STRATOMICON_UI.splitWorkspace.createSplitWorkspace(dirLoc, {
+        cloneTabState: (tabState) => cloneExplorerTabState(tabState),
+        createTabState: () => createExplorerTabState(),
+        tabIdPrefix: "sf-tab",
+    });
+    const tab = STRATOMICON_UI.splitWorkspace.getActiveTab(workspace, "left");
+    assert.ok(tab);
+    assert.equal(getExplorerTabState(tab).expandedDirs instanceof Set, true);
+    assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), null);
+
+    setTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left", "/home/stefan/docs/a.md");
+    assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), "/home/stefan/docs/a.md");
+    setTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left", "");
+    assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), null);
 });

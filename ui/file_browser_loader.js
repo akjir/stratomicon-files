@@ -7,13 +7,17 @@
  */
 
 import {
+    createExplorerLocation,
     extractLocationTitle,
     formatPluginError,
+    getExplorerTabState,
+    getLocationPath,
     getParentPath,
     matchesSearchFilter,
     normalizePathForCompare,
     parseSearchQuery,
     resolveImmediateChildPath,
+    setTabFocusPath,
     sortEntries,
 } from "./file_browser_model.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
@@ -44,7 +48,7 @@ export function createPaneLoader(deps) {
         syncSelectionView,
     } = deps;
     const { clearSelection, reconcileSelection, selectSingle } = state.ui.selection;
-    const { getActiveTab, setTabFocusPath } = state.ui.splitWorkspace;
+    const { getActiveTab } = state.ui.splitWorkspace;
 
     const isPaneStale = (paneId, expectedEpoch) =>
         lifecycleSignal.aborted ||
@@ -66,11 +70,12 @@ export function createPaneLoader(deps) {
 
     const syncDirectoryWatch = async (paneId, location, expectedEpoch = null) => {
         const paneState = state.panes[paneId];
+        const locationPath = getLocationPath(location);
         const wantsWatch =
             location.kind === "directory" &&
             state.capabilities.canWatch &&
             !isPaneStale(paneId, expectedEpoch);
-        if (wantsWatch && paneState.watchId !== null && paneState.watchedPath === location.path) {
+        if (wantsWatch && paneState.watchId !== null && paneState.watchedPath === locationPath) {
             return;
         }
         if (paneState.watchId !== null) {
@@ -82,13 +87,13 @@ export function createPaneLoader(deps) {
         if (!wantsWatch || isPaneStale(paneId, expectedEpoch) || paneState.watchId !== null) {
             return;
         }
-        const nextWatchId = await adapter.watchDirectory(location.path).catch(() => null);
+        const nextWatchId = await adapter.watchDirectory(locationPath).catch(() => null);
         if (!nextWatchId) {
             return;
         }
         if (!isPaneStale(paneId, expectedEpoch) && paneState.watchId === null) {
             paneState.watchId = nextWatchId;
-            paneState.watchedPath = location.path;
+            paneState.watchedPath = locationPath;
         } else {
             await adapter.unwatchDirectory(nextWatchId).catch(() => {});
         }
@@ -162,7 +167,7 @@ export function createPaneLoader(deps) {
         return previousPath !== targetPath || !areAppListsEqual(previousApps, apps);
     };
 
-    const loadSingleSubtree = async (paneId, paneState, tab, dirPath, expectedEpoch) => {
+    const loadSingleSubtree = async (paneId, paneState, tabState, dirPath, expectedEpoch) => {
         if (isPaneStale(paneId, expectedEpoch)) {
             return;
         }
@@ -176,18 +181,19 @@ export function createPaneLoader(deps) {
             paneState.expandedChildren.set(dirPath, sub.entries);
         } catch {
             if (!isPaneStale(paneId, expectedEpoch)) {
-                tab.expandedDirs.delete(dirPath);
+                tabState.expandedDirs.delete(dirPath);
             }
         }
     };
 
     const loadExpandedSubtrees = async (paneId, paneState, tab, expectedEpoch) => {
         paneState.expandedChildren.clear();
+        const tabState = getExplorerTabState(tab);
         if (
             tab.location.kind !== "directory" ||
-            tab.searchQuery.trim().length > 0 ||
+            tabState.searchQuery.trim().length > 0 ||
             resolveViewMode(paneId) !== "list" ||
-            tab.expandedDirs.size === 0
+            tabState.expandedDirs.size === 0
         ) {
             return;
         }
@@ -198,7 +204,7 @@ export function createPaneLoader(deps) {
             }
             const chunk = activeDirs.slice(offset, offset + MAX_SUBTREE_CONCURRENCY);
             await Promise.all(
-                chunk.map((dirPath) => loadSingleSubtree(paneId, paneState, tab, dirPath, expectedEpoch))
+                chunk.map((dirPath) => loadSingleSubtree(paneId, paneState, tabState, dirPath, expectedEpoch))
             );
         }
     };
@@ -210,6 +216,7 @@ export function createPaneLoader(deps) {
             paneState.visibleRows = [];
             return;
         }
+        const tabState = getExplorerTabState(tab);
         const sortOptions = {
             foldersFirst: state.config.foldersFirst,
             sortBy: state.config.sortBy,
@@ -218,15 +225,15 @@ export function createPaneLoader(deps) {
         const allowTree =
             resolveViewMode(paneId) === "list" &&
             tab.location.kind === "directory" &&
-            tab.searchQuery.trim().length === 0;
+            tabState.searchQuery.trim().length === 0;
         const rows = [];
         for (const entry of sortedRoot) {
-            const expanded = allowTree && entry.isDir && tab.expandedDirs.has(entry.path);
+            const expanded = allowTree && entry.isDir && tabState.expandedDirs.has(entry.path);
             rows.push({ depth: 0, entry, expanded });
             if (expanded) {
                 appendExpandedDescendants(
                     paneState.expandedChildren,
-                    tab.expandedDirs,
+                    tabState.expandedDirs,
                     entry.path,
                     1,
                     sortOptions,
@@ -268,7 +275,8 @@ export function createPaneLoader(deps) {
         }
         const epoch = paneState.refreshEpoch + 1;
         paneState.refreshEpoch = epoch;
-        const isSearch = tab.location.kind === "directory" && tab.searchQuery.trim().length > 0;
+        const tabState = getExplorerTabState(tab);
+        const isSearch = tab.location.kind === "directory" && tabState.searchQuery.trim().length > 0;
         const searchJobId = isSearch ? `sf-search-${paneId}-${epoch}` : null;
         if (paneState.activeSearchJobId !== null && paneState.activeSearchJobId !== searchJobId) {
             const previousJobId = paneState.activeSearchJobId;
@@ -292,7 +300,7 @@ export function createPaneLoader(deps) {
             rebuildVisibleRows(paneId);
             const focusedTarget = applyPendingFocusPath(paneState, selectSingle);
             if (focusedTarget !== null) {
-                setTabFocusPath(state.workspace, paneId, focusedTarget);
+                setTabFocusPath(state.ui.splitWorkspace, state.workspace, paneId, focusedTarget);
             }
             renderPaneOnly(paneId);
             if (focusedTarget !== null) {
@@ -417,7 +425,7 @@ export function createPaneLoader(deps) {
         rightState.selectedOpenWithAppId = null;
         rightState.truncated = false;
         clearSelection(rightState.selection);
-        await syncDirectoryWatch("right", { kind: "recents", path: "", title: "" });
+        await syncDirectoryWatch("right", createExplorerLocation({ kind: "recents" }));
     };
 
     const disposeWatches = async () => {
@@ -559,20 +567,22 @@ function buildVisiblePlaces(rawPlaces, config, capabilities) {
 
 /**
  * Prunes out-of-tree expanded paths and returns only currently reachable expanded directories.
- * @param {WorkspaceTab} tab Active tab.
+ * @param {UiWorkspaceTab} tab Active tab.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @returns {Array<string>}
  */
 function collectReachableExpandedDirs(tab, capabilities) {
-    const rootNorm = normalizePathForCompare(tab.location.path, capabilities.mode);
+    const tabState = getExplorerTabState(tab);
+    const locationPath = getLocationPath(tab.location);
+    const rootNorm = normalizePathForCompare(locationPath, capabilities.mode);
     const expandedNormSet = new Set();
     const validCandidates = [];
-    for (const dirPath of [...tab.expandedDirs]) {
+    for (const dirPath of [...tabState.expandedDirs]) {
         const isDescendant =
-            resolveImmediateChildPath(dirPath, tab.location.path, capabilities.mode, capabilities.pathSeparator) !==
+            resolveImmediateChildPath(dirPath, locationPath, capabilities.mode, capabilities.pathSeparator) !==
             null;
         if (!isDescendant) {
-            tab.expandedDirs.delete(dirPath);
+            tabState.expandedDirs.delete(dirPath);
             continue;
         }
         expandedNormSet.add(normalizePathForCompare(dirPath, capabilities.mode));
@@ -586,13 +596,15 @@ function collectReachableExpandedDirs(tab, capabilities) {
 /**
  * Fetches entries for `tab` depending on whether it shows a directory, Recents, Trash, or Search.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
- * @param {WorkspaceTab} tab Active tab.
+ * @param {UiWorkspaceTab} tab Active tab.
  * @param {boolean} includeHidden Whether hidden entries remain visible.
  * @param {string | null} searchJobId Optional active search job identifier for cancellation.
  * @returns {Promise<{ entries: Array<import("./fs_adapter.js").ExplorerEntry>, truncated: boolean }>}
  */
 async function fetchTabEntries(adapter, tab, includeHidden, searchJobId) {
-    const trimmedQuery = tab.searchQuery.trim();
+    const tabState = getExplorerTabState(tab);
+    const locationPath = getLocationPath(tab.location);
+    const trimmedQuery = tabState.searchQuery.trim();
     if (tab.location.kind === "recents") {
         const recents = await adapter.listRecents();
         if (trimmedQuery.length === 0) {
@@ -612,11 +624,11 @@ async function fetchTabEntries(adapter, tab, includeHidden, searchJobId) {
     if (trimmedQuery.length > 0) {
         const options = searchJobId ? { includeHidden, jobId: searchJobId } : { includeHidden };
         return {
-            entries: await adapter.searchDirectory(tab.location.path, trimmedQuery, options),
+            entries: await adapter.searchDirectory(locationPath, trimmedQuery, options),
             truncated: false,
         };
     }
-    const listing = await adapter.listDirectory(tab.location.path, { includeHidden });
+    const listing = await adapter.listDirectory(locationPath, { includeHidden });
     return { entries: listing.entries, truncated: Boolean(listing.truncated) };
 }
 

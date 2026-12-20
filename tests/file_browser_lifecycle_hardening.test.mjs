@@ -848,14 +848,26 @@ test("resolveExplorerDropTarget ignores 0x0 hidden rects, omits body scrollConta
             panes: {
                 left: {
                     activeTabId: "t1",
-                    tabs: [{ id: "t1", location: { kind: "directory", path: "/home/stefan", title: "Home" } }],
+                    tabs: [
+                        {
+                            id: "t1",
+                            location: {
+                                data: { path: "/home/stefan" },
+                                icon: null,
+                                key: "/home/stefan",
+                                kind: "directory",
+                                title: "Home",
+                                tooltip: "/home/stefan",
+                            },
+                        },
+                    ],
                 },
                 right: { activeTabId: null, tabs: [] },
             },
             split: false,
         },
     };
-    const session = { items: ["/home/stefan/docs"], mode: "move", sourcePaneId: "left" };
+    const session = { items: ["/home/stefan/docs"], mode: "move", sourceZone: "left" };
 
     assert.equal(resolveExplorerDropTarget(state, 0, 0, session), null);
 
@@ -869,12 +881,12 @@ test("resolveExplorerDropTarget ignores 0x0 hidden rects, omits body scrollConta
     state.panes.left.visibleRows = [{ entry: { isDir: true, path: "docs" } }];
     visibleCrumb.setAttribute("data-sf-drop-dir", "");
     assert.equal(
-        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "copy", sourcePaneId: "left" }),
+        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "copy", sourceZone: "left" }),
         null,
         "Vault copy drag containing a folder must not advertise directory drop target"
     );
     assert.equal(
-        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "move", sourcePaneId: "left" }),
+        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "move", sourceZone: "left" }),
         null,
         "Vault move drag containing a folder without canMoveFolder must not advertise directory drop target"
     );
@@ -1034,19 +1046,26 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
         assert.equal(sys.harness.configStore.has("hidden_places"), false);
     }
 
-    // Exercise Settings controls: viewMode, foldersFirst, hidden, startSplit.
+    // Exercise Settings controls: viewMode, foldersFirst, hidden, startSplit (STRAT-UIKIT role="switch" toggles).
     const viewSelect = settingsHost.querySelector("[data-sf-settings-view]");
+    assert.equal(viewSelect.classList.contains("skit-select"), true);
     viewSelect.value = "grid";
     viewSelect.dispatchEvent({ type: "change" });
-    const foldersCheckbox = settingsHost.querySelector("[data-sf-settings-folders-first]");
-    foldersCheckbox.checked = false;
-    foldersCheckbox.dispatchEvent({ type: "change" });
-    const hiddenCheckbox = settingsHost.querySelector("[data-sf-settings-hidden]");
-    hiddenCheckbox.checked = true;
-    hiddenCheckbox.dispatchEvent({ type: "change" });
-    const startSplitCheckbox = settingsHost.querySelector("[data-sf-settings-split]");
-    startSplitCheckbox.checked = true;
-    startSplitCheckbox.dispatchEvent({ type: "change" });
+    const foldersToggle = settingsHost.querySelector("[data-sf-settings-folders-first]");
+    assert.equal(foldersToggle.getAttribute("role"), "switch");
+    assert.equal(foldersToggle.getAttribute("aria-checked"), "true");
+    foldersToggle.click();
+    assert.equal(foldersToggle.getAttribute("aria-checked"), "false");
+    const hiddenToggle = settingsHost.querySelector("[data-sf-settings-hidden]");
+    assert.equal(hiddenToggle.getAttribute("role"), "switch");
+    assert.equal(hiddenToggle.getAttribute("aria-checked"), "false");
+    hiddenToggle.click();
+    assert.equal(hiddenToggle.getAttribute("aria-checked"), "true");
+    const startSplitToggle = settingsHost.querySelector("[data-sf-settings-split]");
+    assert.equal(startSplitToggle.getAttribute("role"), "switch");
+    assert.equal(startSplitToggle.getAttribute("aria-checked"), "false");
+    startSplitToggle.click();
+    assert.equal(startSplitToggle.getAttribute("aria-checked"), "true");
     await flushMicrotasks();
     assert.equal(sys.harness.configStore.get("view_mode"), "grid");
     assert.equal(sys.harness.configStore.get("folders_first"), false);
@@ -1187,16 +1206,68 @@ test("resolveExplorerDropTarget matches Sidebar Trash, Sidebar Places, opposite 
         ui: STRATOMICON_UI,
         workspace: {
             panes: {
-                left: { activeTabId: "l1", tabs: [{ id: "l1", location: { kind: "directory", path: "/home/stefan", title: "~" } }] },
-                right: { activeTabId: "r1", tabs: [{ id: "r1", location: { kind: "directory", path: "/home/stefan/projects", title: "projects" } }] },
+                left: {
+                    activeTabId: "l1",
+                    tabs: [
+                        {
+                            id: "l1",
+                            location: {
+                                data: { path: "/home/stefan" },
+                                icon: null,
+                                key: "/home/stefan",
+                                kind: "directory",
+                                title: "~",
+                                tooltip: "/home/stefan",
+                            },
+                        },
+                    ],
+                },
+                right: {
+                    activeTabId: "r1",
+                    tabs: [
+                        {
+                            id: "r1",
+                            location: {
+                                data: { path: "/home/stefan/projects" },
+                                icon: null,
+                                key: "/home/stefan/projects",
+                                kind: "directory",
+                                title: "projects",
+                                tooltip: "/home/stefan/projects",
+                            },
+                        },
+                    ],
+                },
             },
             split: true,
         },
     };
-    const fileSession = { items: ["/home/stefan/alpha.txt"], mode: "move", sourcePaneId: "left" };
+    const fileSession = { items: ["/home/stefan/alpha.txt"], mode: "move", sourceZone: "left" };
     assert.equal(resolveExplorerDropTarget(mockState, 50, 245, fileSession)?.target.kind, "trash");
     assert.equal(resolveExplorerDropTarget(mockState, 50, 85, fileSession)?.target.path, "/home/stefan/Documents");
     assert.equal(resolveExplorerDropTarget(mockState, 200, 200, fileSession)?.target.path, "/home/stefan/projects");
 
     handle.dispose();
+});
+
+test("activate links host context.signal abort to idempotent full plugin disposal", async () => {
+    const hostAbort = new AbortController();
+    const harness = createMockPluginContext({
+        files: [{ documentId: "doc-1", fileName: "note.nom", isNom: true, relativePath: "note.nom", sizeBytes: 12 }],
+        signal: hostAbort.signal,
+    });
+    const handle = await activate(harness.context);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    assert.equal(harness.registered.viewports.length, 1);
+    assert.ok(harness.viewportHosts.left.querySelector('[data-sf-pane="left"]'));
+
+    hostAbort.abort();
+    assert.equal(harness.registered.viewports.length, 0);
+    assert.equal(harness.registered.ribbonActions.length, 0);
+    assert.equal(harness.viewportHosts.left.children.length, 0);
+
+    // Calling handle.dispose() after host abort must be a safe idempotent no-op.
+    assert.doesNotThrow(() => handle.dispose());
 });

@@ -330,3 +330,20 @@ test("stratomicon-files.code-workspace stays aligned with repo tooling and check
         fs.rmSync(tempDir, { force: true, recursive: true });
     }
 });
+
+test("ui/stratomicon-files.css conforms to STRAT-UIKIT-004 token, scoping, layering, and motion rules", () => {
+    const css = fs.readFileSync(path.join(REPOSITORY_ROOT, "ui", "stratomicon-files.css"), "utf8");
+    const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+
+    assert.doesNotMatch(stripped, /#[0-9a-fA-F]{3,8}\b/, "CSS must not hardcode literal hex colors");
+    assert.doesNotMatch(stripped, /\b(?:rgb|rgba|hsl|hsla|oklch)\s*\(/i, "CSS must not hardcode literal color functions");
+    assert.doesNotMatch(stripped, /:root\b/, "plugin CSS must not override :root tokens");
+    assert.doesNotMatch(stripped, /!important\b/i, "plugin CSS must not use !important");
+    assert.match(stripped, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)/, "CSS must respect prefers-reduced-motion");
+    assert.match(stripped, /@media\s*\(\s*max-width:\s*820px\s*\)/, "CSS must include compact viewport breakpoint");
+
+    for (const match of stripped.matchAll(/z-index\s*:\s*(-?\d+)/gi)) {
+        const value = Number.parseInt(match[1], 10);
+        assert.ok(value <= 1200, `plugin z-index ${value} must not exceed STRAT-UIKIT extensionOverlay ceiling 1200`);
+    }
+});

@@ -1,6 +1,6 @@
 # Stratomicon Files Plugin Contract (v0.1.0)
 
-This specification defines the `0.1.0` manifest, configuration ruleset, path validation rules, dual-mode filesystem adapter contract, and App Shell UI behavior of `stratomicon-files`. Upstream host contracts live in Stratomicon's `STRAT-PLUGIN 0.3.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.8.0`, and `UI Framework v1`; desktop host capabilities live in [`docs/specs/stratomicon-host-api-extensions.md`](stratomicon-host-api-extensions.md).
+This specification defines the `0.1.0` manifest, configuration ruleset, path validation rules, dual-mode filesystem adapter contract, and App Shell UI behavior of `stratomicon-files`. Upstream host contracts live in Stratomicon's `STRAT-PLUGIN 0.3.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.8.0`, `STRAT-UI 0.1.0-draft`, `STRAT-UIKIT 0.1.0-draft`, and `UI Framework 0.2.0-draft`; desktop host capabilities live in [`docs/specs/stratomicon-host-api-extensions.md`](stratomicon-host-api-extensions.md).
 
 ## 1. Manifest Contract (`plugin.nom`)
 
@@ -9,7 +9,7 @@ This specification defines the `0.1.0` manifest, configuration ruleset, path val
 - Forbidden Core-only declarations: MUST NOT declare `required true`, `ribbon_bottom`, `log:read`, or `log:manage`.
 - Zero WASM: Omits any `wasm` block and `wasm:execute` permission (`RiskLevel::High`, `host_access`, `"High (Host access)"` because of desktop host permissions; each desktop permission requires explicit hash-pinned approval in Stratomicon Settings -> Plugins).
 - Permissions: `config:read`, `config:write`, `file:read`, `file:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`.
-- UI entry: `ui/stratomicon-files.js` with scoped stylesheet `ui/stratomicon-files.css` (omits `ui.tag_name`). Requires Stratomicon's host-injected `context.ui` (`stratomicon-ui` v`1.0.0`, backed by `frontend/stratomicon-ui/` and `stratomicon-ui.css`); `activate(context)` rejects cleanly if `context.ui` is missing or incomplete.
+- UI entry: `ui/stratomicon-files.js` with scoped stylesheet `ui/stratomicon-files.css` (omits `ui.tag_name`). Requires Stratomicon's host-injected 8-namespace `context.ui` (`stratomicon-ui` v`1.0.0`, `components`/`dom`/`overlays`/`pointerDrag`/`selection`/`shortcuts`/`splitWorkspace`/`theme`, backed by `frontend/stratomicon-ui/` and `stratomicon-ui.css`); `activate(context)` rejects cleanly if `context.ui` is missing or incomplete.
 - Declared UI slots:
   - `files-ribbon` (`ribbon`, icon `folder`, order `35`)
   - `files-browser` (`viewport`, `tabs true`, `default false`, order `35`)
@@ -63,5 +63,5 @@ This specification defines the `0.1.0` manifest, configuration ruleset, path val
 - **Safety and Teardown Guards:**
   - Calls `setStatus`, `setTabsState`, `setViewportSplit`, `setFocusedViewportPane`, and `showContextMenu` strictly while owning `stratomicon-files:files-browser`.
   - Suspends keyboard shortcuts and context menus while `shell.isModalOpen()`, `shell.isContextMenuOpen()`, or a local modal/popover is active, and ignores already-handled (`defaultPrevented`) keyboard events.
-  - Renders all untrusted filenames exclusively via `textContent`, `createElement`, `createElementNS`, `DocumentFragment`, and `replaceChildren`.
-  - `dispose()` aborts the lifecycle `AbortController`, clears timers, cancels active search jobs, disposes drag and overlay controllers, unwatches directories, unmounts all surfaces, and calls every Shell disposer.
+  - Renders all untrusted filenames exclusively via `textContent`, `createElement`, `createElementNS`, `DocumentFragment`, and `replaceChildren`; composes Settings controls (`createCard`, `createSelect`, `role="switch"` `createToggle`, `createButton`), pane chrome (`createSurface`, `createIconButton`, `createInput`, `createBanner`, `createEmptyState`), and Inspector views through `context.ui.components` and `context.ui.theme.createStyleScope("sf")`, and prefers `shell.copyText` for clipboard path copies.
+  - Host `context.signal` abort and explicit `dispose()` share an idempotent teardown that aborts the lifecycle `AbortController`, clears timers, cancels active search jobs, disposes drag and overlay controllers, unwatches directories, unmounts all surfaces, and calls every Shell disposer.

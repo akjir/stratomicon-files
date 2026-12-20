@@ -8,7 +8,14 @@
  */
 
 import { getSelectedEntries, resolvePaneViewMode } from "./file_browser_controller.js";
-import { getParentPath, isSameOrDescendantPath, normalizePathForCompare } from "./file_browser_model.js";
+import {
+    getExplorerTabState,
+    getLocationPath,
+    getParentPath,
+    isSameOrDescendantPath,
+    normalizePathForCompare,
+    setTabFocusPath,
+} from "./file_browser_model.js";
 
 const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]));
 const MARQUEE_THRESHOLD_PX = 5;
@@ -18,7 +25,7 @@ const MARQUEE_THRESHOLD_PX = 5;
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
- *   dragController: PointerDragController,
+ *   dragController: UiPointerDragController,
  *   globalObject?: Record<string, unknown>,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
@@ -66,11 +73,11 @@ export function bindPaneInteractions(options) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject?: Document,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
  * }} options Shortcut manager dependencies.
- * @returns {ShortcutManager}
+ * @returns {UiShortcutManager}
  */
 export function createExplorerShortcutManager(options) {
     const { controller, documentObject, overlays, shell, state } = options;
@@ -92,7 +99,7 @@ export function createExplorerShortcutManager(options) {
     const canActOnSelectedItem = (event) =>
         !isInteractiveControlTarget(resolveShortcutTarget(event, documentObject)) && primarySelected() !== null;
 
-    /** @type {Array<ShortcutBinding>} */
+    /** @type {Array<UiShortcutBinding>} */
     const bindings = [
         { action: () => actions.moveSelection(focused(), -1, { extend: false }), combo: "ArrowUp", description: "Previous item", section: "MOVING AROUND" },
         { action: () => actions.moveSelection(focused(), 1, { extend: false }), combo: "ArrowDown", description: "Next item", section: "MOVING AROUND" },
@@ -206,7 +213,7 @@ export function createExplorerShortcutManager(options) {
                     return;
                 }
                 const pinTarget =
-                    entry?.isDir && entry.trashId === null ? entry.path : tab.location.path;
+                    entry?.isDir && entry.trashId === null ? entry.path : getLocationPath(tab.location);
                 if (pinTarget) {
                     actions.menuActions.togglePin(pinTarget);
                 }
@@ -239,7 +246,7 @@ export function createExplorerShortcutManager(options) {
                 const tab = getActiveTab(state.workspace, paneId);
                 if (state.panes[paneId].editingAddress) {
                     actions.cancelAddressEditor(paneId);
-                } else if (tab?.searchOpen) {
+                } else if (tab && getExplorerTabState(tab).searchOpen) {
                     actions.toggleSearch(paneId, false);
                 } else if (state.panes[paneId].selection.selectedIds.size > 0) {
                     actions.clearSelection(paneId);
@@ -261,7 +268,9 @@ export function createExplorerShortcutManager(options) {
                     );
                 }
                 return Boolean(
-                    paneState.editingAddress || tab?.searchOpen || paneState.selection.selectedIds.size > 0
+                    paneState.editingAddress ||
+                        (tab && getExplorerTabState(tab).searchOpen) ||
+                        paneState.selection.selectedIds.size > 0
                 );
             },
         },
@@ -283,8 +292,8 @@ export function createExplorerShortcutManager(options) {
  * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
  * @param {number} pointerX Viewport pointer X coordinate.
  * @param {number} pointerY Viewport pointer Y coordinate.
- * @param {PointerDragSnapshot} session Active drag session.
- * @returns {ResolvedDropTarget | null}
+ * @param {UiPointerDragSnapshot} session Active drag session.
+ * @returns {UiResolvedDropTarget | null}
  */
 export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
     const { readBoundingRect } = state.ui.dom;
@@ -346,16 +355,17 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
         }
         if (isPointInside(readBoundingRect(scrollContainer), pointerX, pointerY)) {
             const tab = getActiveTab(state.workspace, paneId);
+            const targetPath = tab ? getLocationPath(tab.location) : "";
             if (
                 tab?.location.kind === "directory" &&
-                paneId !== session.sourcePaneId &&
-                isValidDirectoryDropTarget(tab.location.path, session, state.capabilities)
+                paneId !== session.sourceZone &&
+                isValidDirectoryDropTarget(targetPath, session, state.capabilities)
             ) {
                 return {
                     element: refs.body,
                     label: session.mode === "copy" ? `Copy to ${tab.location.title}` : `Move to ${tab.location.title}`,
                     scrollContainer,
-                    target: { kind: "directory", path: tab.location.path },
+                    target: { kind: "directory", path: targetPath },
                 };
             }
         }
@@ -414,7 +424,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
  * @param {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
- *   dragController: PointerDragController,
+ *   dragController: UiPointerDragController,
  *   globalObject?: Record<string, unknown>,
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
@@ -594,7 +604,7 @@ function bindSearchBarListeners(refs, paneId, actions, signal) {
 /**
  * Checks whether the current drag session can legally drop into a directory target.
  * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
- * @param {PointerDragSnapshot} session Active drag session.
+ * @param {UiPointerDragSnapshot} session Active drag session.
  * @returns {boolean}
  */
 function canDropSessionIntoDirectory(state, session) {
@@ -602,7 +612,10 @@ function canDropSessionIntoDirectory(state, session) {
     if (!canDropBase) {
         return false;
     }
-    const sourcePane = state.panes[session.sourcePaneId];
+    const sourcePane =
+        session.sourceZone === "left" || session.sourceZone === "right"
+            ? state.panes[session.sourceZone]
+            : null;
     if (!sourcePane) {
         return canDropBase;
     }
@@ -668,11 +681,11 @@ function collectVisibleItemRects(container, clipRect, readBoundingRect) {
  * @param {Element} root Container root to search.
  * @param {number} pointerX Pointer viewport X coordinate.
  * @param {number} pointerY Pointer viewport Y coordinate.
- * @param {PointerDragSnapshot} session Active drag session.
+ * @param {UiPointerDragSnapshot} session Active drag session.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
  * @param {HTMLElement | null} [scrollContainer] Optional scroll container for edge auto-scroll.
- * @returns {ResolvedDropTarget | null}
+ * @returns {UiResolvedDropTarget | null}
  */
 function findDropDirectoryInRoot(
     root,
@@ -751,7 +764,7 @@ function isPointInside(rect, x, y) {
  * Returns true when `targetPath` is a valid drop target for at least one dragged item in `session`.
  * Blocks dropping onto self/descendant folders and no-op move drops onto the items' current parent.
  * @param {string} targetPath Candidate drop directory path.
- * @param {PointerDragSnapshot} session Active drag session.
+ * @param {UiPointerDragSnapshot} session Active drag session.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @returns {boolean}
  */
@@ -822,7 +835,7 @@ function resolveShortcutTarget(event, documentObject) {
  * @param {HTMLElement} itemEl Dragged item DOM element.
  * @param {ViewportPaneId} paneId Owning pane ID.
  * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
- * @param {PointerDragController} dragController Pointer drag controller.
+ * @param {UiPointerDragController} dragController Pointer drag controller.
  */
 function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragController) {
     const entryPath = itemEl.getAttribute("data-sf-entry-path");
@@ -842,8 +855,14 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
     if (!paneState.selection.selectedIds.has(entryPath) || paneState.selection.selectedIds.size <= 1) {
         items = [entryPath];
     } else {
-        const rowByPath = new Map(paneState.visibleRows.map((candidate) => [candidate.entry.path, candidate.entry]));
-        items = [...paneState.selection.selectedIds].filter((path) => {
+        /** @type {Array<string>} */
+        const visibleIds = [];
+        const rowByPath = new Map();
+        for (const candidate of paneState.visibleRows) {
+            visibleIds.push(candidate.entry.path);
+            rowByPath.set(candidate.entry.path, candidate.entry);
+        }
+        items = state.ui.selection.getSelectedIds(paneState.selection, visibleIds).filter((path) => {
             const entry = rowByPath.get(path);
             return Boolean(entry) && entry.trashId === null;
         });
@@ -857,7 +876,7 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
         items,
         label,
         sourceElement: itemEl,
-        sourcePaneId: paneId,
+        sourceZone: paneId,
     });
 }
 
@@ -879,7 +898,6 @@ function startMarqueeSelection(startEvent, options) {
     const { controller, documentObject, globalObject, onMarqueeEnd, paneId, refs, signal, state } = options;
     const { readBoundingRect } = state.ui.dom;
     const { computeNormalizedRect, selectByMarqueeRect } = state.ui.selection;
-    const { setTabFocusPath } = state.ui.splitWorkspace;
     const startX = Number.isFinite(startEvent.clientX) ? startEvent.clientX : 0;
     const startY = Number.isFinite(startEvent.clientY) ? startEvent.clientY : 0;
     const activePointerId = startEvent.pointerId;
@@ -951,7 +969,12 @@ function startMarqueeSelection(startEvent, options) {
                 additive,
                 baseSelectedIds,
             });
-            setTabFocusPath(state.workspace, paneId, state.panes[paneId].selection.cursorId);
+            setTabFocusPath(
+                state.ui.splitWorkspace,
+                state.workspace,
+                paneId,
+                state.panes[paneId].selection.cursorId
+            );
             controller.syncSelectionView(paneId);
         },
         { signal: marqueeAbort.signal }

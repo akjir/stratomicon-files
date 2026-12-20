@@ -311,19 +311,21 @@ export function createPreviewPlaceholderSvg(documentObject, uiDom, entry, varian
 }
 
 /**
- * Creates a compact monochrome 24x24 UI icon from the local icon registry.
+ * Creates a compact monochrome 24x24 UI icon from the local icon registry (`STRAT-UI-012`).
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {string} iconName Canonical UI icon name.
  * @param {string} [extraClass] Optional extra CSS class names.
+ * @param {"md" | "sm" | "xs"} [size] Optional canonical `stratomicon-ui` icon size preset.
  * @returns {Element}
  */
-export function createUiIcon(documentObject, uiDom, iconName, extraClass = "") {
+export function createUiIcon(documentObject, uiDom, iconName, extraClass = "", size = undefined) {
     const shapes = UI_ICON_SHAPES.get(iconName) ?? UI_ICON_SHAPES.get("file");
     return uiDom.createSvgIcon(documentObject, shapes, {
         className: `sf-ui-icon ${extraClass}`.trim(),
         fill: "none",
-        strokeWidth: "1.75",
+        size,
+        strokeWidth: "1.8",
     });
 }
 

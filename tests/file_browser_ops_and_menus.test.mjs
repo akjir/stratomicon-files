@@ -14,6 +14,7 @@ import {
     buildSidebarPlaceContextMenu,
     buildTabContextMenu,
 } from "../ui/file_browser_menus.js";
+import { createExplorerLocation } from "../ui/file_browser_model.js";
 import { createFileOperations } from "../ui/file_browser_ops.js";
 import {
     buildStubEntry,
@@ -133,12 +134,15 @@ function createOpsHarness(options = {}) {
     const state = createInitialExplorerState(STRATOMICON_UI);
     state.capabilities = makeCapabilities(options.capabilities);
     const initialPath = options.initialPath ?? (state.capabilities.mode === "vault" ? "" : "/home/stefan");
-    const defaultLocation = {
-        kind: "directory",
-        path: initialPath,
-        title: state.capabilities.homeLabel,
-        tooltip: initialPath || state.capabilities.homeLabel,
-    };
+    const defaultLocation = createExplorerLocation(
+        {
+            kind: "directory",
+            path: initialPath,
+            title: state.capabilities.homeLabel,
+            tooltip: initialPath || state.capabilities.homeLabel,
+        },
+        state.capabilities.homeLabel
+    );
     state.workspace.defaultLocation = defaultLocation;
     navigateTab(state.workspace, "left", defaultLocation, { replaceHistory: true });
 
@@ -252,6 +256,7 @@ function createOpsHarness(options = {}) {
                 await options.onRefresh();
             }
         },
+        shell: options.shell ?? null,
         state,
     });
 
@@ -908,7 +913,7 @@ test("runTransferBatch skips statPath during Skip all / Keep both all, handles a
         mode: "copy",
         overlays: {
             async choose() {
-                return { action: "skip", applyToAll: true };
+                return { actionId: "skip", applyToAll: true };
             },
         },
         sameParentEntries: [],
@@ -1002,7 +1007,7 @@ test("runTransferBatch skips statPath during Skip all / Keep both all, handles a
         overlays: {
             async choose() {
                 promptCalled = true;
-                return { action: "skip", applyToAll: false };
+                return { actionId: "skip", applyToAll: false };
             },
         },
         sameParentEntries: [],
@@ -1058,9 +1063,9 @@ test("runTransferBatch skips statPath during Skip all / Keep both all, handles a
             async choose(spec) {
                 promptSpecs.push(spec);
                 if (promptSpecs.length === 1) {
-                    return { action: "replace", applyToAll: true };
+                    return { actionId: "replace", applyToAll: true };
                 }
-                return { action: "rename", applyToAll: false };
+                return { actionId: "rename", applyToAll: false };
             },
         },
         sameParentEntries: [],
@@ -1099,7 +1104,7 @@ test("runTransferBatch replacement handles type mismatches, preserves error code
         entryByPath: new Map([[fileEntry.path, fileEntry]]),
         lifecycleSignal: new AbortController().signal,
         mode: "copy",
-        overlays: { async choose() { return { action: "replace", applyToAll: false }; } },
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
         sameParentEntries: [],
         targetDir: "/dest",
     });
@@ -1133,7 +1138,7 @@ test("runTransferBatch replacement handles type mismatches, preserves error code
         entryByPath: new Map([[dirEntry.path, dirEntry]]),
         lifecycleSignal: new AbortController().signal,
         mode: "copy",
-        overlays: { async choose() { return { action: "replace", applyToAll: false }; } },
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
         sameParentEntries: [],
         targetDir: "/dest",
     });
@@ -1160,7 +1165,7 @@ test("runTransferBatch replacement handles type mismatches, preserves error code
         entryByPath: new Map([[fileEntry.path, fileEntry]]),
         lifecycleSignal: new AbortController().signal,
         mode: "copy",
-        overlays: { async choose() { return { action: "replace", applyToAll: false }; } },
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
         sameParentEntries: [],
         targetDir: "/dest",
     });
@@ -1187,7 +1192,7 @@ test("runTransferBatch replacement handles type mismatches, preserves error code
         overlays: {
             async choose(spec) {
                 capturedSpec = spec;
-                return { action: "skip", applyToAll: false };
+                return { actionId: "skip", applyToAll: false };
             },
         },
         sameParentEntries: [],
@@ -1372,7 +1377,11 @@ test("createFile prevents Vault 0-byte truncation (case-insensitively), captures
 
     // 2. Capturing targetDir before prompt preserves original target even if tab navigates during prompt.
     harness.overlays.prompt = async () => {
-        navigateTab(harness.state.workspace, "left", { kind: "directory", path: "other", title: "other" });
+        navigateTab(
+            harness.state.workspace,
+            "left",
+            createExplorerLocation({ kind: "directory", path: "other", title: "other" }, "Vault")
+        );
         return "fresh.txt";
     };
     await harness.ops.createFile("left");
@@ -1536,10 +1545,23 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
     assert.equal(sysHarness.statuses[sysHarness.statuses.length - 1].message, "Clipboard is unavailable in this environment.");
     assert.equal(sysHarness.statuses[sysHarness.statuses.length - 1].tone, "warn");
 
-    // copyPath with clipboard prefers originalPath for trashed entries.
+    // copyPath with clipboard prefers originalPath for trashed entries, and prefers shell.copyText when available.
     const clipHarness = createOpsHarness();
     await clipHarness.ops.copyPath(trashedFile);
     assert.deepEqual(clipHarness.clipboardWritten, ["/home/stefan/old.txt"]);
+
+    const shellCopied = [];
+    const shellClipHarness = createOpsHarness({
+        shell: {
+            async copyText(text) {
+                shellCopied.push(text);
+                return true;
+            },
+        },
+    });
+    await shellClipHarness.ops.copyPath(trashedFile);
+    assert.deepEqual(shellCopied, ["/home/stefan/old.txt"]);
+    assert.deepEqual(shellClipHarness.clipboardWritten, []);
 
     // 6. previewEntry on trashed folder must NOT re-open preview modal infinitely when CTA is clicked.
     sysHarness.ops.previewEntry("left", trashedDir);
@@ -1692,13 +1714,17 @@ test("transferToOppositePane validates split state, opposite directory, and tran
     assert.equal(harness.statuses[harness.statuses.length - 1].tone, "info");
 
     // Split with opposite pane on Recents -> error toast.
-    openSplit(harness.state.workspace, { kind: "recents", path: "", title: "Recents" });
+    openSplit(harness.state.workspace, createExplorerLocation({ kind: "recents", title: "Recents" }));
     await harness.ops.transferToOppositePane("left", "copy");
     assert.equal(transferred.length, 0);
     assert.equal(harness.statuses[harness.statuses.length - 1].tone, "error");
 
     // Opposite pane on directory -> transfers cleanly.
-    navigateTab(harness.state.workspace, "right", { kind: "directory", path: "/dest", title: "dest" });
+    navigateTab(
+        harness.state.workspace,
+        "right",
+        createExplorerLocation({ kind: "directory", path: "/dest", title: "dest" }, "Home")
+    );
     await harness.ops.transferToOppositePane("left", "copy");
     assert.deepEqual(transferred, [{ entries: ["/home/stefan/a.txt"], targetDir: "/dest" }]);
 });
@@ -1826,7 +1852,7 @@ test("transfer batch covers pre-aborted sameParent, non-conflict errors, missing
         ]),
         lifecycleSignal: new AbortController().signal,
         mode: "move",
-        overlays: { async choose() { return { action: "replace", applyToAll: false }; } },
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
         sameParentEntries: [],
         targetDir: "/dest",
     });
@@ -1861,7 +1887,7 @@ test("transfer batch covers pre-aborted sameParent, non-conflict errors, missing
         entryByPath: new Map([[vaultFile.path, vaultFile]]),
         lifecycleSignal: new AbortController().signal,
         mode: "copy",
-        overlays: { async choose() { return { action: "replace", applyToAll: false }; } },
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
         sameParentEntries: [],
         targetDir: "dest",
     });
@@ -1886,7 +1912,7 @@ test("transfer batch covers pre-aborted sameParent, non-conflict errors, missing
         overlays: {
             async choose(spec) {
                 dirTargetSpec = spec;
-                return { action: "skip", applyToAll: false };
+                return { actionId: "skip", applyToAll: false };
             },
         },
         sameParentEntries: [],
@@ -2065,7 +2091,7 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
     opsHarness.state.clipboard = { entries: [doc], mode: "copy" };
     await opsHarness.ops.paste("left", "/dest");
     assert.equal(opsHarness.state.clipboard.entries.length, 1);
-    navigateTab(opsHarness.state.workspace, "left", { kind: "recents", path: "", title: "Recents" });
+    navigateTab(opsHarness.state.workspace, "left", createExplorerLocation({ kind: "recents", title: "Recents" }));
     const refreshesBeforeRecentsPaste = opsHarness.getRefreshCount();
     await opsHarness.ops.paste("left");
     assert.equal(opsHarness.getRefreshCount(), refreshesBeforeRecentsPaste);

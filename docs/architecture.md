@@ -31,16 +31,18 @@ flowchart LR
     Pane --> Icons["ui/file_icons.js"]
 ```
 
-### Host-Provided `stratomicon-ui` (`context.ui`)
+### Host-Provided `stratomicon-ui` (`context.ui`, `STRAT-UIKIT 0.1.0-draft`)
 
-Reusable, plugin-agnostic UI controllers live in Stratomicon (`stratomicon/frontend/stratomicon-ui/`) and are injected as deeply frozen `context.ui` (`version: "1.0.0"`) alongside host-loaded `stratomicon-ui.css` (`.skit-*` classes):
+Reusable, plugin-agnostic UI kit modules live in Stratomicon (`stratomicon/frontend/stratomicon-ui/`) and are injected as deeply frozen 8-namespace `context.ui` (`version: "1.0.0"`) alongside host-loaded `stratomicon-ui.css` (`.skit-*` classes):
 
-- `context.ui.dom`: Safe DOM element builders, SVG namespace icon factory, `<kbd>` badges, editable-target check, and bounding-rect utilities.
-- `context.ui.splitWorkspace`: Dual-pane `left`/`right` tab state manager compatible with `ShellTabsState`, cross-pane `onMoveTab`, empty-pane collapse, and per-tab history stacks (`tabIdPrefix: "sf-tab"`, `defaultTitle: "Files"`).
-- `context.ui.selection`: Multi-select state machine (`Click`, `Shift` range, `Ctrl` toggle, `Ctrl+Arrow` cursor move, `Ctrl+A`, marquee rectangle hit-testing).
-- `context.ui.pointerDrag`: Pointer-capture drag-and-drop controller with multi-item ghost, live Move vs `Ctrl`-Copy toggle, edge auto-scroll, Escape cancel, and click suppression.
-- `context.ui.overlays`: Dialog, Prompt, Confirm, multi-choice conflict dialog (`choose`), Anchored Popover, and Keyboard Shortcuts modal facade delegating to Shell dialog/popover primitives when present.
-- `context.ui.shortcuts`: Active-viewport and `isModalOpen()` guarded keyboard shortcut matcher.
+- `context.ui.components`: Composable safe-DOM `STRAT-UI` component builders (`createSurface`, `createCard`, `createButton`, `createIconButton`, `createInput`, `createSelect`, `createToggle`, `createBanner`, `createEmptyState`, etc.) extended via `.sf-*` classes.
+- `context.ui.dom`: Safe DOM element builders, class composition (`composeClasses`), child mounting, SVG namespace icon factory (`stroke-width: 1.8`, canonical icon sizes), `<kbd>` badges, editable-target check, and bounding-rect utilities.
+- `context.ui.theme`: `STRAT-UI` Tier 2 token map (`UI_TOKENS`), z-index ceiling constants (`UI_Z_INDEX`), live token snapshot readers, and validated plugin style scoping (`createStyleScope("sf")`).
+- `context.ui.splitWorkspace`: Domain-agnostic dual-pane `left`/`right` tab state manager compatible with `ShellTabsState` using `UiWorkspaceLocation` (`key`/`data`), plugin-owned `tab.state` (`createTabState`/`cloneTabState`/`onNavigateTab`), per-history focus state (`getHistoryState`/`setHistoryState`), `closeOtherTabs`, cross-pane `onMoveTab`, and empty-pane collapse (`tabIdPrefix: "sf-tab"`, `defaultTitle: "Files"`).
+- `context.ui.selection`: Multi-select state machine (`Click`, `Shift` range, `Ctrl` toggle, `Ctrl+Arrow` cursor move, `Ctrl+A`, ordered `getSelectedIds`, marquee rectangle hit-testing).
+- `context.ui.pointerDrag`: Pointer-capture drag-and-drop controller with multi-item ghost, opt-in `enableCopyMode: true` Move vs `Ctrl`-Copy toggle, `sourceZone` tracking, edge auto-scroll, Escape cancel, and click suppression.
+- `context.ui.overlays`: Dialog, Prompt, Confirm, multi-choice conflict dialog (`choose` resolving `{ actionId, applyToAll }`), Anchored Popover, and Keyboard Shortcuts modal facade delegating to Shell dialog/popover primitives when present.
+- `context.ui.shortcuts`: Active-viewport and `isModalOpen()` guarded keyboard shortcut matcher and section catalog builder.
 
 ### Explorer Domain and Views (`ui/`)
 

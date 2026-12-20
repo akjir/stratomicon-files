@@ -29,3 +29,6 @@ To share this UI kit cleanly across Stratomicon plugins (`stratomicon-files`, fu
 
 - `stratomicon-files-0.1.0.nomp` shrinks from 25 to 19 files with zero vendored UI kit duplication and shares exact overlay, drag, selection, shortcut, and dual-pane tab behavior with Stratomicon.
 - `stratomicon-files` requires a Stratomicon host providing `context.ui` (`stratomicon-ui` v`1.0.0`) and `stratomicon-ui.css` at runtime, and local/CI Node test runs resolve `stratomicon-ui` directly from `akjir/stratomicon`.
+
+> [!NOTE]
+> Under `STRAT-UIKIT 0.1.0-draft`, Stratomicon expanded `context.ui` from six to eight frozen namespaces (`components`, `dom`, `overlays`, `pointerDrag`, `selection`, `shortcuts`, `splitWorkspace`, `theme`), generalized `splitWorkspace` locations (`key`/`data`), plugin-owned `tab.state`, and `getHistoryState`/`setHistoryState`, renamed drag `sourcePaneId` to `sourceZone` with opt-in `enableCopyMode`, and standardized `overlays.choose` to `{ actionId, applyToAll }`. `stratomicon-files` validates all eight namespaces at startup and consumes `context.ui.components` and `context.ui.theme` across its views.

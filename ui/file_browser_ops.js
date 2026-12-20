@@ -8,7 +8,9 @@
 
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
 import {
+    createExplorerLocation,
     formatPluginError,
+    getLocationPath,
     getParentPath,
     isSafeSingleSegment,
     isSafeSystemPath,
@@ -36,10 +38,11 @@ const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
  *   getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>,
  *   globalObject: Record<string, unknown> | undefined,
  *   lifecycleSignal: AbortSignal,
- *   navigatePane: (paneId: ViewportPaneId, location: WorkspaceLocation) => Promise<void>,
+ *   navigatePane: (paneId: ViewportPaneId, location: UiWorkspaceLocation) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   refreshAllPanes: () => Promise<void>,
+ *   shell?: Partial<ShellPluginApi> | null,
  *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
  * }} deps Operation dependencies.
  * @returns {FileOperationsApi}
@@ -55,11 +58,12 @@ export function createFileOperations(deps) {
         notifyStatus,
         overlays,
         refreshAllPanes,
+        shell,
         state,
     } = deps;
-    const uiDom = state.ui.dom;
-    const { clearSelection } = state.ui.selection;
-    const { getActiveTab, getOppositePaneId } = state.ui.splitWorkspace;
+    const ui = state.ui;
+    const { clearSelection } = ui.selection;
+    const { getActiveTab, getOppositePaneId } = ui.splitWorkspace;
     let undoInProgress = false;
 
     const pushUndoAction = (action) => {
@@ -118,7 +122,7 @@ export function createFileOperations(deps) {
             return;
         }
         const isFile = kind === "file";
-        const targetDir = tab.location.path;
+        const targetDir = getLocationPath(tab.location);
         const caseInsensitive = state.capabilities.mode === "vault" || state.capabilities.pathSeparator === "\\";
         const existingNames = buildSiblingNameSet(state.panes[paneId].entries, caseInsensitive);
         const rawName = await overlays.prompt({
@@ -135,7 +139,9 @@ export function createFileOperations(deps) {
         const name = rawName.trim();
         const activeTab = getActiveTab(state.workspace, paneId);
         const latestNames =
-            isFile && activeTab?.location.kind === "directory" && activeTab.location.path === targetDir
+            isFile &&
+            activeTab?.location.kind === "directory" &&
+            getLocationPath(activeTab.location) === targetDir
                 ? buildSiblingNameSet(state.panes[paneId].entries, caseInsensitive)
                 : existingNames;
         const validationError = validateCreateCandidate(name, isFile, latestNames, caseInsensitive);
@@ -263,7 +269,7 @@ export function createFileOperations(deps) {
                         : [];
 
                 const renderPreviewBody = (apps) => {
-                    renderDetailsInspector(documentObject, uiDom, container, {
+                    renderDetailsInspector(documentObject, ui, container, {
                         capabilities: state.capabilities,
                         openWithApps: apps,
                         selectedEntries: [entry],
@@ -337,12 +343,18 @@ export function createFileOperations(deps) {
             return;
         }
         if (entry.isDir) {
-            await navigatePane(paneId, {
-                kind: "directory",
-                path: entry.path,
-                title: entry.name,
-                tooltip: entry.path,
-            });
+            await navigatePane(
+                paneId,
+                createExplorerLocation(
+                    {
+                        kind: "directory",
+                        path: entry.path,
+                        title: entry.name,
+                        tooltip: entry.path,
+                    },
+                    state.capabilities.homeLabel
+                )
+            );
             return;
         }
         if (state.capabilities.mode === "system" && !state.capabilities.canOpenWith) {
@@ -368,7 +380,7 @@ export function createFileOperations(deps) {
             if (!tab || tab.location.kind !== "directory" || compressible.length === 0) {
                 return;
             }
-            const targetDir = tab.location.path;
+            const targetDir = getLocationPath(tab.location);
             const rawArchiveName = await overlays.prompt({
                 confirmLabel: "Compress",
                 defaultValue: `${compressible[0].name}.zip`,
@@ -404,6 +416,22 @@ export function createFileOperations(deps) {
             const text =
                 (entry.trashId !== null && entry.originalPath ? entry.originalPath : entry.path) ||
                 state.capabilities.homeLabel;
+            if (typeof shell?.copyText === "function") {
+                try {
+                    const copied = await shell.copyText(text);
+                    if (!lifecycleSignal.aborted) {
+                        notifyStatus(
+                            copied ? `Copied path: ${text}` : "Clipboard is unavailable in this environment.",
+                            copied ? "info" : "warn"
+                        );
+                    }
+                } catch (error) {
+                    if (!lifecycleSignal.aborted) {
+                        notifyStatus(formatPluginError(error), "error");
+                    }
+                }
+                return;
+            }
             const navigatorRecord = /** @type {Record<string, any> | undefined} */ (
                 globalObject?.navigator
             );
@@ -476,9 +504,10 @@ export function createFileOperations(deps) {
                 return;
             }
             const paneState = state.panes[paneId];
+            const currentDirPath = getLocationPath(tab.location);
             const groupsByParent = groupEntriesByParentDir(
                 duplicable,
-                tab.location.path,
+                currentDirPath,
                 state.capabilities.mode
             );
             try {
@@ -490,7 +519,7 @@ export function createFileOperations(deps) {
                     const siblingNames = resolveSiblingNamesForDir(
                         paneState,
                         parentDir,
-                        tab.location.path,
+                        currentDirPath,
                         state.capabilities.mode
                     );
                     const created = await adapter.duplicateEntries(group, parentDir, siblingNames);
@@ -559,7 +588,7 @@ export function createFileOperations(deps) {
                 explicitTargetDir !== null
                     ? explicitTargetDir
                     : tab?.location.kind === "directory"
-                      ? tab.location.path
+                      ? getLocationPath(tab.location)
                       : null;
             if (!targetDir || !isSafeSystemPath(targetDir)) {
                 return;
@@ -584,7 +613,7 @@ export function createFileOperations(deps) {
                 explicitTargetDir !== null
                     ? explicitTargetDir
                     : tab?.location.kind === "directory"
-                      ? tab.location.path
+                      ? getLocationPath(tab.location)
                       : null;
             if (targetDir === null) {
                 return;
@@ -685,7 +714,7 @@ export function createFileOperations(deps) {
             }
             const selected = getSelected(paneId);
             if (selected.length > 0) {
-                await executeTransfer(selected, oppositeTab.location.path, mode);
+                await executeTransfer(selected, getLocationPath(oppositeTab.location), mode);
             }
         },
         async trashEntries(paneId, entries, options = {}) {

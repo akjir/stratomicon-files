@@ -106,7 +106,7 @@ export function expandHomeShorthand(rawPath, homePath, separator = "/") {
 
 /**
  * Formats a concise display title for a workspace tab from its location descriptor.
- * @param {{ kind?: string, path?: string, title?: string }} location Tab location.
+ * @param {UiWorkspaceLocation | UiWorkspaceLocationInput | { data?: { path?: string } | null, key?: string, kind?: string, path?: string, title?: string } | null | undefined} location Tab location.
  * @param {string} [homeLabel] Fallback root label.
  * @returns {string}
  */
@@ -117,7 +117,7 @@ export function extractLocationTitle(location, homeLabel = "Vault") {
     if (location?.kind === "trash") {
         return "Trash";
     }
-    const rawPath = typeof location?.path === "string" ? location.path.trim() : "";
+    const rawPath = getLocationPath(location).trim();
     if (rawPath.length === 0) {
         return homeLabel;
     }
@@ -146,6 +146,32 @@ export function extractLowercaseExtension(fileName) {
         return "";
     }
     return fileName.slice(dotIndex + 1).toLowerCase();
+}
+
+/**
+ * Extracts the normalized directory path stored in a `UiWorkspaceLocation` (or legacy `{ path }` descriptor).
+ * @param {UiWorkspaceLocation | UiWorkspaceLocationInput | { data?: { path?: string } | null, key?: string, kind?: string, path?: string } | null | undefined} location Workspace location descriptor.
+ * @returns {string}
+ */
+export function getLocationPath(location) {
+    if (!location || typeof location !== "object") {
+        return "";
+    }
+    const dataRecord = /** @type {{ path?: unknown } | null | undefined} */ (location.data);
+    if (typeof dataRecord?.path === "string") {
+        return dataRecord.path;
+    }
+    const legacyPath = /** @type {{ path?: unknown }} */ (location).path;
+    if (typeof legacyPath === "string") {
+        return legacyPath;
+    }
+    if (
+        (location.kind === undefined || location.kind === "directory") &&
+        typeof location.key === "string"
+    ) {
+        return location.key;
+    }
+    return "";
 }
 
 /**

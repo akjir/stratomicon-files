@@ -3,8 +3,8 @@
 
 /**
  * Ambient TypeScript type contracts for Stratomicon external plugin UI modules.
- * Mirrors Stratomicon `frontend/contracts.d.ts` (including vertical viewport split and pane-aware tabs)
- * plus optional proposed System-FS and Shell overlay extensions (`docs/specs/stratomicon-host-api-extensions.md`).
+ * Mirrors Stratomicon `frontend/contracts.d.ts` (`STRAT-PLUGIN 0.3.0`, `STRAT-UIKIT 0.1.0-draft`,
+ * vertical viewport split, pane-aware tabs, and desktop System-FS host APIs).
  */
 
 interface PlatformCapabilities {
@@ -383,6 +383,7 @@ interface ShellPluginApi {
     activatePanelView: (side: "left" | "right", viewId: string) => boolean;
     activateViewport: (viewportId: string) => boolean;
     closeSettings: () => void;
+    copyText?: (text: string) => Promise<boolean>;
     createIcon: (iconName: string, extraClass?: string) => Element;
     emit: (eventName: string, payload?: unknown) => void;
     getActivePanelViewId: (side: "left" | "right") => string | null;
@@ -492,25 +493,37 @@ interface ShellPluginContext {
     log: Readonly<PluginLogApi>;
     plugin: PluginDescriptor;
     shell: ShellPluginApi;
+    readonly signal?: AbortSignal;
     systemFs?: Readonly<SystemFsHostApi>;
     transport: Readonly<ScopedPluginTransport>;
     ui: Readonly<StratomiconUiApi>;
 }
 
+type UiChildInput =
+    | Node
+    | string
+    | false
+    | null
+    | undefined
+    | ReadonlyArray<Node | string | false | null | undefined>;
+
 interface UiElementOptions {
     attrs?: Readonly<Record<string, string | null | undefined>>;
-    className?: string;
+    children?: UiChildInput;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
     disabled?: boolean;
     hidden?: boolean;
     placeholder?: string;
     textContent?: string;
     title?: string;
     type?: string;
+    value?: string;
 }
 
 interface UiSvgIconOptions {
     className?: string;
     fill?: string;
+    size?: "md" | "sm" | "xs";
     strokeWidth?: string;
     viewBox?: string;
 }
@@ -524,7 +537,287 @@ interface UiBoundingRect {
     width: number;
 }
 
-interface SelectionRect {
+interface UiThemeTokenMap {
+    readonly accent: string;
+    readonly accentSoft: string;
+    readonly bg: string;
+    readonly border: string;
+    readonly borderSubtle: string;
+    readonly chromeBg: string;
+    readonly danger: string;
+    readonly dangerSoft: string;
+    readonly fontMono: string;
+    readonly fontSans: string;
+    readonly radius: string;
+    readonly radiusSm: string;
+    readonly shadowPopover: string;
+    readonly success: string;
+    readonly successSoft: string;
+    readonly surface: string;
+    readonly surfaceAlt: string;
+    readonly surfaceHover: string;
+    readonly template: string;
+    readonly templateSoft: string;
+    readonly text: string;
+    readonly textMuted: string;
+    readonly warn: string;
+    readonly warnSoft: string;
+    readonly workspaceBg: string;
+}
+
+type UiThemeTokenValues = Record<keyof UiThemeTokenMap, string>;
+
+interface UiThemeSnapshot {
+    readonly theme: "dark" | "light";
+    readonly tokens: Readonly<UiThemeTokenValues>;
+}
+
+interface UiZIndexTiers {
+    readonly extensionOverlay: number;
+    readonly hostModal: number;
+    readonly local: number;
+    readonly priorityTop: number;
+    readonly workspace: number;
+}
+
+interface UiStyleScope {
+    className: (...parts: Array<string | null | undefined>) => string;
+    extend: <T extends Element>(element: T, ...parts: Array<string | null | undefined>) => T;
+    readonly prefix: string;
+    varName: (suffix: string) => string;
+}
+
+interface UiBadgeOptions {
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    label: string;
+    mono?: boolean;
+    tabular?: boolean;
+    title?: string;
+    tone?: "accent" | "danger" | "neutral" | "success" | "template" | "warn";
+}
+
+interface UiBannerOptions {
+    actions?: UiChildInput;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    children?: UiChildInput;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    message?: string;
+    title?: string;
+    tone?: "danger" | "info" | "success" | "warn";
+}
+
+interface UiButtonOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    disabled?: boolean;
+    icon?: Node | null;
+    label?: string;
+    onClick?: (event: MouseEvent) => void;
+    pressed?: boolean;
+    signal?: AbortSignal;
+    size?: "md" | "xs";
+    title?: string;
+    variant?:
+        | "danger"
+        | "danger-solid"
+        | "default"
+        | "ghost"
+        | "ghost-danger"
+        | "primary"
+        | "solid";
+}
+
+interface UiCardOptions {
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    children?: UiChildInput;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    footer?: UiChildInput;
+    header?: UiChildInput;
+    interactive?: boolean;
+    padding?: "md" | "none" | "sm";
+    selected?: boolean;
+}
+
+interface UiEmptyStateOptions {
+    actions?: UiChildInput;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    description?: string;
+    icon?: Node | null;
+    title: string;
+}
+
+interface UiFieldOptions {
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    control: HTMLElement | null;
+    error?: string | null;
+    hint?: string;
+    label: string;
+}
+
+interface UiFieldHandle {
+    errorNode: HTMLElement;
+    labelNode: HTMLElement;
+    root: HTMLElement;
+    setError: (message: string | null) => void;
+}
+
+interface UiFramedCardOptions {
+    actions?: UiChildInput;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    body?: UiChildInput;
+    chip?: string;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    embeddedInBlockCard?: boolean;
+    footer?: UiChildInput;
+}
+
+interface UiFramedCardHandle {
+    actionsNode: HTMLElement;
+    bodyNode: HTMLElement;
+    chipNode: HTMLElement;
+    footerNode: HTMLElement;
+    headerNode: HTMLElement;
+    root: HTMLElement;
+    setChip: (label: string) => void;
+    setFooter: (content: UiChildInput) => void;
+}
+
+interface UiIconButtonOptions {
+    activeTab?: boolean;
+    ariaLabel: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    disabled?: boolean;
+    icon?: Node | null;
+    onClick?: (event: MouseEvent) => void;
+    pressed?: boolean;
+    signal?: AbortSignal;
+    size?: "md" | "sm";
+    title?: string;
+}
+
+interface UiInputOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    disabled?: boolean;
+    invalid?: boolean;
+    mono?: boolean;
+    onChange?: (value: string, event: Event) => void;
+    onInput?: (value: string, event: Event) => void;
+    placeholder?: string;
+    readOnly?: boolean;
+    signal?: AbortSignal;
+    title?: string;
+    type?: "email" | "number" | "search" | "text" | "url";
+    value?: string;
+}
+
+interface UiListRowOptions {
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    cursor?: boolean;
+    disabled?: boolean;
+    leading?: UiChildInput;
+    onClick?: (event: MouseEvent) => void;
+    selected?: boolean;
+    signal?: AbortSignal;
+    subtitle?: string;
+    title: string;
+    titleTooltip?: string;
+    trailing?: UiChildInput;
+}
+
+interface UiSectionOptions {
+    actions?: UiChildInput;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    children?: UiChildInput;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    description?: string;
+    title?: string;
+}
+
+interface UiSectionHandle {
+    bodyNode: HTMLElement;
+    headerNode: HTMLElement;
+    root: HTMLElement;
+}
+
+interface UiSelectOption {
+    disabled?: boolean;
+    label: string;
+    value: string;
+}
+
+interface UiSelectOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    disabled?: boolean;
+    invalid?: boolean;
+    onChange?: (value: string, event: Event) => void;
+    options: ReadonlyArray<UiSelectOption>;
+    signal?: AbortSignal;
+    title?: string;
+    value?: string;
+}
+
+interface UiSurfaceOptions {
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    children?: UiChildInput;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    plane?: "chrome" | "contained" | "surface" | "workspace";
+}
+
+interface UiTextareaOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    disabled?: boolean;
+    invalid?: boolean;
+    ltrCode?: boolean;
+    mono?: boolean;
+    onInput?: (value: string, event: Event) => void;
+    placeholder?: string;
+    readOnly?: boolean;
+    rows?: number;
+    signal?: AbortSignal;
+    title?: string;
+    value?: string;
+}
+
+interface UiToggleOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    checked?: boolean;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    description?: string;
+    disabled?: boolean;
+    label?: string;
+    onChange?: (checked: boolean, event: MouseEvent) => void;
+    signal?: AbortSignal;
+}
+
+interface UiToggleHandle {
+    button: HTMLButtonElement;
+    isChecked: () => boolean;
+    root: HTMLElement;
+    setChecked: (checked: boolean) => void;
+}
+
+interface UiToolbarOptions {
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    center?: UiChildInput;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    left?: UiChildInput;
+    right?: UiChildInput;
+}
+
+interface UiSelectionRect {
     bottom: number;
     height: number;
     left: number;
@@ -533,53 +826,56 @@ interface SelectionRect {
     width: number;
 }
 
-interface SelectionState {
+interface UiSelectionState {
     anchorId: string | null;
     cursorId: string | null;
     selectedIds: Set<string>;
 }
 
-interface PointerDragSnapshot {
+interface UiPointerDragSnapshot {
     items: ReadonlyArray<string>;
     mode: "copy" | "move";
-    sourcePaneId: ViewportPaneId;
+    sourceZone: string | null;
 }
 
-interface ResolvedDropTarget {
+interface UiResolvedDropTarget {
     element: Element | null;
     label?: string;
     scrollContainer?: HTMLElement | null;
     target: any;
 }
 
-interface PointerDropPayload {
+interface UiPointerDropPayload {
     items: ReadonlyArray<string>;
     mode: "copy" | "move";
-    sourcePaneId: ViewportPaneId;
+    sourceZone: string | null;
     target: any;
 }
 
-interface PointerDragControllerOptions {
+interface UiPointerDragOptions {
     documentObject: Document;
+    enableCopyMode?: boolean;
     globalObject?: Record<string, any>;
+    modeLabels?: { copy?: string; move?: string };
     now?: () => number;
     onDragStateChange?: (active: boolean) => void;
-    onDrop: (payload: PointerDropPayload) => void;
+    onDrop: (payload: UiPointerDropPayload) => void;
     resolveDropTarget: (
         clientX: number,
         clientY: number,
-        dragSnapshot: PointerDragSnapshot
-    ) => ResolvedDropTarget | null;
+        dragSnapshot: UiPointerDragSnapshot
+    ) => UiResolvedDropTarget | null;
+    showModeBadge?: boolean;
 }
 
-interface PointerDragController {
+interface UiPointerDragController {
     beginDrag: (
         event: PointerEvent,
         options: {
             items: ReadonlyArray<string>;
-            label: string;
+            label?: string;
             sourceElement?: HTMLElement | null;
-            sourcePaneId: ViewportPaneId;
+            sourceZone?: string | null;
         }
     ) => void;
     cancel: () => void;
@@ -588,36 +884,43 @@ interface PointerDragController {
     shouldSuppressClick: () => boolean;
 }
 
-interface OverlayChoiceOption {
+interface UiOverlayChoiceOption {
+    defaultFocus?: boolean;
     disabled?: boolean;
     id: string;
-    isDefault?: boolean;
     label: string;
     variant?: "danger" | "default" | "primary";
 }
 
-interface OverlayChoiceSpec {
+interface UiOverlayChoiceSpec {
     applyToAllLabel?: string;
-    choices: ReadonlyArray<OverlayChoiceOption>;
+    choices: ReadonlyArray<UiOverlayChoiceOption>;
     lead?: string;
     message?: string;
     title: string;
     width?: "lg" | "md" | "sm";
 }
 
-interface OverlayShortcutItem {
+interface UiOverlayShortcutItem {
     description: string;
     keys: ReadonlyArray<string>;
+    note?: string;
 }
 
-interface OverlayShortcutSection {
-    items: ReadonlyArray<OverlayShortcutItem>;
+interface UiOverlayShortcutSection {
+    items: ReadonlyArray<UiOverlayShortcutItem>;
     title: string;
 }
 
-interface OverlayService {
+interface UiOverlayServiceOptions {
+    documentObject: Document;
+    globalObject?: Record<string, any>;
+    shell?: Partial<ShellPluginApi> | null;
+}
+
+interface UiOverlayService {
     choose: (
-        spec: OverlayChoiceSpec
+        spec: UiOverlayChoiceSpec
     ) => Promise<{ actionId: string; applyToAll: boolean } | null>;
     closeAll: () => void;
     closePopover: () => void;
@@ -630,50 +933,86 @@ interface OverlayService {
     showPopover: (spec: ShellPopoverSpec) => { close: () => void };
     showShortcutsModal: (
         title: string,
-        sections: ReadonlyArray<OverlayShortcutSection>
+        sections: ReadonlyArray<UiOverlayShortcutSection>
     ) => { close: () => void };
 }
 
-interface ShortcutBinding {
+interface UiShortcutBinding {
     action: (event: KeyboardEvent) => void;
     allowInInput?: boolean;
     combo: string;
     description?: string;
+    note?: string;
     section?: string;
     when?: (event: KeyboardEvent) => boolean;
 }
 
-interface ShortcutManager {
+interface UiShortcutManagerOptions {
+    bindings: ReadonlyArray<UiShortcutBinding>;
+    isActive?: () => boolean;
+    isSuspended?: () => boolean;
+}
+
+interface UiShortcutManager {
     attach: (documentObject: Document, signal: AbortSignal) => void;
+    getSections: () => UiOverlayShortcutSection[];
     handleKeyDown: (event: KeyboardEvent) => boolean;
 }
 
-interface WorkspaceLocation {
-    kind: string;
-    path: string;
-    title: string;
+interface UiWorkspaceLocationInput {
+    data?: Record<string, unknown> | null;
+    icon?: string | null;
+    key: string;
+    kind?: string;
+    title?: string;
     tooltip?: string;
 }
 
-interface WorkspaceTab {
-    expandedDirs: Set<string>;
-    history: WorkspaceLocation[];
-    historyFocusPaths: Array<string | null>;
+interface UiWorkspaceLocation {
+    data: Record<string, unknown> | null;
+    icon: string | null;
+    key: string;
+    kind: string;
+    title: string;
+    tooltip: string;
+}
+
+interface UiWorkspaceTab {
+    history: UiWorkspaceLocation[];
     historyIndex: number;
+    historyStates: Array<unknown>;
     id: string;
-    location: WorkspaceLocation;
-    searchOpen: boolean;
-    searchQuery: string;
-    viewMode: string | null;
+    location: UiWorkspaceLocation;
+    state: Record<string, unknown>;
 }
 
-interface WorkspacePaneTabState {
+interface UiWorkspacePaneTabState {
     activeTabId: string | null;
-    tabs: WorkspaceTab[];
+    tabs: UiWorkspaceTab[];
 }
 
-interface SplitWorkspaceTabCallbacks {
+interface UiSplitWorkspaceOptions {
+    cloneLocationData?: (data: Record<string, unknown>) => Record<string, unknown>;
+    cloneTabState?: (
+        state: Record<string, unknown>,
+        location: UiWorkspaceLocation
+    ) => Record<string, unknown>;
+    createTabState?: (location: UiWorkspaceLocation) => Record<string, unknown>;
     defaultTitle?: string;
+    isSameLocation?: (first: UiWorkspaceLocation, second: UiWorkspaceLocation) => boolean;
+    maxHistoryEntries?: number;
+    maxTabsPerPane?: number;
+    onNavigateTab?: (
+        tab: UiWorkspaceTab,
+        location: UiWorkspaceLocation,
+        reason: "back" | "forward" | "navigate" | "reuse"
+    ) => void;
+    tabIdPrefix?: string;
+}
+
+interface UiSplitWorkspaceTabCallbacks {
+    defaultTitle?: string;
+    mapTab?: (tab: UiWorkspaceTab, paneId: ViewportPaneId) => Partial<ShellTabEntry>;
     onActivate: (paneId: ViewportPaneId, tabId: string) => void;
     onClose: (paneId: ViewportPaneId, tabId: string) => void;
     onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
@@ -681,21 +1020,47 @@ interface SplitWorkspaceTabCallbacks {
     onNewTab: (paneId: ViewportPaneId) => void;
 }
 
-interface SplitWorkspaceState {
-    defaultLocation: WorkspaceLocation;
+interface UiSplitWorkspaceState {
+    defaultLocation: UiWorkspaceLocation;
     focusedPaneId: ViewportPaneId;
     nextTabNumber: number;
     panes: {
-        left: WorkspacePaneTabState;
-        right: WorkspacePaneTabState;
+        left: UiWorkspacePaneTabState;
+        right: UiWorkspacePaneTabState;
     };
     split: boolean;
     tabIdPrefix: string;
 }
 
+interface StratomiconUiComponentsApi {
+    createBadge: (documentObject: Document, options: UiBadgeOptions) => HTMLElement;
+    createBanner: (documentObject: Document, options: UiBannerOptions) => HTMLElement;
+    createButton: (documentObject: Document, options: UiButtonOptions) => HTMLButtonElement;
+    createCard: (documentObject: Document, options?: UiCardOptions) => HTMLElement;
+    createEmptyState: (documentObject: Document, options: UiEmptyStateOptions) => HTMLElement;
+    createField: (documentObject: Document, options: UiFieldOptions) => UiFieldHandle;
+    createFramedCard: (
+        documentObject: Document,
+        options?: UiFramedCardOptions
+    ) => UiFramedCardHandle;
+    createIconButton: (documentObject: Document, options: UiIconButtonOptions) => HTMLButtonElement;
+    createInput: (documentObject: Document, options?: UiInputOptions) => HTMLInputElement;
+    createListRow: (documentObject: Document, options: UiListRowOptions) => HTMLElement;
+    createSection: (documentObject: Document, options: UiSectionOptions) => UiSectionHandle;
+    createSelect: (documentObject: Document, options: UiSelectOptions) => HTMLSelectElement;
+    createSurface: (documentObject: Document, options?: UiSurfaceOptions) => HTMLElement;
+    createTextarea: (documentObject: Document, options?: UiTextareaOptions) => HTMLTextAreaElement;
+    createToggle: (documentObject: Document, options: UiToggleOptions) => UiToggleHandle;
+    createToolbar: (documentObject: Document, options?: UiToolbarOptions) => HTMLElement;
+}
+
 interface StratomiconUiDomApi {
     readonly SVG_NAMESPACE: string;
+    appendChildren: (documentObject: Document, parent: ParentNode, children: UiChildInput) => void;
     clampNumber: (value: number, minimum: number, maximum: number) => number;
+    composeClasses: (
+        ...inputs: Array<string | ReadonlyArray<string | false | null | undefined> | false | null | undefined>
+    ) => string;
     createElement: (
         documentObject: Document,
         tagName: string,
@@ -709,39 +1074,44 @@ interface StratomiconUiDomApi {
     ) => Element;
     isEditableTarget: (target: unknown) => boolean;
     readBoundingRect: (element: Element | null | undefined) => UiBoundingRect | null;
+    replaceChildrenSafe: (
+        documentObject: Document,
+        parent: ParentNode,
+        children: UiChildInput
+    ) => void;
 }
 
 interface StratomiconUiOverlaysApi {
-    createOverlayService: (options: {
-        documentObject: Document;
-        globalObject?: Record<string, any>;
-        shell: Partial<ShellPluginApi>;
-    }) => OverlayService;
+    createOverlayService: (options: UiOverlayServiceOptions) => UiOverlayService;
 }
 
 interface StratomiconUiPointerDragApi {
-    createPointerDragController: (options: PointerDragControllerOptions) => PointerDragController;
+    createPointerDragController: (options: UiPointerDragOptions) => UiPointerDragController;
 }
 
 interface StratomiconUiSelectionApi {
-    clearSelection: (state: SelectionState, options?: { keepCursor?: boolean }) => void;
+    clearSelection: (state: UiSelectionState, options?: { keepCursor?: boolean }) => void;
     computeNormalizedRect: (
         startX: number,
         startY: number,
         currentX: number,
         currentY: number
-    ) => SelectionRect;
-    createSelectionState: () => SelectionState;
+    ) => UiSelectionRect;
+    createSelectionState: () => UiSelectionState;
+    getSelectedIds: (
+        state: UiSelectionState,
+        visibleIds?: ReadonlyArray<string> | null
+    ) => string[];
     moveCursor: (
-        state: SelectionState,
+        state: UiSelectionState,
         visibleIds: ReadonlyArray<string>,
         delta: number,
         options?: { extend?: boolean; preserveSelection?: boolean }
     ) => string | null;
-    reconcileSelection: (state: SelectionState, visibleIds: ReadonlyArray<string>) => void;
-    selectAll: (state: SelectionState, visibleIds: ReadonlyArray<string>) => void;
+    reconcileSelection: (state: UiSelectionState, visibleIds: ReadonlyArray<string>) => void;
+    selectAll: (state: UiSelectionState, visibleIds: ReadonlyArray<string>) => void;
     selectByMarqueeRect: (
-        state: SelectionState,
+        state: UiSelectionState,
         itemRects: ReadonlyArray<{
             id: string;
             rect: { bottom: number; left: number; right: number; top: number };
@@ -750,88 +1120,111 @@ interface StratomiconUiSelectionApi {
         options?: boolean | { additive?: boolean; baseSelectedIds?: Iterable<string> | null }
     ) => void;
     selectRange: (
-        state: SelectionState,
+        state: UiSelectionState,
         visibleIds: ReadonlyArray<string>,
         targetId: string,
         additive: boolean
     ) => void;
-    selectSingle: (state: SelectionState, id: string) => void;
-    toggleItem: (state: SelectionState, id: string) => void;
+    selectSingle: (state: UiSelectionState, id: string) => void;
+    toggleItem: (state: UiSelectionState, id: string) => void;
 }
 
 interface StratomiconUiShortcutsApi {
-    createShortcutManager: (options: {
-        bindings: ReadonlyArray<ShortcutBinding>;
-        isActive: () => boolean;
-        isSuspended: () => boolean;
-    }) => ShortcutManager;
+    buildShortcutSections: (
+        bindings: ReadonlyArray<UiShortcutBinding>
+    ) => UiOverlayShortcutSection[];
+    createShortcutManager: (options: UiShortcutManagerOptions) => UiShortcutManager;
     formatShortcutKey: (keyName: string) => string;
 }
 
 interface StratomiconUiSplitWorkspaceApi {
     activateTab: (
-        workspace: SplitWorkspaceState,
+        workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,
         tabId: string
     ) => boolean;
     buildShellTabsPayload: (
-        workspace: SplitWorkspaceState,
-        callbacks: SplitWorkspaceTabCallbacks
+        workspace: UiSplitWorkspaceState,
+        callbacks: UiSplitWorkspaceTabCallbacks
     ) => ShellTabsState;
-    canGoBack: (tab: WorkspaceTab | null | undefined) => boolean;
-    canGoForward: (tab: WorkspaceTab | null | undefined) => boolean;
-    closeSplit: (workspace: SplitWorkspaceState, keepPaneId?: ViewportPaneId) => boolean;
+    canGoBack: (tab: UiWorkspaceTab | null | undefined) => boolean;
+    canGoForward: (tab: UiWorkspaceTab | null | undefined) => boolean;
+    closeOtherTabs: (
+        workspace: UiSplitWorkspaceState,
+        paneId: ViewportPaneId,
+        keepTabId: string
+    ) => boolean;
+    closeSplit: (workspace: UiSplitWorkspaceState, keepPaneId?: ViewportPaneId) => boolean;
     closeTab: (
-        workspace: SplitWorkspaceState,
+        workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,
         tabId: string,
-        fallbackLocation?: WorkspaceLocation
+        fallbackLocation?: UiWorkspaceLocationInput
     ) => { closed: boolean; splitChanged: boolean };
     createSplitWorkspace: (
-        initialLocation: WorkspaceLocation,
-        options?: { tabIdPrefix?: string }
-    ) => SplitWorkspaceState;
-    getActiveTab: (workspace: SplitWorkspaceState, paneId: ViewportPaneId) => WorkspaceTab | null;
+        initialLocation: UiWorkspaceLocationInput,
+        options?: UiSplitWorkspaceOptions | null
+    ) => UiSplitWorkspaceState;
+    getActiveTab: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => UiWorkspaceTab | null;
+    getHistoryState: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => unknown;
     getOppositePaneId: (paneId: ViewportPaneId) => ViewportPaneId;
     getPane: (
-        workspace: SplitWorkspaceState,
+        workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId
-    ) => WorkspacePaneTabState | null;
-    getTabFocusPath: (workspace: SplitWorkspaceState, paneId: ViewportPaneId) => string | null;
-    goBack: (workspace: SplitWorkspaceState, paneId: ViewportPaneId) => boolean;
-    goForward: (workspace: SplitWorkspaceState, paneId: ViewportPaneId) => boolean;
+    ) => UiWorkspacePaneTabState | null;
+    goBack: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
+    goForward: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
     moveTab: (
-        workspace: SplitWorkspaceState,
+        workspace: UiSplitWorkspaceState,
         moveRequest: ShellTabMoveRequest
     ) => { moved: boolean; splitChanged: boolean };
     navigateTab: (
-        workspace: SplitWorkspaceState,
+        workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,
-        nextLocation: WorkspaceLocation,
+        nextLocation: UiWorkspaceLocationInput,
         options?: { replaceHistory?: boolean }
-    ) => WorkspaceTab | null;
+    ) => UiWorkspaceTab | null;
     openSplit: (
-        workspace: SplitWorkspaceState,
-        rightLocation?: WorkspaceLocation | null
+        workspace: UiSplitWorkspaceState,
+        rightLocation?: UiWorkspaceLocationInput | null
     ) => boolean;
     openTab: (
-        workspace: SplitWorkspaceState,
+        workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,
-        location?: WorkspaceLocation | null
-    ) => WorkspaceTab;
-    setTabFocusPath: (
-        workspace: SplitWorkspaceState,
+        location?: UiWorkspaceLocationInput | null
+    ) => UiWorkspaceTab;
+    setHistoryState: (
+        workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,
-        focusPath: string | null
+        nextState: unknown
     ) => void;
 }
 
+interface StratomiconUiThemeApi {
+    readonly UI_TOKENS: Readonly<UiThemeTokenMap>;
+    readonly UI_Z_INDEX: Readonly<UiZIndexTiers>;
+    createStyleScope: (prefix: string) => Readonly<UiStyleScope>;
+    getActiveTheme: (documentObject: Document | null | undefined) => "dark" | "light";
+    readThemeSnapshot: (
+        documentObject: Document | null | undefined,
+        globalObject?: Record<string, any>
+    ) => Readonly<UiThemeSnapshot>;
+    readToken: (
+        documentObject: Document | null | undefined,
+        tokenKeyOrVar: string,
+        globalObject?: Record<string, any>
+    ) => string;
+    tokenVar: (tokenKeyOrVar: string) => string;
+}
+
 interface StratomiconUiApi {
+    readonly components: Readonly<StratomiconUiComponentsApi>;
     readonly dom: Readonly<StratomiconUiDomApi>;
     readonly overlays: Readonly<StratomiconUiOverlaysApi>;
     readonly pointerDrag: Readonly<StratomiconUiPointerDragApi>;
     readonly selection: Readonly<StratomiconUiSelectionApi>;
     readonly shortcuts: Readonly<StratomiconUiShortcutsApi>;
     readonly splitWorkspace: Readonly<StratomiconUiSplitWorkspaceApi>;
+    readonly theme: Readonly<StratomiconUiThemeApi>;
     readonly version: string;
 }

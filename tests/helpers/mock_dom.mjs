@@ -402,7 +402,9 @@ export class MockElement extends MockNode {
  */
 export class MockDocument {
     constructor() {
+        this.documentElement = new MockElement(this, "html");
         this.body = new MockElement(this, "body");
+        this.documentElement.appendChild(this.body);
         this.activeElement = this.body;
         this.listeners = new Map();
     }
@@ -804,6 +806,9 @@ export function createMockPluginContext(options = {}) {
             contextMenus.push({ clientX, clientY, items });
         },
     };
+    if (typeof options.copyText === "function") {
+        shell.copyText = options.copyText;
+    }
 
     const transport = {
         async call() {
@@ -1000,6 +1005,9 @@ export function createMockPluginContext(options = {}) {
         transport,
         ui: "ui" in options ? options.ui : STRATOMICON_UI,
     };
+    if (options.signal) {
+        contextObject.signal = options.signal;
+    }
     if (options.systemFs) {
         contextObject.systemFs = options.systemFs;
     }

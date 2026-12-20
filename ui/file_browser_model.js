@@ -12,6 +12,7 @@ import {
     expandHomeShorthand,
     extractLocationTitle,
     extractLowercaseExtension,
+    getLocationPath,
     getParentPath,
     isSafeSingleSegment,
     isSafeSystemPath,
@@ -65,6 +66,7 @@ export {
     expandHomeShorthand,
     extractLocationTitle,
     extractLowercaseExtension,
+    getLocationPath,
     getParentPath,
     isSafeSingleSegment,
     isSafeSystemPath,
@@ -111,6 +113,126 @@ export function classifyFileCategory(entry) {
         return "document";
     }
     return "generic";
+}
+
+/**
+ * Creates a deep defensive copy of `ExplorerTabState` for split-tab cloning and rollback snapshots.
+ * @param {Record<string, unknown> | null | undefined} rawState Source tab state.
+ * @returns {ExplorerTabState}
+ */
+export function cloneExplorerTabState(rawState) {
+    const source = rawState && typeof rawState === "object" ? rawState : null;
+    const expandedDirs =
+        source?.expandedDirs instanceof Set ? new Set(source.expandedDirs) : new Set();
+    const rawViewMode = typeof source?.viewMode === "string" ? source.viewMode : null;
+    return {
+        expandedDirs,
+        searchOpen: Boolean(source?.searchOpen),
+        searchQuery: typeof source?.searchQuery === "string" ? source.searchQuery : "",
+        viewMode:
+            rawViewMode && INTERNAL_VIEW_MODES.has(rawViewMode)
+                ? /** @type {"columns" | "grid" | "list"} */ (rawViewMode)
+                : null,
+    };
+}
+
+/**
+ * Normalizes a directory, recents, or trash location into a `STRAT-UIKIT` `UiWorkspaceLocation`.
+ * @param {{ data?: { path?: string } | null, icon?: string | null, key?: string, kind?: string, path?: string, title?: string, tooltip?: string } | null | undefined} rawLocation Candidate location descriptor.
+ * @param {string} [homeLabel] Fallback root label.
+ * @returns {UiWorkspaceLocation}
+ */
+export function createExplorerLocation(rawLocation, homeLabel = "Vault") {
+    const kind =
+        rawLocation?.kind === "recents" || rawLocation?.kind === "trash"
+            ? rawLocation.kind
+            : "directory";
+    const path = kind === "directory" ? getLocationPath(rawLocation) : "";
+    const key = kind === "directory" ? path : kind;
+    const title =
+        typeof rawLocation?.title === "string" && rawLocation.title.length > 0
+            ? rawLocation.title
+            : extractLocationTitle({ kind, path }, homeLabel);
+    const tooltip =
+        typeof rawLocation?.tooltip === "string" && rawLocation.tooltip.length > 0
+            ? rawLocation.tooltip
+            : path || title;
+    const icon =
+        typeof rawLocation?.icon === "string" && rawLocation.icon.length > 0
+            ? rawLocation.icon
+            : null;
+    return {
+        data: { path },
+        icon,
+        key,
+        kind,
+        title,
+        tooltip,
+    };
+}
+
+/**
+ * Creates initial plugin-owned tab state stored inside `UiWorkspaceTab.state`.
+ * @returns {ExplorerTabState}
+ */
+export function createExplorerTabState() {
+    return {
+        expandedDirs: new Set(),
+        searchOpen: false,
+        searchQuery: "",
+        viewMode: null,
+    };
+}
+
+/**
+ * Returns the typed plugin-owned `ExplorerTabState` on `tab.state`, initializing if missing.
+ * @param {UiWorkspaceTab | null | undefined} tab Workspace tab record.
+ * @returns {ExplorerTabState}
+ */
+export function getExplorerTabState(tab) {
+    if (!tab || typeof tab !== "object") {
+        return createExplorerTabState();
+    }
+    const existing = tab.state;
+    if (
+        existing &&
+        typeof existing === "object" &&
+        existing.expandedDirs instanceof Set &&
+        typeof existing.searchOpen === "boolean" &&
+        typeof existing.searchQuery === "string"
+    ) {
+        return /** @type {ExplorerTabState} */ (existing);
+    }
+    const normalized = cloneExplorerTabState(existing);
+    tab.state = normalized;
+    return normalized;
+}
+
+/**
+ * Reads the remembered focused entry path from `splitWorkspace.getHistoryState(workspace, paneId)`.
+ * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
+ * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @returns {string | null}
+ */
+export function getTabFocusPath(splitWorkspace, workspace, paneId) {
+    const stored = splitWorkspace.getHistoryState(workspace, paneId);
+    return typeof stored === "string" && stored.length > 0 ? stored : null;
+}
+
+/**
+ * Stores the focused entry path in `splitWorkspace.setHistoryState(workspace, paneId, ...)`.
+ * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
+ * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @param {string | null} focusPath Focused item path to remember, or `null` to clear.
+ */
+export function setTabFocusPath(splitWorkspace, workspace, paneId, focusPath) {
+    splitWorkspace.setHistoryState(
+        workspace,
+        paneId,
+        typeof focusPath === "string" && focusPath.length > 0 ? focusPath : null
+    );
 }
 
 /**
@@ -642,6 +764,15 @@ function stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot) {
  *   nameQuery: string,
  *   raw: string,
  * }} ParsedSearchQuery
+ */
+
+/**
+ * @typedef {{
+ *   expandedDirs: Set<string>,
+ *   searchOpen: boolean,
+ *   searchQuery: string,
+ *   viewMode: "columns" | "grid" | "list" | null,
+ * }} ExplorerTabState
  */
 
 /**

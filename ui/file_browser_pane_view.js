@@ -13,6 +13,7 @@ import {
     formatEntryTimestamp,
     formatFileSize,
     formatFolderItemCount,
+    getLocationPath,
 } from "./file_browser_model.js";
 import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "./file_icons.js";
 
@@ -24,36 +25,40 @@ const PANE_CONTENT_INDEX = new WeakMap();
 /**
  * Builds the DOM skeleton for one Viewport pane (`"left"` or `"right"`).
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {ViewportPaneId} paneId Owning pane identifier.
  * @returns {PaneDomRefs}
  */
-export function buildPaneDom(documentObject, uiDom, paneId) {
-    const root = uiDom.createElement(documentObject, "section", {
+export function buildPaneDom(documentObject, ui, paneId) {
+    const scope = ui.theme.createStyleScope("sf");
+    const uiDom = ui.dom;
+    const root = ui.components.createSurface(documentObject, {
         attrs: { "data-sf-pane": paneId },
-        className: "sf-pane",
+        className: scope.className("pane"),
+        plane: "workspace",
     });
 
-    const pathBar = buildPathToolbar(documentObject, uiDom, paneId);
-    const searchBar = buildSearchBar(documentObject, uiDom, paneId);
-    const trashBanner = buildTrashBanner(documentObject, uiDom, paneId);
-    const truncatedBanner = uiDom.createElement(documentObject, "div", {
+    const pathBar = buildPathToolbar(documentObject, ui, scope, paneId);
+    const searchBar = buildSearchBar(documentObject, ui, scope, paneId);
+    const trashBanner = buildTrashBanner(documentObject, ui, scope, paneId);
+    const truncatedBanner = ui.components.createBanner(documentObject, {
         attrs: { "data-sf-truncated-banner": paneId },
-        className: "sf-truncated-banner",
-        hidden: true,
-        textContent: "Showing first 10,000 items (directory listing truncated).",
+        className: scope.className("truncated-banner"),
+        message: "Showing first 10,000 items (directory listing truncated).",
+        tone: "warn",
     });
+    truncatedBanner.hidden = true;
 
     const body = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-pane-body": paneId },
-        className: "sf-pane-body",
+        className: scope.className("pane-body"),
     });
     const contentHost = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-content-host": paneId },
-        className: "sf-content-host",
+        className: scope.className("content-host"),
     });
     const marqueeBox = uiDom.createElement(documentObject, "div", {
-        className: "sf-marquee-box",
+        className: scope.className("marquee-box"),
         hidden: true,
     });
     body.append(contentHost, marqueeBox);
@@ -87,12 +92,13 @@ export function buildPaneDom(documentObject, uiDom, paneId) {
  * Renders the complete pane contents (breadcrumbs, search strip, Trash banner, and active view mode).
  * Batches layout reads before DOM writes and defers breadcrumb scroll measurement to the end.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {PaneDomRefs} refs Mounted pane DOM refs.
  * @param {PaneRenderModel} model Snapshot of pane state.
  */
-export function renderPane(documentObject, uiDom, refs, model) {
-    const locationKey = `${model.location.kind}:${model.location.path}`;
+export function renderPane(documentObject, ui, refs, model) {
+    const locationPath = getLocationPath(model.location);
+    const locationKey = `${model.location.kind}:${locationPath}`;
     const sameLocation = refs.root.getAttribute("data-sf-rendered-location") === locationKey;
     const savedColumnsScroll =
         sameLocation && model.viewMode === "columns"
@@ -100,7 +106,7 @@ export function renderPane(documentObject, uiDom, refs, model) {
             : { detailScrollTop: 0, listScrollTop: 0 };
 
     syncPaneToolbarState(refs, model);
-    renderBreadcrumbs(documentObject, uiDom, refs, model);
+    renderBreadcrumbs(documentObject, ui.dom, refs, model, locationPath);
     renderSearchStrip(refs, model);
 
     if (!sameLocation) {
@@ -111,11 +117,11 @@ export function renderPane(documentObject, uiDom, refs, model) {
 
     const nowMs = Date.now();
     if (model.viewMode === "grid") {
-        renderGridView(documentObject, uiDom, refs.contentHost, model, nowMs);
+        renderGridView(documentObject, ui, refs.contentHost, model, nowMs);
     } else if (model.viewMode === "columns") {
-        renderColumnsView(documentObject, uiDom, refs.contentHost, model, savedColumnsScroll);
+        renderColumnsView(documentObject, ui, refs.contentHost, model, savedColumnsScroll);
     } else {
-        renderListView(documentObject, uiDom, refs.contentHost, model, nowMs);
+        renderListView(documentObject, ui, refs.contentHost, model, nowMs);
     }
 
     if (!model.editingAddress && !refs.breadcrumbs.hidden && model.location.kind === "directory") {
@@ -156,11 +162,11 @@ export function scrollPaneCursorIntoView(refs, cursorId) {
  * replacing entry DOM nodes (preserving native browser `dblclick` delivery and scroll position).
  * Uses the `WeakMap` row index in `O(delta)` when mounted via `renderPane`, with clean fallback.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {PaneDomRefs} refs Mounted pane DOM refs.
  * @param {PaneSelectionModel} model Selection and inspector state snapshot.
  */
-export function syncPaneSelectionDom(documentObject, uiDom, refs, model) {
+export function syncPaneSelectionDom(documentObject, ui, refs, model) {
     const index = getValidContentIndex(refs.contentHost);
     if (index) {
         syncIndexedSelection(index, model);
@@ -175,7 +181,7 @@ export function syncPaneSelectionDom(documentObject, uiDom, refs, model) {
         ? index.columnsDetailNode
         : /** @type {HTMLElement | null} */ (refs.contentHost.querySelector("[data-sf-columns-inspector]"));
     if (detailCol) {
-        renderDetailsInspector(documentObject, uiDom, detailCol, {
+        renderDetailsInspector(documentObject, ui, detailCol, {
             capabilities: model.capabilities,
             openWithApps: model.openWithApps,
             selectedAppId: model.selectedAppId ?? null,
@@ -218,11 +224,11 @@ function buildCompactColumnRow(documentObject, uiDom, row, model) {
 /**
  * Builds a clean empty-state note tailored to Trash, Recents, Search, or an empty folder.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {PaneRenderModel} model Pane state snapshot.
  * @returns {HTMLElement}
  */
-function buildEmptyNote(documentObject, uiDom, model) {
+function buildEmptyNote(documentObject, ui, model) {
     let text = "This folder is empty.";
     if (hasActiveSearchQuery(model.searchQuery)) {
         text = "No files match the current search.";
@@ -233,9 +239,9 @@ function buildEmptyNote(documentObject, uiDom, model) {
     } else if (model.location.kind === "recents") {
         text = "No recent files yet.";
     }
-    return uiDom.createElement(documentObject, "div", {
+    return ui.components.createEmptyState(documentObject, {
         className: "sf-empty-state",
-        textContent: text,
+        title: text,
     });
 }
 
@@ -273,7 +279,7 @@ function buildGridTile(documentObject, uiDom, row, model, nowMs) {
         : formatFileSize(entry.sizeBytes);
     const dateLabel = formatEntryTimestamp(entry.modifiedAtMs, nowMs);
     const metaEl = uiDom.createElement(documentObject, "div", {
-        className: "sf-grid-meta",
+        className: "sf-grid-meta skit-tabular",
         textContent: dateLabel ? `${sizeOrCount} · ${dateLabel}` : sizeOrCount,
     });
 
@@ -335,11 +341,11 @@ function buildListRow(documentObject, uiDom, row, model, nowMs) {
             title: entry.path,
         }),
         uiDom.createElement(documentObject, "span", {
-            className: "sf-row-size",
+            className: "sf-row-size skit-tabular",
             textContent: entry.isDir ? formatFolderItemCount(entry.childCount) : formatFileSize(entry.sizeBytes),
         }),
         uiDom.createElement(documentObject, "span", {
-            className: "sf-row-date",
+            className: "sf-row-date skit-tabular",
             textContent: formatEntryTimestamp(entry.modifiedAtMs, nowMs),
         })
     );
@@ -370,7 +376,7 @@ function buildListRowChevron(documentObject, uiDom, entry, expanded, model) {
         type: "button",
     });
     toggle.appendChild(
-        createUiIcon(documentObject, uiDom, expanded ? "chevron-down" : "chevron-right", "sf-chevron-icon")
+        createUiIcon(documentObject, uiDom, expanded ? "chevron-down" : "chevron-right", "sf-chevron-icon", "sm")
     );
     return toggle;
 }
@@ -378,39 +384,41 @@ function buildListRowChevron(documentObject, uiDom, entry, expanded, model) {
 /**
  * Builds the top path breadcrumb and navigation toolbar inside one pane (below Shell tabs).
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {PathToolbarRefs}
  */
-function buildPathToolbar(documentObject, uiDom, paneId) {
-    const bar = uiDom.createElement(documentObject, "div", { className: "sf-pathbar" });
+function buildPathToolbar(documentObject, ui, scope, paneId) {
+    const uiDom = ui.dom;
+    const bar = uiDom.createElement(documentObject, "div", { className: scope.className("pathbar") });
 
-    const navGroup = uiDom.createElement(documentObject, "div", { className: "sf-pathbar-nav" });
-    const backButton = createToolbarIconButton(documentObject, uiDom, "arrow-left", "Back (Alt+Left)", "data-sf-nav-back", paneId);
-    const forwardButton = createToolbarIconButton(documentObject, uiDom, "arrow-right", "Forward (Alt+Right)", "data-sf-nav-forward", paneId);
-    const upButton = createToolbarIconButton(documentObject, uiDom, "arrow-up", "Parent folder (Backspace)", "data-sf-nav-up", paneId);
+    const navGroup = uiDom.createElement(documentObject, "div", { className: scope.className("pathbar-nav") });
+    const backButton = createToolbarIconButton(documentObject, ui, scope, "arrow-left", "Back (Alt+Left)", "data-sf-nav-back", paneId);
+    const forwardButton = createToolbarIconButton(documentObject, ui, scope, "arrow-right", "Forward (Alt+Right)", "data-sf-nav-forward", paneId);
+    const upButton = createToolbarIconButton(documentObject, ui, scope, "arrow-up", "Parent folder (Backspace)", "data-sf-nav-up", paneId);
     navGroup.append(backButton, forwardButton, upButton);
 
-    const addressRegion = uiDom.createElement(documentObject, "div", { className: "sf-address-region" });
+    const addressRegion = uiDom.createElement(documentObject, "div", { className: scope.className("address-region") });
     const breadcrumbs = uiDom.createElement(documentObject, "div", {
         attrs: { "aria-label": "Current path", "data-sf-breadcrumbs": paneId, role: "navigation" },
-        className: "sf-breadcrumbs",
+        className: scope.className("breadcrumbs"),
     });
-    const addressInput = /** @type {HTMLInputElement} */ (
-        uiDom.createElement(documentObject, "input", {
-            attrs: { "aria-label": "Directory path", "data-sf-address-input": paneId },
-            className: "sf-address-input",
-            hidden: true,
-            placeholder: "Enter folder path...",
-            type: "text",
-        })
-    );
+    const addressInput = ui.components.createInput(documentObject, {
+        ariaLabel: "Directory path",
+        attrs: { "data-sf-address-input": paneId },
+        className: scope.className("address-input"),
+        mono: true,
+        placeholder: "Enter folder path...",
+        type: "text",
+    });
+    addressInput.hidden = true;
     addressRegion.append(breadcrumbs, addressInput);
 
-    const actionsGroup = uiDom.createElement(documentObject, "div", { className: "sf-pathbar-actions" });
-    const searchToggleButton = createToolbarIconButton(documentObject, uiDom, "search", "Search folder (/)", "data-sf-search-toggle", paneId);
-    const newFolderButton = createToolbarIconButton(documentObject, uiDom, "folder-plus", "New folder (Ctrl+Shift+N)", "data-sf-new-folder", paneId);
-    const splitButton = createToolbarIconButton(documentObject, uiDom, "split", "Split vertically (Ctrl+\\)", "data-sf-toggle-split", paneId);
+    const actionsGroup = uiDom.createElement(documentObject, "div", { className: scope.className("pathbar-actions") });
+    const searchToggleButton = createToolbarIconButton(documentObject, ui, scope, "search", "Search folder (/)", "data-sf-search-toggle", paneId, true);
+    const newFolderButton = createToolbarIconButton(documentObject, ui, scope, "folder-plus", "New folder (Ctrl+Shift+N)", "data-sf-new-folder", paneId);
+    const splitButton = createToolbarIconButton(documentObject, ui, scope, "split", "Split vertically (Ctrl+\\)", "data-sf-toggle-split", paneId, true);
     actionsGroup.append(searchToggleButton, newFolderButton, splitButton);
 
     bar.append(navGroup, addressRegion, actionsGroup);
@@ -452,29 +460,34 @@ function buildRowClassName(baseClass, selected, isCursor, isCut) {
 /**
  * Builds the collapsible inline search strip supporting `ext:jpg,png` extension queries.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {{ bar: HTMLElement, clearButton: HTMLButtonElement, countNode: HTMLElement, input: HTMLInputElement }}
  */
-function buildSearchBar(documentObject, uiDom, paneId) {
+function buildSearchBar(documentObject, ui, scope, paneId) {
+    const uiDom = ui.dom;
     const bar = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-search-bar": paneId },
-        className: "sf-search-bar",
+        className: scope.className("search-bar"),
         hidden: true,
     });
-    const icon = createUiIcon(documentObject, uiDom, "search", "sf-search-icon");
+    const icon = createUiIcon(documentObject, uiDom, "search", scope.className("search-icon"));
     const input = /** @type {HTMLInputElement} */ (
         uiDom.createElement(documentObject, "input", {
             attrs: { "aria-label": "Search current folder", "data-sf-search-input": paneId },
-            className: "sf-search-input",
+            className: scope.className("search-input"),
             placeholder: "Search folder or ext:jpg,png...",
             type: "search",
         })
     );
-    const countNode = uiDom.createElement(documentObject, "span", { className: "sf-search-count" });
+    const countNode = uiDom.createElement(documentObject, "span", {
+        className: uiDom.composeClasses(scope.className("search-count"), "skit-tabular"),
+    });
     const clearButton = createToolbarIconButton(
         documentObject,
-        uiDom,
+        ui,
+        scope,
         "close",
         "Close search (Escape)",
         "data-sf-search-clear",
@@ -487,23 +500,22 @@ function buildSearchBar(documentObject, uiDom, paneId) {
 /**
  * Builds the Trash view header banner with centered `Empty Trash` button.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {{ banner: HTMLElement, emptyButton: HTMLButtonElement }}
  */
-function buildTrashBanner(documentObject, uiDom, paneId) {
-    const banner = uiDom.createElement(documentObject, "div", {
-        className: "sf-trash-banner",
+function buildTrashBanner(documentObject, ui, scope, paneId) {
+    const banner = ui.dom.createElement(documentObject, "div", {
+        className: scope.className("trash-banner"),
         hidden: true,
     });
-    const emptyButton = /** @type {HTMLButtonElement} */ (
-        uiDom.createElement(documentObject, "button", {
-            attrs: { "data-sf-empty-trash": paneId },
-            className: "sf-trash-empty-btn",
-            textContent: "Empty Trash",
-            type: "button",
-        })
-    );
+    const emptyButton = ui.components.createButton(documentObject, {
+        attrs: { "data-sf-empty-trash": paneId },
+        className: scope.className("trash-empty-btn"),
+        label: "Empty Trash",
+        variant: "danger",
+    });
     banner.appendChild(emptyButton);
     return { banner, emptyButton };
 }
@@ -528,26 +540,36 @@ function createContentDomIndex(rootChild, columnsListNode = null, columnsDetailN
 }
 
 /**
- * Builds one compact icon button for the pane pathbar or search bar.
+ * Builds one compact icon button for the pane pathbar or search bar using `context.ui.components.createIconButton`.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {string} iconName Icon token.
  * @param {string} title Accessible label and tooltip.
  * @param {string} markerAttr Data marker attribute name.
  * @param {ViewportPaneId} paneId Owning pane ID.
+ * @param {boolean} [activeTab] Whether pressed state uses accent tab styling.
  * @returns {HTMLButtonElement}
  */
-function createToolbarIconButton(documentObject, uiDom, iconName, title, markerAttr, paneId) {
-    const button = /** @type {HTMLButtonElement} */ (
-        uiDom.createElement(documentObject, "button", {
-            attrs: { "aria-label": title, [markerAttr]: paneId },
-            className: "sf-icon-btn",
-            title,
-            type: "button",
-        })
-    );
-    button.appendChild(createUiIcon(documentObject, uiDom, iconName));
-    return button;
+function createToolbarIconButton(
+    documentObject,
+    ui,
+    scope,
+    iconName,
+    title,
+    markerAttr,
+    paneId,
+    activeTab = false
+) {
+    return ui.components.createIconButton(documentObject, {
+        activeTab,
+        ariaLabel: title,
+        attrs: { [markerAttr]: paneId },
+        className: scope.className("icon-btn"),
+        icon: createUiIcon(documentObject, ui.dom, iconName),
+        size: "sm",
+        title,
+    });
 }
 
 /**
@@ -621,8 +643,9 @@ function registerIndexedRowNode(index, entryPath, node, model) {
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {PaneDomRefs} refs Mounted pane DOM refs.
  * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {string} locationPath Resolved directory path string.
  */
-function renderBreadcrumbs(documentObject, uiDom, refs, model) {
+function renderBreadcrumbs(documentObject, uiDom, refs, model, locationPath) {
     refs.breadcrumbs.hidden = model.editingAddress;
     refs.addressInput.hidden = !model.editingAddress;
     if (model.editingAddress) {
@@ -641,7 +664,7 @@ function renderBreadcrumbs(documentObject, uiDom, refs, model) {
         return;
     }
 
-    const segments = buildBreadcrumbSegments(model.location.path, {
+    const segments = buildBreadcrumbSegments(locationPath, {
         homeLabel: model.capabilities.homeLabel,
         homePath: model.capabilities.homePath,
         mode: model.capabilities.mode,
@@ -680,12 +703,13 @@ function renderBreadcrumbs(documentObject, uiDom, refs, model) {
  * Renders the 3rd Folio view mode (`columns`): compact list left + SVG placeholder details right.
  * Restores preserved `scrollTop` values on same-location re-renders.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} host Content host element.
  * @param {PaneRenderModel} model Pane state snapshot.
  * @param {{ detailScrollTop: number, listScrollTop: number }} savedScroll Captured scroll offsets.
  */
-function renderColumnsView(documentObject, uiDom, host, model, savedScroll) {
+function renderColumnsView(documentObject, ui, host, model, savedScroll) {
+    const uiDom = ui.dom;
     const splitRoot = uiDom.createElement(documentObject, "div", { className: "sf-columns-view" });
     const listCol = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-items-container": model.paneId, role: "listbox" },
@@ -698,7 +722,7 @@ function renderColumnsView(documentObject, uiDom, host, model, savedScroll) {
     const index = createContentDomIndex(splitRoot, listCol, detailCol);
 
     if (model.visibleRows.length === 0) {
-        listCol.appendChild(buildEmptyNote(documentObject, uiDom, model));
+        listCol.appendChild(buildEmptyNote(documentObject, ui, model));
     } else {
         const fragment = documentObject.createDocumentFragment();
         for (const row of model.visibleRows) {
@@ -709,7 +733,7 @@ function renderColumnsView(documentObject, uiDom, host, model, savedScroll) {
         listCol.appendChild(fragment);
     }
 
-    renderDetailsInspector(documentObject, uiDom, detailCol, {
+    renderDetailsInspector(documentObject, ui, detailCol, {
         capabilities: model.capabilities,
         openWithApps: model.openWithApps,
         selectedAppId: model.selectedAppId ?? null,
@@ -726,19 +750,20 @@ function renderColumnsView(documentObject, uiDom, host, model, savedScroll) {
 /**
  * Renders the responsive Folio Grid view with large SVG folder silhouettes and badged file cards.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} host Content host element.
  * @param {PaneRenderModel} model Pane state snapshot.
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
  */
-function renderGridView(documentObject, uiDom, host, model, nowMs) {
+function renderGridView(documentObject, ui, host, model, nowMs) {
+    const uiDom = ui.dom;
     const grid = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-items-container": model.paneId, role: "listbox" },
         className: "sf-grid-view",
     });
     const index = createContentDomIndex(grid);
     if (model.visibleRows.length === 0) {
-        grid.appendChild(buildEmptyNote(documentObject, uiDom, model));
+        grid.appendChild(buildEmptyNote(documentObject, ui, model));
         host.replaceChildren(grid);
         PANE_CONTENT_INDEX.set(host, index);
         return;
@@ -758,19 +783,20 @@ function renderGridView(documentObject, uiDom, host, model, nowMs) {
 /**
  * Renders the Folio List / Expandable-Tree view.
  * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} host Content host element.
  * @param {PaneRenderModel} model Pane state snapshot.
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
  */
-function renderListView(documentObject, uiDom, host, model, nowMs) {
+function renderListView(documentObject, ui, host, model, nowMs) {
+    const uiDom = ui.dom;
     const list = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-items-container": model.paneId, role: "listbox" },
         className: "sf-list-view",
     });
     const index = createContentDomIndex(list);
     if (model.visibleRows.length === 0) {
-        list.appendChild(buildEmptyNote(documentObject, uiDom, model));
+        list.appendChild(buildEmptyNote(documentObject, ui, model));
         host.replaceChildren(list);
         PANE_CONTENT_INDEX.set(host, index);
         return;
@@ -985,7 +1011,7 @@ function syncPaneToolbarState(refs, model) {
  *   editingAddress: boolean,
  *   isFocused: boolean,
  *   isSplit: boolean,
- *   location: WorkspaceLocation,
+ *   location: UiWorkspaceLocation,
  *   openWithApps: ReadonlyArray<SystemAppInfo>,
  *   paneId: ViewportPaneId,
  *   searchOpen: boolean,

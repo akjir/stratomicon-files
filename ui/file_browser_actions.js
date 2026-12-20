@@ -15,9 +15,12 @@ import {
     buildTabContextMenu,
 } from "./file_browser_menus.js";
 import {
+    createExplorerLocation,
     expandHomeShorthand,
     extractLocationTitle,
     formatPluginError,
+    getExplorerTabState,
+    getLocationPath,
     getParentPath,
     isSafeSystemPath,
     isSafeVaultRelativePath,
@@ -32,6 +35,7 @@ import {
     OPTION_START_SPLIT,
     OPTION_VIEW_MODE,
     resolveImmediateChildPath,
+    setTabFocusPath,
 } from "./file_browser_model.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
 
@@ -76,10 +80,11 @@ export function buildExplorerActions(deps) {
         syncAllViews,
         syncSelectionView,
     } = deps;
-    const uiDom = state.ui.dom;
+    const ui = state.ui;
+    const uiDom = ui.dom;
     const { clearSelection, moveCursor, selectAll, selectRange, selectSingle, toggleItem } =
-        state.ui.selection;
-    const { getActiveTab, getOppositePaneId, getPane, setTabFocusPath } = state.ui.splitWorkspace;
+        ui.selection;
+    const { getActiveTab, getOppositePaneId, getPane } = ui.splitWorkspace;
 
     const syncSelectionAndInspector = (paneId) => {
         syncSelectionView(paneId);
@@ -140,7 +145,7 @@ export function buildExplorerActions(deps) {
             if (
                 resolveViewMode(targetPaneId) === "list" &&
                 tab?.location.kind === "directory" &&
-                tab.expandedDirs.size > 0 &&
+                getExplorerTabState(tab).expandedDirs.size > 0 &&
                 paneState.expandedChildren.size === 0
             ) {
                 void refreshPane(targetPaneId);
@@ -207,17 +212,15 @@ export function buildExplorerActions(deps) {
         newTab: (paneId) => void handleNewTab(paneId),
         openEntry: (paneId, entry, appId) => void fileOps.openEntry(paneId, entry, appId),
         openInNewTab: (path) =>
-            void handleNewTab(state.workspace.focusedPaneId, {
-                kind: "directory",
-                path,
-                title: extractLocationTitle({ path }, state.capabilities.homeLabel),
-            }),
+            void handleNewTab(
+                state.workspace.focusedPaneId,
+                createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel)
+            ),
         openInOppositePane: (path) => {
-            const loc = {
-                kind: /** @type {"directory"} */ ("directory"),
-                path,
-                title: extractLocationTitle({ path }, state.capabilities.homeLabel),
-            };
+            const loc = createExplorerLocation(
+                { kind: "directory", path },
+                state.capabilities.homeLabel
+            );
             if (!state.workspace.split) {
                 void handleToggleSplit(loc);
             } else {
@@ -351,7 +354,7 @@ export function buildExplorerActions(deps) {
             }
             paneState.pendingFocusPath = null;
             clearSelection(paneState.selection);
-            setTabFocusPath(state.workspace, paneId, null);
+            setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, null);
             syncSelectionAndInspector(paneId);
         },
         commitAddressBar(paneId, rawValue) {
@@ -379,18 +382,17 @@ export function buildExplorerActions(deps) {
             }
             if (
                 tab?.location.kind === "directory" &&
-                normalizePathForCompare(tab.location.path, state.capabilities.mode) ===
+                normalizePathForCompare(getLocationPath(tab.location), state.capabilities.mode) ===
                     normalizePathForCompare(resolvedPath, state.capabilities.mode)
             ) {
                 syncAddressBarDom(paneId, false);
                 return;
             }
             syncAddressBarDom(paneId, false);
-            void navigatePane(paneId, {
-                kind: "directory",
-                path: resolvedPath,
-                title: extractLocationTitle({ path: resolvedPath }, state.capabilities.homeLabel),
-            });
+            void navigatePane(
+                paneId,
+                createExplorerLocation({ kind: "directory", path: resolvedPath }, state.capabilities.homeLabel)
+            );
         },
         cycleViewMode() {
             const paneId = state.workspace.focusedPaneId;
@@ -405,17 +407,21 @@ export function buildExplorerActions(deps) {
             if (!tab || tab.location.kind !== "directory") {
                 return;
             }
-            const parent = getParentPath(tab.location.path, state.capabilities.mode);
+            const parent = getParentPath(getLocationPath(tab.location), state.capabilities.mode);
             if (parent !== null) {
-                void navigatePane(paneId, {
-                    kind: "directory",
-                    path: parent,
-                    title: extractLocationTitle({ path: parent }, state.capabilities.homeLabel),
-                });
+                void navigatePane(
+                    paneId,
+                    createExplorerLocation({ kind: "directory", path: parent }, state.capabilities.homeLabel)
+                );
             }
         },
         handleDrop(dropPayload) {
-            const { items, mode, sourcePaneId, target } = dropPayload;
+            const { items, mode, sourceZone, target } = dropPayload;
+            const sourcePaneId =
+                sourceZone === "right" ? "right" : sourceZone === "left" ? "left" : null;
+            if (!sourcePaneId) {
+                return;
+            }
             const entryByPath = new Map(
                 state.panes[sourcePaneId].visibleRows.map((row) => [row.entry.path, row.entry])
             );
@@ -460,30 +466,30 @@ export function buildExplorerActions(deps) {
                 delta,
                 modOptions
             );
-            setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
+            setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionAndInspector(paneId);
             scrollPaneCursorIntoView(paneState.refs, paneState.selection.cursorId);
         },
         navigatePanePath(paneId, targetPath) {
-            void navigatePane(paneId, {
-                kind: "directory",
-                path: targetPath,
-                title: extractLocationTitle({ path: targetPath }, state.capabilities.homeLabel),
-            });
+            void navigatePane(
+                paneId,
+                createExplorerLocation({ kind: "directory", path: targetPath }, state.capabilities.homeLabel)
+            );
         },
         navigateToPlace(placePath) {
-            void navigatePane(state.workspace.focusedPaneId, {
-                kind: "directory",
-                path: placePath,
-                title: extractLocationTitle({ path: placePath }, state.capabilities.homeLabel),
-            });
+            void navigatePane(
+                state.workspace.focusedPaneId,
+                createExplorerLocation({ kind: "directory", path: placePath }, state.capabilities.homeLabel)
+            );
         },
         navigateToSpecialView(kind) {
-            void navigatePane(state.workspace.focusedPaneId, {
-                kind,
-                path: "",
-                title: kind === "trash" ? "Trash" : "Recents",
-            });
+            void navigatePane(
+                state.workspace.focusedPaneId,
+                createExplorerLocation(
+                    { kind, title: kind === "trash" ? "Trash" : "Recents" },
+                    state.capabilities.homeLabel
+                )
+            );
         },
         openAddressEditor(paneId) {
             const tab = getActiveTab(state.workspace, paneId);
@@ -495,7 +501,9 @@ export function buildExplorerActions(deps) {
             const refs = state.panes[paneId].refs;
             if (refs) {
                 refs.addressInput.value =
-                    tab.location.kind === "directory" ? tab.location.path : state.capabilities.homePath;
+                    tab.location.kind === "directory"
+                        ? getLocationPath(tab.location)
+                        : state.capabilities.homePath;
                 refs.addressInput.focus();
                 refs.addressInput.select();
             }
@@ -518,7 +526,8 @@ export function buildExplorerActions(deps) {
                     canWrite: state.capabilities.canWrite,
                     capabilities: state.capabilities,
                     clipboard: state.clipboard,
-                    currentDirPath: tab?.location.kind === "directory" ? tab.location.path : null,
+                    currentDirPath:
+                        tab?.location.kind === "directory" ? getLocationPath(tab.location) : null,
                     isSplit: state.workspace.split,
                     paneId,
                     showHidden: state.config.showHidden,
@@ -544,7 +553,7 @@ export function buildExplorerActions(deps) {
             if (!paneState.selection.selectedIds.has(entryPath)) {
                 paneState.pendingFocusPath = null;
                 selectSingle(paneState.selection, entryPath);
-                setTabFocusPath(state.workspace, paneId, entryPath);
+                setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, entryPath);
                 syncSelectionView(paneId);
             }
             const tab = getActiveTab(state.workspace, paneId);
@@ -634,7 +643,7 @@ export function buildExplorerActions(deps) {
                 anchor: anchorElement,
                 ariaLabel: "Sort order",
                 mount(container, close) {
-                    renderSortPopoverContent(documentObject, uiDom, container, {
+                    renderSortPopoverContent(documentObject, ui, container, {
                         foldersFirst: state.config.foldersFirst,
                         onSelectSort: (nextSort) => {
                             close();
@@ -666,7 +675,7 @@ export function buildExplorerActions(deps) {
             const paneState = state.panes[paneId];
             paneState.pendingFocusPath = null;
             selectAll(paneState.selection, paneState.visibleRows.map((row) => row.entry.path));
-            setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
+            setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionAndInspector(paneId);
         },
         selectEntry(paneId, entryPath, modifiers) {
@@ -685,7 +694,7 @@ export function buildExplorerActions(deps) {
             } else {
                 selectSingle(paneState.selection, entryPath);
             }
-            setTabFocusPath(state.workspace, paneId, paneState.selection.cursorId);
+            setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionAndInspector(paneId);
         },
         setFoldersFirst: async (nextValue) => {
@@ -708,7 +717,7 @@ export function buildExplorerActions(deps) {
         setSearchQuery(paneId, nextQuery) {
             const tab = getActiveTab(state.workspace, paneId);
             if (tab) {
-                tab.searchQuery = String(nextQuery ?? "");
+                getExplorerTabState(tab).searchQuery = String(nextQuery ?? "");
                 schedulePaneSearch(paneId);
             }
         },
@@ -740,7 +749,7 @@ export function buildExplorerActions(deps) {
             if (paneId) {
                 const tab = getActiveTab(state.workspace, paneId);
                 if (tab) {
-                    tab.viewMode = normalized;
+                    getExplorerTabState(tab).viewMode = normalized;
                 }
             } else {
                 clearPaneTabViewModes(getPane(state.workspace, "left"));
@@ -772,13 +781,14 @@ export function buildExplorerActions(deps) {
             if (!tab || tab.location.kind !== "directory") {
                 return;
             }
-            if (tab.expandedDirs.has(dirPath)) {
-                tab.expandedDirs.delete(dirPath);
+            const tabState = getExplorerTabState(tab);
+            if (tabState.expandedDirs.has(dirPath)) {
+                tabState.expandedDirs.delete(dirPath);
                 if (hasSelectionInsideDirectory(state.panes[paneId].selection, dirPath, state.capabilities)) {
                     state.panes[paneId].pendingFocusPath = dirPath;
                 }
             } else {
-                tab.expandedDirs.add(dirPath);
+                tabState.expandedDirs.add(dirPath);
             }
             void refreshPane(paneId);
         },
@@ -787,12 +797,13 @@ export function buildExplorerActions(deps) {
             if (!tab) {
                 return;
             }
-            const nextOpen = forceOpen === null ? !tab.searchOpen : Boolean(forceOpen);
-            tab.searchOpen = nextOpen;
+            const tabState = getExplorerTabState(tab);
+            const nextOpen = forceOpen === null ? !tabState.searchOpen : Boolean(forceOpen);
+            tabState.searchOpen = nextOpen;
             if (!nextOpen) {
                 cancelPaneSearchJob(paneId);
-                if (tab.searchQuery.length > 0) {
-                    tab.searchQuery = "";
+                if (tabState.searchQuery.length > 0) {
+                    tabState.searchQuery = "";
                     void refreshPane(paneId);
                     return;
                 }
@@ -800,9 +811,10 @@ export function buildExplorerActions(deps) {
             const refs = state.panes[paneId].refs;
             if (refs) {
                 refs.searchBar.hidden = !nextOpen;
-                refs.searchToggleButton.classList.toggle("sf-btn-active", nextOpen);
+                refs.searchToggleButton.classList.toggle("sf-icon-btn-active", nextOpen);
+                refs.searchToggleButton.setAttribute("aria-pressed", String(nextOpen));
                 if (nextOpen) {
-                    refs.searchInput.value = tab.searchQuery;
+                    refs.searchInput.value = tabState.searchQuery;
                     refs.searchInput.focus();
                 }
                 return;
@@ -817,11 +829,11 @@ export function buildExplorerActions(deps) {
 
 /**
  * Resets per-tab `viewMode` overrides across one pane so global Settings take effect.
- * @param {{ tabs: Array<WorkspaceTab> } | null} pane Target pane state.
+ * @param {{ tabs: Array<UiWorkspaceTab> } | null} pane Target pane state.
  */
 function clearPaneTabViewModes(pane) {
     for (const tab of pane?.tabs ?? []) {
-        tab.viewMode = null;
+        getExplorerTabState(tab).viewMode = null;
     }
 }
 
@@ -844,7 +856,7 @@ function hasNormalizedPath(paths, targetPath, mode) {
 
 /**
  * Returns true when the pane cursor or any selected item is a strict descendant of `dirPath`.
- * @param {SelectionState} selection Pane selection state.
+ * @param {UiSelectionState} selection Pane selection state.
  * @param {string} dirPath Collapsed folder path.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active filesystem capabilities.
  * @returns {boolean}
@@ -961,15 +973,15 @@ function toPlaceFolderEntry(place) {
  *   handleCloseTab: (paneId: ViewportPaneId, tabId: string) => Promise<void>,
  *   handleHidePlace: (placePath: string) => Promise<void>,
  *   handleMoveTab: (moveRequest: ShellTabMoveRequest) => Promise<void>,
- *   handleNewTab: (paneId: ViewportPaneId, location?: WorkspaceLocation | null) => Promise<void>,
+ *   handleNewTab: (paneId: ViewportPaneId, location?: UiWorkspaceLocationInput | null) => Promise<void>,
  *   handleTogglePin: (dirPath: string) => Promise<void>,
- *   handleToggleSplit: (optionalRightLocation?: WorkspaceLocation | null) => Promise<void>,
+ *   handleToggleSplit: (optionalRightLocation?: UiWorkspaceLocationInput | null) => Promise<void>,
  *   isActiveOwner: () => boolean,
  *   lifecycleSignal: AbortSignal,
  *   navigateHistory: (paneId: ViewportPaneId, direction: "back" | "forward") => Promise<void>,
- *   navigatePane: (paneId: ViewportPaneId, location: WorkspaceLocation) => Promise<void>,
+ *   navigatePane: (paneId: ViewportPaneId, location: UiWorkspaceLocationInput) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   persistOption: (key: string, value: ConfigValue) => Promise<void>,
  *   rebuildAllRows: () => void,
  *   refreshAllPanes: () => Promise<void>,

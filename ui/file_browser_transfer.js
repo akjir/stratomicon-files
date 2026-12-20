@@ -183,7 +183,7 @@ export function partitionTransferEntries(entries, targetDir, mode, capabilities)
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   lifecycleSignal: AbortSignal,
  *   mode: "copy" | "move",
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   sameParentEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   targetDir: string,
  * }} options Transfer execution parameters.
@@ -410,16 +410,17 @@ function isNormalizedDestinationReplaced(normalizedDest, replacedDestinationPath
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
  *   entry: import("./fs_adapter.js").ExplorerEntry,
  *   existingTarget: import("./fs_adapter.js").ExplorerEntry | null,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   remainingCount: number,
  *   targetFolderLabel: string,
  * }} options Prompt context.
- * @returns {Promise<{ action: string, applyToAll: boolean } | null>}
+ * @returns {Promise<{ actionId: string, applyToAll: boolean } | null>}
  */
 function promptConflictChoice(options) {
     const { canReplace, capabilities, entry, existingTarget, overlays, remainingCount, targetFolderLabel } = options;
     return overlays.choose({
-        applyToAllLabel: remainingCount > 1 ? `Apply to remaining ${remainingCount} items` : null,
+        applyToAllLabel:
+            remainingCount > 1 ? `Apply to remaining ${remainingCount} items` : undefined,
         choices: [
             { disabled: !canReplace, id: "replace", label: "Replace", variant: "default" },
             { id: "skip", label: "Skip", variant: "default" },
@@ -673,7 +674,7 @@ async function resolveOneConflictStep(options) {
         if (!decision || lifecycleSignal.aborted) {
             return { cancelled: true, rememberedAction: nextRemembered, result: emptyResult };
         }
-        action = decision.action;
+        action = decision.actionId;
         if (decision.applyToAll) {
             nextRemembered = action;
         }
@@ -778,7 +779,7 @@ async function runCrossDirTransfer(options) {
  *   conflicts: ReadonlyArray<SystemFsBatchOutcome>,
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   lifecycleSignal: AbortSignal,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  * }} ConflictSequenceOptions
  */
 
@@ -787,7 +788,7 @@ async function runCrossDirTransfer(options) {
  *   conflictOutcome: SystemFsBatchOutcome,
  *   entry: import("./fs_adapter.js").ExplorerEntry | null,
  *   lifecycleSignal: AbortSignal,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   remainingCount: number,
  *   rememberedAction: string | null,
  *   targetFolderLabel: string,
@@ -800,7 +801,7 @@ async function runCrossDirTransfer(options) {
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   failed: Array<SystemFsBatchOutcome>,
  *   lifecycleSignal: AbortSignal,
- *   overlays: OverlayService,
+ *   overlays: UiOverlayService,
  *   skipped: Array<SystemFsBatchOutcome>,
  *   succeeded: Array<SystemFsBatchOutcome>,
  * }} CrossDirTransferOptions

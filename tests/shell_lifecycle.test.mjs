@@ -185,6 +185,75 @@ test("vertical split supports Norton Commander F6 cross-pane move and pointer dr
     handle.dispose();
 });
 
+test("pointer drag honors Ctrl-Copy mode via enableCopyMode with shared Copy ghost badge", async () => {
+    const copiedRequests = [];
+    const harness = createMockPluginContext({
+        files: [
+            { documentId: null, fileName: "alpha.txt", isNom: false, relativePath: "alpha.txt", sizeBytes: 120 },
+        ],
+        folders: ["archive"],
+    });
+    harness.context.files.copyVaultFile = async (sourcePath, targetPath) => {
+        copiedRequests.push({ sourcePath, targetPath });
+        return {
+            fileName: targetPath.split("/").pop(),
+            isNom: targetPath.endsWith(".nom"),
+            relativePath: targetPath,
+            sizeBytes: 120,
+        };
+    };
+
+    const handle = await activate(harness.context);
+    harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushMicrotasks();
+
+    // Open vertical split and navigate right pane into `archive`.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
+    await flushMicrotasks();
+    const archiveRowRight = harness.viewportHosts.right.querySelector('[data-sf-entry-path="archive"]');
+    assert.ok(archiveRowRight);
+    archiveRowRight.dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+
+    const alphaInLeft = harness.viewportHosts.left.querySelector('[data-sf-entry-path="alpha.txt"]');
+    const rightPaneBody = harness.viewportHosts.right.querySelector('[data-sf-pane-body="right"]');
+    assert.ok(alphaInLeft && rightPaneBody);
+    rightPaneBody.setBoundingRect({ bottom: 400, height: 300, left: 600, right: 900, top: 100, width: 300 });
+
+    alphaInLeft.dispatchEvent({
+        button: 0,
+        clientX: 40,
+        clientY: 40,
+        ctrlKey: true,
+        pointerId: 8,
+        type: "pointerdown",
+    });
+    harness.context.documentObject.dispatchEvent({
+        clientX: 700,
+        clientY: 200,
+        ctrlKey: true,
+        pointerId: 8,
+        type: "pointermove",
+    });
+    const dragGhost = harness.context.documentObject.body.querySelector(".skit-drag-ghost");
+    assert.ok(dragGhost, "active pointer drag must render shared .skit-drag-ghost");
+    assert.equal(dragGhost.classList.contains("skit-drag-ghost-copy"), true);
+    assert.ok(dragGhost.textContent.includes("Copy"));
+    harness.context.documentObject.dispatchEvent({
+        clientX: 700,
+        clientY: 200,
+        ctrlKey: true,
+        pointerId: 8,
+        type: "pointerup",
+    });
+    await flushMicrotasks();
+
+    assert.deepEqual(copiedRequests, [{ sourcePath: "alpha.txt", targetPath: "archive/alpha.txt" }]);
+    assert.equal(harness.movedFiles.length, 0, "Ctrl-drag copy must not invoke moveVaultFile");
+
+    handle.dispose();
+});
+
 test("context menus respect active-viewport ownership and shell.isModalOpen() guard", async () => {
     const harness = createMockPluginContext({
         files: [{ documentId: null, fileName: "note.txt", isNom: false, relativePath: "note.txt", sizeBytes: 10 }],
@@ -1793,5 +1862,22 @@ test("activate rejects cleanly when host-provided context.ui (stratomicon-ui) is
         () => activate(incompleteUiHarness.context),
         /context\.ui/i,
         "activate must reject when context.ui lacks required sub-namespaces"
+    );
+
+    const legacyPreSpecUi = {
+        ...missingUiHarness.context.ui,
+        dom: { createElement() {}, createSvgIcon() {} },
+        overlays: { createOverlayService() {} },
+        pointerDrag: { createPointerDragController() {} },
+        selection: { createSelectionState() {} },
+        shortcuts: { createShortcutManager() {} },
+        splitWorkspace: { createSplitWorkspace() {} },
+        version: "1.0.0",
+    };
+    const missingComponentsThemeHarness = createMockPluginContext({ ui: legacyPreSpecUi });
+    await assert.rejects(
+        () => activate(missingComponentsThemeHarness.context),
+        /context\.ui/i,
+        "activate must reject when context.ui lacks STRAT-UIKIT components, theme, or getHistoryState"
     );
 });
