@@ -16,6 +16,11 @@ import {
     matchesSearchFilter,
     parseSearchQuery,
 } from "./file_browser_model.js";
+import {
+    copySingleVaultFile,
+    deleteSingleVaultEntry,
+    runVaultTransferBatch,
+} from "./fs_adapter_vault_ops.js";
 
 const MAX_RECENTS = 40;
 const MAX_TRACKED_VAULTS = 16;
@@ -28,7 +33,6 @@ const SPECIAL_PLACE_ICONS = Object.freeze({
     videos: "video",
 });
 const TRAILING_SLASHES_PATTERN = /\/+$/;
-const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
 
 /**
  * Creates the Vault v1 fallback adapter backed strictly by `context.transport` and `context.files`.
@@ -48,82 +52,21 @@ export function createVaultFallbackAdapter(context) {
     };
 
     const recordRecent = (entry) => {
-        const vaultKey = resolveActiveVaultKey();
-        const current = recentEntriesByVault.get(vaultKey) ?? [];
-        const filtered = current.filter((item) => item.path !== entry.path);
-        filtered.unshift({ ...entry, modifiedAtMs: entry.modifiedAtMs ?? Date.now() });
-        if (filtered.length > MAX_RECENTS) {
-            filtered.length = MAX_RECENTS;
-        }
-        recentEntriesByVault.delete(vaultKey);
-        recentEntriesByVault.set(vaultKey, filtered);
-        if (recentEntriesByVault.size > MAX_TRACKED_VAULTS) {
-            const oldestKey = recentEntriesByVault.keys().next().value;
-            if (typeof oldestKey === "string") {
-                recentEntriesByVault.delete(oldestKey);
-            }
-        }
+        recordVaultRecentEntry(recentEntriesByVault, resolveActiveVaultKey(), entry);
     };
 
     const pruneRecentPath = (targetPath, isDir = false) => {
-        const vaultKey = resolveActiveVaultKey();
-        const current = recentEntriesByVault.get(vaultKey);
-        if (!current || current.length === 0) {
-            return;
-        }
-        const prefix = `${targetPath}/`;
-        const retained = current.filter((item) => {
-            if (item.path === targetPath) {
-                return false;
-            }
-            return !(isDir && item.path.startsWith(prefix));
-        });
-        recentEntriesByVault.set(vaultKey, retained);
-    };
-
-    const loadSnapshotCoalesced = () => {
-        if (pendingSnapshotPromise !== null) {
-            return pendingSnapshotPromise;
-        }
-        pendingSnapshotPromise = loadRawVaultSnapshot(transport, shell).finally(() => {
-            pendingSnapshotPromise = null;
-        });
-        return pendingSnapshotPromise;
+        pruneVaultRecentPath(recentEntriesByVault, resolveActiveVaultKey(), targetPath, isDir);
     };
 
     const loadVaultProjection = async (includeHidden) => {
-        const snapshot = await loadSnapshotCoalesced();
+        if (pendingSnapshotPromise === null) {
+            pendingSnapshotPromise = loadRawVaultSnapshot(transport, shell).finally(() => {
+                pendingSnapshotPromise = null;
+            });
+        }
+        const snapshot = await pendingSnapshotPromise;
         return buildVaultDirectoryProjection(snapshot.files, snapshot.folders, includeHidden);
-    };
-
-    /** @returns {Promise<import("./fs_adapter.js").ExplorerCapabilities>} */
-    const getCapabilities = async () => {
-        const platformCaps = shell.getPlatformCapabilities?.();
-        return {
-            canChmod: false,
-            canCompress: false,
-            canCopy:
-                typeof files?.copyVaultFile === "function" ||
-                (typeof transport?.readVaultFileBase64 === "function" &&
-                    typeof transport?.saveRawTextFile === "function"),
-            canDeleteNonNom: typeof files?.deleteVaultFile === "function",
-            canMoveFolder: typeof files?.moveFolder === "function",
-            canOpenTerminal: false,
-            canOpenWith: false,
-            canRecents: true,
-            canReveal: Boolean(platformCaps?.revealInExplorerSupported),
-            canTrash: false,
-            canWatch: Boolean(transport?.hasEventStream),
-            canWrite: Boolean(
-                typeof transport?.createFolder === "function" ||
-                    typeof files?.moveVaultFile === "function"
-            ),
-            homeLabel: "Vault",
-            homePath: "",
-            mode: "vault",
-            pathSeparator: "/",
-            platform: platformCaps?.platform ?? "linux",
-        };
     };
 
     return {
@@ -133,44 +76,17 @@ export function createVaultFallbackAdapter(context) {
         async compressEntries() {
             throw new Error("Compress requires Stratomicon desktop system_fs:write host support.");
         },
-        async copyEntries(entries, targetDir, options = {}) {
-            if (targetDir !== "" && !isSafeVaultRelativePath(targetDir)) {
-                throw new Error("Invalid target folder path.");
-            }
-            const conflictPolicy = normalizeVaultConflictPolicy(options?.conflictPolicy);
-            const projection = await loadVaultProjection(true);
-            const targetSiblings = collectChildNames(projection, targetDir);
-            const targetByLowerName = buildChildLookupByLowerName(projection, targetDir);
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const outcomes = [];
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const succeeded = [];
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const skipped = [];
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const failed = [];
-            for (const entry of entries) {
-                try {
-                    const outcome = await copyVaultEntryWithPolicy({
-                        conflictPolicy,
-                        entry,
-                        filesApi: files,
-                        pruneRecentPath,
-                        targetByLowerName,
-                        targetDir,
-                        targetSiblings,
-                        transport,
-                    });
-                    outcomes.push(outcome);
-                    classifyBatchOutcome(outcome, succeeded, skipped, failed);
-                } catch (error) {
-                    const failedOutcome = buildVaultErrorOutcome(entry?.path, error);
-                    outcomes.push(failedOutcome);
-                    failed.push(failedOutcome);
-                }
-            }
-            return { failed, outcomes, skipped, succeeded };
-        },
+        copyEntries: (entries, targetDir, options = {}) =>
+            runVaultTransferBatch({
+                entries,
+                filesApi: files,
+                loadProjection: loadVaultProjection,
+                mode: "copy",
+                options,
+                pruneRecentPath,
+                targetDir,
+                transport,
+            }),
         async createDirectory(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
                 throw new Error("Enter a valid folder name without slashes or traversal.");
@@ -235,7 +151,7 @@ export function createVaultFallbackAdapter(context) {
         async emptyTrash() {
             throw new Error("OS Trash requires Stratomicon system_fs:trash host support.");
         },
-        getCapabilities,
+        getCapabilities: async () => buildVaultCapabilities(files, shell, transport),
         async listDirectory(dirPath, options = {}) {
             if (dirPath !== "" && !isSafeVaultRelativePath(dirPath)) {
                 throw new Error("Invalid vault folder path.");
@@ -274,44 +190,17 @@ export function createVaultFallbackAdapter(context) {
         async listTrash() {
             return [];
         },
-        async moveEntries(entries, targetDir, options = {}) {
-            if (targetDir !== "" && !isSafeVaultRelativePath(targetDir)) {
-                throw new Error("Invalid target folder path.");
-            }
-            const conflictPolicy = normalizeVaultConflictPolicy(options?.conflictPolicy);
-            const projection = await loadVaultProjection(true);
-            const targetSiblings = collectChildNames(projection, targetDir);
-            const targetByLowerName = buildChildLookupByLowerName(projection, targetDir);
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const outcomes = [];
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const succeeded = [];
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const skipped = [];
-            /** @type {Array<SystemFsBatchOutcome>} */
-            const failed = [];
-            for (const entry of entries) {
-                try {
-                    const outcome = await moveVaultEntryWithPolicy({
-                        conflictPolicy,
-                        entry,
-                        filesApi: files,
-                        pruneRecentPath,
-                        targetByLowerName,
-                        targetDir,
-                        targetSiblings,
-                        transport,
-                    });
-                    outcomes.push(outcome);
-                    classifyBatchOutcome(outcome, succeeded, skipped, failed);
-                } catch (error) {
-                    const failedOutcome = buildVaultErrorOutcome(entry?.path, error);
-                    outcomes.push(failedOutcome);
-                    failed.push(failedOutcome);
-                }
-            }
-            return { failed, outcomes, skipped, succeeded };
-        },
+        moveEntries: (entries, targetDir, options = {}) =>
+            runVaultTransferBatch({
+                entries,
+                filesApi: files,
+                loadProjection: loadVaultProjection,
+                mode: "move",
+                options,
+                pruneRecentPath,
+                targetDir,
+                transport,
+            }),
         async openEntry(entry) {
             if (!isSafeVaultRelativePath(entry?.path)) {
                 throw new Error("Invalid entry path.");
@@ -433,17 +322,38 @@ function addVaultAncestorFolders(folderPath, targetSet) {
 }
 
 /**
- * Builds a lowercase-name map of direct children in `dirPath`.
- * @param {{ childrenByDir: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>> }} projection Vault projection.
- * @param {string} dirPath Directory path.
- * @returns {Map<string, import("./fs_adapter.js").ExplorerEntry>}
+ * Builds the capability descriptor for Vault fallback mode from active host APIs.
+ * @param {Readonly<PluginFilesApi> | undefined} files Plugin files API.
+ * @param {ShellPluginApi} shell Host Shell API.
+ * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
+ * @returns {import("./fs_adapter.js").ExplorerCapabilities}
  */
-function buildChildLookupByLowerName(projection, dirPath) {
-    const byName = new Map();
-    for (const entry of projection.childrenByDir.get(dirPath) ?? []) {
-        byName.set(entry.name.toLowerCase(), entry);
-    }
-    return byName;
+function buildVaultCapabilities(files, shell, transport) {
+    const platformCaps = shell.getPlatformCapabilities?.();
+    return {
+        canChmod: false,
+        canCompress: false,
+        canCopy:
+            typeof files?.copyVaultFile === "function" ||
+            (typeof transport?.readVaultFileBase64 === "function" &&
+                typeof transport?.saveRawTextFile === "function"),
+        canDeleteNonNom: typeof files?.deleteVaultFile === "function",
+        canMoveFolder: typeof files?.moveFolder === "function",
+        canOpenTerminal: false,
+        canOpenWith: false,
+        canRecents: true,
+        canReveal: Boolean(platformCaps?.revealInExplorerSupported),
+        canTrash: false,
+        canWatch: Boolean(transport?.hasEventStream),
+        canWrite: Boolean(
+            typeof transport?.createFolder === "function" || typeof files?.moveVaultFile === "function"
+        ),
+        homeLabel: "Vault",
+        homePath: "",
+        mode: "vault",
+        pathSeparator: "/",
+        platform: platformCaps?.platform ?? "linux",
+    };
 }
 
 /**
@@ -458,55 +368,6 @@ function buildVaultDirectoryProjection(rawFiles, rawFolders, includeHidden) {
     const { fileRecords, folderSet } = collectProjectionInputs(rawFiles, rawFolders, includeHidden);
     const indexed = indexProjectionEntries(folderSet, fileRecords);
     return { ...indexed, truncated };
-}
-
-/**
- * Converts a caught vault per-entry error into a structured `SystemFsBatchOutcome` failure record.
- * @param {unknown} sourcePath Source entry path.
- * @param {unknown} error Caught exception.
- * @returns {SystemFsBatchOutcome}
- */
-function buildVaultErrorOutcome(sourcePath, error) {
-    const record = error && typeof error === "object" ? /** @type {{ code?: unknown }} */ (error) : null;
-    const errorCode =
-        typeof record?.code === "string" && record.code.length > 0 ? record.code : "operation_failed";
-    return {
-        destinationPath: null,
-        errorCode,
-        sourcePath: typeof sourcePath === "string" ? sourcePath : "",
-        status: "error",
-    };
-}
-
-/**
- * Appends a normalized batch outcome into its matching bucket array.
- * @param {SystemFsBatchOutcome} outcome Batch outcome item.
- * @param {Array<SystemFsBatchOutcome>} succeeded Succeeded bucket.
- * @param {Array<SystemFsBatchOutcome>} skipped Skipped bucket.
- * @param {Array<SystemFsBatchOutcome>} failed Failed bucket.
- */
-function classifyBatchOutcome(outcome, succeeded, skipped, failed) {
-    if (outcome.status === "ok") {
-        succeeded.push(outcome);
-    } else if (outcome.status === "skipped") {
-        skipped.push(outcome);
-    } else {
-        failed.push(outcome);
-    }
-}
-
-/**
- * Collects lowercased sibling names inside `dirPath`.
- * @param {{ childrenByDir: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>> }} projection Vault projection.
- * @param {string} dirPath Directory path.
- * @returns {Set<string>}
- */
-function collectChildNames(projection, dirPath) {
-    const names = new Set();
-    for (const entry of projection.childrenByDir.get(dirPath) ?? []) {
-        names.add(entry.name.toLowerCase());
-    }
-    return names;
 }
 
 /**
@@ -546,140 +407,6 @@ function collectProjectionInputs(rawFiles, rawFolders, includeHidden) {
 }
 
 /**
- * Copies a single file inside Vault v1 fallback using host `copyVaultFile` or text read/write.
- * @param {string} sourcePath Source vault-relative path.
- * @param {string} targetPath Destination vault-relative path.
- * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
- * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
- */
-async function copySingleVaultFile(sourcePath, targetPath, filesApi, transport) {
-    if (!isSafeVaultRelativePath(sourcePath) || !isSafeVaultRelativePath(targetPath)) {
-        throw createCodedError("Invalid vault file path.", "invalid_path");
-    }
-    if (typeof filesApi?.copyVaultFile === "function") {
-        await filesApi.copyVaultFile(sourcePath, targetPath);
-        return;
-    }
-    if (
-        typeof transport?.readVaultFileBase64 === "function" &&
-        typeof transport?.saveRawTextFile === "function"
-    ) {
-        const decoded = await readValidatedVaultTextPayload(sourcePath, transport);
-        await transport.saveRawTextFile(targetPath, decoded);
-        return;
-    }
-    throw createCodedError(
-        "Copying files requires Stratomicon system_fs:write host support.",
-        "capability_unavailable"
-    );
-}
-
-/**
- * Copies one vault file into `targetDir` while honoring `conflictPolicy` without destructive pre-deletes.
- * @param {{
- *   conflictPolicy: "fail" | "overwrite" | "rename" | "skip",
- *   entry: import("./fs_adapter.js").ExplorerEntry,
- *   filesApi: Readonly<PluginFilesApi> | undefined,
- *   pruneRecentPath: (path: string, isDir?: boolean) => void,
- *   targetByLowerName: Map<string, import("./fs_adapter.js").ExplorerEntry>,
- *   targetDir: string,
- *   targetSiblings: Set<string>,
- *   transport: Readonly<ScopedPluginTransport>,
- * }} options Copy operation arguments.
- * @returns {Promise<SystemFsBatchOutcome>}
- */
-async function copyVaultEntryWithPolicy(options) {
-    const {
-        conflictPolicy,
-        entry,
-        filesApi,
-        pruneRecentPath,
-        targetByLowerName,
-        targetDir,
-        targetSiblings,
-        transport,
-    } = options;
-    if (
-        !isSafeVaultRelativePath(entry?.path) ||
-        typeof entry?.name !== "string" ||
-        entry.name.length === 0 ||
-        entry.name.includes("/")
-    ) {
-        throw createCodedError("Invalid entry path.", "invalid_path");
-    }
-    if (entry.isDir) {
-        throw createCodedError(
-            "Copying folders requires Stratomicon system_fs:write support.",
-            "unsupported_folder_copy"
-        );
-    }
-    const hasNativeCopy = typeof filesApi?.copyVaultFile === "function";
-    const hasTextCopy =
-        typeof transport?.readVaultFileBase64 === "function" &&
-        typeof transport?.saveRawTextFile === "function";
-    if (!hasNativeCopy && !hasTextCopy) {
-        throw createCodedError(
-            "Copying files requires Stratomicon system_fs:write host support.",
-            "capability_unavailable"
-        );
-    }
-
-    const existing = targetByLowerName.get(entry.name.toLowerCase()) ?? null;
-    let targetName = entry.name;
-    if (existing !== null) {
-        if (conflictPolicy === "fail") {
-            return { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: entry.path, status: "error" };
-        }
-        if (conflictPolicy === "skip") {
-            return { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
-        }
-        if (conflictPolicy === "rename") {
-            targetName = buildUniqueCopyName(entry.name, targetSiblings, { alreadyLowercaseSet: true });
-        }
-    }
-
-    const destinationPath = joinDirectoryPath(targetDir, targetName, "vault");
-    if (!isSafeVaultRelativePath(destinationPath)) {
-        throw createCodedError("Target file path is invalid.", "invalid_path");
-    }
-    if (conflictPolicy === "overwrite" && destinationPath === entry.path) {
-        return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
-    }
-
-    /** @type {string | null} */
-    let decodedPayload = null;
-    if (!hasNativeCopy) {
-        decodedPayload = await readValidatedVaultTextPayload(entry.path, transport);
-    }
-    if (existing !== null && conflictPolicy === "overwrite" && existing.path !== entry.path) {
-        const usesRawSaveOnly = !existing.isDir && !hasNativeCopy && existing.path === destinationPath;
-        if (!usesRawSaveOnly) {
-            await deleteSingleVaultEntry(existing, filesApi, transport);
-            pruneRecentPath(existing.path, existing.isDir);
-        }
-    }
-
-    if (hasNativeCopy) {
-        await filesApi.copyVaultFile(entry.path, destinationPath);
-    } else {
-        await transport.saveRawTextFile(destinationPath, /** @type {string} */ (decodedPayload));
-    }
-    targetSiblings.add(targetName.toLowerCase());
-    targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
-    return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
-}
-
-/**
- * Creates a standard `Error` instance annotated with a structured `code` string.
- * @param {string} message Human-readable error message.
- * @param {string} code Structured error code.
- * @returns {Error & { code: string }}
- */
-function createCodedError(message, code) {
-    return Object.assign(new Error(message), { code });
-}
-
-/**
  * Constructs a monomorphic synthetic `ExplorerEntry` for a vault directory path.
  * @param {string} folderPath Normalized vault-relative folder path.
  * @returns {import("./fs_adapter.js").ExplorerEntry}
@@ -708,69 +435,6 @@ function createVaultFolderEntry(folderPath) {
         symlinkTarget: null,
         trashId: null,
     };
-}
-
-/**
- * Decodes a Base64 string to UTF-8 text when valid and NUL-free, or returns `null` for binary data.
- * @param {string} base64Text Base64 payload.
- * @returns {string | null}
- */
-function decodeBase64ToUtf8IfText(base64Text) {
-    try {
-        const binaryString = globalThis.atob(base64Text);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let index = 0; index < binaryString.length; index += 1) {
-            const code = binaryString.charCodeAt(index);
-            if (code === 0) {
-                return null;
-            }
-            bytes[index] = code;
-        }
-        return UTF8_DECODER_FATAL.decode(bytes);
-    } catch {
-        return null;
-    }
-}
-
-/**
- * Deletes one entry inside Vault v1 fallback mode, gating non-`.nom` files honestly.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Entry to delete.
- * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
- * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
- */
-async function deleteSingleVaultEntry(entry, filesApi, transport) {
-    if (!isSafeVaultRelativePath(entry?.path)) {
-        throw createCodedError("Invalid entry path.", "invalid_path");
-    }
-    if (typeof entry.name !== "string" || entry.name.length === 0 || entry.name.includes("/")) {
-        throw createCodedError("Invalid entry name.", "invalid_path");
-    }
-    if (entry.isDir) {
-        if (typeof filesApi?.deleteFolder === "function") {
-            await filesApi.deleteFolder(entry.path, { recursive: true });
-            return;
-        }
-        throw createCodedError(
-            "Deleting folders requires Stratomicon deleteFolder or system_fs:write support.",
-            "capability_unavailable"
-        );
-    }
-    if (entry.documentId && typeof transport?.deleteEntity === "function") {
-        await transport.deleteEntity(entry.documentId);
-        return;
-    }
-    if (entry.documentId && typeof transport?.deleteDocument === "function") {
-        await transport.deleteDocument(entry.documentId);
-        return;
-    }
-    if (typeof filesApi?.deleteVaultFile === "function") {
-        await filesApi.deleteVaultFile(entry.path);
-        return;
-    }
-    throw createCodedError(
-        "Deleting non-.nom files requires Stratomicon deleteVaultFile or system_fs:write support.",
-        "capability_unavailable"
-    );
 }
 
 /**
@@ -862,131 +526,6 @@ async function loadRawVaultSnapshot(transport, shell) {
 }
 
 /**
- * Moves one vault file or folder into `targetDir` with explicit `targetName`.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Entry to move.
- * @param {string} targetDir Target vault-relative folder (`""` for root).
- * @param {string} targetName Destination entry name.
- * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
- * @returns {Promise<string>}
- */
-async function moveSingleVaultEntry(entry, targetDir, targetName, filesApi) {
-    if (!isSafeVaultRelativePath(entry?.path)) {
-        throw createCodedError("Invalid entry path.", "invalid_path");
-    }
-    const targetPath = joinDirectoryPath(targetDir, targetName, "vault");
-    if (!isSafeVaultRelativePath(targetPath)) {
-        throw createCodedError("Target path is invalid.", "invalid_path");
-    }
-    if (targetPath === entry.path) {
-        return targetPath;
-    }
-    if (entry.isDir) {
-        if (typeof filesApi?.moveFolder === "function") {
-            await filesApi.moveFolder(entry.path, targetPath);
-            return targetPath;
-        }
-        throw createCodedError(
-            "Moving folders requires Stratomicon moveFolder or system_fs:write support.",
-            "capability_unavailable"
-        );
-    }
-    if (typeof filesApi?.moveVaultFile !== "function") {
-        throw createCodedError("Moving files is unavailable in this host.", "capability_unavailable");
-    }
-    await filesApi.moveVaultFile(entry.path, targetPath);
-    return targetPath;
-}
-
-/**
- * Moves one vault file or folder into `targetDir` while honoring `conflictPolicy` and verifying capabilities first.
- * @param {{
- *   conflictPolicy: "fail" | "overwrite" | "rename" | "skip",
- *   entry: import("./fs_adapter.js").ExplorerEntry,
- *   filesApi: Readonly<PluginFilesApi> | undefined,
- *   pruneRecentPath: (path: string, isDir?: boolean) => void,
- *   targetByLowerName: Map<string, import("./fs_adapter.js").ExplorerEntry>,
- *   targetDir: string,
- *   targetSiblings: Set<string>,
- *   transport: Readonly<ScopedPluginTransport>,
- * }} options Move operation arguments.
- * @returns {Promise<SystemFsBatchOutcome>}
- */
-async function moveVaultEntryWithPolicy(options) {
-    const {
-        conflictPolicy,
-        entry,
-        filesApi,
-        pruneRecentPath,
-        targetByLowerName,
-        targetDir,
-        targetSiblings,
-        transport,
-    } = options;
-    if (
-        !isSafeVaultRelativePath(entry?.path) ||
-        typeof entry?.name !== "string" ||
-        entry.name.length === 0 ||
-        entry.name.includes("/")
-    ) {
-        throw createCodedError("Invalid entry path.", "invalid_path");
-    }
-    const directPath = joinDirectoryPath(targetDir, entry.name, "vault");
-    if (!isSafeVaultRelativePath(directPath)) {
-        throw createCodedError("Target path is invalid.", "invalid_path");
-    }
-    if (directPath === entry.path) {
-        return { destinationPath: directPath, errorCode: null, sourcePath: entry.path, status: "ok" };
-    }
-    if (entry.isDir && (targetDir === entry.path || targetDir.startsWith(`${entry.path}/`))) {
-        throw createCodedError("Cannot move a folder into itself.", "self_target");
-    }
-    if (entry.isDir && typeof filesApi?.moveFolder !== "function") {
-        throw createCodedError(
-            "Moving folders requires Stratomicon moveFolder or system_fs:write support.",
-            "capability_unavailable"
-        );
-    }
-    if (!entry.isDir && typeof filesApi?.moveVaultFile !== "function") {
-        throw createCodedError("Moving files is unavailable in this host.", "capability_unavailable");
-    }
-
-    const existing = targetByLowerName.get(entry.name.toLowerCase()) ?? null;
-    let targetName = entry.name;
-    if (existing !== null && existing.path !== entry.path) {
-        if (conflictPolicy === "fail") {
-            return { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: entry.path, status: "error" };
-        }
-        if (conflictPolicy === "skip") {
-            return { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
-        }
-        if (conflictPolicy === "rename") {
-            targetName = buildUniqueCopyName(entry.name, targetSiblings, { alreadyLowercaseSet: true });
-        } else if (conflictPolicy === "overwrite") {
-            await deleteSingleVaultEntry(existing, filesApi, transport);
-            pruneRecentPath(existing.path, existing.isDir);
-        }
-    }
-
-    const destinationPath = await moveSingleVaultEntry(entry, targetDir, targetName, filesApi);
-    pruneRecentPath(entry.path, Boolean(entry.isDir));
-    targetSiblings.add(targetName.toLowerCase());
-    targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
-    return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
-}
-
-/**
- * Normalizes an optional conflict policy token into one of `"fail"`, `"overwrite"`, `"rename"`, or `"skip"`.
- * @param {unknown} rawPolicy Raw conflict policy token.
- * @returns {"fail" | "overwrite" | "rename" | "skip"}
- */
-function normalizeVaultConflictPolicy(rawPolicy) {
-    if (rawPolicy === "overwrite" || rawPolicy === "rename" || rawPolicy === "skip") {
-        return rawPolicy;
-    }
-    return "fail";
-}
-
-/**
  * Normalizes one raw `VaultFileEntry` into an `ExplorerEntry` or `null`.
  * @param {VaultFileEntry | null | undefined} raw Raw vault file entry.
  * @param {boolean} includeHidden Whether dot-prefixed entries are retained.
@@ -1042,24 +581,48 @@ function normalizeVaultFile(raw, includeHidden) {
 }
 
 /**
- * Reads and validates a UTF-8 text payload from `transport.readVaultFileBase64`, rejecting missing or binary payloads.
- * @param {string} sourcePath Source vault-relative path.
- * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
- * @returns {Promise<string>}
+ * Removes deleted or moved entries (plus descendants when `isDir` is true) from the vault recents list.
+ * @param {Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>} recentMap Recents map keyed by vault path.
+ * @param {string} vaultKey Active vault key.
+ * @param {string} targetPath Removed or renamed entry path.
+ * @param {boolean} isDir True when `targetPath` is a directory.
  */
-async function readValidatedVaultTextPayload(sourcePath, transport) {
-    const binary = await transport.readVaultFileBase64(sourcePath);
-    if (typeof binary?.bytesBase64 !== "string") {
-        throw createCodedError("Failed to read source file content.", "read_failed");
+function pruneVaultRecentPath(recentMap, vaultKey, targetPath, isDir) {
+    const current = recentMap.get(vaultKey);
+    if (!current || current.length === 0) {
+        return;
     }
-    const decoded = decodeBase64ToUtf8IfText(binary.bytesBase64);
-    if (decoded === null) {
-        throw createCodedError(
-            "Copying binary files requires Stratomicon copyVaultFile or system_fs:write support.",
-            "binary_copy_unsupported"
-        );
+    const prefix = `${targetPath}/`;
+    const retained = current.filter((item) => {
+        if (item.path === targetPath) {
+            return false;
+        }
+        return !(isDir && item.path.startsWith(prefix));
+    });
+    recentMap.set(vaultKey, retained);
+}
+
+/**
+ * Records an opened entry at the front of the bounded LRU recents cache for `vaultKey`.
+ * @param {Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>} recentMap Recents map keyed by vault path.
+ * @param {string} vaultKey Active vault key.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Opened entry.
+ */
+function recordVaultRecentEntry(recentMap, vaultKey, entry) {
+    const current = recentMap.get(vaultKey) ?? [];
+    const filtered = current.filter((item) => item.path !== entry.path);
+    filtered.unshift({ ...entry, modifiedAtMs: entry.modifiedAtMs ?? Date.now() });
+    if (filtered.length > MAX_RECENTS) {
+        filtered.length = MAX_RECENTS;
     }
-    return decoded;
+    recentMap.delete(vaultKey);
+    recentMap.set(vaultKey, filtered);
+    if (recentMap.size > MAX_TRACKED_VAULTS) {
+        const oldestKey = recentMap.keys().next().value;
+        if (typeof oldestKey === "string") {
+            recentMap.delete(oldestKey);
+        }
+    }
 }
 
 /**

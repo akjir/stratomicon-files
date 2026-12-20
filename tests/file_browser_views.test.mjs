@@ -20,10 +20,18 @@ import {
 import { renderDetailsInspector } from "../ui/file_browser_inspector_view.js";
 import {
     buildPaneDom,
+    getPaneScrollContainer,
     renderPane,
     scrollPaneCursorIntoView,
     syncPaneSelectionDom,
 } from "../ui/file_browser_pane_view.js";
+import {
+    EMPTY_STRING_SET,
+    getExplorerStyleScope,
+    getFirstElementChild,
+    isPointInPositiveRect,
+    resolveEventElement,
+} from "../ui/file_browser_ui_helpers.js";
 
 const UI_KIT = STRATOMICON_UI;
 
@@ -1109,4 +1117,73 @@ test("pane view renders breadcrumbs safely and keeps XSS payloads inert across v
         assert.ok(refs.breadcrumbs.textContent.includes("<img src=x onerror=alert(1)>"));
         assert.ok(refs.contentHost.textContent.includes("<svg onload=alert(2)>.png"));
     }
+});
+
+test("UI micro-helpers cache style scopes per host UI instance and resolve pane scroll containers in O(1)", () => {
+    assert.equal(Object.isFrozen(EMPTY_STRING_SET), true, "EMPTY_STRING_SET must stay frozen");
+    assert.equal(EMPTY_STRING_SET.size, 0);
+
+    let scopeCalls = 0;
+    const fakeUi = {
+        theme: {
+            createStyleScope(prefix) {
+                scopeCalls += 1;
+                return { className: (name) => `${prefix}-${name}`, prefix };
+            },
+        },
+    };
+    const firstScope = getExplorerStyleScope(fakeUi);
+    const secondScope = getExplorerStyleScope(fakeUi);
+    assert.equal(firstScope, secondScope, "style scope must be WeakMap-cached per ui instance");
+    assert.equal(scopeCalls, 1, "createStyleScope must execute only once per ui instance");
+    assert.equal(getExplorerStyleScope(UI_KIT), getExplorerStyleScope(UI_KIT));
+
+    const documentObject = new MockDocument();
+    const host = documentObject.createElement("div");
+    assert.equal(getFirstElementChild(host), null);
+    const child = documentObject.createElement("span");
+    host.appendChild(child);
+    assert.equal(getFirstElementChild(host), child);
+    assert.equal(resolveEventElement(child), child);
+    assert.equal(resolveEventElement({ nodeType: 3, parentNode: child }), child);
+    assert.equal(resolveEventElement(null), null);
+
+    assert.equal(isPointInPositiveRect({ bottom: 20, height: 10, left: 5, right: 15, top: 10, width: 10 }, 10, 15), true);
+    assert.equal(isPointInPositiveRect({ bottom: 10, height: 0, left: 5, right: 15, top: 10, width: 10 }, 10, 10), false);
+    assert.equal(isPointInPositiveRect(null, 0, 0), false);
+
+    // Indexed getPaneScrollContainer avoids querySelector across list, grid, and columns modes.
+    const refs = buildPaneDom(documentObject, UI_KIT, "left");
+    const entry = createEntry({ name: "doc.txt", path: "/home/stefan/doc.txt" });
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ viewMode: "list", visibleRows: [{ depth: 0, entry, expanded: false }] })
+    );
+    let queryCalls = 0;
+    const originalQuery = refs.contentHost.querySelector.bind(refs.contentHost);
+    refs.contentHost.querySelector = (selector) => {
+        queryCalls += 1;
+        return originalQuery(selector);
+    };
+    assert.equal(getPaneScrollContainer(refs), refs.body, "indexed list mode resolves refs.body in O(1)");
+    assert.equal(queryCalls, 0, "indexed list mode must not call querySelector");
+
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ viewMode: "columns", visibleRows: [{ depth: 0, entry, expanded: false }] })
+    );
+    const indexedColumnsList = getPaneScrollContainer(refs);
+    assert.equal(indexedColumnsList.className, "sf-columns-list", "indexed columns mode resolves list node in O(1)");
+    assert.equal(queryCalls, 0, "indexed columns mode must not call querySelector");
+
+    // Replacing contentHost externally invalidates the WeakMap index and triggers querySelector fallback.
+    const externalList = documentObject.createElement("div");
+    externalList.className = "sf-columns-list";
+    refs.contentHost.replaceChildren(externalList);
+    assert.equal(getPaneScrollContainer(refs), externalList, "unindexed contentHost must fall back to querySelector");
+    assert.equal(queryCalls, 1);
 });

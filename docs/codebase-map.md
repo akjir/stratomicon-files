@@ -23,22 +23,31 @@ Quick-orientation index for documentation, runtime package files, explorer modul
 
 Shared UI kit modules (`components.js`, `dom_helpers.js`, `theme_helpers.js`, `split_workspace.js`, `selection_engine.js`, `pointer_drag.js`, `overlay_service.js`, `shortcut_manager.js`, `stratomicon-ui.css`) live in Stratomicon (`stratomicon/frontend/stratomicon-ui/`) and are injected via frozen 8-namespace `context.ui` (`STRAT-UIKIT 0.1.0-draft`).
 
-- `ui/file_browser_paths.js`: Vault and Windows/Linux system path security validators, `UiWorkspaceLocation` path extraction (`getLocationPath`), breadcrumbs, parent/join helpers, duplicate naming, control/BiDi stripping.
+- `ui/file_browser_paths.js`: Vault and Windows/Linux system path security validators, `UiWorkspaceLocation` path extraction (`getLocationPath`), `extractBasename`, breadcrumbs, parent/join helpers, duplicate naming, control/BiDi stripping.
+- `ui/file_browser_ui_helpers.js`: Shared UI micro-helpers (`WeakMap`-cached `getExplorerStyleScope`, `EMPTY_STRING_SET`, `getFirstElementChild`, `isPointInPositiveRect`, `resolveEventElement`).
 - `ui/file_browser_model.js`: Explorer location/tab-state/history-focus helpers (`createExplorerLocation`, `createExplorerTabState`, `cloneExplorerTabState`, `getExplorerTabState`, `getTabFocusPath`, `setTabFocusPath`), search query parser (`ext:...`), five-mode sorter (`name`, `kind`, `newest`, `oldest`, `size` + `foldersFirst`), config normalizer, file categories, formatters.
 - `ui/file_icons.js`: Safe-DOM monochrome UI icons and Folio-style SVG preview placeholders (folder silhouettes and extension-badged file cards).
+- `ui/fs_adapter_vault_ops.js`: Vault v1 single-entry copy/move/delete mutations, conflict-policy enforcement (`fail`, `skip`, `rename`, `overwrite`), single-pass sibling child indexing, and UTF-8 text decoding guards.
 - `ui/fs_adapter_vault.js`: Stratomicon Vault v1 directory projection fallback adapter.
+- `ui/fs_adapter_system_codec.js`: Desktop System-FS payload normalization, path validation, archive target resolution, and batch-outcome classification helpers.
 - `ui/fs_adapter.js`: Dual-mode adapter selector and desktop `context.systemFs` adapter.
 - `ui/file_browser_menus.js`: Context menu builders (folder, file, empty pane, Trash, sidebar place, tab) and Keyboard Shortcuts catalog.
 - `ui/file_browser_inspector_view.js`: Shared Details + SVG Placeholder Inspector renderer (`columns` mode, `right_panel`, `Space` preview).
-- `ui/file_browser_pane_view.js`: Per-pane pathbar, inline search, Trash banner, List/Expandable-Tree, Grid, and Columns views.
+- `ui/file_browser_pane_content.js`: Indexed List/Expandable-Tree, Grid, and Columns content renderers, `O(delta)` selection DOM sync, `O(1)` cursor scroll targeting, and `O(1)` scroll-container resolution.
+- `ui/file_browser_pane_view.js`: Per-pane pathbar, inline search strip, Trash and truncation banners, and top-level pane renderer.
 - `ui/file_browser_chrome_view.js`: Left panel (`HOME` + `VIEWS`), Left footer (`?`, view cycle, Sort popover), Right panel host, Settings card.
-- `ui/file_browser_ops.js`: File creation, rename, move/copy transfer, paste, duplicate, Trash, permanent delete, compress, Quick Preview, and undo/redo stack.
+- `ui/file_browser_state.js`: Monomorphic explorer and pane runtime state factories, `O(1)` visible-row indexing (`indexVisibleRows`, `findVisibleEntry`, `getVisibleRowIds`, single-selection `getSelectedEntries`), tab navigation snapshots/rollback, and focus-path resolution.
 - `ui/file_browser_transfer.js`: Batch transfer partitioning, sequential Replace / Skip / Keep both conflict coordinator (Trash-before-replace on desktop System-FS, permanent overwrite fallback, Vault parity), Undo filtering, and status formatting.
-- `ui/file_browser_actions.js`: UI action handlers and context-menu action bridge.
+- `ui/file_browser_ops_helpers.js`: Bounded undo/redo stack controller, Quick Preview modal renderer, chunked external-drop statting, and file-operation validation/grouping helpers.
+- `ui/file_browser_ops.js`: File creation, rename, move/copy transfer, paste, duplicate, Trash, permanent delete, compress, and opposite-pane transfer commands.
 - `ui/file_browser_loader.js`: Directory, bounded-concurrency expanded subtree, debounced search, inspector Open With apps, and OS watch loader.
-- `ui/file_browser_controller.js`: State factory, navigation rollback, split/tab sync, vault reset, and config persistence.
-- `ui/file_browser_interactions.js`: Delegated pane listeners, marquee rectangle loop, cross-pane/sidebar/Trash drop target hit-testing, shortcut bindings.
-- `ui/stratomicon-files.js`: App Shell `activate(context)` entrypoint, 7-surface slot registration, reactive `core:*` events, and `dispose()` teardown.
+- `ui/file_browser_menu_actions.js`: Context-menu command handler table and entry/empty-pane/sidebar-place/tab context-menu triggers.
+- `ui/file_browser_actions.js`: UI action handlers (selection, address bar, drag/external drops, sort/view persistence, inline tree and search toggles).
+- `ui/file_browser_controller.js`: Workspace controller coordinating `fsAdapter`, navigation rollback, split/tab lifecycle, vault resets, and config persistence.
+- `ui/file_browser_shortcuts.js`: Folio and Norton Commander keyboard shortcut bindings with active-viewport, modal/menu suspension, and native-control target guards.
+- `ui/file_browser_interactions.js`: Delegated pane listeners, marquee rectangle loop, and cross-pane/sidebar/Trash drop target hit-testing.
+- `ui/file_browser_shell_surfaces.js`: App Shell 7-surface mount/cleanup helpers, chrome and pane render dispatchers, and reactive Core/Shell event subscriptions.
+- `ui/stratomicon-files.js`: App Shell `activate(context)` entrypoint, `context.ui` contract check, lifecycle wiring, and idempotent `dispose()` teardown.
 - `ui/stratomicon-files.css`: Scoped `.sf-*` Folio-aligned styles using Stratomicon CSS custom properties only (shared `.skit-*` overlay/drag styles come from Stratomicon's `stratomicon-ui.css`).
 
 ## 4. Tooling, Type Contracts, and Tests

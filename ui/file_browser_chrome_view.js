@@ -8,6 +8,7 @@
  */
 
 import { getLocationPath, normalizePathForCompare } from "./file_browser_paths.js";
+import { getExplorerStyleScope, getFirstElementChild } from "./file_browser_ui_helpers.js";
 import { createUiIcon } from "./file_icons.js";
 
 /** @type {WeakMap<HTMLElement, FooterModeCacheEntry>} */
@@ -45,7 +46,7 @@ const WINDOWS_DRIVE_START_PATTERN = /^[A-Za-z]:/;
  * @returns {LeftFooterRefs}
  */
 export function buildLeftFooterDom(documentObject, ui) {
-    const scope = ui.theme.createStyleScope("sf");
+    const scope = getExplorerStyleScope(ui);
     const root = ui.dom.createElement(documentObject, "div", { className: scope.className("left-footer") });
 
     const helpButton = ui.components.createIconButton(documentObject, {
@@ -89,7 +90,7 @@ export function buildLeftFooterDom(documentObject, ui) {
  * @returns {LeftPanelRefs}
  */
 export function buildLeftPanelDom(documentObject, ui) {
-    const scope = ui.theme.createStyleScope("sf");
+    const scope = getExplorerStyleScope(ui);
     const uiDom = ui.dom;
     const root = uiDom.createElement(documentObject, "nav", {
         attrs: { "aria-label": "File explorer places" },
@@ -125,7 +126,7 @@ export function buildLeftPanelDom(documentObject, ui) {
  * @returns {{ body: HTMLElement, root: HTMLElement }}
  */
 export function buildRightInspectorDom(documentObject, ui) {
-    const scope = ui.theme.createStyleScope("sf");
+    const scope = getExplorerStyleScope(ui);
     const uiDom = ui.dom;
     const root = uiDom.createElement(documentObject, "aside", {
         attrs: { "aria-label": "File details" },
@@ -146,7 +147,7 @@ export function buildRightInspectorDom(documentObject, ui) {
  * @returns {SettingsRefs}
  */
 export function buildSettingsDom(documentObject, ui) {
-    const scope = ui.theme.createStyleScope("sf");
+    const scope = getExplorerStyleScope(ui);
     const uiDom = ui.dom;
 
     const heading = uiDom.createElement(documentObject, "div", {
@@ -468,18 +469,6 @@ function buildSidebarSignature(model, mode, showTrash) {
         placeRows.push([place.path, place.label, place.icon || "folder", isActive]);
     }
     return JSON.stringify([mode, showTrash, activeKind, placeRows]);
-}
-
-/**
- * Returns the first element child of `container` across browser DOM and minimal test DOM mocks.
- * @param {Element} container Parent element.
- * @returns {Element | null}
- */
-function getFirstElementChild(container) {
-    if (container.firstElementChild !== undefined) {
-        return container.firstElementChild;
-    }
-    return container.children[0] ?? null;
 }
 
 /**

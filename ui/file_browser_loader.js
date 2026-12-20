@@ -21,6 +21,7 @@ import {
     sortEntries,
 } from "./file_browser_model.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
+import { findVisibleEntry, indexVisibleRows, resetPaneRuntimeState } from "./file_browser_state.js";
 
 const FS_EVENT_DEBOUNCE_MS = 50;
 const MAX_SUBTREE_CONCURRENCY = 6;
@@ -50,204 +51,26 @@ export function createPaneLoader(deps) {
     const { clearSelection, reconcileSelection, selectSingle } = state.ui.selection;
     const { getActiveTab } = state.ui.splitWorkspace;
 
+    /** @type {PaneLoaderRuntime} */
+    const runtime = {
+        adapter,
+        getActiveTab,
+        getSelected,
+        lifecycleSignal,
+        logWarning,
+        reconcileSelection,
+        resolveViewMode,
+        state,
+    };
+
     const isPaneStale = (paneId, expectedEpoch) =>
-        lifecycleSignal.aborted ||
-        (expectedEpoch !== null && state.panes[paneId].refreshEpoch !== expectedEpoch) ||
-        (paneId === "right" && !state.workspace.split);
-
-    const cancelPaneSearchJob = (paneId) => {
-        const paneState = state.panes[paneId];
-        if (paneState.searchTimerId !== null) {
-            clearTimeout(paneState.searchTimerId);
-            paneState.searchTimerId = null;
-        }
-        if (paneState.activeSearchJobId !== null) {
-            const jobId = paneState.activeSearchJobId;
-            paneState.activeSearchJobId = null;
-            void adapter.cancelJob(jobId).catch(() => {});
-        }
-    };
-
-    const syncDirectoryWatch = async (paneId, location, expectedEpoch = null) => {
-        const paneState = state.panes[paneId];
-        const locationPath = getLocationPath(location);
-        const wantsWatch =
-            location.kind === "directory" &&
-            state.capabilities.canWatch &&
-            !isPaneStale(paneId, expectedEpoch);
-        if (wantsWatch && paneState.watchId !== null && paneState.watchedPath === locationPath) {
-            return;
-        }
-        if (paneState.watchId !== null) {
-            const oldWatch = paneState.watchId;
-            paneState.watchId = null;
-            paneState.watchedPath = null;
-            await adapter.unwatchDirectory(oldWatch).catch(() => {});
-        }
-        if (!wantsWatch || isPaneStale(paneId, expectedEpoch) || paneState.watchId !== null) {
-            return;
-        }
-        const nextWatchId = await adapter.watchDirectory(locationPath).catch(() => null);
-        if (!nextWatchId) {
-            return;
-        }
-        if (!isPaneStale(paneId, expectedEpoch) && paneState.watchId === null) {
-            paneState.watchId = nextWatchId;
-            paneState.watchedPath = locationPath;
-        } else {
-            await adapter.unwatchDirectory(nextWatchId).catch(() => {});
-        }
-    };
-
-    const refreshPlaces = async () => {
-        if (lifecycleSignal.aborted) {
-            return;
-        }
-        const epoch = state.placesEpoch + 1;
-        state.placesEpoch = epoch;
-        try {
-            const rawPlaces = await adapter.listPlaces();
-            if (lifecycleSignal.aborted || state.placesEpoch !== epoch) {
-                return;
-            }
-            state.places = buildVisiblePlaces(rawPlaces, state.config, state.capabilities);
-        } catch (error) {
-            logWarning("files.places_failed", error);
-        }
-    };
-
-    /**
-     * Loads Open With apps for the single selected file and returns true when cached app state changed.
-     * @param {ViewportPaneId} paneId Target pane.
-     * @returns {Promise<boolean>}
-     */
-    const refreshInspectorApps = async (paneId) => {
-        const paneState = state.panes[paneId];
-        const selected = getSelected(paneId);
-        if (
-            selected.length !== 1 ||
-            selected[0].isDir ||
-            selected[0].trashId !== null ||
-            !state.capabilities.canOpenWith
-        ) {
-            const hadState =
-                paneState.openWithApps.length > 0 ||
-                paneState.openWithAppsPath !== null ||
-                paneState.selectedOpenWithAppId !== null;
-            paneState.openWithAppsEpoch += 1;
-            paneState.openWithApps = [];
-            paneState.openWithAppsPath = null;
-            paneState.selectedOpenWithAppId = null;
-            return hadState;
-        }
-        const targetPath = selected[0].path;
-        if (paneState.openWithAppsPath === targetPath) {
-            return false;
-        }
-        const previousApps = paneState.openWithApps;
-        const previousPath = paneState.openWithAppsPath;
-        const epoch = paneState.openWithAppsEpoch + 1;
-        paneState.openWithAppsEpoch = epoch;
-        paneState.openWithApps = [];
-        paneState.openWithAppsPath = null;
-        paneState.selectedOpenWithAppId = null;
-        const apps = await adapter.listOpenWithApps(targetPath).catch(() => []);
-        const currentSelected = getSelected(paneId);
-        if (
-            lifecycleSignal.aborted ||
-            paneState.openWithAppsEpoch !== epoch ||
-            (paneId === "right" && !state.workspace.split) ||
-            currentSelected.length !== 1 ||
-            currentSelected[0].path !== targetPath
-        ) {
-            return false;
-        }
-        paneState.openWithApps = apps;
-        paneState.openWithAppsPath = targetPath;
-        return previousPath !== targetPath || !areAppListsEqual(previousApps, apps);
-    };
-
-    const loadSingleSubtree = async (paneId, paneState, tabState, dirPath, expectedEpoch) => {
-        if (isPaneStale(paneId, expectedEpoch)) {
-            return;
-        }
-        try {
-            const sub = await adapter.listDirectory(dirPath, {
-                includeHidden: state.config.showHidden,
-            });
-            if (isPaneStale(paneId, expectedEpoch)) {
-                return;
-            }
-            paneState.expandedChildren.set(dirPath, sub.entries);
-        } catch {
-            if (!isPaneStale(paneId, expectedEpoch)) {
-                tabState.expandedDirs.delete(dirPath);
-            }
-        }
-    };
-
-    const loadExpandedSubtrees = async (paneId, paneState, tab, expectedEpoch) => {
-        paneState.expandedChildren.clear();
-        const tabState = getExplorerTabState(tab);
-        if (
-            tab.location.kind !== "directory" ||
-            tabState.searchQuery.trim().length > 0 ||
-            resolveViewMode(paneId) !== "list" ||
-            tabState.expandedDirs.size === 0
-        ) {
-            return;
-        }
-        const activeDirs = collectReachableExpandedDirs(tab, state.capabilities);
-        for (let offset = 0; offset < activeDirs.length; offset += MAX_SUBTREE_CONCURRENCY) {
-            if (isPaneStale(paneId, expectedEpoch)) {
-                return;
-            }
-            const chunk = activeDirs.slice(offset, offset + MAX_SUBTREE_CONCURRENCY);
-            await Promise.all(
-                chunk.map((dirPath) => loadSingleSubtree(paneId, paneState, tabState, dirPath, expectedEpoch))
-            );
-        }
-    };
-
-    const rebuildVisibleRows = (paneId) => {
-        const paneState = state.panes[paneId];
-        const tab = getActiveTab(state.workspace, paneId);
-        if (!tab) {
-            paneState.visibleRows = [];
-            return;
-        }
-        const tabState = getExplorerTabState(tab);
-        const sortOptions = {
-            foldersFirst: state.config.foldersFirst,
-            sortBy: state.config.sortBy,
-        };
-        const sortedRoot = sortEntries(paneState.entries, sortOptions);
-        const allowTree =
-            resolveViewMode(paneId) === "list" &&
-            tab.location.kind === "directory" &&
-            tabState.searchQuery.trim().length === 0;
-        const rows = [];
-        for (const entry of sortedRoot) {
-            const expanded = allowTree && entry.isDir && tabState.expandedDirs.has(entry.path);
-            rows.push({ depth: 0, entry, expanded });
-            if (expanded) {
-                appendExpandedDescendants(
-                    paneState.expandedChildren,
-                    tabState.expandedDirs,
-                    entry.path,
-                    1,
-                    sortOptions,
-                    rows
-                );
-            }
-        }
-        paneState.visibleRows = rows;
-        reconcileSelection(
-            paneState.selection,
-            rows.map((row) => row.entry.path)
-        );
-    };
-
+        isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch);
+    const cancelPaneSearchJob = (paneId) => cancelSearchJobForPane(adapter, state.panes[paneId]);
+    const syncDirectoryWatch = (paneId, location, expectedEpoch = null) =>
+        syncDirectoryWatchForPane(runtime, paneId, location, expectedEpoch);
+    const refreshPlaces = () => refreshPlacesList(runtime);
+    const refreshInspectorApps = (paneId) => refreshPaneInspectorApps(runtime, paneId);
+    const rebuildVisibleRows = (paneId) => rebuildPaneVisibleRows(runtime, paneId);
     const rebuildAllRows = () => {
         rebuildVisibleRows("left");
         if (state.workspace.split) {
@@ -269,23 +92,13 @@ export function createPaneLoader(deps) {
             return "aborted";
         }
         const paneState = state.panes[paneId];
-        if (paneState.searchTimerId !== null) {
-            clearTimeout(paneState.searchTimerId);
-            paneState.searchTimerId = null;
-        }
+        clearPaneSearchTimer(paneState);
         const epoch = paneState.refreshEpoch + 1;
         paneState.refreshEpoch = epoch;
         const tabState = getExplorerTabState(tab);
         const isSearch = tab.location.kind === "directory" && tabState.searchQuery.trim().length > 0;
         const searchJobId = isSearch ? `sf-search-${paneId}-${epoch}` : null;
-        if (paneState.activeSearchJobId !== null && paneState.activeSearchJobId !== searchJobId) {
-            const previousJobId = paneState.activeSearchJobId;
-            paneState.activeSearchJobId = null;
-            void adapter.cancelJob(previousJobId).catch(() => {});
-        }
-        if (searchJobId !== null) {
-            paneState.activeSearchJobId = searchJobId;
-        }
+        replaceActiveSearchJob(adapter, paneState, searchJobId);
         try {
             const fetched = await fetchTabEntries(adapter, tab, state.config.showHidden, searchJobId);
             if (isPaneStale(paneId, epoch)) {
@@ -293,7 +106,7 @@ export function createPaneLoader(deps) {
             }
             paneState.entries = fetched.entries;
             paneState.truncated = fetched.truncated;
-            await loadExpandedSubtrees(paneId, paneState, tab, epoch);
+            await loadPaneExpandedSubtrees(runtime, paneId, paneState, tab, epoch);
             if (isPaneStale(paneId, epoch)) {
                 return "aborted";
             }
@@ -408,23 +221,12 @@ export function createPaneLoader(deps) {
 
     const releaseRightPaneResources = async () => {
         const rightState = state.panes.right;
-        rightState.refreshEpoch += 1;
-        rightState.openWithAppsEpoch += 1;
         cancelPaneSearchJob("right");
         if (rightState.fsRefreshTimerId !== null) {
             clearTimeout(rightState.fsRefreshTimerId);
             rightState.fsRefreshTimerId = null;
         }
-        rightState.editingAddress = false;
-        rightState.entries = [];
-        rightState.visibleRows = [];
-        rightState.expandedChildren.clear();
-        rightState.openWithApps = [];
-        rightState.openWithAppsPath = null;
-        rightState.pendingFocusPath = null;
-        rightState.selectedOpenWithAppId = null;
-        rightState.truncated = false;
-        clearSelection(rightState.selection);
+        resetPaneRuntimeState(rightState, clearSelection);
         await syncDirectoryWatch("right", createExplorerLocation({ kind: "recents" }));
     };
 
@@ -491,8 +293,8 @@ function appendExpandedDescendants(childrenMap, expandedDirs, parentPath, depth,
 }
 
 /**
- * Consumes `paneState.pendingFocusPath` after visible rows rebuild and selects it if present.
- * @param {import("./file_browser_controller.js").PaneRuntimeState} paneState Mutable pane state.
+ * Consumes `paneState.pendingFocusPath` after visible rows rebuild and selects it in `O(1)` if present.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane state.
  * @param {StratomiconUiSelectionApi["selectSingle"]} selectSingle Host selection helper.
  * @returns {string | null}
  */
@@ -502,12 +304,12 @@ function applyPendingFocusPath(paneState, selectSingle) {
         return null;
     }
     paneState.pendingFocusPath = null;
-    const matchedRow = paneState.visibleRows.find((row) => row.entry.path === targetPath);
-    if (!matchedRow) {
+    const matchedEntry = findVisibleEntry(paneState, targetPath);
+    if (!matchedEntry) {
         return null;
     }
-    selectSingle(paneState.selection, matchedRow.entry.path);
-    return matchedRow.entry.path;
+    selectSingle(paneState.selection, matchedEntry.path);
+    return matchedEntry.path;
 }
 
 /**
@@ -566,6 +368,31 @@ function buildVisiblePlaces(rawPlaces, config, capabilities) {
 }
 
 /**
+ * Cancels any pending search timer and active host search job for `paneState`.
+ * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane runtime state.
+ */
+function cancelSearchJobForPane(adapter, paneState) {
+    clearPaneSearchTimer(paneState);
+    if (paneState.activeSearchJobId !== null) {
+        const jobId = paneState.activeSearchJobId;
+        paneState.activeSearchJobId = null;
+        void adapter.cancelJob(jobId).catch(() => {});
+    }
+}
+
+/**
+ * Clears any pending search debounce timer on `paneState`.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane runtime state.
+ */
+function clearPaneSearchTimer(paneState) {
+    if (paneState.searchTimerId !== null) {
+        clearTimeout(paneState.searchTimerId);
+        paneState.searchTimerId = null;
+    }
+}
+
+/**
  * Prunes out-of-tree expanded paths and returns only currently reachable expanded directories.
  * @param {UiWorkspaceTab} tab Active tab.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
@@ -606,20 +433,10 @@ async function fetchTabEntries(adapter, tab, includeHidden, searchJobId) {
     const locationPath = getLocationPath(tab.location);
     const trimmedQuery = tabState.searchQuery.trim();
     if (tab.location.kind === "recents") {
-        const recents = await adapter.listRecents();
-        if (trimmedQuery.length === 0) {
-            return { entries: recents, truncated: false };
-        }
-        const parsed = parseSearchQuery(trimmedQuery);
-        return { entries: recents.filter((entry) => matchesSearchFilter(entry, parsed)), truncated: false };
+        return { entries: filterSpecialViewEntries(await adapter.listRecents(), trimmedQuery), truncated: false };
     }
     if (tab.location.kind === "trash") {
-        const trashed = await adapter.listTrash();
-        if (trimmedQuery.length === 0) {
-            return { entries: trashed, truncated: false };
-        }
-        const parsed = parseSearchQuery(trimmedQuery);
-        return { entries: trashed.filter((entry) => matchesSearchFilter(entry, parsed)), truncated: false };
+        return { entries: filterSpecialViewEntries(await adapter.listTrash(), trimmedQuery), truncated: false };
     }
     if (trimmedQuery.length > 0) {
         const options = searchJobId ? { includeHidden, jobId: searchJobId } : { includeHidden };
@@ -630,6 +447,20 @@ async function fetchTabEntries(adapter, tab, includeHidden, searchJobId) {
     }
     const listing = await adapter.listDirectory(locationPath, { includeHidden });
     return { entries: listing.entries, truncated: Boolean(listing.truncated) };
+}
+
+/**
+ * Filters a Recents or Trash entry list against `trimmedQuery` when non-empty.
+ * @param {Array<import("./fs_adapter.js").ExplorerEntry>} entries Raw view entries.
+ * @param {string} trimmedQuery Trimmed inline search query.
+ * @returns {Array<import("./fs_adapter.js").ExplorerEntry>}
+ */
+function filterSpecialViewEntries(entries, trimmedQuery) {
+    if (trimmedQuery.length === 0) {
+        return entries;
+    }
+    const parsed = parseSearchQuery(trimmedQuery);
+    return entries.filter((entry) => matchesSearchFilter(entry, parsed));
 }
 
 /**
@@ -671,6 +502,264 @@ function isJobCancelledError(error) {
 }
 
 /**
+ * Returns true when an async pane load/watch operation is aborted, superseded, or targets a closed right pane.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ * @param {AbortSignal} lifecycleSignal Lifecycle abort signal.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {number | null} expectedEpoch Expected pane refresh epoch (`null` to skip epoch check).
+ * @returns {boolean}
+ */
+function isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch) {
+    return (
+        lifecycleSignal.aborted ||
+        (expectedEpoch !== null && state.panes[paneId].refreshEpoch !== expectedEpoch) ||
+        (paneId === "right" && !state.workspace.split)
+    );
+}
+
+/**
+ * Loads expanded inline-tree subtrees in bounded chunks of `MAX_SUBTREE_CONCURRENCY`.
+ * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane state.
+ * @param {UiWorkspaceTab} tab Active tab.
+ * @param {number} expectedEpoch Active refresh epoch.
+ */
+async function loadPaneExpandedSubtrees(runtime, paneId, paneState, tab, expectedEpoch) {
+    const { lifecycleSignal, resolveViewMode, state } = runtime;
+    paneState.expandedChildren.clear();
+    const tabState = getExplorerTabState(tab);
+    if (
+        tab.location.kind !== "directory" ||
+        tabState.searchQuery.trim().length > 0 ||
+        resolveViewMode(paneId) !== "list" ||
+        tabState.expandedDirs.size === 0
+    ) {
+        return;
+    }
+    const activeDirs = collectReachableExpandedDirs(tab, state.capabilities);
+    for (let offset = 0; offset < activeDirs.length; offset += MAX_SUBTREE_CONCURRENCY) {
+        if (isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch)) {
+            return;
+        }
+        const chunk = activeDirs.slice(offset, offset + MAX_SUBTREE_CONCURRENCY);
+        await Promise.all(
+            chunk.map((dirPath) => loadSingleSubtree(runtime, paneId, paneState, tabState, dirPath, expectedEpoch))
+        );
+    }
+}
+
+/**
+ * Fetches children for one expanded directory node, pruning `tabState.expandedDirs` on failure.
+ * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane state.
+ * @param {import("./file_browser_model.js").ExplorerTabState} tabState Active tab state.
+ * @param {string} dirPath Directory path to fetch.
+ * @param {number} expectedEpoch Active refresh epoch.
+ */
+async function loadSingleSubtree(runtime, paneId, paneState, tabState, dirPath, expectedEpoch) {
+    const { adapter, lifecycleSignal, state } = runtime;
+    if (isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch)) {
+        return;
+    }
+    try {
+        const sub = await adapter.listDirectory(dirPath, { includeHidden: state.config.showHidden });
+        if (isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch)) {
+            return;
+        }
+        paneState.expandedChildren.set(dirPath, sub.entries);
+    } catch {
+        if (!isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch)) {
+            tabState.expandedDirs.delete(dirPath);
+        }
+    }
+}
+
+/**
+ * Sorts pane entries, flattens expanded tree rows, rebuilds `O(1)` row indexes, and reconciles selection.
+ * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ * @param {ViewportPaneId} paneId Target pane.
+ */
+function rebuildPaneVisibleRows(runtime, paneId) {
+    const { getActiveTab, reconcileSelection, resolveViewMode, state } = runtime;
+    const paneState = state.panes[paneId];
+    const tab = getActiveTab(state.workspace, paneId);
+    if (!tab) {
+        indexVisibleRows(paneState, []);
+        return;
+    }
+    const tabState = getExplorerTabState(tab);
+    const sortOptions = { foldersFirst: state.config.foldersFirst, sortBy: state.config.sortBy };
+    const sortedRoot = sortEntries(paneState.entries, sortOptions);
+    const allowTree =
+        resolveViewMode(paneId) === "list" &&
+        tab.location.kind === "directory" &&
+        tabState.searchQuery.trim().length === 0;
+    const rows = [];
+    for (const entry of sortedRoot) {
+        const expanded = allowTree && entry.isDir && tabState.expandedDirs.has(entry.path);
+        rows.push({ depth: 0, entry, expanded });
+        if (expanded) {
+            appendExpandedDescendants(
+                paneState.expandedChildren,
+                tabState.expandedDirs,
+                entry.path,
+                1,
+                sortOptions,
+                rows
+            );
+        }
+    }
+    const rowIds = indexVisibleRows(paneState, rows);
+    reconcileSelection(paneState.selection, rowIds);
+}
+
+/**
+ * Loads Open With apps for the single selected file and returns true when cached app state changed.
+ * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @returns {Promise<boolean>}
+ */
+async function refreshPaneInspectorApps(runtime, paneId) {
+    const { adapter, getSelected, lifecycleSignal, state } = runtime;
+    const paneState = state.panes[paneId];
+    const selected = getSelected(paneId);
+    if (
+        selected.length !== 1 ||
+        selected[0].isDir ||
+        selected[0].trashId !== null ||
+        !state.capabilities.canOpenWith
+    ) {
+        const hadState =
+            paneState.openWithApps.length > 0 ||
+            paneState.openWithAppsPath !== null ||
+            paneState.selectedOpenWithAppId !== null;
+        paneState.openWithAppsEpoch += 1;
+        paneState.openWithApps = [];
+        paneState.openWithAppsPath = null;
+        paneState.selectedOpenWithAppId = null;
+        return hadState;
+    }
+    const targetPath = selected[0].path;
+    if (paneState.openWithAppsPath === targetPath) {
+        return false;
+    }
+    const previousApps = paneState.openWithApps;
+    const previousPath = paneState.openWithAppsPath;
+    const epoch = paneState.openWithAppsEpoch + 1;
+    paneState.openWithAppsEpoch = epoch;
+    paneState.openWithApps = [];
+    paneState.openWithAppsPath = null;
+    paneState.selectedOpenWithAppId = null;
+    const apps = await adapter.listOpenWithApps(targetPath).catch(() => []);
+    const currentSelected = getSelected(paneId);
+    if (
+        lifecycleSignal.aborted ||
+        paneState.openWithAppsEpoch !== epoch ||
+        (paneId === "right" && !state.workspace.split) ||
+        currentSelected.length !== 1 ||
+        currentSelected[0].path !== targetPath
+    ) {
+        return false;
+    }
+    paneState.openWithApps = apps;
+    paneState.openWithAppsPath = targetPath;
+    return previousPath !== targetPath || !areAppListsEqual(previousApps, apps);
+}
+
+/**
+ * Refreshes sidebar places guarded by `state.placesEpoch`.
+ * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ */
+async function refreshPlacesList(runtime) {
+    const { adapter, lifecycleSignal, logWarning, state } = runtime;
+    if (lifecycleSignal.aborted) {
+        return;
+    }
+    const epoch = state.placesEpoch + 1;
+    state.placesEpoch = epoch;
+    try {
+        const rawPlaces = await adapter.listPlaces();
+        if (lifecycleSignal.aborted || state.placesEpoch !== epoch) {
+            return;
+        }
+        state.places = buildVisiblePlaces(rawPlaces, state.config, state.capabilities);
+    } catch (error) {
+        logWarning("files.places_failed", error);
+    }
+}
+
+/**
+ * Cancels any superseded search job on `paneState` and records `nextSearchJobId`.
+ * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane runtime state.
+ * @param {string | null} nextSearchJobId New search job ID or `null`.
+ */
+function replaceActiveSearchJob(adapter, paneState, nextSearchJobId) {
+    if (paneState.activeSearchJobId !== null && paneState.activeSearchJobId !== nextSearchJobId) {
+        const previousJobId = paneState.activeSearchJobId;
+        paneState.activeSearchJobId = null;
+        void adapter.cancelJob(previousJobId).catch(() => {});
+    }
+    if (nextSearchJobId !== null) {
+        paneState.activeSearchJobId = nextSearchJobId;
+    }
+}
+
+/**
+ * Reconciles the OS directory watch for `paneId` against `location` with staleness guards.
+ * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {UiWorkspaceLocation} location Target location.
+ * @param {number | null} expectedEpoch Expected refresh epoch.
+ */
+async function syncDirectoryWatchForPane(runtime, paneId, location, expectedEpoch) {
+    const { adapter, lifecycleSignal, state } = runtime;
+    const paneState = state.panes[paneId];
+    const locationPath = getLocationPath(location);
+    const wantsWatch =
+        location.kind === "directory" &&
+        state.capabilities.canWatch &&
+        !isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch);
+    if (wantsWatch && paneState.watchId !== null && paneState.watchedPath === locationPath) {
+        return;
+    }
+    if (paneState.watchId !== null) {
+        const oldWatch = paneState.watchId;
+        paneState.watchId = null;
+        paneState.watchedPath = null;
+        await adapter.unwatchDirectory(oldWatch).catch(() => {});
+    }
+    if (!wantsWatch || isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch) || paneState.watchId !== null) {
+        return;
+    }
+    const nextWatchId = await adapter.watchDirectory(locationPath).catch(() => null);
+    if (!nextWatchId) {
+        return;
+    }
+    if (!isPaneOperationStale(state, lifecycleSignal, paneId, expectedEpoch) && paneState.watchId === null) {
+        paneState.watchId = nextWatchId;
+        paneState.watchedPath = locationPath;
+    } else {
+        await adapter.unwatchDirectory(nextWatchId).catch(() => {});
+    }
+}
+
+/**
+ * @typedef {{
+ *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
+ *   getActiveTab: StratomiconUiSplitWorkspaceApi["getActiveTab"],
+ *   getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>,
+ *   lifecycleSignal: AbortSignal,
+ *   logWarning: (eventName: string, error: unknown) => void,
+ *   reconcileSelection: StratomiconUiSelectionApi["reconcileSelection"],
+ *   resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list",
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ * }} PaneLoaderRuntime
+ */
+
+/**
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>,
@@ -681,7 +770,7 @@ function isJobCancelledError(error) {
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   renderPaneOnly: (paneId: ViewportPaneId) => void,
  *   resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list",
- *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,
  * }} PaneLoaderDeps
  */

@@ -16,19 +16,27 @@ This document describes the desktop architecture of `stratomicon-files` (`0.1.0`
 ```mermaid
 flowchart LR
     Shell["Stratomicon App Shell"] -->|"activate(context) + context.ui"| Entry["ui/stratomicon-files.js"]
+    Entry --> Surfaces["ui/file_browser_shell_surfaces.js"]
     Entry --> Ctrl["ui/file_browser_controller.js"]
     Entry --> Inter["ui/file_browser_interactions.js"]
-    Entry --> Pane["ui/file_browser_pane_view.js"]
-    Entry --> Chrome["ui/file_browser_chrome_view.js"]
+    Surfaces --> Pane["ui/file_browser_pane_view.js"]
+    Surfaces --> Chrome["ui/file_browser_chrome_view.js"]
+    Surfaces --> Insp["ui/file_browser_inspector_view.js"]
+    Inter --> Shortcuts["ui/file_browser_shortcuts.js"]
     Ctrl --> Actions["ui/file_browser_actions.js"]
     Ctrl --> Loader["ui/file_browser_loader.js"]
     Ctrl --> Ops["ui/file_browser_ops.js"]
+    Ctrl --> State["ui/file_browser_state.js"]
     Ctrl --> Adapter["ui/fs_adapter.js"]
-    Adapter -->|"when available"| SysFs["context.systemFs (Desktop Host API)"]
-    Adapter -->|"v1 fallback"| VaultFs["ui/fs_adapter_vault.js -> context.transport / context.files"]
-    Actions --> Menus["ui/file_browser_menus.js"]
-    Pane --> Insp["ui/file_browser_inspector_view.js"]
-    Pane --> Icons["ui/file_icons.js"]
+    Adapter -->|"when available"| SysFs["ui/fs_adapter_system_codec.js -> context.systemFs"]
+    Adapter -->|"v1 fallback"| VaultFs["ui/fs_adapter_vault.js + fs_adapter_vault_ops.js"]
+    Actions --> MenuAct["ui/file_browser_menu_actions.js"]
+    MenuAct --> Menus["ui/file_browser_menus.js"]
+    Ops --> OpsHelp["ui/file_browser_ops_helpers.js"]
+    Ops --> Transfer["ui/file_browser_transfer.js"]
+    Pane --> PaneContent["ui/file_browser_pane_content.js"]
+    PaneContent --> Insp
+    PaneContent --> Icons["ui/file_icons.js"]
 ```
 
 ### Host-Provided `stratomicon-ui` (`context.ui`, `STRAT-UIKIT 0.1.0-draft`)
@@ -46,29 +54,31 @@ Reusable, plugin-agnostic UI kit modules live in Stratomicon (`stratomicon/front
 
 ### Explorer Domain and Views (`ui/`)
 
-- `ui/file_browser_paths.js` and `ui/file_browser_model.js`: Path security validators (vault + Windows/Linux system paths), breadcrumbs, `ext:` search parser, 5-mode sorter (`name`, `kind`, `newest`, `oldest`, `size`, `foldersFirst`), config normalizer, and formatters.
+- `ui/file_browser_paths.js`, `ui/file_browser_ui_helpers.js`, and `ui/file_browser_model.js`: Path security validators (vault + Windows/Linux system paths), `WeakMap`-cached style-scope and DOM micro-helpers, breadcrumbs, `ext:` search parser, 5-mode sorter (`name`, `kind`, `newest`, `oldest`, `size`, `foldersFirst`), config normalizer, and formatters.
 - `ui/file_icons.js`: Safe-DOM monochrome UI icons and large Folio-aligned SVG placeholder cards (folder silhouettes and extension-badged file cards).
-- `ui/fs_adapter.js` and `ui/fs_adapter_vault.js`: Dual-mode desktop System-FS adapter and Vault v1 directory projection fallback.
-- `ui/file_browser_menus.js`, `ui/file_browser_transfer.js`, `ui/file_browser_ops.js`, `ui/file_browser_actions.js`, `ui/file_browser_loader.js`, `ui/file_browser_controller.js`, `ui/file_browser_interactions.js`: Menus, conflict-aware batch transfers, file mutations/undo, UI actions, async directory/tree/watch loader, workspace/split controller, drag/marquee/shortcut wiring.
-- `ui/file_browser_inspector_view.js`, `ui/file_browser_pane_view.js`, `ui/file_browser_chrome_view.js`, `ui/stratomicon-files.js`, `ui/stratomicon-files.css`: App Shell views, entrypoint, and theme-tokenized CSS.
+- `ui/fs_adapter_vault_ops.js`, `ui/fs_adapter_vault.js`, `ui/fs_adapter_system_codec.js`, and `ui/fs_adapter.js`: Dual-mode desktop System-FS adapter and codec, plus Vault v1 directory projection and policy-enforced transfer fallback.
+- `ui/file_browser_state.js`, `ui/file_browser_menus.js`, `ui/file_browser_transfer.js`, `ui/file_browser_ops_helpers.js`, `ui/file_browser_ops.js`, `ui/file_browser_loader.js`, `ui/file_browser_menu_actions.js`, `ui/file_browser_actions.js`, `ui/file_browser_controller.js`, `ui/file_browser_shortcuts.js`, and `ui/file_browser_interactions.js`: Indexed runtime state, menus, conflict-aware batch transfers, file mutations and undo/redo, async directory/tree/watch loader, context-menu action bridge, UI actions, workspace/split controller, keyboard shortcuts, and drag/marquee wiring.
+- `ui/file_browser_inspector_view.js`, `ui/file_browser_pane_content.js`, `ui/file_browser_pane_view.js`, `ui/file_browser_chrome_view.js`, `ui/file_browser_shell_surfaces.js`, `ui/stratomicon-files.js`, and `ui/stratomicon-files.css`: App Shell views, indexed pane content renderers, surface mounts and reactive event subscriptions, entrypoint, and theme-tokenized CSS.
 
 ## 3. Unidirectional Module DAG
 
 Zero circular ES-module imports exist across `ui/` (enforced automatically by `scripts/check-rules.py`):
 
-- Layer 0: `ui/file_browser_paths`.
+- Layer 0: `ui/file_browser_paths`, `ui/file_browser_ui_helpers`.
 - Layer 1: `ui/file_browser_model`.
-- Layer 2: `ui/file_icons`, `ui/fs_adapter_vault`, `ui/file_browser_menus`, `ui/file_browser_transfer`.
-- Layer 3: `ui/fs_adapter`, `ui/file_browser_inspector_view`, `ui/file_browser_chrome_view`.
-- Layer 4: `ui/file_browser_pane_view`, `ui/file_browser_ops`.
-- Layer 5: `ui/file_browser_actions`, `ui/file_browser_loader`.
-- Layer 6: `ui/file_browser_controller`.
-- Layer 7: `ui/file_browser_interactions`.
-- Layer 8: `ui/stratomicon-files`.
+- Layer 2: `ui/file_icons`, `ui/fs_adapter_vault_ops`, `ui/file_browser_menus`, `ui/file_browser_transfer`.
+- Layer 3: `ui/fs_adapter_vault`, `ui/file_browser_inspector_view`, `ui/file_browser_chrome_view`.
+- Layer 4: `ui/fs_adapter_system_codec`, `ui/file_browser_pane_content`, `ui/file_browser_state`.
+- Layer 5: `ui/fs_adapter`, `ui/file_browser_pane_view`, `ui/file_browser_ops_helpers`.
+- Layer 6: `ui/file_browser_ops`, `ui/file_browser_loader`, `ui/file_browser_menu_actions`.
+- Layer 7: `ui/file_browser_actions`, `ui/file_browser_shortcuts`.
+- Layer 8: `ui/file_browser_controller`, `ui/file_browser_interactions`.
+- Layer 9: `ui/file_browser_shell_surfaces`.
+- Layer 10: `ui/stratomicon-files`.
 
 ## 4. Packaging Parity
 
-Runtime files sit at repository root (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 19 files total; `ui/kit/` is never bundled). `./scripts/pack-plugin.sh` builds a deterministic `.nomp` archive (`dist/plugins/stratomicon-files-0.1.0.nomp`) excluding `docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`, hidden dot-entries, and `*.nomp`. Unpacked directory and `.nomp` archive produce identical `stratomicon-plugin-sha256-v1` digests.
+Runtime files sit at repository root (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 28 files total; `ui/kit/` is never bundled). `./scripts/pack-plugin.sh` builds a deterministic `.nomp` archive (`dist/plugins/stratomicon-files-0.1.0.nomp`) excluding `docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`, hidden dot-entries, and `*.nomp`. Unpacked directory and `.nomp` archive produce identical `stratomicon-plugin-sha256-v1` digests.
 
 ## 5. Remaining Open Design Boundaries
 

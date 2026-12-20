@@ -12,6 +12,7 @@ import {
     formatFileSize,
     formatFolderItemCount,
 } from "./file_browser_model.js";
+import { getExplorerStyleScope, getFirstElementChild } from "./file_browser_ui_helpers.js";
 import { createPreviewPlaceholderSvg } from "./file_icons.js";
 
 /** @type {WeakMap<HTMLElement, InspectorDomCacheEntry>} */
@@ -25,7 +26,7 @@ const INSPECTOR_DOM_CACHE = new WeakMap();
  * @param {InspectorRenderModel} model Current selection and capability state.
  */
 export function renderDetailsInspector(documentObject, ui, container, model) {
-    const scope = ui.theme.createStyleScope("sf");
+    const scope = getExplorerStyleScope(ui);
     const selected = model.selectedEntries;
     if (selected.length === 0) {
         INSPECTOR_DOM_CACHE.delete(container);
@@ -306,18 +307,6 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
     footer.appendChild(primaryButton);
     fragment.appendChild(footer);
     return { appSelect, fragment, primaryButton, primaryLabelNode, rootElement: previewStage };
-}
-
-/**
- * Returns the first element child of `container` across browser DOM and minimal test DOM mocks.
- * @param {Element} container Parent element.
- * @returns {Element | null}
- */
-function getFirstElementChild(container) {
-    if (container.firstElementChild !== undefined) {
-        return container.firstElementChild;
-    }
-    return container.children[0] ?? null;
 }
 
 /**

@@ -14,6 +14,7 @@ import {
     createExplorerLocation,
     createExplorerTabState,
     expandHomeShorthand,
+    extractBasename,
     extractLocationTitle,
     extractLowercaseExtension,
     formatDetailedTimestamp,
@@ -42,6 +43,13 @@ import {
     VALID_SORT_FIELDS,
     VALID_VIEW_MODES,
 } from "../ui/file_browser_model.js";
+import {
+    createInitialExplorerState,
+    findVisibleEntry,
+    getSelectedEntries,
+    getVisibleRowIds,
+    indexVisibleRows,
+} from "../ui/file_browser_state.js";
 import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "../ui/file_icons.js";
 
 test("path validators block traversal, control/BiDi characters, encoded slashes, and .stratomicon", () => {
@@ -612,4 +620,47 @@ test("STRAT-UIKIT location, tab-state, and history-focus helpers normalize and i
     assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), "/home/stefan/docs/a.md");
     setTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left", "");
     assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), null);
+});
+
+test("extractBasename and O(1) visible-row state index handle indexed lookups and synthetic fallbacks", () => {
+    assert.equal(extractBasename(""), "");
+    assert.equal(extractBasename(null), "");
+    assert.equal(extractBasename("/"), "/");
+    assert.equal(extractBasename("///"), "/");
+    assert.equal(extractBasename("/home/stefan/docs/"), "docs");
+    assert.equal(extractBasename("C:\\Users\\Stefan\\"), "Stefan");
+    assert.equal(extractBasename("notes.nom"), "notes.nom");
+
+    const state = createInitialExplorerState(STRATOMICON_UI);
+    const paneState = state.panes.left;
+    const entryA = { isDir: false, name: "a.txt", path: "/dir/a.txt" };
+    const entryB = { isDir: true, name: "sub", path: "/dir/sub" };
+    const rows = [
+        { depth: 0, entry: entryA, expanded: false },
+        { depth: 0, entry: entryB, expanded: false },
+    ];
+    const rowIds = indexVisibleRows(paneState, rows);
+    assert.deepEqual(rowIds, ["/dir/a.txt", "/dir/sub"]);
+    assert.equal(getVisibleRowIds(paneState), rowIds, "indexed getVisibleRowIds returns cached array without realloc");
+    assert.equal(findVisibleEntry(paneState, "/dir/sub"), entryB);
+    assert.equal(findVisibleEntry(paneState, "/dir/missing"), null);
+
+    // Single selection resolves in O(1) via findVisibleEntry.
+    paneState.selection.selectedIds = new Set(["/dir/b-missing"]);
+    assert.deepEqual(getSelectedEntries(state, "left"), []);
+    paneState.selection.selectedIds = new Set(["/dir/sub"]);
+    assert.deepEqual(getSelectedEntries(state, "left"), [entryB]);
+
+    // Multi-selection preserves visible row order.
+    paneState.selection.selectedIds = new Set(["/dir/sub", "/dir/a.txt"]);
+    assert.deepEqual(getSelectedEntries(state, "left"), [entryA, entryB]);
+
+    // Direct replacement of visibleRows (as in synthetic test mocks) falls back safely without stale cache hits.
+    const entryC = { isDir: false, name: "c.txt", path: "/dir/c.txt" };
+    paneState.visibleRows = [{ depth: 0, entry: entryC, expanded: false }];
+    assert.deepEqual(getVisibleRowIds(paneState), ["/dir/c.txt"]);
+    assert.equal(findVisibleEntry(paneState, "/dir/c.txt"), entryC);
+    assert.equal(findVisibleEntry(paneState, "/dir/a.txt"), null);
+    paneState.selection.selectedIds = new Set(["/dir/c.txt"]);
+    assert.deepEqual(getSelectedEntries(state, "left"), [entryC]);
 });

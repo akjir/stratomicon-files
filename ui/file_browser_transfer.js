@@ -7,6 +7,7 @@
  */
 
 import {
+    extractBasename,
     extractLocationTitle,
     getParentPath,
     isSameOrDescendantPath,
@@ -14,7 +15,6 @@ import {
     normalizePathForCompare,
 } from "./file_browser_model.js";
 
-const TRAILING_SEPARATORS_PATTERN = /[\\/]+$/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 
 /**
@@ -190,105 +190,92 @@ export function partitionTransferEntries(entries, targetDir, mode, capabilities)
  * @returns {Promise<TransferExecutionSummary>}
  */
 export async function runTransferBatch(options) {
-    const {
-        adapter,
-        capabilities,
-        crossDirEntries,
-        entryByPath,
-        lifecycleSignal,
-        mode,
-        overlays,
-        sameParentEntries,
-        targetDir,
-    } = options;
-    /** @type {Array<SystemFsBatchOutcome>} */
-    const succeeded = [];
-    /** @type {Array<SystemFsBatchOutcome>} */
-    const skipped = [];
-    /** @type {Array<SystemFsBatchOutcome>} */
-    const failed = [];
-    /** @type {Set<string>} */
-    const replacedSourcePaths = new Set();
-    /** @type {Set<string>} */
-    const replacedDestinationPaths = new Set();
+    /** @type {TransferBatchContext} */
+    const batchContext = {
+        adapter: options.adapter,
+        capabilities: options.capabilities,
+        entryByPath: options.entryByPath,
+        failed: [],
+        lifecycleSignal: options.lifecycleSignal,
+        mode: options.mode,
+        overlays: options.overlays,
+        replacedDestinationPaths: new Set(),
+        replacedSourcePaths: new Set(),
+        skipped: [],
+        succeeded: [],
+        targetDir: options.targetDir,
+        targetFolderLabel: extractLocationTitle(
+            { kind: "directory", path: options.targetDir },
+            options.capabilities.homeLabel
+        ),
+    };
     let cancelled = false;
 
-    if (mode === "copy" && sameParentEntries.length > 0) {
-        if (lifecycleSignal.aborted) {
-            return buildTransferSummary(true, succeeded, skipped, failed, replacedSourcePaths, replacedDestinationPaths);
+    if (options.mode === "copy" && options.sameParentEntries.length > 0) {
+        if (batchContext.lifecycleSignal.aborted) {
+            return buildTransferSummary(true, batchContext);
         }
-        const sameResult = await adapter.copyEntries(sameParentEntries, targetDir, {
+        const sameResult = await batchContext.adapter.copyEntries(options.sameParentEntries, batchContext.targetDir, {
             conflictPolicy: "rename",
         });
-        appendBatchResult(sameResult, succeeded, skipped, failed);
+        appendBatchResult(sameResult, batchContext);
     }
 
-    if (crossDirEntries.length > 0) {
-        if (lifecycleSignal.aborted) {
-            return buildTransferSummary(true, succeeded, skipped, failed, replacedSourcePaths, replacedDestinationPaths);
+    if (options.crossDirEntries.length > 0) {
+        if (batchContext.lifecycleSignal.aborted) {
+            return buildTransferSummary(true, batchContext);
         }
-        cancelled = await runCrossDirTransfer({
-            adapter,
-            capabilities,
-            crossDirEntries,
-            entryByPath,
-            failed,
-            lifecycleSignal,
-            mode,
-            overlays,
-            replacedDestinationPaths,
-            replacedSourcePaths,
-            skipped,
-            succeeded,
-            targetDir,
-        });
+        cancelled = await runCrossDirTransfer(batchContext, options.crossDirEntries);
     }
 
-    return buildTransferSummary(cancelled, succeeded, skipped, failed, replacedSourcePaths, replacedDestinationPaths);
+    return buildTransferSummary(cancelled, batchContext);
 }
 
 /**
- * Appends outcomes from one transfer batch result into aggregate arrays.
+ * Appends outcomes from one transfer batch result into `batchContext`'s aggregate arrays.
  * @param {{ failed: ReadonlyArray<SystemFsBatchOutcome>, skipped: ReadonlyArray<SystemFsBatchOutcome>, succeeded: ReadonlyArray<SystemFsBatchOutcome> }} source Source batch.
- * @param {Array<SystemFsBatchOutcome>} succeeded Aggregate succeeded array.
- * @param {Array<SystemFsBatchOutcome>} skipped Aggregate skipped array.
- * @param {Array<SystemFsBatchOutcome>} failed Aggregate failed array.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
  */
-function appendBatchResult(source, succeeded, skipped, failed) {
-    succeeded.push(...source.succeeded);
-    skipped.push(...source.skipped);
-    failed.push(...source.failed);
+function appendBatchResult(source, batchContext) {
+    batchContext.succeeded.push(...source.succeeded);
+    batchContext.skipped.push(...source.skipped);
+    batchContext.failed.push(...source.failed);
 }
 
 /**
  * Executes one single-item conflict action (`"skip"`, `"rename"`, or `"replace"`).
- * @param {ConflictActionOptions} options Conflict execution options.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
+ * @param {string} action Resolved conflict action ID.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Source entry.
+ * @param {SystemFsBatchOutcome} conflictOutcome Original conflict outcome.
+ * @param {string} destinationPath Full colliding destination path.
+ * @param {import("./fs_adapter.js").ExplorerEntry | null} existingTarget Existing target metadata when known.
+ * @param {boolean} canReplace True when replacing is supported.
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult>}
  */
-async function applyConflictAction(options) {
-    const {
-        action,
-        adapter,
-        canReplace,
-        capabilities,
-        conflictOutcome,
-        destinationPath,
-        entry,
-        existingTarget,
-        mode,
-        replacedDestinationPaths,
-        replacedSourcePaths,
-        targetDir,
-    } = options;
+async function applyConflictAction(
+    batchContext,
+    action,
+    entry,
+    conflictOutcome,
+    destinationPath,
+    existingTarget,
+    canReplace
+) {
+    const { adapter, capabilities, mode, replacedDestinationPaths, replacedSourcePaths, targetDir } = batchContext;
     if (action === "skip") {
-        const item = { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
-        return { failed: [], outcomes: [item], skipped: [item], succeeded: [] };
+        return createSingleOutcomeResult("skipped", {
+            destinationPath: null,
+            errorCode: null,
+            sourcePath: entry.path,
+            status: "skipped",
+        });
     }
     if (action === "rename") {
         return invokeAdapterTransfer(adapter, [entry], targetDir, mode, "rename");
     }
     if (action !== "replace" || !canReplace) {
-        return { failed: [conflictOutcome], outcomes: [conflictOutcome], skipped: [], succeeded: [] };
+        return createSingleOutcomeResult("failed", conflictOutcome);
     }
     const replaced = await replaceConflictingEntry(
         adapter,
@@ -310,46 +297,36 @@ async function applyConflictAction(options) {
 }
 
 /**
- * Constructs a monomorphic `TransferExecutionSummary` object.
+ * Constructs a monomorphic `TransferExecutionSummary` object from `batchContext`.
  * @param {boolean} cancelled True when transfer was cancelled or aborted.
- * @param {Array<SystemFsBatchOutcome>} succeeded Succeeded items.
- * @param {Array<SystemFsBatchOutcome>} skipped Skipped items.
- * @param {Array<SystemFsBatchOutcome>} failed Failed items.
- * @param {Set<string>} replacedSourcePaths Source paths that replaced existing items.
- * @param {Set<string>} replacedDestinationPaths Normalized destination paths replaced in this batch.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
  * @returns {TransferExecutionSummary}
  */
-function buildTransferSummary(
-    cancelled,
-    succeeded,
-    skipped,
-    failed,
-    replacedSourcePaths,
-    replacedDestinationPaths
-) {
+function buildTransferSummary(cancelled, batchContext) {
     return {
         cancelled,
-        failed,
-        outcomes: [...succeeded, ...skipped, ...failed],
-        replacedDestinationPaths,
-        replacedSourcePaths,
-        skipped,
-        succeeded,
+        failed: batchContext.failed,
+        outcomes: [...batchContext.succeeded, ...batchContext.skipped, ...batchContext.failed],
+        replacedDestinationPaths: batchContext.replacedDestinationPaths,
+        replacedSourcePaths: batchContext.replacedSourcePaths,
+        skipped: batchContext.skipped,
+        succeeded: batchContext.succeeded,
     };
 }
 
 /**
- * Extracts the final non-empty basename segment from a file or folder path.
- * @param {string} entryPath File or folder path.
- * @returns {string}
+ * Constructs a single-item `TransferBatchResult` placed in either the `"failed"` or `"skipped"` bucket.
+ * @param {"failed" | "skipped"} bucket Target outcome bucket.
+ * @param {SystemFsBatchOutcome} item Single outcome record.
+ * @returns {import("./fs_adapter.js").TransferBatchResult}
  */
-function extractBasename(entryPath) {
-    const trimmed = String(entryPath ?? "").replace(TRAILING_SEPARATORS_PATTERN, "");
-    if (trimmed.length === 0) {
-        return "";
-    }
-    const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-    return lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed;
+function createSingleOutcomeResult(bucket, item) {
+    return {
+        failed: bucket === "failed" ? [item] : [],
+        outcomes: [item],
+        skipped: bucket === "skipped" ? [item] : [],
+        succeeded: [],
+    };
 }
 
 /**
@@ -405,22 +382,17 @@ function isNormalizedDestinationReplaced(normalizedDest, replacedDestinationPath
 
 /**
  * Prompts the user with the Folio-aligned Replace / Skip / Keep both conflict dialog.
- * @param {{
- *   canReplace: boolean,
- *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
- *   entry: import("./fs_adapter.js").ExplorerEntry,
- *   existingTarget: import("./fs_adapter.js").ExplorerEntry | null,
- *   overlays: UiOverlayService,
- *   remainingCount: number,
- *   targetFolderLabel: string,
- * }} options Prompt context.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Source entry.
+ * @param {import("./fs_adapter.js").ExplorerEntry | null} existingTarget Existing target metadata.
+ * @param {boolean} canReplace True when replacing is supported.
+ * @param {number} remainingCount Remaining conflict count including current item.
  * @returns {Promise<{ actionId: string, applyToAll: boolean } | null>}
  */
-function promptConflictChoice(options) {
-    const { canReplace, capabilities, entry, existingTarget, overlays, remainingCount, targetFolderLabel } = options;
+function promptConflictChoice(batchContext, entry, existingTarget, canReplace, remainingCount) {
+    const { capabilities, overlays, targetFolderLabel } = batchContext;
     return overlays.choose({
-        applyToAllLabel:
-            remainingCount > 1 ? `Apply to remaining ${remainingCount} items` : undefined,
+        applyToAllLabel: remainingCount > 1 ? `Apply to remaining ${remainingCount} items` : undefined,
         choices: [
             { disabled: !canReplace, id: "replace", label: "Replace", variant: "default" },
             { id: "skip", label: "Skip", variant: "default" },
@@ -493,13 +465,12 @@ async function replaceConflictingEntry(
         }
         return overwriteResult;
     } catch (error) {
-        const failedItem = {
+        return createSingleOutcomeResult("failed", {
             destinationPath: null,
             errorCode: extractErrorCode(error, "replace_failed"),
             sourcePath: entry.path,
             status: "error",
-        };
-        return { failed: [failedItem], outcomes: [failedItem], skipped: [], succeeded: [] };
+        });
     }
 }
 
@@ -552,84 +523,43 @@ function resolveConflictDialogMessage(capabilities, canReplace) {
 
 /**
  * Resolves a list of colliding transfer outcomes sequentially while respecting `Apply to all` and cancellation.
- * @param {ConflictSequenceOptions} options Conflict resolution parameters.
- * @returns {Promise<{ cancelled: boolean, failed: Array<SystemFsBatchOutcome>, skipped: Array<SystemFsBatchOutcome>, succeeded: Array<SystemFsBatchOutcome> }>}
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
+ * @param {ReadonlyArray<SystemFsBatchOutcome>} conflicts Colliding outcomes.
+ * @returns {Promise<boolean>} True when cancelled or aborted.
  */
-async function resolveConflictsSequentially(options) {
-    const {
-        adapter,
-        capabilities,
-        conflicts,
-        entryByPath,
-        lifecycleSignal,
-        mode,
-        overlays,
-        replacedDestinationPaths,
-        replacedSourcePaths,
-        targetDir,
-    } = options;
-    const targetFolderLabel = extractLocationTitle(
-        { kind: "directory", path: targetDir },
-        capabilities.homeLabel
-    );
-    /** @type {Array<SystemFsBatchOutcome>} */
-    const succeeded = [];
-    /** @type {Array<SystemFsBatchOutcome>} */
-    const skipped = [];
-    /** @type {Array<SystemFsBatchOutcome>} */
-    const failed = [];
+async function resolveConflictsSequentially(batchContext, conflicts) {
     /** @type {string | null} */
     let rememberedAction = null;
-    let cancelled = false;
-
     for (let index = 0; index < conflicts.length; index += 1) {
-        const step = await resolveOneConflictStep({
-            adapter,
-            capabilities,
-            conflictOutcome: conflicts[index],
-            entry: entryByPath.get(conflicts[index].sourcePath) ?? null,
-            lifecycleSignal,
-            mode,
-            overlays,
-            remainingCount: conflicts.length - index,
-            rememberedAction,
-            replacedDestinationPaths,
-            replacedSourcePaths,
-            targetDir,
-            targetFolderLabel,
-        });
+        const conflictOutcome = conflicts[index];
+        const entry = batchContext.entryByPath.get(conflictOutcome.sourcePath) ?? null;
+        const step = await resolveOneConflictStep(
+            batchContext,
+            conflictOutcome,
+            entry,
+            conflicts.length - index,
+            rememberedAction
+        );
         if (step.cancelled) {
-            cancelled = true;
-            break;
+            return true;
         }
         rememberedAction = step.rememberedAction;
-        appendBatchResult(step.result, succeeded, skipped, failed);
+        appendBatchResult(step.result, batchContext);
     }
-
-    return { cancelled, failed, skipped, succeeded };
+    return false;
 }
 
 /**
  * Handles one colliding entry: checks destination metadata only when needed, prompts if needed, and applies policy.
- * @param {ConflictStepOptions} options Single-item conflict context.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
+ * @param {SystemFsBatchOutcome} conflictOutcome Colliding outcome.
+ * @param {import("./fs_adapter.js").ExplorerEntry | null} entry Source entry.
+ * @param {number} remainingCount Remaining conflict count including this item.
+ * @param {string | null} rememberedAction Active `Apply to all` action ID, or `null`.
  * @returns {Promise<{ cancelled: boolean, rememberedAction: string | null, result: import("./fs_adapter.js").TransferBatchResult }>}
  */
-async function resolveOneConflictStep(options) {
-    const {
-        adapter,
-        capabilities,
-        conflictOutcome,
-        entry,
-        lifecycleSignal,
-        mode,
-        overlays,
-        remainingCount,
-        rememberedAction,
-        replacedDestinationPaths,
-        replacedSourcePaths,
-        targetDir,
-        targetFolderLabel,
-    } = options;
+async function resolveOneConflictStep(batchContext, conflictOutcome, entry, remainingCount, rememberedAction) {
+    const { adapter, capabilities, lifecycleSignal, mode, targetDir } = batchContext;
     const emptyResult = { failed: [], outcomes: [], skipped: [], succeeded: [] };
     if (lifecycleSignal.aborted) {
         return { cancelled: true, rememberedAction, result: emptyResult };
@@ -638,20 +568,13 @@ async function resolveOneConflictStep(options) {
         return {
             cancelled: false,
             rememberedAction,
-            result: { failed: [conflictOutcome], outcomes: [conflictOutcome], skipped: [], succeeded: [] },
+            result: createSingleOutcomeResult("failed", conflictOutcome),
         };
     }
 
-    const destinationPath = joinDirectoryPath(
-        targetDir,
-        entry.name,
-        capabilities.mode,
-        capabilities.pathSeparator
-    );
+    const destinationPath = joinDirectoryPath(targetDir, entry.name, capabilities.mode, capabilities.pathSeparator);
     const needsTargetStat = rememberedAction === null || rememberedAction === "replace";
-    const existingTarget = needsTargetStat
-        ? await adapter.statPath(destinationPath).catch(() => null)
-        : null;
+    const existingTarget = needsTargetStat ? await adapter.statPath(destinationPath).catch(() => null) : null;
     if (lifecycleSignal.aborted) {
         return { cancelled: true, rememberedAction, result: emptyResult };
     }
@@ -662,15 +585,13 @@ async function resolveOneConflictStep(options) {
     let action = rememberedAction;
     let nextRemembered = rememberedAction;
     if (action === null || (action === "replace" && !canReplace)) {
-        const decision = await promptConflictChoice({
-            canReplace,
-            capabilities,
+        const decision = await promptConflictChoice(
+            batchContext,
             entry,
             existingTarget,
-            overlays,
-            remainingCount,
-            targetFolderLabel,
-        });
+            canReplace,
+            remainingCount
+        );
         if (!decision || lifecycleSignal.aborted) {
             return { cancelled: true, rememberedAction: nextRemembered, result: emptyResult };
         }
@@ -680,131 +601,68 @@ async function resolveOneConflictStep(options) {
         }
     }
 
-    const result = await applyConflictAction({
+    const result = await applyConflictAction(
+        batchContext,
         action,
-        adapter,
-        canReplace,
-        capabilities,
+        entry,
         conflictOutcome,
         destinationPath,
-        entry,
         existingTarget,
-        mode,
-        replacedDestinationPaths,
-        replacedSourcePaths,
-        targetDir,
-    });
+        canReplace
+    );
     return { cancelled: false, rememberedAction: nextRemembered, result };
 }
 
 /**
  * Runs the cross-directory transfer phase and any subsequent sequential conflict resolution.
- * @param {CrossDirTransferOptions} options Cross-directory transfer context.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} crossDirEntries Cross-directory entries.
  * @returns {Promise<boolean>} True when cancelled or aborted.
  */
-async function runCrossDirTransfer(options) {
-    const {
-        adapter,
-        capabilities,
+async function runCrossDirTransfer(batchContext, crossDirEntries) {
+    const initialResult = await invokeAdapterTransfer(
+        batchContext.adapter,
         crossDirEntries,
-        entryByPath,
-        failed,
-        lifecycleSignal,
-        mode,
-        overlays,
-        replacedDestinationPaths,
-        replacedSourcePaths,
-        skipped,
-        succeeded,
-        targetDir,
-    } = options;
-    const initialResult = await invokeAdapterTransfer(adapter, crossDirEntries, targetDir, mode, "fail");
-    succeeded.push(...initialResult.succeeded);
-    skipped.push(...initialResult.skipped);
+        batchContext.targetDir,
+        batchContext.mode,
+        "fail"
+    );
+    batchContext.succeeded.push(...initialResult.succeeded);
+    batchContext.skipped.push(...initialResult.skipped);
 
     const conflicts = [];
     for (const item of initialResult.failed) {
         if (item.errorCode === "system_fs_conflict") {
             conflicts.push(item);
         } else {
-            failed.push(item);
+            batchContext.failed.push(item);
         }
     }
     if (conflicts.length === 0) {
         return false;
     }
-    if (lifecycleSignal.aborted) {
+    if (batchContext.lifecycleSignal.aborted) {
         return true;
     }
-    const resolved = await resolveConflictsSequentially({
-        adapter,
-        capabilities,
-        conflicts,
-        entryByPath,
-        lifecycleSignal,
-        mode,
-        overlays,
-        replacedDestinationPaths,
-        replacedSourcePaths,
-        targetDir,
-    });
-    appendBatchResult(resolved, succeeded, skipped, failed);
-    return resolved.cancelled;
+    return resolveConflictsSequentially(batchContext, conflicts);
 }
 
 /**
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
- *   mode: "copy" | "move",
- *   replacedDestinationPaths: Set<string>,
- *   replacedSourcePaths: Set<string>,
- *   targetDir: string,
- * }} ConflictTransferBase
- */
-
-/**
- * @typedef {ConflictTransferBase & {
- *   action: string,
- *   canReplace: boolean,
- *   conflictOutcome: SystemFsBatchOutcome,
- *   destinationPath: string,
- *   entry: import("./fs_adapter.js").ExplorerEntry,
- *   existingTarget: import("./fs_adapter.js").ExplorerEntry | null,
- * }} ConflictActionOptions
- */
-
-/**
- * @typedef {ConflictTransferBase & {
- *   conflicts: ReadonlyArray<SystemFsBatchOutcome>,
- *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
- *   lifecycleSignal: AbortSignal,
- *   overlays: UiOverlayService,
- * }} ConflictSequenceOptions
- */
-
-/**
- * @typedef {ConflictTransferBase & {
- *   conflictOutcome: SystemFsBatchOutcome,
- *   entry: import("./fs_adapter.js").ExplorerEntry | null,
- *   lifecycleSignal: AbortSignal,
- *   overlays: UiOverlayService,
- *   remainingCount: number,
- *   rememberedAction: string | null,
- *   targetFolderLabel: string,
- * }} ConflictStepOptions
- */
-
-/**
- * @typedef {ConflictTransferBase & {
- *   crossDirEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   failed: Array<SystemFsBatchOutcome>,
  *   lifecycleSignal: AbortSignal,
+ *   mode: "copy" | "move",
  *   overlays: UiOverlayService,
+ *   replacedDestinationPaths: Set<string>,
+ *   replacedSourcePaths: Set<string>,
  *   skipped: Array<SystemFsBatchOutcome>,
  *   succeeded: Array<SystemFsBatchOutcome>,
- * }} CrossDirTransferOptions
+ *   targetDir: string,
+ *   targetFolderLabel: string,
+ * }} TransferBatchContext
  */
 
 /**

@@ -2,23 +2,22 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * UI action and context-menu callback builders for `stratomicon-files`.
- * Separates user-facing command routing from low-level directory loading and state management.
+ * UI action routing for `stratomicon-files`: selection updates, address-bar editing,
+ * drop handling, context-menu triggers, view/sort persistence, and inline search toggling.
  */
 
 import { nextViewModeInCycle, renderSortPopoverContent } from "./file_browser_chrome_view.js";
 import {
-    buildEmptyPaneContextMenu,
-    buildEntryContextMenu,
-    buildShortcutsCatalog,
-    buildSidebarPlaceContextMenu,
-    buildTabContextMenu,
-} from "./file_browser_menus.js";
+    buildMenuActionHandlers,
+    openEmptyContextMenuAction,
+    openEntryContextMenuAction,
+    openPlaceContextMenuAction,
+    openTabContextMenuAction,
+} from "./file_browser_menu_actions.js";
+import { buildShortcutsCatalog } from "./file_browser_menus.js";
 import {
     createExplorerLocation,
     expandHomeShorthand,
-    extractLocationTitle,
-    formatPluginError,
     getExplorerTabState,
     getLocationPath,
     getParentPath,
@@ -29,7 +28,6 @@ import {
     normalizeViewMode,
     OPTION_FOLDERS_FIRST,
     OPTION_HIDDEN_PLACES,
-    OPTION_PINNED_PATHS,
     OPTION_SHOW_HIDDEN,
     OPTION_SORT_BY,
     OPTION_START_SPLIT,
@@ -37,7 +35,9 @@ import {
     resolveImmediateChildPath,
     setTabFocusPath,
 } from "./file_browser_model.js";
-import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
+import { getPaneScrollContainer, scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
+import { findVisibleEntry, getVisibleRowIds } from "./file_browser_state.js";
+import { isPointInPositiveRect } from "./file_browser_ui_helpers.js";
 
 /**
  * Creates the full UI actions map and tab context menu handler for `createFileExplorerController`.
@@ -46,33 +46,18 @@ import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
  */
 export function buildExplorerActions(deps) {
     const {
-        adapter,
-        cancelPaneSearchJob,
-        documentObject,
         fileOps,
         focusPane,
-        getSelected,
-        handleCloseOtherTabs,
-        handleCloseSplitPane,
-        handleCloseTab,
-        handleHidePlace,
-        handleMoveTab,
-        handleNewTab,
-        handleTogglePin,
-        handleToggleSplit,
         isActiveOwner,
         lifecycleSignal,
         navigateHistory,
         navigatePane,
-        notifyStatus,
         overlays,
         persistOption,
         rebuildAllRows,
         refreshAllPanes,
         refreshInspectorApps,
-        refreshPane,
         refreshPlaces,
-        renderPaneOnly,
         resolveViewMode,
         schedulePaneSearch,
         shell,
@@ -81,10 +66,8 @@ export function buildExplorerActions(deps) {
         syncSelectionView,
     } = deps;
     const ui = state.ui;
-    const uiDom = ui.dom;
-    const { clearSelection, moveCursor, selectAll, selectRange, selectSingle, toggleItem } =
-        ui.selection;
-    const { getActiveTab, getOppositePaneId, getPane } = ui.splitWorkspace;
+    const { clearSelection, moveCursor, selectAll, selectRange, selectSingle, toggleItem } = ui.selection;
+    const { getActiveTab, getOppositePaneId } = ui.splitWorkspace;
 
     const syncSelectionAndInspector = (paneId) => {
         syncSelectionView(paneId);
@@ -95,257 +78,26 @@ export function buildExplorerActions(deps) {
         });
     };
 
-    const syncPinnedPathMutation = async (previousPath, nextPath) => {
-        const mode = state.capabilities.mode;
-        const targetNorm = normalizePathForCompare(previousPath, mode);
-        let changed = false;
-        /** @type {Array<string>} */
-        const updatedPins = [];
-        for (const pin of state.config.pinnedPaths) {
-            if (normalizePathForCompare(pin, mode) === targetNorm) {
-                changed = true;
-                if (typeof nextPath === "string" && nextPath.length > 0) {
-                    updatedPins.push(nextPath);
-                }
-            } else {
-                updatedPins.push(pin);
-            }
-        }
-        if (!changed || lifecycleSignal.aborted) {
-            return;
-        }
-        state.config.pinnedPaths = updatedPins;
-        await persistOption(OPTION_PINNED_PATHS, updatedPins);
-        if (lifecycleSignal.aborted) {
-            return;
-        }
-        await refreshPlaces();
+    const setShowHidden = async (nextValue) => {
+        state.config.showHidden = Boolean(nextValue);
+        await persistOption(OPTION_SHOW_HIDDEN, state.config.showHidden);
         if (!lifecycleSignal.aborted) {
-            syncSelectionView(null);
+            await refreshAllPanes();
         }
     };
 
-    const syncAddressBarDom = (paneId, editing) => {
-        const refs = state.panes[paneId].refs;
-        if (!refs) {
-            return;
-        }
-        refs.breadcrumbs.hidden = editing;
-        refs.addressInput.hidden = !editing;
-    };
-
-    const refreshExpandedListsIfNeeded = (paneId) => {
-        const targets = paneId ? [paneId] : /** @type {Array<ViewportPaneId>} */ (["left", "right"]);
-        for (const targetPaneId of targets) {
-            if (targetPaneId === "right" && !state.workspace.split) {
-                continue;
-            }
-            const tab = getActiveTab(state.workspace, targetPaneId);
-            const paneState = state.panes[targetPaneId];
-            if (
-                resolveViewMode(targetPaneId) === "list" &&
-                tab?.location.kind === "directory" &&
-                getExplorerTabState(tab).expandedDirs.size > 0 &&
-                paneState.expandedChildren.size === 0
-            ) {
-                void refreshPane(targetPaneId);
-            }
-        }
-    };
-
-    /** @type {import("./file_browser_menus.js").MenuActionHandlers} */
-    const menuActions = {
-        closeOtherTabs: (paneId, tabId) => void handleCloseOtherTabs(paneId, tabId),
-        closeSplitPane: (paneId) => void handleCloseSplitPane(paneId),
-        closeTab: (paneId, tabId) => void handleCloseTab(paneId, tabId),
-        compressEntries: (paneId, entries) => void fileOps.compressEntries(paneId, entries),
-        copyPath: (entry) => void fileOps.copyPath(entry),
-        copyToClipboard: (entries) => {
-            if (!state.capabilities.canCopy) {
-                return;
-            }
-            const copyable = entries.filter(
-                (item) =>
-                    Boolean(item) &&
-                    item.trashId === null &&
-                    !(state.capabilities.mode === "vault" && item.isDir)
-            );
-            if (copyable.length === 0) {
-                return;
-            }
-            state.clipboard = { entries: [...copyable], mode: "copy" };
-            notifyStatus(`Copied ${copyable.length} item${copyable.length === 1 ? "" : "s"} to clipboard.`, "info");
-            syncSelectionView(null);
-        },
-        copyToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "copy"),
-        createFile: (paneId) => void fileOps.createFile(paneId),
-        createFolder: (paneId) => void fileOps.createFolder(paneId),
-        cutToClipboard: (entries) => {
-            if (!state.capabilities.canWrite) {
-                return;
-            }
-            const cuttable = entries.filter(
-                (item) =>
-                    Boolean(item) &&
-                    item.trashId === null &&
-                    (!item.isDir || state.capabilities.canMoveFolder)
-            );
-            if (cuttable.length === 0) {
-                return;
-            }
-            state.clipboard = { entries: [...cuttable], mode: "cut" };
-            notifyStatus(`Cut ${cuttable.length} item${cuttable.length === 1 ? "" : "s"}.`, "info");
-            syncSelectionView(null);
-        },
-        deleteEntriesPermanently: (paneId, entries) => {
-            const deletable = entries.filter((item) => Boolean(item) && item.trashId === null);
-            if (deletable.length > 0) {
-                void fileOps.deletePermanently(paneId, deletable);
-            }
-        },
-        duplicateEntries: (paneId, entries) => void fileOps.duplicateEntries(paneId, entries),
-        emptyTrash: () => void fileOps.emptyTrash(),
-        hidePlace: (path) => void handleHidePlace(path),
-        moveTabToPane: (sourcePaneId, tabId, targetPaneId) =>
-            void handleMoveTab({ sourcePaneId, tabId, targetIndex: 99, targetPaneId }),
-        moveToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "move"),
-        newTab: (paneId) => void handleNewTab(paneId),
-        openEntry: (paneId, entry, appId) => void fileOps.openEntry(paneId, entry, appId),
-        openInNewTab: (path) =>
-            void handleNewTab(
-                state.workspace.focusedPaneId,
-                createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel)
-            ),
-        openInOppositePane: (path) => {
-            const loc = createExplorerLocation(
-                { kind: "directory", path },
-                state.capabilities.homeLabel
-            );
-            if (!state.workspace.split) {
-                void handleToggleSplit(loc);
-            } else {
-                void navigatePane(getOppositePaneId(state.workspace.focusedPaneId), loc);
-            }
-        },
-        openTerminal: (dirPath) =>
-            void adapter.openTerminal(dirPath).catch((err) => notifyStatus(formatPluginError(err), "error")),
-        paste: (paneId) => void fileOps.paste(paneId),
-        pasteIntoFolder: (paneId, targetDir) => void fileOps.paste(paneId, targetDir),
-        previewEntry: (paneId, entry) => fileOps.previewEntry(paneId, entry),
-        refreshPane: (paneId) => void refreshPane(paneId),
-        renameEntry: (paneId, entry) => void fileOps.renameEntry(paneId, entry),
-        renamePlace: (place) => {
-            void fileOps
-                .renameEntry(state.workspace.focusedPaneId, toPlaceFolderEntry(place))
-                .then((renamedPath) => {
-                    if (renamedPath && !lifecycleSignal.aborted) {
-                        return syncPinnedPathMutation(place.path, renamedPath);
-                    }
-                    return undefined;
-                });
-        },
-        restoreTrashEntries: (_paneId, entries) => {
-            if (!state.capabilities.canTrash) {
-                return;
-            }
-            const ids = entries.map((item) => item?.trashId ?? null).filter(Boolean);
-            if (ids.length === 0) {
-                return;
-            }
-            void adapter
-                .restoreTrashEntries(ids)
-                .then(async () => {
-                    if (lifecycleSignal.aborted) {
-                        return;
-                    }
-                    notifyStatus(`Restored ${ids.length} item${ids.length === 1 ? "" : "s"} from Trash.`, "success");
-                    await refreshAllPanes();
-                })
-                .catch(async (err) => {
-                    if (!lifecycleSignal.aborted) {
-                        notifyStatus(formatPluginError(err), "error");
-                        await refreshAllPanes();
-                    }
-                });
-        },
-        revealInExplorer: (entry) =>
-            void adapter.revealInExplorer(entry).catch((err) => notifyStatus(formatPluginError(err), "error")),
-        splitFromTab: (paneId, tabId) => {
-            const tab = getPane(state.workspace, paneId)?.tabs.find((item) => item.id === tabId);
-            void handleToggleSplit(tab?.location ?? null);
-        },
-        toggleExecutable: (_paneId, entry) => {
-            if (
-                !state.capabilities.canChmod ||
-                !entry ||
-                entry.isDir ||
-                entry.isSymlink ||
-                entry.trashId !== null
-            ) {
-                return;
-            }
-            void adapter
-                .setExecutable(entry.path, !entry.isExecutable)
-                .then(() => {
-                    if (!lifecycleSignal.aborted) {
-                        return refreshAllPanes();
-                    }
-                    return undefined;
-                })
-                .catch((err) => {
-                    if (!lifecycleSignal.aborted) {
-                        notifyStatus(formatPluginError(err), "error");
-                    }
-                });
-        },
-        togglePin: (path) => void handleTogglePin(path),
-        toggleShowHidden: () => void actions.setShowHidden(!state.config.showHidden),
-        toggleSplit: () => void handleToggleSplit(),
-        trashEntries: (paneId, entries) => {
-            const trashable = entries.filter((item) => Boolean(item) && item.trashId === null);
-            if (trashable.length > 0) {
-                void fileOps.trashEntries(paneId, trashable);
-            }
-        },
-        trashPlace: (place) => {
-            void fileOps
-                .trashEntries(state.workspace.focusedPaneId, [toPlaceFolderEntry(place)], {
-                    preserveSelection: true,
-                })
-                .then((trashed) => {
-                    if (trashed && !lifecycleSignal.aborted) {
-                        return syncPinnedPathMutation(place.path, null);
-                    }
-                    return undefined;
-                });
-        },
-    };
+    const menuActions = buildMenuActionHandlers({ ...deps, setShowHidden });
 
     const openTabContextMenu = (paneId, tabId, event) => {
-        if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
-            return;
-        }
-        event?.preventDefault?.();
-        state.entryMenuEpoch += 1;
-        const pane = getPane(state.workspace, paneId);
-        shell.showContextMenu(
-            event?.clientX ?? 0,
-            event?.clientY ?? 0,
-            buildTabContextMenu(paneId, tabId, {
-                actions: menuActions,
-                isSplit: state.workspace.split,
-                tabCount: pane?.tabs.length ?? 0,
-            })
-        );
+        openTabContextMenuAction({ event, isActiveOwner, menuActions, overlays, paneId, shell, state, tabId });
     };
 
     const actions = {
         cancelAddressEditor(paneId) {
-            if (!state.panes[paneId].editingAddress) {
-                return;
+            if (state.panes[paneId].editingAddress) {
+                state.panes[paneId].editingAddress = false;
+                syncAddressBarDom(state, paneId, false);
             }
-            state.panes[paneId].editingAddress = false;
-            syncAddressBarDom(paneId, false);
         },
         clearSelection(paneId) {
             const paneState = state.panes[paneId];
@@ -357,43 +109,7 @@ export function buildExplorerActions(deps) {
             setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, null);
             syncSelectionAndInspector(paneId);
         },
-        commitAddressBar(paneId, rawValue) {
-            if (!state.panes[paneId].editingAddress) {
-                return;
-            }
-            state.panes[paneId].editingAddress = false;
-            const tab = getActiveTab(state.workspace, paneId);
-            const trimmed = String(rawValue ?? "").trim();
-            if (trimmed.length === 0 && tab && tab.location.kind !== "directory") {
-                syncAddressBarDom(paneId, false);
-                return;
-            }
-            const isSystem = state.capabilities.mode === "system";
-            const resolvedPath = isSystem
-                ? expandHomeShorthand(trimmed, state.capabilities.homePath, state.capabilities.pathSeparator)
-                : trimmed;
-            const isValid = isSystem
-                ? isSafeSystemPath(trimmed) && isSafeSystemPath(resolvedPath)
-                : trimmed === "" || isSafeVaultRelativePath(trimmed);
-            if (!isValid) {
-                notifyStatus("Enter a valid folder path.", "error");
-                syncAddressBarDom(paneId, false);
-                return;
-            }
-            if (
-                tab?.location.kind === "directory" &&
-                normalizePathForCompare(getLocationPath(tab.location), state.capabilities.mode) ===
-                    normalizePathForCompare(resolvedPath, state.capabilities.mode)
-            ) {
-                syncAddressBarDom(paneId, false);
-                return;
-            }
-            syncAddressBarDom(paneId, false);
-            void navigatePane(
-                paneId,
-                createExplorerLocation({ kind: "directory", path: resolvedPath }, state.capabilities.homeLabel)
-            );
-        },
+        commitAddressBar: (paneId, rawValue) => commitAddressBarAction(deps, paneId, rawValue),
         cycleViewMode() {
             const paneId = state.workspace.focusedPaneId;
             void actions.setViewMode(nextViewModeInCycle(resolveViewMode(paneId)), paneId);
@@ -415,57 +131,13 @@ export function buildExplorerActions(deps) {
                 );
             }
         },
-        handleDrop(dropPayload) {
-            const { items, mode, sourceZone, target } = dropPayload;
-            const sourcePaneId =
-                sourceZone === "right" ? "right" : sourceZone === "left" ? "left" : null;
-            if (!sourcePaneId) {
-                return;
-            }
-            const entryByPath = new Map(
-                state.panes[sourcePaneId].visibleRows.map((row) => [row.entry.path, row.entry])
-            );
-            const dragged = items
-                .map((path) => entryByPath.get(path))
-                .filter((entry) => Boolean(entry) && entry.trashId === null);
-            if (dragged.length === 0) {
-                return;
-            }
-            if (target.kind === "trash") {
-                if (state.capabilities.canTrash) {
-                    void fileOps.trashEntries(sourcePaneId, dragged);
-                }
-            } else if (target.kind === "directory" && typeof target.path === "string") {
-                void fileOps.executeTransfer(dragged, target.path, mode);
-            }
-        },
-        handleExternalFileDrop(payload) {
-            if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
-                return;
-            }
-            if (!payload || !Array.isArray(payload.paths) || payload.paths.length === 0) {
-                return;
-            }
-            const paneId = payload.paneId === "right" && state.workspace.split ? "right" : "left";
-            focusPane(paneId);
-            const hoveredFolder = resolveHoveredDropDirPath(
-                state.panes[paneId].refs ?? null,
-                payload.clientX,
-                payload.clientY,
-                uiDom.readBoundingRect
-            );
-            void fileOps.importExternalDrop(paneId, payload.paths, hoveredFolder);
-        },
+        handleDrop: (dropPayload) => handleDropAction(deps, dropPayload),
+        handleExternalFileDrop: (payload) => handleExternalFileDropAction(deps, payload),
         menuActions,
         moveSelection(paneId, delta, modOptions) {
             const paneState = state.panes[paneId];
             paneState.pendingFocusPath = null;
-            moveCursor(
-                paneState.selection,
-                paneState.visibleRows.map((row) => row.entry.path),
-                delta,
-                modOptions
-            );
+            moveCursor(paneState.selection, getVisibleRowIds(paneState), delta, modOptions);
             setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionAndInspector(paneId);
             scrollPaneCursorIntoView(paneState.refs, paneState.selection.cursorId);
@@ -497,7 +169,7 @@ export function buildExplorerActions(deps) {
                 return;
             }
             state.panes[paneId].editingAddress = true;
-            syncAddressBarDom(paneId, true);
+            syncAddressBarDom(state, paneId, true);
             const refs = state.panes[paneId].refs;
             if (refs) {
                 refs.addressInput.value =
@@ -508,173 +180,27 @@ export function buildExplorerActions(deps) {
                 refs.addressInput.select();
             }
         },
-        openEmptyContextMenu(paneId, event) {
-            if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
-                return;
-            }
-            state.entryMenuEpoch += 1;
-            event.preventDefault();
-            focusPane(paneId);
-            const tab = getActiveTab(state.workspace, paneId);
-            shell.showContextMenu(
-                event.clientX ?? 0,
-                event.clientY ?? 0,
-                buildEmptyPaneContextMenu({
-                    actions: menuActions,
-                    canOpenTerminal: state.capabilities.canOpenTerminal,
-                    canPaste: state.clipboard.entries.length > 0,
-                    canWrite: state.capabilities.canWrite,
-                    capabilities: state.capabilities,
-                    clipboard: state.clipboard,
-                    currentDirPath:
-                        tab?.location.kind === "directory" ? getLocationPath(tab.location) : null,
-                    isSplit: state.workspace.split,
-                    paneId,
-                    showHidden: state.config.showHidden,
-                })
-            );
-        },
-        openEntryContextMenu(paneId, entryPath, event) {
-            if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
-                return;
-            }
-            if (typeof entryPath !== "string" || entryPath.length === 0) {
-                return;
-            }
-            event.preventDefault();
-            focusPane(paneId);
-            const paneState = state.panes[paneId];
-            const row = paneState.visibleRows.find((item) => item.entry.path === entryPath);
-            if (!row) {
-                return;
-            }
-            const requestEpoch = state.entryMenuEpoch + 1;
-            state.entryMenuEpoch = requestEpoch;
-            if (!paneState.selection.selectedIds.has(entryPath)) {
-                paneState.pendingFocusPath = null;
-                selectSingle(paneState.selection, entryPath);
-                setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, entryPath);
-                syncSelectionView(paneId);
-            }
-            const tab = getActiveTab(state.workspace, paneId);
-            const clientX = event.clientX ?? 0;
-            const clientY = event.clientY ?? 0;
-            const openMenuNow = () => {
-                const currentRow = paneState.visibleRows.find((item) => item.entry.path === entryPath);
-                const selectedEntries = getSelected(paneId);
-                if (!currentRow || selectedEntries.length === 0) {
-                    return;
-                }
-                const currentTab = getActiveTab(state.workspace, paneId);
-                shell.showContextMenu(
-                    clientX,
-                    clientY,
-                    buildEntryContextMenu(currentRow.entry, {
-                        actions: menuActions,
-                        canPaste: state.clipboard.entries.length > 0,
-                        capabilities: state.capabilities,
-                        clipboard: state.clipboard,
-                        isPinned: hasNormalizedPath(state.config.pinnedPaths, currentRow.entry.path, state.capabilities.mode),
-                        isSplit: state.workspace.split,
-                        isTrashView: currentTab?.location.kind === "trash",
-                        openWithApps:
-                            paneState.openWithAppsPath === currentRow.entry.path ? paneState.openWithApps : [],
-                        paneId,
-                        selectedEntries,
-                    })
-                );
-            };
-
-            const needsAppsRefresh =
-                !row.entry.isDir &&
-                tab?.location.kind !== "trash" &&
-                state.capabilities.canOpenWith &&
-                paneState.openWithAppsPath !== entryPath;
-            if (!needsAppsRefresh) {
-                openMenuNow();
-                return;
-            }
-            void refreshInspectorApps(paneId).then((changed) => {
-                if (
-                    lifecycleSignal.aborted ||
-                    state.entryMenuEpoch !== requestEpoch ||
-                    !isActiveOwner() ||
-                    shell.isModalOpen?.() ||
-                    overlays.isModalOpen()
-                ) {
-                    return;
-                }
-                if (changed) {
-                    syncSelectionView(paneId);
-                }
-                openMenuNow();
-            });
-        },
-        openPlaceContextMenu(placePath, event) {
-            if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
-                return;
-            }
-            const place = state.places.find((item) => item.path === placePath);
-            if (!place) {
-                return;
-            }
-            state.entryMenuEpoch += 1;
-            event.preventDefault();
-            shell.showContextMenu(
-                event.clientX ?? 0,
-                event.clientY ?? 0,
-                buildSidebarPlaceContextMenu(place, {
-                    actions: menuActions,
-                    canTrash: state.capabilities.canTrash,
-                    canWrite: state.capabilities.canWrite,
-                    capabilities: state.capabilities,
-                    isHome: place.kind === "home",
-                    isPinned: hasNormalizedPath(state.config.pinnedPaths, place.path, state.capabilities.mode),
-                })
-            );
-        },
+        openEmptyContextMenu: (paneId, event) => openEmptyContextMenuAction(deps, menuActions, paneId, event),
+        openEntryContextMenu: (paneId, entryPath, event) =>
+            openEntryContextMenuAction(deps, menuActions, paneId, entryPath, event),
+        openPlaceContextMenu: (placePath, event) => openPlaceContextMenuAction(deps, menuActions, placePath, event),
         openShortcutsModal: () => overlays.showShortcutsModal("Keyboard shortcuts", buildShortcutsCatalog()),
-        openSortPopover(anchorElement) {
-            if (overlays.isPopoverOpen()) {
-                overlays.closePopover();
-                return;
-            }
-            overlays.showPopover({
-                anchor: anchorElement,
-                ariaLabel: "Sort order",
-                mount(container, close) {
-                    renderSortPopoverContent(documentObject, ui, container, {
-                        foldersFirst: state.config.foldersFirst,
-                        onSelectSort: (nextSort) => {
-                            close();
-                            void actions.setSortBy(nextSort);
-                        },
-                        onToggleFoldersFirst: () => {
-                            close();
-                            void actions.setFoldersFirst(!state.config.foldersFirst);
-                        },
-                        sortBy: state.config.sortBy,
-                    });
-                },
-                placement: "top",
-            });
-        },
+        openSortPopover: (anchorElement) => openSortPopoverAction(deps, actions, anchorElement),
         redo: () => void fileOps.runRedo(),
         resetHiddenPlaces: async () => {
             state.config.hiddenPlaces = [];
             await persistOption(OPTION_HIDDEN_PLACES, []);
-            if (lifecycleSignal.aborted) {
-                return;
-            }
-            await refreshPlaces();
             if (!lifecycleSignal.aborted) {
-                syncSelectionView(null);
+                await refreshPlaces();
+                if (!lifecycleSignal.aborted) {
+                    syncSelectionView(null);
+                }
             }
         },
         selectAllInPane(paneId) {
             const paneState = state.panes[paneId];
             paneState.pendingFocusPath = null;
-            selectAll(paneState.selection, paneState.visibleRows.map((row) => row.entry.path));
+            selectAll(paneState.selection, getVisibleRowIds(paneState));
             setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, paneState.selection.cursorId);
             syncSelectionAndInspector(paneId);
         },
@@ -686,9 +212,8 @@ export function buildExplorerActions(deps) {
             focusPane(paneId);
             const paneState = state.panes[paneId];
             paneState.pendingFocusPath = null;
-            const visibleIds = paneState.visibleRows.map((row) => row.entry.path);
             if (modifiers.shiftKey) {
-                selectRange(paneState.selection, visibleIds, entryPath, Boolean(modifiers.ctrlKey));
+                selectRange(paneState.selection, getVisibleRowIds(paneState), entryPath, Boolean(modifiers.ctrlKey));
             } else if (modifiers.ctrlKey) {
                 toggleItem(paneState.selection, entryPath);
             } else {
@@ -700,19 +225,17 @@ export function buildExplorerActions(deps) {
         setFoldersFirst: async (nextValue) => {
             state.config.foldersFirst = Boolean(nextValue);
             await persistOption(OPTION_FOLDERS_FIRST, state.config.foldersFirst);
-            if (lifecycleSignal.aborted) {
-                return;
+            if (!lifecycleSignal.aborted) {
+                rebuildAllRows();
+                syncAllViews();
             }
-            rebuildAllRows();
-            syncAllViews();
         },
         setInspectorSelectedApp(paneId, appId) {
             const paneState = state.panes[paneId];
-            if (!paneState) {
-                return;
+            if (paneState) {
+                paneState.selectedOpenWithAppId = typeof appId === "string" && appId.length > 0 ? appId : null;
+                syncSelectionView(paneId);
             }
-            paneState.selectedOpenWithAppId = typeof appId === "string" && appId.length > 0 ? appId : null;
-            syncSelectionView(paneId);
         },
         setSearchQuery(paneId, nextQuery) {
             const tab = getActiveTab(state.workspace, paneId);
@@ -721,21 +244,14 @@ export function buildExplorerActions(deps) {
                 schedulePaneSearch(paneId);
             }
         },
-        setShowHidden: async (nextValue) => {
-            state.config.showHidden = Boolean(nextValue);
-            await persistOption(OPTION_SHOW_HIDDEN, state.config.showHidden);
-            if (!lifecycleSignal.aborted) {
-                await refreshAllPanes();
-            }
-        },
+        setShowHidden,
         setSortBy: async (nextSort) => {
             state.config.sortBy = normalizeSortField(nextSort);
             await persistOption(OPTION_SORT_BY, state.config.sortBy);
-            if (lifecycleSignal.aborted) {
-                return;
+            if (!lifecycleSignal.aborted) {
+                rebuildAllRows();
+                syncAllViews();
             }
-            rebuildAllRows();
-            syncAllViews();
         },
         setStartSplit: async (nextValue) => {
             state.config.startSplit = Boolean(nextValue);
@@ -744,83 +260,14 @@ export function buildExplorerActions(deps) {
                 syncSelectionView(null);
             }
         },
-        setViewMode: async (nextMode, paneId = null) => {
-            const normalized = normalizeViewMode(nextMode);
-            if (paneId) {
-                const tab = getActiveTab(state.workspace, paneId);
-                if (tab) {
-                    getExplorerTabState(tab).viewMode = normalized;
-                }
-            } else {
-                clearPaneTabViewModes(getPane(state.workspace, "left"));
-                clearPaneTabViewModes(getPane(state.workspace, "right"));
-            }
-            state.config.viewMode = normalized;
-            await persistOption(OPTION_VIEW_MODE, normalized);
-            if (lifecycleSignal.aborted) {
-                return;
-            }
-            rebuildAllRows();
-            if (paneId) {
-                renderPaneOnly(paneId);
-            } else {
-                syncAllViews();
-            }
-            refreshExpandedListsIfNeeded(paneId);
-        },
+        setViewMode: (nextMode, paneId = null) => setViewModeAction(deps, nextMode, paneId),
         switchFocusedPane() {
             if (state.workspace.split) {
                 focusPane(getOppositePaneId(state.workspace.focusedPaneId));
             }
         },
-        toggleExpandFolder(paneId, dirPath) {
-            if (typeof dirPath !== "string" || dirPath.length === 0) {
-                return;
-            }
-            const tab = getActiveTab(state.workspace, paneId);
-            if (!tab || tab.location.kind !== "directory") {
-                return;
-            }
-            const tabState = getExplorerTabState(tab);
-            if (tabState.expandedDirs.has(dirPath)) {
-                tabState.expandedDirs.delete(dirPath);
-                if (hasSelectionInsideDirectory(state.panes[paneId].selection, dirPath, state.capabilities)) {
-                    state.panes[paneId].pendingFocusPath = dirPath;
-                }
-            } else {
-                tabState.expandedDirs.add(dirPath);
-            }
-            void refreshPane(paneId);
-        },
-        toggleSearch(paneId, forceOpen = null) {
-            const tab = getActiveTab(state.workspace, paneId);
-            if (!tab) {
-                return;
-            }
-            const tabState = getExplorerTabState(tab);
-            const nextOpen = forceOpen === null ? !tabState.searchOpen : Boolean(forceOpen);
-            tabState.searchOpen = nextOpen;
-            if (!nextOpen) {
-                cancelPaneSearchJob(paneId);
-                if (tabState.searchQuery.length > 0) {
-                    tabState.searchQuery = "";
-                    void refreshPane(paneId);
-                    return;
-                }
-            }
-            const refs = state.panes[paneId].refs;
-            if (refs) {
-                refs.searchBar.hidden = !nextOpen;
-                refs.searchToggleButton.classList.toggle("sf-icon-btn-active", nextOpen);
-                refs.searchToggleButton.setAttribute("aria-pressed", String(nextOpen));
-                if (nextOpen) {
-                    refs.searchInput.value = tabState.searchQuery;
-                    refs.searchInput.focus();
-                }
-                return;
-            }
-            renderPaneOnly(paneId);
-        },
+        toggleExpandFolder: (paneId, dirPath) => toggleExpandFolderAction(deps, paneId, dirPath),
+        toggleSearch: (paneId, forceOpen = null) => toggleSearchAction(deps, paneId, forceOpen),
         undo: () => void fileOps.runUndo(),
     };
 
@@ -838,20 +285,105 @@ function clearPaneTabViewModes(pane) {
 }
 
 /**
- * Returns true when `paths` contains an entry matching `targetPath` under normalized comparison.
- * @param {ReadonlyArray<string>} paths Candidate path list.
- * @param {string} targetPath Path to match.
- * @param {"system" | "vault"} mode Path mode.
- * @returns {boolean}
+ * Validates and commits the `Ctrl+L` editable directory path bar input.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {unknown} rawValue Raw input text.
  */
-function hasNormalizedPath(paths, targetPath, mode) {
-    const targetNorm = normalizePathForCompare(targetPath, mode);
-    for (const candidate of paths) {
-        if (normalizePathForCompare(candidate, mode) === targetNorm) {
-            return true;
+function commitAddressBarAction(deps, paneId, rawValue) {
+    const { navigatePane, notifyStatus, state } = deps;
+    if (!state.panes[paneId].editingAddress) {
+        return;
+    }
+    state.panes[paneId].editingAddress = false;
+    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const trimmed = String(rawValue ?? "").trim();
+    if (trimmed.length === 0 && tab && tab.location.kind !== "directory") {
+        syncAddressBarDom(state, paneId, false);
+        return;
+    }
+    const isSystem = state.capabilities.mode === "system";
+    const resolvedPath = isSystem
+        ? expandHomeShorthand(trimmed, state.capabilities.homePath, state.capabilities.pathSeparator)
+        : trimmed;
+    const isValid = isSystem
+        ? isSafeSystemPath(trimmed) && isSafeSystemPath(resolvedPath)
+        : trimmed === "" || isSafeVaultRelativePath(trimmed);
+    if (!isValid) {
+        notifyStatus("Enter a valid folder path.", "error");
+        syncAddressBarDom(state, paneId, false);
+        return;
+    }
+    if (
+        tab?.location.kind === "directory" &&
+        normalizePathForCompare(getLocationPath(tab.location), state.capabilities.mode) ===
+            normalizePathForCompare(resolvedPath, state.capabilities.mode)
+    ) {
+        syncAddressBarDom(state, paneId, false);
+        return;
+    }
+    syncAddressBarDom(state, paneId, false);
+    void navigatePane(
+        paneId,
+        createExplorerLocation({ kind: "directory", path: resolvedPath }, state.capabilities.homeLabel)
+    );
+}
+
+/**
+ * Dispatches an in-app pointer drag-and-drop payload to Trash or directory transfer.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {UiPointerDropPayload} dropPayload Completed drag-and-drop payload.
+ */
+function handleDropAction(deps, dropPayload) {
+    const { fileOps, state } = deps;
+    const { items, mode, sourceZone, target } = dropPayload;
+    const sourcePaneId = sourceZone === "right" ? "right" : sourceZone === "left" ? "left" : null;
+    if (!sourcePaneId) {
+        return;
+    }
+    const sourcePaneState = state.panes[sourcePaneId];
+    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
+    const dragged = [];
+    for (const itemPath of items) {
+        const entry = findVisibleEntry(sourcePaneState, itemPath);
+        if (entry && entry.trashId === null) {
+            dragged.push(entry);
         }
     }
-    return false;
+    if (dragged.length === 0) {
+        return;
+    }
+    if (target.kind === "trash") {
+        if (state.capabilities.canTrash) {
+            void fileOps.trashEntries(sourcePaneId, dragged);
+        }
+    } else if (target.kind === "directory" && typeof target.path === "string") {
+        void fileOps.executeTransfer(dragged, target.path, mode);
+    }
+}
+
+/**
+ * Handles external OS desktop file drops delivered by Stratomicon's Viewport host hook.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {{ clientX: number, clientY: number, paneId: ViewportPaneId, paths: ReadonlyArray<string> }} payload External OS drop payload.
+ */
+function handleExternalFileDropAction(deps, payload) {
+    const { fileOps, focusPane, isActiveOwner, overlays, shell, state } = deps;
+    if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
+        return;
+    }
+    if (!payload || !Array.isArray(payload.paths) || payload.paths.length === 0) {
+        return;
+    }
+    const paneId = payload.paneId === "right" && state.workspace.split ? "right" : "left";
+    focusPane(paneId);
+    const hoveredFolder = resolveHoveredDropDirPath(
+        state.panes[paneId].refs ?? null,
+        payload.clientX,
+        payload.clientY,
+        state.ui.dom.readBoundingRect
+    );
+    void fileOps.importExternalDrop(paneId, payload.paths, hoveredFolder);
 }
 
 /**
@@ -879,27 +411,66 @@ function hasSelectionInsideDirectory(selection, dirPath, capabilities) {
 }
 
 /**
- * Checks whether `(x, y)` lies inside a positive-area bounding rect.
- * @param {{ bottom: number, height: number, left: number, right: number, top: number, width: number } | null} rect Rect.
- * @param {number} x Viewport X coordinate.
- * @param {number} y Viewport Y coordinate.
- * @returns {boolean}
+ * Toggles the Left panel footer Sort order popover anchored to `anchorElement`.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {{ setFoldersFirst: (nextValue: boolean) => Promise<void>, setSortBy: (nextSort: string) => Promise<void> }} actions Bound sort actions.
+ * @param {HTMLElement} anchorElement Triggering footer button.
  */
-function isPointInPositiveRect(rect, x, y) {
-    return Boolean(
-        rect &&
-            rect.width > 0 &&
-            rect.height > 0 &&
-            x >= rect.left &&
-            x <= rect.right &&
-            y >= rect.top &&
-            y <= rect.bottom
-    );
+function openSortPopoverAction(deps, actions, anchorElement) {
+    const { documentObject, overlays, state } = deps;
+    if (overlays.isPopoverOpen()) {
+        overlays.closePopover();
+        return;
+    }
+    overlays.showPopover({
+        anchor: anchorElement,
+        ariaLabel: "Sort order",
+        mount(container, close) {
+            renderSortPopoverContent(documentObject, state.ui, container, {
+                foldersFirst: state.config.foldersFirst,
+                onSelectSort: (nextSort) => {
+                    close();
+                    void actions.setSortBy(nextSort);
+                },
+                onToggleFoldersFirst: () => {
+                    close();
+                    void actions.setFoldersFirst(!state.config.foldersFirst);
+                },
+                sortBy: state.config.sortBy,
+            });
+        },
+        placement: "top",
+    });
+}
+
+/**
+ * Triggers a subtree refresh when switching into List view on panes with unhydrated expanded folders.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {ViewportPaneId | null} paneId Specific pane or `null` for all active panes.
+ */
+function refreshExpandedListsIfNeeded(deps, paneId) {
+    const { refreshPane, resolveViewMode, state } = deps;
+    const targets = paneId ? [paneId] : /** @type {Array<ViewportPaneId>} */ (["left", "right"]);
+    for (const targetPaneId of targets) {
+        if (targetPaneId === "right" && !state.workspace.split) {
+            continue;
+        }
+        const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, targetPaneId);
+        const paneState = state.panes[targetPaneId];
+        if (
+            resolveViewMode(targetPaneId) === "list" &&
+            tab?.location.kind === "directory" &&
+            getExplorerTabState(tab).expandedDirs.size > 0 &&
+            paneState.expandedChildren.size === 0
+        ) {
+            void refreshPane(targetPaneId);
+        }
+    }
 }
 
 /**
  * Resolves a hovered `[data-sf-drop-dir]` path inside `refs` for external OS file drops,
- * clipping scrollable body items to the visible scroll container rect.
+ * clipping scrollable body items to the visible scroll container rect in `O(1)`.
  * @param {import("./file_browser_pane_view.js").PaneDomRefs | null} refs Mounted pane DOM refs.
  * @param {number} clientX Pointer viewport X coordinate.
  * @param {number} clientY Pointer viewport Y coordinate.
@@ -910,10 +481,7 @@ function resolveHoveredDropDirPath(refs, clientX, clientY, readBoundingRect) {
     if (!refs?.root || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
         return null;
     }
-    const columnsList = /** @type {HTMLElement | null} */ (
-        refs.contentHost?.querySelector?.(".sf-columns-list") ?? null
-    );
-    const clipContainer = columnsList ?? refs.body ?? null;
+    const clipContainer = getPaneScrollContainer(refs);
     const clipRect = clipContainer ? readBoundingRect(clipContainer) : null;
     for (const candidate of refs.root.querySelectorAll("[data-sf-drop-dir]")) {
         if (
@@ -932,32 +500,115 @@ function resolveHoveredDropDirPath(refs, clientX, clientY, readBoundingRect) {
 }
 
 /**
- * Builds a minimal directory entry for sidebar place Rename/Trash operations using the true basename.
- * @param {SystemPlaceEntry} place Sidebar place descriptor.
- * @returns {import("./fs_adapter.js").ExplorerEntry}
+ * Persists a global or per-tab view mode (`list`, `grid`, `columns`) and updates mounted panes.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {string} nextMode Requested view mode.
+ * @param {ViewportPaneId | null} paneId Target pane override or `null` for global setting.
  */
-function toPlaceFolderEntry(place) {
-    return {
-        childCount: null,
-        createdAtMs: null,
-        documentId: null,
-        extension: "",
-        isDir: true,
-        isExecutable: false,
-        isHidden: false,
-        isNom: false,
-        isReadonly: false,
-        isSymlink: false,
-        mimeType: "inode/directory",
-        modifiedAtMs: null,
-        name: extractLocationTitle({ kind: "directory", path: place.path }, place.label),
-        originalPath: null,
-        path: place.path,
-        permissionsText: null,
-        sizeBytes: 0,
-        symlinkTarget: null,
-        trashId: null,
-    };
+async function setViewModeAction(deps, nextMode, paneId) {
+    const { lifecycleSignal, persistOption, rebuildAllRows, renderPaneOnly, state, syncAllViews } = deps;
+    const { getActiveTab, getPane } = state.ui.splitWorkspace;
+    const normalized = normalizeViewMode(nextMode);
+    if (paneId) {
+        const tab = getActiveTab(state.workspace, paneId);
+        if (tab) {
+            getExplorerTabState(tab).viewMode = normalized;
+        }
+    } else {
+        clearPaneTabViewModes(getPane(state.workspace, "left"));
+        clearPaneTabViewModes(getPane(state.workspace, "right"));
+    }
+    state.config.viewMode = normalized;
+    await persistOption(OPTION_VIEW_MODE, normalized);
+    if (lifecycleSignal.aborted) {
+        return;
+    }
+    rebuildAllRows();
+    if (paneId) {
+        renderPaneOnly(paneId);
+    } else {
+        syncAllViews();
+    }
+    refreshExpandedListsIfNeeded(deps, paneId);
+}
+
+/**
+ * Toggles visibility between breadcrumbs and the `Ctrl+L` address input on one mounted pane.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {boolean} editing Whether the address editor is open.
+ */
+function syncAddressBarDom(state, paneId, editing) {
+    const refs = state.panes[paneId].refs;
+    if (!refs) {
+        return;
+    }
+    refs.breadcrumbs.hidden = editing;
+    refs.addressInput.hidden = !editing;
+}
+
+/**
+ * Toggles inline folder tree expansion on `dirPath` and moves focus up if collapsing hid the selection.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {string | null} dirPath Target folder path.
+ */
+function toggleExpandFolderAction(deps, paneId, dirPath) {
+    const { refreshPane, state } = deps;
+    if (typeof dirPath !== "string" || dirPath.length === 0) {
+        return;
+    }
+    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    if (!tab || tab.location.kind !== "directory") {
+        return;
+    }
+    const tabState = getExplorerTabState(tab);
+    if (tabState.expandedDirs.has(dirPath)) {
+        tabState.expandedDirs.delete(dirPath);
+        if (hasSelectionInsideDirectory(state.panes[paneId].selection, dirPath, state.capabilities)) {
+            state.panes[paneId].pendingFocusPath = dirPath;
+        }
+    } else {
+        tabState.expandedDirs.add(dirPath);
+    }
+    void refreshPane(paneId);
+}
+
+/**
+ * Opens or closes the inline folder search bar, cancelling pending search jobs and resetting non-empty queries.
+ * @param {ControllerActionsDeps} deps Controller action dependencies.
+ * @param {ViewportPaneId} paneId Target pane.
+ * @param {boolean | null} forceOpen Optional explicit open state.
+ */
+function toggleSearchAction(deps, paneId, forceOpen) {
+    const { cancelPaneSearchJob, refreshPane, renderPaneOnly, state } = deps;
+    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    if (!tab) {
+        return;
+    }
+    const tabState = getExplorerTabState(tab);
+    const nextOpen = forceOpen === null ? !tabState.searchOpen : Boolean(forceOpen);
+    tabState.searchOpen = nextOpen;
+    if (!nextOpen) {
+        cancelPaneSearchJob(paneId);
+        if (tabState.searchQuery.length > 0) {
+            tabState.searchQuery = "";
+            void refreshPane(paneId);
+            return;
+        }
+    }
+    const refs = state.panes[paneId].refs;
+    if (refs) {
+        refs.searchBar.hidden = !nextOpen;
+        refs.searchToggleButton.classList.toggle("sf-icon-btn-active", nextOpen);
+        refs.searchToggleButton.setAttribute("aria-pressed", String(nextOpen));
+        if (nextOpen) {
+            refs.searchInput.value = tabState.searchQuery;
+            refs.searchInput.focus();
+        }
+        return;
+    }
+    renderPaneOnly(paneId);
 }
 
 /**
@@ -992,7 +643,7 @@ function toPlaceFolderEntry(place) {
  *   resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list",
  *   schedulePaneSearch: (paneId: ViewportPaneId) => void,
  *   shell: ShellPluginApi,
- *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  *   syncAllViews: () => void,
  *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,
  * }} ControllerActionsDeps

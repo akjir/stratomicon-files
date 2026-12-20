@@ -105,6 +105,23 @@ export function expandHomeShorthand(rawPath, homePath, separator = "/") {
 }
 
 /**
+ * Extracts the final non-empty basename segment from a path after stripping trailing separators.
+ * @param {unknown} rawPath Source path.
+ * @returns {string}
+ */
+export function extractBasename(rawPath) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) {
+        return "";
+    }
+    const stripped = rawPath.replace(TRAILING_SEPARATORS_PATTERN, "");
+    if (stripped.length === 0) {
+        return "/";
+    }
+    const lastSeparatorIndex = Math.max(stripped.lastIndexOf("/"), stripped.lastIndexOf("\\"));
+    return lastSeparatorIndex >= 0 ? stripped.slice(lastSeparatorIndex + 1) : stripped;
+}
+
+/**
  * Formats a concise display title for a workspace tab from its location descriptor.
  * @param {UiWorkspaceLocation | UiWorkspaceLocationInput | { data?: { path?: string } | null, key?: string, kind?: string, path?: string, title?: string } | null | undefined} location Tab location.
  * @param {string} [homeLabel] Fallback root label.
@@ -128,8 +145,9 @@ export function extractLocationTitle(location, homeLabel = "Vault") {
     if (WINDOWS_DRIVE_ONLY_PATTERN.test(trimmed)) {
         return `${trimmed}\\`;
     }
-    const parts = trimmed.split(/[\\/]/).filter(Boolean);
-    return parts[parts.length - 1] ?? homeLabel;
+    const lastSeparatorIndex = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+    const lastSegment = lastSeparatorIndex >= 0 ? trimmed.slice(lastSeparatorIndex + 1) : trimmed;
+    return lastSegment.length > 0 ? lastSegment : homeLabel;
 }
 
 /**
@@ -393,14 +411,11 @@ function areVaultSegmentsSafe(segments) {
         if (segment.length === 0 || segment.endsWith(".") || TRAILING_WHITESPACE_PATTERN.test(segment)) {
             return false;
         }
+        if (isInvalidSystemSegment(segment) || isWindowsReservedDeviceName(segment)) {
+            return false;
+        }
         const stripped = segment.trim().replace(TRAILING_DOTS_AND_SPACES_PATTERN, "");
-        if (stripped.length === 0 || stripped === "." || stripped === "..") {
-            return false;
-        }
         if (stripped.toLowerCase() === INTERNAL_METADATA_DIR) {
-            return false;
-        }
-        if (isWindowsReservedDeviceName(segment)) {
             return false;
         }
     }
@@ -462,21 +477,14 @@ function buildSystemBreadcrumbs(rawPath, homePath, homeLabel, separator) {
         return homeCrumbs;
     }
 
-    if (WINDOWS_DRIVE_PATTERN.test(expandedPath)) {
-        const driveRoot = `${expandedPath.slice(0, 2)}${separator}`;
-        const crumbs = [{ label: driveRoot, path: driveRoot }];
-        let running = driveRoot;
-        for (const segment of expandedPath.slice(2).split(/[\\/]/).filter(Boolean)) {
-            running = joinDirectoryPath(running, segment, "system", separator);
-            crumbs.push({ label: segment, path: running });
-        }
-        return crumbs;
-    }
-
-    const crumbs = [{ label: "/", path: "/" }];
-    let running = "/";
-    for (const segment of expandedPath.split("/").filter(Boolean)) {
-        running = joinDirectoryPath(running, segment, "system", "/");
+    const isWindows = WINDOWS_DRIVE_PATTERN.test(expandedPath);
+    const root = isWindows ? `${expandedPath.slice(0, 2)}${separator}` : "/";
+    const effectiveSeparator = isWindows ? separator : "/";
+    const tail = isWindows ? expandedPath.slice(2) : expandedPath;
+    const crumbs = [{ label: root, path: root }];
+    let running = root;
+    for (const segment of tail.split(/[\\/]/).filter(Boolean)) {
+        running = joinDirectoryPath(running, segment, "system", effectiveSeparator);
         crumbs.push({ label: segment, path: running });
     }
     return crumbs;
@@ -684,7 +692,9 @@ function resolveSystemImmediateChild(descendantPath, ancestorPath, separator) {
         if (!normalizedDescendant.startsWith("/") || normalizedDescendant.length <= 1) {
             return null;
         }
-        const firstSegment = normalizedDescendant.slice(1).split("/")[0];
+        const nextSlash = normalizedDescendant.indexOf("/", 1);
+        const firstSegment =
+            nextSlash >= 0 ? normalizedDescendant.slice(1, nextSlash) : normalizedDescendant.slice(1);
         return firstSegment ? joinDirectoryPath("/", firstSegment, "system", "/") : null;
     }
 
@@ -720,20 +730,24 @@ function resolveSystemImmediateChild(descendantPath, ancestorPath, separator) {
  * @returns {string | null}
  */
 function resolveVaultImmediateChild(descendantPath, ancestorPath) {
-    const cleanedDescendant = descendantPath.replace(CONSECUTIVE_SLASHES_PATTERN, "/").replace(/^\/+|\/+$/g, "");
-    const cleanedAncestor = ancestorPath.replace(CONSECUTIVE_SLASHES_PATTERN, "/").replace(/^\/+|\/+$/g, "");
+    const cleanedDescendant = normalizePathForCompare(descendantPath, "vault");
+    const cleanedAncestor = normalizePathForCompare(ancestorPath, "vault");
     if (cleanedDescendant.length === 0) {
         return null;
     }
     if (cleanedAncestor.length === 0) {
-        const firstSegment = cleanedDescendant.split("/")[0];
-        return firstSegment || null;
+        const slashIndex = cleanedDescendant.indexOf("/");
+        return (slashIndex >= 0 ? cleanedDescendant.slice(0, slashIndex) : cleanedDescendant) || null;
     }
     const prefix = `${cleanedAncestor}/`;
     if (!cleanedDescendant.startsWith(prefix)) {
         return null;
     }
-    const firstSegment = cleanedDescendant.slice(prefix.length).split("/")[0];
+    const nextSlash = cleanedDescendant.indexOf("/", prefix.length);
+    const firstSegment =
+        nextSlash >= 0
+            ? cleanedDescendant.slice(prefix.length, nextSlash)
+            : cleanedDescendant.slice(prefix.length);
     return firstSegment ? `${cleanedAncestor}/${firstSegment}` : null;
 }
 
@@ -810,8 +824,5 @@ function utf8ByteLengthForCodePoint(codePoint) {
     if (codePoint <= 0x7ff) {
         return 2;
     }
-    if (codePoint <= 0xffff) {
-        return 3;
-    }
-    return 4;
+    return codePoint <= 0xffff ? 3 : 4;
 }

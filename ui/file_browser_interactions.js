@@ -3,21 +3,23 @@
 
 /**
  * DOM interaction wiring for `stratomicon-files`: delegated pane clicks, inline tree toggles,
- * empty-space marquee rectangle selection, cross-pane/sidebar/breadcrumb drop-target geometry,
- * and Folio + Norton Commander keyboard shortcut registration.
+ * empty-space marquee rectangle selection, and cross-pane/sidebar/breadcrumb drop-target geometry.
  */
 
-import { getSelectedEntries, resolvePaneViewMode } from "./file_browser_controller.js";
 import {
-    getExplorerTabState,
     getLocationPath,
     getParentPath,
     isSameOrDescendantPath,
     normalizePathForCompare,
     setTabFocusPath,
 } from "./file_browser_model.js";
+import { getPaneScrollContainer } from "./file_browser_pane_view.js";
+import { createExplorerShortcutManager } from "./file_browser_shortcuts.js";
+import { findVisibleEntry, getVisibleRowIds } from "./file_browser_state.js";
+import { isPointInPositiveRect, resolveEventElement } from "./file_browser_ui_helpers.js";
 
-const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]));
+export { createExplorerShortcutManager };
+
 const MARQUEE_THRESHOLD_PX = 5;
 
 /**
@@ -30,7 +32,7 @@ const MARQUEE_THRESHOLD_PX = 5;
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
  *   signal: AbortSignal,
- *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  * }} options Pane binding dependencies.
  */
 export function bindPaneInteractions(options) {
@@ -69,227 +71,8 @@ export function bindPaneInteractions(options) {
 }
 
 /**
- * Creates the Folio + Norton Commander keyboard shortcut manager bound to the active plugin viewport.
- * @param {{
- *   controller: import("./file_browser_controller.js").FileExplorerController,
- *   documentObject?: Document,
- *   overlays: UiOverlayService,
- *   shell: ShellPluginApi,
- *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
- * }} options Shortcut manager dependencies.
- * @returns {UiShortcutManager}
- */
-export function createExplorerShortcutManager(options) {
-    const { controller, documentObject, overlays, shell, state } = options;
-    const { isEditableTarget } = state.ui.dom;
-    const { createShortcutManager } = state.ui.shortcuts;
-    const { getActiveTab } = state.ui.splitWorkspace;
-    const { actions } = controller;
-    const focused = () => state.workspace.focusedPaneId;
-    const selected = () => getSelectedEntries(state, focused());
-    const primarySelected = () => {
-        const items = selected();
-        if (items.length === 0) {
-            return null;
-        }
-        const cursorId = state.panes[focused()].selection.cursorId;
-        return (cursorId ? items.find((item) => item.path === cursorId) : null) ?? items[0];
-    };
-    const isGridView = () => resolvePaneViewMode(state, focused()) === "grid";
-    const canActOnSelectedItem = (event) =>
-        !isInteractiveControlTarget(resolveShortcutTarget(event, documentObject)) && primarySelected() !== null;
-
-    /** @type {Array<UiShortcutBinding>} */
-    const bindings = [
-        { action: () => actions.moveSelection(focused(), -1, { extend: false }), combo: "ArrowUp", description: "Previous item", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), 1, { extend: false }), combo: "ArrowDown", description: "Next item", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), -1, { extend: true }), combo: "Shift+ArrowUp", description: "Extend up", section: "SELECTING" },
-        { action: () => actions.moveSelection(focused(), 1, { extend: true }), combo: "Shift+ArrowDown", description: "Extend down", section: "SELECTING" },
-        { action: () => actions.moveSelection(focused(), -1, { extend: true }), combo: "Shift+ArrowLeft", description: "Extend left", section: "SELECTING", when: isGridView },
-        { action: () => actions.moveSelection(focused(), 1, { extend: true }), combo: "Shift+ArrowRight", description: "Extend right", section: "SELECTING", when: isGridView },
-        { action: () => actions.moveSelection(focused(), -1, { preserveSelection: true }), combo: "Ctrl+ArrowUp", description: "Move cursor up", section: "SELECTING" },
-        { action: () => actions.moveSelection(focused(), 1, { preserveSelection: true }), combo: "Ctrl+ArrowDown", description: "Move cursor down", section: "SELECTING" },
-        { action: () => actions.moveSelection(focused(), -10, { extend: false }), combo: "PageUp", description: "Page up", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), 10, { extend: false }), combo: "PageDown", description: "Page down", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), -99999, { extend: false }), combo: "Home", description: "First item", section: "MOVING AROUND" },
-        { action: () => actions.moveSelection(focused(), 99999, { extend: false }), combo: "End", description: "Last item", section: "MOVING AROUND" },
-        {
-            action: () => {
-                const entry = primarySelected();
-                if (entry) {
-                    actions.menuActions.openEntry(focused(), entry, null);
-                }
-            },
-            combo: "Enter",
-            description: "Open",
-            section: "MOVING AROUND",
-            when: canActOnSelectedItem,
-        },
-        {
-            action: () => {
-                if (isGridView()) {
-                    actions.moveSelection(focused(), 1, { extend: false });
-                    return;
-                }
-                const entry = primarySelected();
-                if (entry?.isDir) {
-                    actions.menuActions.openEntry(focused(), entry, null);
-                }
-            },
-            combo: "ArrowRight",
-            description: "Into folder",
-            section: "MOVING AROUND",
-        },
-        {
-            action: () => {
-                if (isGridView()) {
-                    actions.moveSelection(focused(), -1, { extend: false });
-                    return;
-                }
-                actions.goUp(focused());
-            },
-            combo: "ArrowLeft",
-            description: "Parent folder",
-            section: "MOVING AROUND",
-        },
-        { action: () => actions.goUp(focused()), combo: "Backspace", description: "Parent folder", section: "MOVING AROUND" },
-        { action: () => actions.goBack(focused()), combo: "Alt+ArrowLeft", description: "Back", section: "MOVING AROUND" },
-        { action: () => actions.goForward(focused()), combo: "Alt+ArrowRight", description: "Forward", section: "MOVING AROUND" },
-        { action: () => actions.goHome(focused()), combo: "Alt+Home", description: "Go home", section: "MOVING AROUND" },
-        { action: () => actions.openAddressEditor(focused()), combo: "Ctrl+L", description: "Edit path", section: "MOVING AROUND" },
-        { action: () => actions.openAddressEditor(focused()), combo: "Alt+D", description: "Edit path", section: "MOVING AROUND" },
-        { action: () => actions.toggleSearch(focused(), true), combo: "/", description: "Search", section: "MOVING AROUND" },
-        { action: () => actions.switchFocusedPane(), combo: "Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
-        { action: () => actions.switchFocusedPane(), combo: "Shift+Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
-        { action: () => actions.selectAllInPane(focused()), combo: "Ctrl+A", description: "Select all", section: "SELECTING" },
-        {
-            action: () => {
-                const cursorId = state.panes[focused()].selection.cursorId;
-                if (cursorId) {
-                    actions.selectEntry(focused(), cursorId, { ctrlKey: true, shiftKey: false });
-                }
-            },
-            combo: "Ctrl+Space",
-            description: "Toggle item selection",
-            section: "SELECTING",
-        },
-        { action: () => actions.menuActions.copyToClipboard(selected()), combo: "Ctrl+C", description: "Copy", section: "FILES" },
-        { action: () => actions.menuActions.cutToClipboard(selected()), combo: "Ctrl+X", description: "Cut", section: "FILES" },
-        { action: () => actions.menuActions.paste(focused()), combo: "Ctrl+V", description: "Paste", section: "FILES" },
-        { action: () => actions.menuActions.copyPath(primarySelected()), combo: "Ctrl+Shift+C", description: "Copy path", section: "FILES" },
-        {
-            action: () => {
-                const items = selected();
-                if (items.length === 1) {
-                    actions.menuActions.renameEntry(focused(), items[0]);
-                }
-            },
-            combo: "F2",
-            description: "Rename",
-            section: "FILES",
-        },
-        { action: () => actions.menuActions.duplicateEntries(focused(), selected()), combo: "Ctrl+Shift+D", description: "Duplicate", section: "FILES" },
-        { action: () => actions.menuActions.createFolder(focused()), combo: "Ctrl+Shift+N", description: "New folder", section: "FILES" },
-        { action: () => actions.menuActions.createFolder(focused()), combo: "F7", description: "New folder", section: "FILES" },
-        { action: () => actions.menuActions.copyToOppositePane(focused()), combo: "F5", description: "Copy to opposite pane", section: "FILES" },
-        { action: () => actions.menuActions.moveToOppositePane(focused()), combo: "F6", description: "Move to opposite pane", section: "FILES" },
-        {
-            action: () => actions.menuActions.previewEntry(focused(), primarySelected()),
-            combo: "Space",
-            description: "Preview",
-            section: "FILES",
-            when: canActOnSelectedItem,
-        },
-        { action: () => actions.menuActions.trashEntries(focused(), selected()), combo: "Delete", description: "Move to Trash", section: "FILES" },
-        { action: () => actions.menuActions.trashEntries(focused(), selected()), combo: "F8", description: "Move to Trash", section: "FILES" },
-        { action: () => actions.menuActions.deleteEntriesPermanently(focused(), selected()), combo: "Shift+Delete", description: "Delete permanently", section: "FILES" },
-        { action: () => actions.undo(), combo: "Ctrl+Z", description: "Undo", section: "FILES" },
-        { action: () => actions.redo(), combo: "Ctrl+Shift+Z", description: "Redo", section: "FILES" },
-        {
-            action: () => {
-                const entry = primarySelected();
-                const tab = getActiveTab(state.workspace, focused());
-                if (tab?.location.kind !== "directory") {
-                    return;
-                }
-                const pinTarget =
-                    entry?.isDir && entry.trashId === null ? entry.path : getLocationPath(tab.location);
-                if (pinTarget) {
-                    actions.menuActions.togglePin(pinTarget);
-                }
-            },
-            combo: "Ctrl+P",
-            description: "Pin folder",
-            section: "FILES",
-        },
-        { action: () => actions.menuActions.toggleSplit(), combo: "Ctrl+\\", description: "Toggle split", section: "VIEW" },
-        { action: () => actions.menuActions.newTab(focused()), combo: "Ctrl+T", description: "New tab", section: "VIEW" },
-        {
-            action: () => {
-                const tab = getActiveTab(state.workspace, focused());
-                if (tab) {
-                    actions.menuActions.closeTab(focused(), tab.id);
-                }
-            },
-            combo: "Ctrl+W",
-            description: "Close tab",
-            section: "VIEW",
-        },
-        { action: () => void actions.setViewMode("list", focused()), combo: "Ctrl+1", description: "List view", section: "VIEW" },
-        { action: () => void actions.setViewMode("grid", focused()), combo: "Ctrl+2", description: "Grid view", section: "VIEW" },
-        { action: () => void actions.setViewMode("columns", focused()), combo: "Ctrl+3", description: "Columns view", section: "VIEW" },
-        { action: () => void actions.setShowHidden(!state.config.showHidden), combo: "Ctrl+H", description: "Toggle hidden", section: "VIEW" },
-        { action: () => actions.openShortcutsModal(), combo: "?", description: "Keyboard shortcuts", section: "VIEW" },
-        {
-            action: () => {
-                const paneId = focused();
-                const tab = getActiveTab(state.workspace, paneId);
-                if (state.panes[paneId].editingAddress) {
-                    actions.cancelAddressEditor(paneId);
-                } else if (tab && getExplorerTabState(tab).searchOpen) {
-                    actions.toggleSearch(paneId, false);
-                } else if (state.panes[paneId].selection.selectedIds.size > 0) {
-                    actions.clearSelection(paneId);
-                }
-            },
-            allowInInput: true,
-            combo: "Escape",
-            description: "Cancel search",
-            section: "FILES",
-            when: (event) => {
-                const paneId = focused();
-                const paneState = state.panes[paneId];
-                const tab = getActiveTab(state.workspace, paneId);
-                const target = resolveShortcutTarget(event, documentObject);
-                if (isEditableTarget(target)) {
-                    return Boolean(
-                        paneState.refs &&
-                            (target === paneState.refs.addressInput || target === paneState.refs.searchInput)
-                    );
-                }
-                return Boolean(
-                    paneState.editingAddress ||
-                        (tab && getExplorerTabState(tab).searchOpen) ||
-                        paneState.selection.selectedIds.size > 0
-                );
-            },
-        },
-    ];
-
-    return createShortcutManager({
-        bindings,
-        isActive: () => controller.isActiveOwner(),
-        isSuspended: () =>
-            Boolean(shell.isModalOpen?.()) ||
-            Boolean(shell.isContextMenuOpen?.()) ||
-            overlays.isModalOpen() ||
-            overlays.isPopoverOpen(),
-    });
-}
-
-/**
  * Resolves the active pointer drag drop target across folders, breadcrumbs, sidebar places, Trash, and split panes.
- * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {number} pointerX Viewport pointer X coordinate.
  * @param {number} pointerY Viewport pointer Y coordinate.
  * @param {UiPointerDragSnapshot} session Active drag session.
@@ -304,7 +87,7 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
     if (state.leftRefs) {
         if (state.capabilities.canTrash) {
             const trashNode = state.leftRefs.viewsList.querySelector("[data-sf-drop-trash]");
-            if (trashNode && isPointInside(readBoundingRect(trashNode), pointerX, pointerY)) {
+            if (trashNode && isPointInPositiveRect(readBoundingRect(trashNode), pointerX, pointerY)) {
                 return {
                     element: trashNode,
                     label: "Move to Trash",
@@ -340,7 +123,7 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
         if (!refs) {
             continue;
         }
-        const scrollContainer = resolvePaneScrollContainer(refs);
+        const scrollContainer = getPaneScrollContainer(refs);
         const dirMatch = findDropDirectoryInRoot(
             refs.root,
             pointerX,
@@ -353,7 +136,7 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
         if (dirMatch) {
             return dirMatch;
         }
-        if (isPointInside(readBoundingRect(scrollContainer), pointerX, pointerY)) {
+        if (isPointInPositiveRect(readBoundingRect(scrollContainer), pointerX, pointerY)) {
             const tab = getActiveTab(state.workspace, paneId);
             const targetPath = tab ? getLocationPath(tab.location) : "";
             if (
@@ -429,7 +212,7 @@ function bindBreadcrumbAndAddressListeners(refs, paneId, actions, signal) {
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
  *   signal: AbortSignal,
- *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  * }} options Content binding options.
  */
 function bindContentDelegationListeners(options) {
@@ -442,9 +225,11 @@ function bindContentDelegationListeners(options) {
         "change",
         (event) => {
             const target = resolveEventElement(event.target);
-            const selectEl = /** @type {HTMLSelectElement | null} */ (target?.closest?.("[data-sf-opens-with]"));
-            if (selectEl) {
-                actions.setInspectorSelectedApp(paneId, selectEl.value);
+            const selectElement = /** @type {HTMLSelectElement | null} */ (
+                target?.closest?.("[data-sf-opens-with]")
+            );
+            if (selectElement) {
+                actions.setInspectorSelectedApp(paneId, selectElement.value);
             }
         },
         { signal }
@@ -457,38 +242,41 @@ function bindContentDelegationListeners(options) {
                 return;
             }
             const target = resolveEventElement(event.target);
-            const expandBtn = target?.closest?.("[data-sf-expand-dir]");
-            if (expandBtn) {
+            const expandButton = target?.closest?.("[data-sf-expand-dir]");
+            if (expandButton) {
                 event.stopPropagation();
-                actions.toggleExpandFolder(paneId, expandBtn.getAttribute("data-sf-expand-dir"));
+                actions.toggleExpandFolder(paneId, expandButton.getAttribute("data-sf-expand-dir"));
                 return;
             }
-            const inspectOpenBtn = target?.closest?.("[data-sf-inspector-open]");
-            if (inspectOpenBtn) {
-                const path = inspectOpenBtn.getAttribute("data-sf-inspector-open");
-                const row = state.panes[paneId].visibleRows.find((item) => item.entry.path === path);
-                if (row) {
-                    const inspectorScope = inspectOpenBtn.closest("[data-sf-columns-inspector]") ?? refs.contentHost;
-                    const selectEl = /** @type {HTMLSelectElement | null} */ (
+            const inspectOpenButton = target?.closest?.("[data-sf-inspector-open]");
+            if (inspectOpenButton) {
+                const entry = findVisibleEntry(
+                    state.panes[paneId],
+                    inspectOpenButton.getAttribute("data-sf-inspector-open")
+                );
+                if (entry) {
+                    const inspectorScope =
+                        inspectOpenButton.closest("[data-sf-columns-inspector]") ?? refs.contentHost;
+                    const selectElement = /** @type {HTMLSelectElement | null} */ (
                         inspectorScope.querySelector("[data-sf-opens-with]")
                     );
                     const chosenAppId =
-                        selectEl && typeof selectEl.value === "string" && selectEl.value.length > 0
-                            ? selectEl.value
+                        selectElement && typeof selectElement.value === "string" && selectElement.value.length > 0
+                            ? selectElement.value
                             : null;
-                    actions.menuActions.openEntry(paneId, row.entry, chosenAppId);
+                    actions.menuActions.openEntry(paneId, entry, chosenAppId);
                 }
                 return;
             }
             if (target?.closest?.("[data-sf-columns-inspector]")) {
                 return;
             }
-            const itemEl = target?.closest?.("[data-sf-entry-path]");
-            if (itemEl) {
-                const entryPath = itemEl.getAttribute("data-sf-entry-path");
-                actions.selectEntry(paneId, entryPath, {
-                    ctrlKey: Boolean(/** @type {MouseEvent} */ (event).ctrlKey || /** @type {MouseEvent} */ (event).metaKey),
-                    shiftKey: Boolean(/** @type {MouseEvent} */ (event).shiftKey),
+            const itemElement = target?.closest?.("[data-sf-entry-path]");
+            if (itemElement) {
+                const mouseEvent = /** @type {MouseEvent} */ (event);
+                actions.selectEntry(paneId, itemElement.getAttribute("data-sf-entry-path"), {
+                    ctrlKey: Boolean(mouseEvent.ctrlKey || mouseEvent.metaKey),
+                    shiftKey: Boolean(mouseEvent.shiftKey),
                 });
                 return;
             }
@@ -513,16 +301,15 @@ function bindContentDelegationListeners(options) {
             if (!target || target.closest("[data-sf-expand-dir]") || target.closest("[data-sf-columns-inspector]")) {
                 return;
             }
-            const itemEl = target.closest("[data-sf-entry-path]");
-            if (!itemEl) {
+            const itemElement = target.closest("[data-sf-entry-path]");
+            if (!itemElement) {
                 return;
             }
-            const entryPath = itemEl.getAttribute("data-sf-entry-path");
-            const row = state.panes[paneId].visibleRows.find((item) => item.entry.path === entryPath);
-            if (row) {
+            const entry = findVisibleEntry(state.panes[paneId], itemElement.getAttribute("data-sf-entry-path"));
+            if (entry) {
                 event.preventDefault();
                 actions.focusPane(paneId);
-                actions.menuActions.openEntry(paneId, row.entry, null);
+                actions.menuActions.openEntry(paneId, entry, null);
             }
         },
         { signal }
@@ -535,9 +322,9 @@ function bindContentDelegationListeners(options) {
             if (target?.closest?.("[data-sf-columns-inspector]")) {
                 return;
             }
-            const itemEl = target?.closest?.("[data-sf-entry-path]");
-            if (itemEl) {
-                actions.openEntryContextMenu(paneId, itemEl.getAttribute("data-sf-entry-path"), event);
+            const itemElement = target?.closest?.("[data-sf-entry-path]");
+            if (itemElement) {
+                actions.openEntryContextMenu(paneId, itemElement.getAttribute("data-sf-entry-path"), event);
                 return;
             }
             actions.openEmptyContextMenu(paneId, event);
@@ -559,9 +346,9 @@ function bindContentDelegationListeners(options) {
             if (target?.closest?.("[data-sf-expand-dir]") || target?.closest?.("[data-sf-columns-inspector]")) {
                 return;
             }
-            const itemEl = /** @type {HTMLElement | null} */ (target?.closest?.("[data-sf-entry-path]"));
-            if (itemEl) {
-                startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragController);
+            const itemElement = /** @type {HTMLElement | null} */ (target?.closest?.("[data-sf-entry-path]"));
+            if (itemElement) {
+                startEntryPointerDrag(pointerEvent, itemElement, paneId, state, dragController);
                 return;
             }
             startMarqueeSelection(pointerEvent, {
@@ -602,8 +389,8 @@ function bindSearchBarListeners(refs, paneId, actions, signal) {
 }
 
 /**
- * Checks whether the current drag session can legally drop into a directory target.
- * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
+ * Checks whether the current drag session can legally drop into a directory target in `O(session.items.length)`.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {UiPointerDragSnapshot} session Active drag session.
  * @returns {boolean}
  */
@@ -619,10 +406,10 @@ function canDropSessionIntoDirectory(state, session) {
     if (!sourcePane) {
         return canDropBase;
     }
-    const draggedSet = new Set(session.items);
     let includesFolder = false;
-    for (const row of sourcePane.visibleRows) {
-        if (row.entry.isDir && draggedSet.has(row.entry.path)) {
+    for (const itemPath of session.items) {
+        const entry = findVisibleEntry(sourcePane, itemPath);
+        if (entry?.isDir) {
             includesFolder = true;
             break;
         }
@@ -705,10 +492,10 @@ function findDropDirectoryInRoot(
     const bodyRect = scrollClips ? readBoundingRect(scrollContainer) : null;
     for (const candidate of candidates) {
         const insideScrollContainer = Boolean(scrollContainer && scrollContainer.contains(candidate));
-        if (insideScrollContainer && bodyRect && !isPointInside(bodyRect, pointerX, pointerY)) {
+        if (insideScrollContainer && bodyRect && !isPointInPositiveRect(bodyRect, pointerX, pointerY)) {
             continue;
         }
-        if (!isPointInside(readBoundingRect(candidate), pointerX, pointerY)) {
+        if (!isPointInPositiveRect(readBoundingRect(candidate), pointerX, pointerY)) {
             continue;
         }
         const targetPath = candidate.getAttribute("data-sf-drop-dir");
@@ -723,41 +510,6 @@ function findDropDirectoryInRoot(
         };
     }
     return null;
-}
-
-/**
- * Returns true when `rawTarget` is or resides inside a native interactive control such as a button or link.
- * @param {EventTarget | null | undefined} rawTarget Event target or active element.
- * @returns {boolean}
- */
-function isInteractiveControlTarget(rawTarget) {
-    const element = resolveEventElement(rawTarget ?? null);
-    if (!element) {
-        return false;
-    }
-    if (INTERACTIVE_CONTROL_TAGS.has(element.tagName)) {
-        return true;
-    }
-    return Boolean(element.closest?.("button, a, select, input, textarea, [role='button']"));
-}
-
-/**
- * Checks whether `(x, y)` lies inside a positive-area bounding rect.
- * @param {{ bottom: number, height: number, left: number, right: number, top: number, width: number } | null} rect Bounding rect.
- * @param {number} x Viewport X coordinate.
- * @param {number} y Viewport Y coordinate.
- * @returns {boolean}
- */
-function isPointInside(rect, x, y) {
-    return Boolean(
-        rect &&
-            rect.width > 0 &&
-            rect.height > 0 &&
-            x >= rect.left &&
-            x <= rect.right &&
-            y >= rect.top &&
-            y <= rect.bottom
-    );
 }
 
 /**
@@ -788,57 +540,15 @@ function isValidDirectoryDropTarget(targetPath, session, capabilities) {
 }
 
 /**
- * Resolves an event target to its nearest DOM `Element` (unwrapping `Text` nodes safely).
- * @param {EventTarget | null} rawTarget Incoming event target.
- * @returns {Element | null}
- */
-function resolveEventElement(rawTarget) {
-    if (!rawTarget || typeof rawTarget !== "object") {
-        return null;
-    }
-    const node = /** @type {Node} */ (rawTarget);
-    if (node.nodeType === 1) {
-        return /** @type {Element} */ (node);
-    }
-    const parent = node.parentNode;
-    return parent && parent.nodeType === 1 ? /** @type {Element} */ (parent) : null;
-}
-
-/**
- * Resolves the real scrollable element for one pane (`.sf-columns-list` in Columns mode, otherwise `refs.body`).
- * @param {import("./file_browser_pane_view.js").PaneDomRefs} refs Pane DOM refs.
- * @returns {HTMLElement}
- */
-function resolvePaneScrollContainer(refs) {
-    const columnsList = /** @type {HTMLElement | null} */ (
-        refs.contentHost?.querySelector?.(".sf-columns-list") ?? null
-    );
-    return columnsList ?? refs.body;
-}
-
-/**
- * Resolves the active target for a shortcut predicate from the event or document activeElement.
- * @param {KeyboardEvent | undefined} event Keyboard event.
- * @param {Document | undefined} documentObject Document reference.
- * @returns {EventTarget | null}
- */
-function resolveShortcutTarget(event, documentObject) {
-    if (event?.target) {
-        return event.target;
-    }
-    return documentObject?.activeElement ?? null;
-}
-
-/**
  * Starts a pointer drag session for the dragged entry (or entire active multi-selection).
  * @param {PointerEvent} pointerEvent Triggering pointerdown event.
- * @param {HTMLElement} itemEl Dragged item DOM element.
+ * @param {HTMLElement} itemElement Dragged item DOM element.
  * @param {ViewportPaneId} paneId Owning pane ID.
- * @param {import("./file_browser_controller.js").ExplorerRuntimeState} state Explorer state.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {UiPointerDragController} dragController Pointer drag controller.
  */
-function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragController) {
-    const entryPath = itemEl.getAttribute("data-sf-entry-path");
+function startEntryPointerDrag(pointerEvent, itemElement, paneId, state, dragController) {
+    const entryPath = itemElement.getAttribute("data-sf-entry-path");
     if (!entryPath) {
         return;
     }
@@ -846,8 +556,8 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
         return;
     }
     const paneState = state.panes[paneId];
-    const row = paneState.visibleRows.find((candidate) => candidate.entry.path === entryPath);
-    if (!row || row.entry.trashId !== null) {
+    const entry = findVisibleEntry(paneState, entryPath);
+    if (!entry || entry.trashId !== null) {
         return;
     }
     /** @type {Array<string>} */
@@ -855,27 +565,21 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
     if (!paneState.selection.selectedIds.has(entryPath) || paneState.selection.selectedIds.size <= 1) {
         items = [entryPath];
     } else {
-        /** @type {Array<string>} */
-        const visibleIds = [];
-        const rowByPath = new Map();
-        for (const candidate of paneState.visibleRows) {
-            visibleIds.push(candidate.entry.path);
-            rowByPath.set(candidate.entry.path, candidate.entry);
-        }
+        const visibleIds = getVisibleRowIds(paneState);
         items = state.ui.selection.getSelectedIds(paneState.selection, visibleIds).filter((path) => {
-            const entry = rowByPath.get(path);
-            return Boolean(entry) && entry.trashId === null;
+            const candidate = findVisibleEntry(paneState, path);
+            return Boolean(candidate) && candidate.trashId === null;
         });
     }
     if (items.length === 0) {
         return;
     }
-    const label = items.length === 1 ? row.entry.name : `${items.length} items`;
+    const label = items.length === 1 ? entry.name : `${items.length} items`;
 
     dragController.beginDrag(pointerEvent, {
         items,
         label,
-        sourceElement: itemEl,
+        sourceElement: itemElement,
         sourceZone: paneId,
     });
 }
@@ -891,7 +595,7 @@ function startEntryPointerDrag(pointerEvent, itemEl, paneId, state, dragControll
  *   paneId: ViewportPaneId,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
  *   signal: AbortSignal,
- *   state: import("./file_browser_controller.js").ExplorerRuntimeState,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  * }} options Marquee session dependencies.
  */
 function startMarqueeSelection(startEvent, options) {
@@ -907,7 +611,7 @@ function startMarqueeSelection(startEvent, options) {
         return;
     }
 
-    const scrollContainer = resolvePaneScrollContainer(refs);
+    const scrollContainer = getPaneScrollContainer(refs);
     const scrollClipRect = readBoundingRect(scrollContainer) ?? bodyRect;
     const baseSelectedIds = additive ? new Set(state.panes[paneId].selection.selectedIds) : null;
     const marqueeAbort = new AbortController();
