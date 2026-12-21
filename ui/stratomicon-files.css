@@ -815,6 +815,7 @@
 
 .sf-sidebar-pin-zone {
     min-height: 28px;
+    padding-bottom: 10px;
     border: 1px dashed transparent;
     border-radius: var(--radius-sm);
 }

@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * App Shell surface mounts, reactive Core/Shell event subscriptions, and mounted-view
- * render dispatchers for `stratomicon-files`.
+ * App Shell 7-surface mounts, cleanups, and mounted-view render dispatchers for `stratomicon-files`.
  */
 
 import {
@@ -19,27 +18,6 @@ import { buildPaneDom, disposePaneVirtualizer, renderPane, syncPaneSelectionDom 
 import { findVisibleEntry, getSelectedEntries, resolvePaneViewMode } from "./file_browser_state.js";
 import { EMPTY_STRING_SET, resolveEventElement } from "./file_browser_ui_helpers.js";
 
-const CORE_REFRESH_TOPICS = Object.freeze([
-    "core:document:created",
-    "core:document:deleted",
-    "core:document:moved",
-    "core:document:updated",
-    "core:entity:created",
-    "core:entity:deleted",
-    "core:entity:moved",
-    "core:entity:updated",
-    "core:file:changed",
-    "core:file:moved",
-    "core:folder:created",
-    "core:folder:deleted",
-    "core:folder:renamed",
-    "core:fs:changed",
-    "core:plugins:changed",
-    "core:resync",
-    "core:vault:closed",
-    "core:vault:opened",
-    "vault:opened",
-]);
 const LEFT_FOOTER_ID = "files-left-footer";
 const LEFT_PANEL_VIEW_ID = "files-places";
 const RIBBON_ACTION_ID = "files-ribbon";
@@ -79,7 +57,11 @@ export function registerShellContributions(deps) {
                 }),
             onExternalFileDrop: (payload) => controller.actions.handleExternalFileDrop(payload),
             onFocusPane(paneId) {
+                const changed = state.workspace.focusedPaneId !== paneId;
                 state.workspace.focusedPaneId = paneId;
+                if (changed) {
+                    controller.markSessionStateDirty();
+                }
                 renderChromeOnly();
             },
             order: 35,
@@ -193,6 +175,9 @@ export function renderChromeViews(documentObject, state) {
         renderSettingsState(state.settingsRefs, {
             capabilities: state.capabilities,
             config: state.config,
+            hostSessionState: state.hasHostSessionState
+                ? { enabled: state.isHostSessionStateEnabled() }
+                : null,
         });
     }
 }
@@ -238,148 +223,6 @@ export function renderMountedPane(documentObject, state, controller, paneId, glo
         viewMode: resolvePaneViewMode(state, paneId),
         visibleRows: paneState.visibleRows,
     });
-}
-
-/**
- * Subscribes to Core reactive topics and Shell split/focus/viewport lifecycle events.
- * @param {{
- *   controller: import("./file_browser_controller.js").FileExplorerController,
- *   disposers: Array<() => void>,
- *   dragController: UiPointerDragController,
- *   lifecycleSignal: AbortSignal,
- *   onViewportLeave?: () => void,
- *   overlays: UiOverlayService,
- *   recentlyMountedPanes: Set<ViewportPaneId>,
- *   renderChromeOnly: () => void,
- *   shell: ShellPluginApi,
- *   state: import("./file_browser_state.js").ExplorerRuntimeState,
- * }} deps Subscription dependencies.
- */
-export function subscribeToShellEvents(deps) {
-    const {
-        controller, disposers, dragController, lifecycleSignal, onViewportLeave,
-        overlays, recentlyMountedPanes, renderChromeOnly, shell, state,
-    } = deps;
-    for (const topic of CORE_REFRESH_TOPICS) {
-        if (topic === "core:vault:closed") {
-            disposers.push(
-                shell.on(topic, () => {
-                    if (state.capabilities.mode !== "vault") {
-                        return;
-                    }
-                    controller.resetForVaultChange({ clearPlaces: true, resetTabsToRoot: true });
-                    controller.syncAllViews();
-                })
-            );
-        } else if (topic === "core:vault:opened" || topic === "vault:opened") {
-            disposers.push(
-                shell.on(topic, () => {
-                    if (state.capabilities.mode === "vault") {
-                        controller.resetForVaultChange({ clearPlaces: false, resetTabsToRoot: true });
-                    }
-                    controller.scheduleRefresh();
-                })
-            );
-        } else if (topic === "core:fs:changed") {
-            disposers.push(shell.on(topic, (envelope) => controller.handleFsChangedEvent(envelope)));
-        } else {
-            disposers.push(shell.on(topic, controller.scheduleRefresh));
-        }
-    }
-    disposers.push(
-        shell.on("core:config:changed", () => {
-            void controller.loadConfigOptions().then(() => {
-                if (lifecycleSignal.aborted) {
-                    return;
-                }
-                if (!controller.isActiveOwner()) {
-                    state.dirtyWhileInactive = true;
-                    return;
-                }
-                void controller.refreshAllPanes();
-            });
-        })
-    );
-    disposers.push(
-        shell.on("viewport:changed", () => {
-            if (!controller.isActiveOwner()) {
-                dragController.cancel();
-                overlays.closeAll();
-                onViewportLeave?.();
-                return;
-            }
-            const needsDirtyFlush = state.dirtyWhileInactive;
-            state.dirtyWhileInactive = false;
-            if (state.workspace.split && typeof shell.setViewportSplit === "function" && !shell.isViewportSplit?.()) {
-                const restored = shell.setViewportSplit(true, {
-                    focusPane: state.workspace.focusedPaneId,
-                });
-                if (!restored) {
-                    state.ui.splitWorkspace.closeSplit(state.workspace, "left");
-                    void controller.releaseRightPaneResources();
-                }
-                controller.syncShellTabs();
-                if (needsDirtyFlush || !recentlyMountedPanes.has("left")) {
-                    void controller.refreshAllPanes();
-                }
-                return;
-            }
-            if (
-                state.config.startSplit &&
-                !state.startSplitApplied &&
-                !state.sessionRestoreApplied &&
-                !state.workspace.split
-            ) {
-                state.startSplitApplied = true;
-                void controller.actions.menuActions.toggleSplit();
-                return;
-            }
-            controller.syncShellTabs();
-            if (needsDirtyFlush || !recentlyMountedPanes.has("left")) {
-                void controller.refreshAllPanes();
-            } else if (state.workspace.split && !recentlyMountedPanes.has("right")) {
-                void controller.refreshPane("right");
-            }
-        })
-    );
-    disposers.push(
-        shell.on("viewport:split-changed", (rawPayload) => {
-            if (!controller.isActiveOwner()) {
-                return;
-            }
-            const payload = /** @type {{ focusedPaneId?: ViewportPaneId, split?: boolean } | null} */ (rawPayload);
-            if (payload?.split === true) {
-                const openedSplit = !state.workspace.split;
-                if (openedSplit) {
-                    state.ui.splitWorkspace.openSplit(state.workspace);
-                }
-                if (payload.focusedPaneId === "left" || payload.focusedPaneId === "right") {
-                    state.workspace.focusedPaneId = payload.focusedPaneId;
-                }
-                if (openedSplit || !recentlyMountedPanes.has("right")) {
-                    controller.syncShellTabs();
-                    void controller.refreshPane("right");
-                }
-                renderChromeOnly();
-            } else if (payload?.split === false && state.workspace.split) {
-                state.ui.splitWorkspace.closeSplit(state.workspace, "left");
-                void controller.releaseRightPaneResources();
-                controller.syncAllViews();
-            }
-        })
-    );
-    disposers.push(
-        shell.on("viewport:focus-changed", (rawPayload) => {
-            if (!controller.isActiveOwner()) {
-                return;
-            }
-            const payload = /** @type {{ paneId?: ViewportPaneId } | null} */ (rawPayload);
-            if (payload?.paneId === "left" || payload?.paneId === "right") {
-                state.workspace.focusedPaneId = payload.paneId;
-                renderChromeOnly();
-            }
-        })
-    );
 }
 
 /**
@@ -647,7 +490,13 @@ function mountSettingsSurface(container, documentObject, state, controller) {
     const refs = buildSettingsDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.settingsRefs = refs;
-    renderSettingsState(refs, { capabilities: state.capabilities, config: state.config });
+    renderSettingsState(refs, {
+        capabilities: state.capabilities,
+        config: state.config,
+        hostSessionState: state.hasHostSessionState
+            ? { enabled: state.isHostSessionStateEnabled() }
+            : null,
+    });
 
     refs.sortSelect.addEventListener("change", () => void controller.actions.setSortBy(refs.sortSelect.value), listenerOptions);
     refs.viewModeSelect.addEventListener("change", () => void controller.actions.setViewMode(refs.viewModeSelect.value), listenerOptions);

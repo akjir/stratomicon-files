@@ -1263,3 +1263,39 @@ test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, a
     };
     assert.equal(getExplorerTabState(undefinedModeTab).viewMode, null);
 });
+
+test("normalizeConfigOptions accepts STRAT-CONFIG 0.8.0 single-string projections for pinned_paths and hidden_places", () => {
+    const posixSingle = normalizeConfigOptions({
+        hidden_places: "/home/stefan/Pictures",
+        pinned_paths: "/home/stefan/Work",
+    });
+    assert.deepEqual(posixSingle.pinnedPaths, ["/home/stefan/Work"]);
+    assert.deepEqual(posixSingle.hiddenPlaces, ["/home/stefan/Pictures"]);
+
+    const windowsSingle = normalizeConfigOptions({
+        hidden_places: "C:\\Users\\Stefan\\Music",
+        pinned_paths: "D:\\Projects",
+    });
+    assert.deepEqual(windowsSingle.pinnedPaths, ["D:\\Projects"]);
+    assert.deepEqual(windowsSingle.hiddenPlaces, ["C:\\Users\\Stefan\\Music"]);
+
+    const vaultSingle = normalizeConfigOptions({
+        hidden_places: "archive",
+        pinned_paths: "projects/2026",
+    });
+    assert.deepEqual(vaultSingle.pinnedPaths, ["projects/2026"]);
+    assert.deepEqual(vaultSingle.hiddenPlaces, ["archive"]);
+
+    // Unsafe, empty, oversized, and non-string scalar values must still be rejected cleanly.
+    const oversizedPath = `/${"a".repeat(512)}`;
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: "" }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: "../escape" }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: "/home/stefan/../etc" }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: ".stratomicon/config.nom" }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: "/home/stefan/\u202Eevil" }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: "/home/\uD800bad" }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: oversizedPath }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ pinned_paths: 42 }).pinnedPaths, []);
+    assert.deepEqual(normalizeConfigOptions({ hidden_places: true }).hiddenPlaces, []);
+    assert.deepEqual(normalizeConfigOptions({ hidden_places: { path: "/home/a" } }).hiddenPlaces, []);
+});

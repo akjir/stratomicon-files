@@ -225,6 +225,15 @@ onExternalFileDrop?: (payload: {
 }) => void;
 ```
 
+### 4.5 Per-Vault Workspace Session State (`context.state`) and Split Divider Ratio (`frontend/shell_session_state.js`, `frontend/shell_viewport.js`)
+
+Stratomicon injects a frozen per-vault `context.state` capability API (`PluginStateApi`: `registerProvider`, `markDirty`, `load`, `save`, `clear`, `isEnabled`, `runRestore`) into every active UI plugin with zero extra manifest permissions, governed per vault by **Settings -> General -> Restore workspace state** (`app.restore_workspace_state`) and **Reset saved state**:
+
+- External plugin entries are persisted in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`, bounded to `64 KiB` UTF-8 JSON and max JSON depth `16` per plugin.
+- Shell exposes `shell.getViewportLayout().splitRatio`, `shell.setViewportSplit(split, { focusPane, ratio })`, `shell.getVaultEpoch()`, and reserved events `viewport:split-ratio-changed` (`{ pluginId, ratio, viewportId }`) and `session-state:changed` (`{ enabled }`).
+- `context.ui.splitWorkspace` exposes `serializeSplitWorkspace` and `hydrateSplitWorkspace` (`frontend/stratomicon-ui/split_workspace_codec.js`) for schema-versioned tab/history persistence and reconciliation.
+- Ambient host type definitions live in Stratomicon `frontend/types/*.d.ts` (mirrored in `types/stratomicon-plugin.d.ts`).
+
 ## 5. Shared UI Kit Integration (`stratomicon-ui` / `context.ui`, `STRAT-UIKIT 0.1.0-draft`)
 
 The eight reusable UI kit modules live inside Stratomicon under `frontend/stratomicon-ui/` (`STRATOMICON_UI`, `version: "1.0.0"`) with companion stylesheet `frontend/stratomicon-ui/stratomicon-ui.css` linked in `frontend/index.html` and injected as deeply frozen `context.ui` across UI plugins, `.nom` handlers, and file handlers (see [ADR 0003](../decisions/0003-host-provided-stratomicon-ui.md)):
@@ -234,7 +243,7 @@ The eight reusable UI kit modules live inside Stratomicon under `frontend/strato
 | `components.js` | `context.ui.components` | Composable safe-DOM `STRAT-UI` widgets (`createSurface`, `createCard`, `createFramedCard`, `createButton`, `createIconButton`, `createInput`, `createSelect`, `createTextarea`, `createToggle`, `createField`, `createBadge`, `createBanner`, `createToolbar`, `createSection`, `createListRow`, `createEmptyState`). | Settings cards, framed block cards, forms, and action buttons |
 | `dom_helpers.js` | `context.ui.dom` | Safe DOM factories, class composition (`composeClasses`), child mounting, SVG namespace builder (`stroke-width: 1.8`), `<kbd>` badges, editable-target check, bounding-rect helper. | `workspace_dom.js`, `shell_icons.js` |
 | `theme_helpers.js` | `context.ui.theme` | Frozen Tier 2 `UI_TOKENS`, `UI_Z_INDEX` ceilings, live computed theme readers (`getActiveTheme`, `readToken`, `readThemeSnapshot`, `tokenVar`), and validated plugin scoping (`createStyleScope`). | Theme token helpers and scoped plugin stylesheets |
-| `split_workspace.js` | `context.ui.splitWorkspace` | Domain-agnostic dual-pane `left`/`right` tab state (`key`/`data` locations, plugin-owned `tab.state`, `getHistoryState`/`setHistoryState`, `closeOtherTabs`, `mapTab`, `onMoveTab`, empty-pane collapse with right-to-left promotion). | `workspace_model.js`, `workspace_pane_state.js`, `navigation_controller.js` |
+| `split_workspace.js` | `context.ui.splitWorkspace` | Domain-agnostic dual-pane `left`/`right` tab state (`key`/`data` locations, plugin-owned `tab.state`, `getHistoryState`/`setHistoryState`, `serializeSplitWorkspace`/`hydrateSplitWorkspace`, `closeOtherTabs`, `mapTab`, `onMoveTab`, empty-pane collapse with right-to-left promotion). | `workspace_model.js`, `workspace_pane_state.js`, `navigation_controller.js` |
 | `selection_engine.js` | `context.ui.selection` | Multi-select state machine (`Click`, `Shift+Click`, `Ctrl+Click`, `Ctrl+Space`, `Ctrl+A`, ordered `getSelectedIds`, cursor move without selection change, marquee box hit-test). | Future multi-file selection in `app-base` explorer |
 | `pointer_drag.js` | `context.ui.pointerDrag` | Pointer-capture drag controller with threshold, floating multi-item ghost, reorder default + opt-in `enableCopyMode` Move vs Ctrl-Copy mode, `sourceZone`, edge auto-scroll, Escape cancel, and click suppression. | Generalizes `app-base`'s `file_tree_drag.js` |
 | `overlay_service.js` | `context.ui.overlays` | Unified Dialog / Prompt / Confirm / Choice (`{ actionId, applyToAll }`) / Popover / Shortcuts Modal facade delegating to `shell.showDialog`/`shell.showPopover` when present and falling back to safe DOM overlays. | Quick Switcher, confirm dialogs, future shortcut cheatsheets |

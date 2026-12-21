@@ -2383,3 +2383,283 @@ test("split/tab rollback, external split hydration, out-of-order unmount safety,
     assert.equal(failingRegSystem.harness.registered.leftFooters.length, 0, "left footer must be disposed on throw");
     assert.equal(failingRegSystem.harness.registered.rightViews.length, 0, "right view must be disposed on throw");
 });
+
+test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-CONFIG single-string projection, core:config:changed, read-only mode, and stale config reads", async (testContext) => {
+    testContext.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const entriesByDir = new Map([
+        [
+            "/home/stefan",
+            [
+                makeSystemEntry("/home/stefan", "projects", { isDir: true }),
+                makeSystemEntry("/home/stefan", "music", { isDir: true }),
+                makeSystemEntry("/home/stefan", "videos", { isDir: true }),
+                makeSystemEntry("/home/stefan", "alpha.txt", { isDir: false }),
+            ],
+        ],
+    ]);
+    const system = createSystemHarness({ entriesByDir });
+    const { configStore, context, emitEvent } = system.harness;
+
+    // Simulate Stratomicon Core STRAT-CONFIG 0.8.0: 1-element string lists project as scalar strings
+    // and every config mutation emits core:config:changed.
+    const projectStratConfigValue = (value) =>
+        Array.isArray(value) && value.length === 1 && typeof value[0] === "string"
+            ? value[0]
+            : Array.isArray(value)
+              ? [...value]
+              : value;
+    context.config.setOption = async (key, value) => {
+        configStore.set(key, projectStratConfigValue(value));
+        emitEvent("core:config:changed", {
+            event: { keys: [key], scope: { kind: "plugin", name: "stratomicon-files" }, type: "config_changed" },
+        });
+        return Object.fromEntries(configStore.entries());
+    };
+    context.config.removeOption = async (key) => {
+        configStore.delete(key);
+        emitEvent("core:config:changed", {
+            event: { keys: [key], scope: { kind: "plugin", name: "stratomicon-files" }, type: "config_changed" },
+        });
+        return Object.fromEntries(configStore.entries());
+    };
+
+    const handle = await activate(context);
+    testContext.after(() => handle.dispose());
+    const documentObject = context.documentObject;
+    const leftPanelHost = documentObject.createElement("div");
+    documentObject.body.appendChild(leftPanelHost);
+    system.harness.registered.leftViews[0].mount(leftPanelHost);
+    context.shell.activateViewport(VIEWPORT_ID);
+    await flushImmediate();
+
+    const pinnedHeading = leftPanelHost.querySelector("[data-sf-pinned-heading]");
+    const pinnedList = leftPanelHost.querySelector("[data-sf-pinned-list]");
+    assert.ok(pinnedHeading && pinnedList);
+    pinnedHeading.setBoundingRect({ bottom: 124, height: 24, left: 0, right: 180, top: 100, width: 180 });
+    pinnedList.setBoundingRect({ bottom: 220, height: 96, left: 0, right: 180, top: 124, width: 180 });
+
+    const getPinnedDomPaths = () =>
+        pinnedList.querySelectorAll("[data-sf-pinned-path]").map((node) => node.getAttribute("data-sf-pinned-path"));
+
+    // 1. Dragging first folder onto empty PINNED survives STRAT-CONFIG scalar projection + core:config:changed.
+    const projectsRow = system.harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    assert.ok(projectsRow);
+    projectsRow.dispatchEvent({ button: 0, clientX: 360, clientY: 150, pointerId: 41, type: "pointerdown" });
+    documentObject.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 41, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 41, type: "pointerup" });
+    testContext.mock.timers.tick(300);
+    await flushImmediate();
+    assert.equal(configStore.get("pinned_paths"), "/home/stefan/projects");
+    assert.deepEqual(
+        getPinnedDomPaths(),
+        ["/home/stefan/projects"],
+        "dragging first folder onto PINNED must stay pinned after STRAT-CONFIG single-string reload"
+    );
+
+    // 2. Pinning a second folder via Ctrl+P adds it alongside the first pin.
+    const musicRow = system.harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/music"]');
+    assert.ok(musicRow);
+    musicRow.click();
+    await flushImmediate();
+    documentObject.dispatchEvent({ ctrlKey: true, key: "p", type: "keydown" });
+    await flushImmediate();
+    assert.deepEqual(configStore.get("pinned_paths"), ["/home/stefan/projects", "/home/stefan/music"]);
+    assert.deepEqual(
+        getPinnedDomPaths(),
+        ["/home/stefan/projects", "/home/stefan/music"],
+        "Ctrl+P must append a second pin alongside the existing single-string pin"
+    );
+
+    // 3. Context menu Unpin down to 1 pin keeps the remaining pin intact; context menu Pin re-adds it.
+    const musicRowAfter = system.harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/music"]');
+    assert.ok(musicRowAfter);
+    musicRowAfter.dispatchEvent({ clientX: 360, clientY: 180, type: "contextmenu" });
+    await flushImmediate();
+    const unpinItem = system.harness.contextMenus.at(-1)?.items.find((item) => item.label === "Unpin");
+    assert.ok(unpinItem, "pinned folder context menu must expose Unpin");
+    unpinItem.onSelect();
+    await flushImmediate();
+    assert.equal(configStore.get("pinned_paths"), "/home/stefan/projects");
+    assert.deepEqual(
+        getPinnedDomPaths(),
+        ["/home/stefan/projects"],
+        "unpinning down to 1 pin must retain the remaining pin after core:config:changed"
+    );
+
+    const videosRow = system.harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/videos"]');
+    assert.ok(videosRow);
+    videosRow.dispatchEvent({ clientX: 360, clientY: 200, type: "contextmenu" });
+    await flushImmediate();
+    const pinItem = system.harness.contextMenus.at(-1)?.items.find((item) => item.label === "Pin");
+    assert.ok(pinItem, "unpinned folder context menu must expose Pin");
+    pinItem.onSelect();
+    await flushImmediate();
+    assert.deepEqual(configStore.get("pinned_paths"), ["/home/stefan/projects", "/home/stefan/videos"]);
+    assert.deepEqual(
+        getPinnedDomPaths(),
+        ["/home/stefan/projects", "/home/stefan/videos"],
+        "context menu Pin must persist and render pinned folder"
+    );
+
+    // 4. Hiding 1 sidebar place also survives single-string STRAT-CONFIG round-trip.
+    const placesList = leftPanelHost.querySelector("[data-sf-places-list]");
+    const docsPlace = placesList?.querySelector('[data-sf-place-path="/home/stefan/Documents"]');
+    assert.ok(docsPlace);
+    docsPlace.dispatchEvent({ clientX: 50, clientY: 60, type: "contextmenu" });
+    await flushImmediate();
+    const hideItem = system.harness.contextMenus.at(-1)?.items.find((item) => item.label === "Hide");
+    assert.ok(hideItem);
+    hideItem.onSelect();
+    await flushImmediate();
+    assert.equal(configStore.get("hidden_places"), "/home/stefan/Documents");
+    assert.equal(
+        placesList.querySelector('[data-sf-place-path="/home/stefan/Documents"]'),
+        null,
+        "hiding 1 sidebar place must stay hidden after single-string core:config:changed reload"
+    );
+
+    // 5. Stale in-flight config.get resolving while a newer local pin write is still pending must not overwrite it.
+    const staleReadGate = makeDeferred();
+    const pendingWriteGate = makeDeferred();
+    const originalConfigGet = context.config.get;
+    const originalSetOption = context.config.setOption;
+    let interceptFirstGet = true;
+    let interceptFirstSet = true;
+    context.config.get = async (scope, key = null) => {
+        if (interceptFirstGet) {
+            interceptFirstGet = false;
+            return await staleReadGate.promise;
+        }
+        return originalConfigGet(scope, key);
+    };
+    context.config.setOption = async (key, value) => {
+        if (interceptFirstSet) {
+            interceptFirstSet = false;
+            await pendingWriteGate.promise;
+        }
+        return originalSetOption(key, value);
+    };
+    emitEvent("core:config:changed", {
+        event: { keys: ["pinned_paths"], scope: { kind: "plugin", name: "stratomicon-files" }, type: "config_changed" },
+    });
+    const musicRowForRace = system.harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/music"]');
+    assert.ok(musicRowForRace);
+    musicRowForRace.click();
+    await flushImmediate();
+    documentObject.dispatchEvent({ ctrlKey: true, key: "p", type: "keydown" });
+    await flushImmediate();
+    staleReadGate.resolve({ hidden_places: "/home/stefan/Documents", pinned_paths: "/home/stefan/projects" });
+    await flushImmediate();
+    assert.deepEqual(
+        getPinnedDomPaths(),
+        ["/home/stefan/projects", "/home/stefan/videos", "/home/stefan/music"],
+        "stale in-flight config.get resolving before pending write finishes must not overwrite local pin state"
+    );
+    pendingWriteGate.resolve();
+    await flushImmediate();
+    context.config.get = originalConfigGet;
+    context.config.setOption = originalSetOption;
+    assert.deepEqual(
+        getPinnedDomPaths(),
+        ["/home/stefan/projects", "/home/stefan/videos", "/home/stefan/music"],
+        "committed local pin write must remain intact after post-write core:config:changed"
+    );
+    handle.dispose();
+
+    // 6. Startup with pre-existing STRAT-CONFIG scalar pinned_paths and hidden_places restores both cleanly.
+    const startupSystem = createSystemHarness({
+        entriesByDir,
+        initialConfig: {
+            hidden_places: "/home/stefan/Documents",
+            pinned_paths: "/home/stefan/projects",
+        },
+    });
+    const startupHandle = await activate(startupSystem.harness.context);
+    testContext.after(() => startupHandle.dispose());
+    const startupDoc = startupSystem.harness.context.documentObject;
+    const startupLeftHost = startupDoc.createElement("div");
+    startupDoc.body.appendChild(startupLeftHost);
+    startupSystem.harness.registered.leftViews[0].mount(startupLeftHost);
+    startupSystem.harness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushImmediate();
+    assert.ok(
+        startupLeftHost.querySelector('[data-sf-pinned-path="/home/stefan/projects"]'),
+        "startup must restore single-string pinned_paths from config.nom"
+    );
+    assert.equal(
+        startupLeftHost.querySelector("[data-sf-places-list]")?.querySelector('[data-sf-place-path="/home/stefan/Documents"]'),
+        null,
+        "startup must honor single-string hidden_places from config.nom"
+    );
+    startupHandle.dispose();
+
+    // 7. Read-only System-FS mode (system_fs:read only) still allows dragging unpinned folders to PINNED,
+    // while keeping file drags disabled.
+    const readOnlySystemFs = {
+        getCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: false,
+                canRead: true,
+                canRecents: true,
+                canTrash: false,
+                canWatch: false,
+                canWrite: false,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            return {
+                entries: [
+                    makeSystemEntry(dirPath, "projects", { isDir: true }),
+                    makeSystemEntry(dirPath, "readme.txt", { isDir: false }),
+                ],
+                parentPath: "/",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+        },
+    };
+    const roHarness = createMockPluginContext({ systemFs: readOnlySystemFs });
+    const roHandle = await activate(roHarness.context);
+    testContext.after(() => roHandle.dispose());
+    const roDoc = roHarness.context.documentObject;
+    const roLeftHost = roDoc.createElement("div");
+    roDoc.body.appendChild(roLeftHost);
+    roHarness.registered.leftViews[0].mount(roLeftHost);
+    roHarness.context.shell.activateViewport(VIEWPORT_ID);
+    await flushImmediate();
+
+    const roPinnedList = roLeftHost.querySelector("[data-sf-pinned-list]");
+    assert.ok(roPinnedList);
+    roPinnedList.setBoundingRect({ bottom: 220, height: 96, left: 0, right: 180, top: 124, width: 180 });
+
+    const roFileRow = roHarness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/readme.txt"]');
+    const roFolderRow = roHarness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    assert.ok(roFileRow && roFolderRow);
+
+    roFileRow.dispatchEvent({ button: 0, clientX: 360, clientY: 180, pointerId: 51, type: "pointerdown" });
+    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 51, type: "pointermove" });
+    assert.equal(roDoc.body.classList.contains("skit-is-dragging"), false, "read-only file must not start drag");
+    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 51, type: "pointerup" });
+
+    roFolderRow.dispatchEvent({ button: 0, clientX: 360, clientY: 150, pointerId: 52, type: "pointerdown" });
+    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 52, type: "pointermove" });
+    assert.equal(roDoc.body.classList.contains("skit-is-dragging"), true, "read-only unpinned folder must allow drag-to-pin");
+    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 52, type: "pointerup" });
+    testContext.mock.timers.tick(300);
+    await flushImmediate();
+    assert.deepEqual(
+        roHarness.configStore.get("pinned_paths"),
+        ["/home/stefan/projects"],
+        "dragging an unpinned folder onto PINNED in read-only mode must pin it"
+    );
+    assert.ok(roLeftHost.querySelector('[data-sf-pinned-path="/home/stefan/projects"]'));
+    roHandle.dispose();
+});

@@ -3,8 +3,8 @@
 
 /**
  * Ambient TypeScript type contracts for Stratomicon external plugin UI modules.
- * Mirrors Stratomicon `frontend/contracts.d.ts` (`STRAT-PLUGIN 0.3.0`, `STRAT-UIKIT 0.1.0-draft`,
- * vertical viewport split, pane-aware tabs, and desktop System-FS host APIs).
+ * Mirrors Stratomicon `frontend/types/*.d.ts` (`STRAT-PLUGIN 0.3.0`, `STRAT-UIKIT 0.1.0-draft`,
+ * per-vault workspace session state, vertical viewport split, pane-aware tabs, and desktop System-FS host APIs).
  */
 
 interface PlatformCapabilities {
@@ -32,6 +32,7 @@ interface VaultFileEntry {
 
 interface VaultSnapshot {
     documents: unknown[];
+    entities?: unknown[];
     files: VaultFileEntry[];
     folders: string[];
     stats: {
@@ -96,10 +97,35 @@ interface PluginFilesApi {
     }>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<{
         folders: string[];
-        movedDocumentCount: number;
+        movedDocumentCount?: number;
+        movedEntityCount?: number;
         newRelativePath: string;
         oldRelativePath: string;
     }>;
+}
+
+interface WorkspaceStateEntry {
+    data: unknown;
+    updatedUtc: string | null;
+    version: number;
+}
+
+interface PluginStateProvider {
+    autoRestore?: boolean;
+    capture: () => unknown;
+    resetToDefault?: () => Promise<void> | void;
+    restore: (saved: { data: unknown; version: number }) => Promise<boolean | void> | boolean | void;
+    version?: number;
+}
+
+interface PluginStateApi {
+    clear: () => Promise<boolean>;
+    isEnabled: () => boolean;
+    load: () => Promise<WorkspaceStateEntry | null>;
+    markDirty: () => void;
+    registerProvider: (provider: PluginStateProvider) => () => void;
+    runRestore: () => Promise<boolean>;
+    save: (data: unknown, options?: { immediate?: boolean; version?: number }) => Promise<boolean>;
 }
 
 interface PluginLogApi {
@@ -349,6 +375,7 @@ interface ShellViewportPaneMountContext {
 interface ShellViewportLayout {
     focusedPaneId: ViewportPaneId;
     split: boolean;
+    splitRatio?: number;
     viewportId: string | null;
 }
 
@@ -391,6 +418,7 @@ interface ShellPluginApi {
     getFocusedViewportPane?: () => ViewportPaneId;
     getPlatformCapabilities?: () => PlatformCapabilities | null;
     getTheme: () => string;
+    getVaultEpoch?: () => number;
     getVaultSnapshot: () => VaultSnapshot | null;
     getViewportLayout?: () => ShellViewportLayout;
     isContextMenuOpen?: () => boolean;
@@ -452,6 +480,7 @@ interface ShellPluginApi {
         pane?: ViewportPaneId;
     }) => () => void;
     registerViewport: (spec: {
+        canRestore?: () => boolean;
         default?: boolean;
         id: string;
         mount: (
@@ -494,6 +523,7 @@ interface ShellPluginContext {
     plugin: PluginDescriptor;
     shell: ShellPluginApi;
     readonly signal?: AbortSignal;
+    state?: Readonly<PluginStateApi>;
     systemFs?: Readonly<SystemFsHostApi>;
     transport: Readonly<ScopedPluginTransport>;
     ui: Readonly<StratomiconUiApi>;
@@ -1020,6 +1050,23 @@ interface UiSplitWorkspaceTabCallbacks {
     onNewTab: (paneId: ViewportPaneId) => void;
 }
 
+interface UiSerializedWorkspaceTab {
+    history: UiWorkspaceLocation[];
+    historyIndex: number;
+    location: UiWorkspaceLocation;
+    state: Record<string, unknown>;
+}
+
+interface UiSerializedSplitWorkspace {
+    focusedPaneId: ViewportPaneId;
+    panes: {
+        left: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
+        right: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
+    };
+    split: boolean;
+    version: 1;
+}
+
 interface UiSplitWorkspaceState {
     defaultLocation: UiWorkspaceLocation;
     focusedPaneId: ViewportPaneId;
@@ -1174,6 +1221,19 @@ interface StratomiconUiSplitWorkspaceApi {
     ) => UiWorkspacePaneTabState | null;
     goBack: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
     goForward: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
+    hydrateSplitWorkspace: (
+        rawSnapshot: unknown,
+        defaultLocation: UiWorkspaceLocationInput,
+        options?:
+            | (UiSplitWorkspaceOptions & {
+                  hydrateTabState?: (
+                      rawState: Record<string, unknown>,
+                      location: UiWorkspaceLocation
+                  ) => Record<string, unknown>;
+                  reconcileLocation?: (location: UiWorkspaceLocation) => UiWorkspaceLocation | null;
+              })
+            | null
+    ) => UiSplitWorkspaceState | null;
     moveTab: (
         workspace: UiSplitWorkspaceState,
         moveRequest: ShellTabMoveRequest
@@ -1193,6 +1253,19 @@ interface StratomiconUiSplitWorkspaceApi {
         paneId: ViewportPaneId,
         location?: UiWorkspaceLocationInput | null
     ) => UiWorkspaceTab;
+    serializeSplitWorkspace: (
+        workspace: UiSplitWorkspaceState,
+        serializeOptions?: {
+            serializeLocationData?: (
+                data: Record<string, unknown>,
+                location: UiWorkspaceLocation
+            ) => Record<string, unknown>;
+            serializeTabState?: (
+                state: Record<string, unknown>,
+                location: UiWorkspaceLocation
+            ) => Record<string, unknown>;
+        } | null
+    ) => UiSerializedSplitWorkspace;
     setHistoryState: (
         workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,

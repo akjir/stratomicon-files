@@ -35,6 +35,35 @@ const SESSION_WRITE_EPOCHS = new WeakMap();
 export const SESSION_SAVE_DEBOUNCE_MS = 250;
 
 /**
+ * Applies validated legacy `config.nom` session restoration when host `context.state` is unavailable.
+ * @param {SessionRuntime & { isActiveOwner: () => boolean }} runtime Controller session runtime context.
+ * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
+ * @param {UiWorkspaceLocation} homeLocation Default home location fallback.
+ * @param {(desiredSplit: boolean, focusTarget: ViewportPaneId) => boolean} syncSplit Shell split synchronizer.
+ * @returns {Promise<boolean>}
+ */
+export async function applyLegacySessionRestore(runtime, adapter, homeLocation, syncSplit) {
+    const { isActiveOwner, lifecycleSignal, state } = runtime;
+    const restoredSession = await resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal);
+    if (lifecycleSignal.aborted) {
+        return false;
+    }
+    state.ui.splitWorkspace.navigateTab(state.workspace, "left", restoredSession.leftLocation, { replaceHistory: true });
+    if (restoredSession.shouldSplit) {
+        state.ui.splitWorkspace.openSplit(state.workspace, restoredSession.rightLocation ?? homeLocation);
+        state.workspace.focusedPaneId = "left";
+        state.startSplitApplied = true;
+        state.sessionRestoreApplied = true;
+        if (isActiveOwner() && !syncSplit(true, "left")) {
+            state.ui.splitWorkspace.closeSplit(state.workspace, "left");
+        }
+    } else if (restoredSession.restored) {
+        state.sessionRestoreApplied = true;
+    }
+    return true;
+}
+
+/**
  * Clears pending session save timers, resets in-memory session fields, and clears persisted session keys.
  * @param {SessionRuntime} runtime Controller session runtime context.
  */
@@ -333,12 +362,20 @@ export async function resolveValidatedSessionRestore(adapter, state, homeLocatio
 }
 
 /**
- * Debounces persistence of active directory locations and split state when `restore_session` is enabled.
+ * Marks host workspace session state dirty (when `context.state` is available) or debounces
+ * legacy `config.nom` session persistence when `restore_session` is enabled.
  * @param {SessionRuntime} runtime Controller session runtime context.
  */
 export function scheduleSessionPersist(runtime) {
-    const { lifecycleSignal, state } = runtime;
-    if (!state.config.restoreSession || lifecycleSignal.aborted) {
+    const { lifecycleSignal, markHostStateDirty, state } = runtime;
+    if (lifecycleSignal.aborted || state.restoringSession) {
+        return;
+    }
+    if (state.hasHostSessionState) {
+        markHostStateDirty?.();
+        return;
+    }
+    if (!state.config.restoreSession) {
         return;
     }
     if (state.sessionSaveTimerId !== null) {
@@ -394,6 +431,47 @@ export async function toggleSidebarPin(runtime, directoryPath) {
     if (nextPins !== null) {
         runtime.state.config.pinnedPaths = nextPins;
         await persistPlacesOptionAndRefresh(runtime, OPTION_PINNED_PATHS, nextPins);
+    }
+}
+
+/**
+ * Verifies that `directoryPath` exists as a directory via `adapter.statPath`, falling back to `adapter.listDirectory`.
+ * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
+ * @param {string} directoryPath Candidate restored directory path.
+ * @param {"system" | "vault"} mode Active filesystem mode.
+ * @param {AbortSignal} lifecycleSignal Lifecycle abort signal.
+ * @returns {Promise<boolean>}
+ */
+export async function verifyDirectoryExists(adapter, directoryPath, mode, lifecycleSignal) {
+    if (lifecycleSignal.aborted || typeof directoryPath !== "string" || directoryPath.length === 0) {
+        return false;
+    }
+    if (typeof adapter?.statPath === "function") {
+        try {
+            const statted = await adapter.statPath(directoryPath);
+            if (lifecycleSignal.aborted) {
+                return false;
+            }
+            if (statted !== null && statted !== undefined) {
+                return statted.isDir === true;
+            }
+            if (mode === "vault") {
+                return false;
+            }
+        } catch {
+            if (lifecycleSignal.aborted || mode === "vault") {
+                return false;
+            }
+        }
+    }
+    if (typeof adapter?.listDirectory !== "function") {
+        return false;
+    }
+    try {
+        await adapter.listDirectory(directoryPath);
+        return !lifecycleSignal.aborted;
+    } catch {
+        return false;
     }
 }
 
@@ -521,47 +599,6 @@ function resolveRestoredLocation(validatedPath, homeLocation, capabilities) {
     return createExplorerLocation({ kind: "directory", path: validatedPath }, capabilities.homeLabel);
 }
 
-/**
- * Verifies that `directoryPath` exists as a directory via `adapter.statPath`, falling back to `adapter.listDirectory`.
- * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
- * @param {string} directoryPath Candidate restored directory path.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @param {AbortSignal} lifecycleSignal Lifecycle abort signal.
- * @returns {Promise<boolean>}
- */
-async function verifyDirectoryExists(adapter, directoryPath, mode, lifecycleSignal) {
-    if (lifecycleSignal.aborted || typeof directoryPath !== "string" || directoryPath.length === 0) {
-        return false;
-    }
-    if (typeof adapter?.statPath === "function") {
-        try {
-            const statted = await adapter.statPath(directoryPath);
-            if (lifecycleSignal.aborted) {
-                return false;
-            }
-            if (statted !== null && statted !== undefined) {
-                return statted.isDir === true;
-            }
-            if (mode === "vault") {
-                return false;
-            }
-        } catch {
-            if (lifecycleSignal.aborted || mode === "vault") {
-                return false;
-            }
-        }
-    }
-    if (typeof adapter?.listDirectory !== "function") {
-        return false;
-    }
-    try {
-        await adapter.listDirectory(directoryPath);
-        return !lifecycleSignal.aborted;
-    } catch {
-        return false;
-    }
-}
-
 /** @typedef {import("./file_browser_state.js").ExplorerRuntimeState} ExplorerRuntimeState */
 
 /**
@@ -577,6 +614,7 @@ async function verifyDirectoryExists(adapter, directoryPath, mode, lifecycleSign
  * @typedef {{
  *   lifecycleSignal: AbortSignal,
  *   loader: import("./file_browser_loader.js").PaneLoaderApi,
+ *   markHostStateDirty?: () => void,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   persistOption: (key: string, value: ConfigValue | null) => Promise<void>,
  *   renderChromeOnly: () => void,

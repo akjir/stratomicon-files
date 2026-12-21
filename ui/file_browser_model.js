@@ -480,21 +480,23 @@ function readOwnBool(record, key, fallback) {
 }
 
 /**
- * Reads a bounded array of safe vault or system paths from `record`.
+ * Reads a bounded array of safe vault or system paths from `record`, accepting both arrays
+ * and single-string `STRAT-CONFIG 0.8.0` list projections.
  * @param {Record<string, unknown>} record Source config object.
  * @param {string} key Option key.
  * @returns {Array<string>}
  */
 function readOwnSafePathList(record, key) {
     const raw = readOwnValue(record, key);
-    if (!Array.isArray(raw)) {
+    const items = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : null;
+    if (!items) {
         return [];
     }
     const result = [];
     const seen = new Set();
-    const limit = Math.min(raw.length, MAX_PINNED_LIST);
+    const limit = Math.min(items.length, MAX_PINNED_LIST);
     for (let index = 0; index < limit; index += 1) {
-        const item = raw[index];
+        const item = items[index];
         if (typeof item !== "string" || !isWithinScalarLimit(item, MAX_CONFIG_PATH_SCALARS)) {
             continue;
         }

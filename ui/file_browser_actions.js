@@ -619,7 +619,7 @@ async function setSortByAction(deps, nextSort, persistSortState) {
  * @param {ViewportPaneId | null} paneId Target pane override or `null` for global setting.
  */
 async function setViewModeAction(deps, nextMode, paneId) {
-    const { lifecycleSignal, persistOption, rebuildAllRows, renderPaneOnly, state, syncAllViews } = deps;
+    const { lifecycleSignal, markSessionStateDirty, persistOption, rebuildAllRows, renderPaneOnly, state, syncAllViews } = deps;
     const { getActiveTab, getOppositePaneId, getPane } = state.ui.splitWorkspace;
     const normalized = normalizeViewMode(nextMode);
     if (paneId) {
@@ -635,6 +635,7 @@ async function setViewModeAction(deps, nextMode, paneId) {
         clearPaneTabViewModes(getPane(state.workspace, "left"));
         clearPaneTabViewModes(getPane(state.workspace, "right"));
     }
+    markSessionStateDirty?.();
     state.config.viewMode = normalized;
     await persistOption(OPTION_VIEW_MODE, normalized);
     if (lifecycleSignal.aborted) {
@@ -778,4 +779,4 @@ async function toggleSortDirectionAction(deps, persistSortState) {
 }
 
 /** @typedef {(nextSortBy: "kind" | "name" | "newest" | "oldest" | "size", nextSortDirection: "asc" | "desc") => Promise<void>} SortPersistCallback */
-/** @typedef {Omit<import("./file_browser_menu_actions.js").MenuActionBuilderDeps, "setShowHidden"> & { cancelPaneSearchJob: (paneId: ViewportPaneId) => void, documentObject: Document, focusPane: (paneId: ViewportPaneId) => void, getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>, handleActivateTab?: (paneId: ViewportPaneId, tabId: string) => Promise<void>, handlePinFolders?: (paths: ReadonlyArray<string>) => Promise<void>, handleReorderPinnedPath?: (draggedPath: string, targetPath: string, position: "after" | "before") => Promise<void>, handleSetRestoreSession?: (nextValue: boolean) => Promise<void>, isActiveOwner: () => boolean, navigateHistory: (paneId: ViewportPaneId, direction: "back" | "forward") => Promise<void>, overlays: UiOverlayService, rebuildAllRows: () => void, refreshInspectorApps: (paneId: ViewportPaneId) => Promise<boolean>, renderPaneOnly: (paneId: ViewportPaneId) => void, resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list", schedulePaneSearch: (paneId: ViewportPaneId) => void, shell: ShellPluginApi, syncAllViews: () => void }} ControllerActionsDeps */
+/** @typedef {Omit<import("./file_browser_menu_actions.js").MenuActionBuilderDeps, "setShowHidden"> & { cancelPaneSearchJob: (paneId: ViewportPaneId) => void, documentObject: Document, focusPane: (paneId: ViewportPaneId) => void, getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>, handleActivateTab?: (paneId: ViewportPaneId, tabId: string) => Promise<void>, handlePinFolders?: (paths: ReadonlyArray<string>) => Promise<void>, handleReorderPinnedPath?: (draggedPath: string, targetPath: string, position: "after" | "before") => Promise<void>, handleSetRestoreSession?: (nextValue: boolean) => Promise<void>, isActiveOwner: () => boolean, markSessionStateDirty?: () => void, navigateHistory: (paneId: ViewportPaneId, direction: "back" | "forward") => Promise<void>, overlays: UiOverlayService, rebuildAllRows: () => void, refreshInspectorApps: (paneId: ViewportPaneId) => Promise<boolean>, renderPaneOnly: (paneId: ViewportPaneId) => void, resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list", schedulePaneSearch: (paneId: ViewportPaneId) => void, shell: ShellPluginApi, syncAllViews: () => void }} ControllerActionsDeps */

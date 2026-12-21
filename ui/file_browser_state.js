@@ -75,12 +75,29 @@ export function cloneLocationSnapshot(location) {
 }
 
 /**
+ * Returns the canonical `UiSplitWorkspaceOptions` shared by workspace creation, hydration, and reset.
+ * @returns {UiSplitWorkspaceOptions}
+ */
+export function createExplorerWorkspaceOptions() {
+    return {
+        cloneLocationData: cloneExplorerLocationData,
+        cloneTabState: (tabState) => cloneExplorerTabState(tabState),
+        createTabState: () => createExplorerTabState(),
+        defaultTitle: "Files",
+        onNavigateTab: resetExplorerTabOnNavigate,
+        tabIdPrefix: "sf-tab",
+    };
+}
+
+/**
  * Creates the monomorphic root state object for one plugin activation lifecycle.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {ExplorerRuntimeState}
  */
 export function createInitialExplorerState(ui) {
     return {
+        activeVaultEpoch: null,
+        activeVaultPath: null,
         capabilities: {
             canChmod: false,
             canCompress: false,
@@ -105,7 +122,9 @@ export function createInitialExplorerState(ui) {
         configEpoch: 0,
         dirtyWhileInactive: false,
         entryMenuEpoch: 0,
+        hasHostSessionState: false,
         historyEpoch: 0,
+        isHostSessionStateEnabled: () => false,
         leftFooterRefs: null,
         leftRefs: null,
         mountCleanups: new Set(),
@@ -117,10 +136,13 @@ export function createInitialExplorerState(ui) {
         placesEpoch: 0,
         redoStack: [],
         refreshTimerId: null,
+        restoringSession: false,
         rightInspectorRefs: null,
         sessionRestoreApplied: false,
+        sessionRestoreEpoch: 0,
         sessionSaveTimerId: null,
         settingsRefs: null,
+        splitRatio: 0.5,
         startSplitApplied: false,
         statusNode: null,
         trimMemoryTimerId: null,
@@ -128,14 +150,7 @@ export function createInitialExplorerState(ui) {
         undoStack: [],
         workspace: ui.splitWorkspace.createSplitWorkspace(
             createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault"),
-            {
-                cloneLocationData: cloneExplorerLocationData,
-                cloneTabState: (tabState) => cloneExplorerTabState(tabState),
-                createTabState: () => createExplorerTabState(),
-                defaultTitle: "Files",
-                onNavigateTab: resetExplorerTabOnNavigate,
-                tabIdPrefix: "sf-tab",
-            }
+            createExplorerWorkspaceOptions()
         ),
     };
 }
@@ -378,6 +393,20 @@ export function restoreTabAndSelection(tab, paneState, snapshot) {
 }
 
 /**
+ * Restores split/tab pane arrays and active tab pointers captured before a rejected cross-pane move.
+ * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
+ * @param {WorkspaceMoveSnapshot} snapshot Snapshot returned by `snapshotWorkspaceForMove`.
+ */
+export function restoreWorkspaceFromMoveSnapshot(workspace, snapshot) {
+    workspace.split = snapshot.split;
+    workspace.focusedPaneId = snapshot.focusedPaneId;
+    workspace.panes.left.tabs = snapshot.leftTabs;
+    workspace.panes.left.activeTabId = snapshot.leftActiveTabId;
+    workspace.panes.right.tabs = snapshot.rightTabs;
+    workspace.panes.right.activeTabId = snapshot.rightActiveTabId;
+}
+
+/**
  * Captures a lightweight snapshot of tab history and pane selection for navigation rollback.
  * @param {UiWorkspaceTab | null} tab Active tab.
  * @param {PaneRuntimeState} paneState Active pane state.
@@ -396,6 +425,22 @@ export function snapshotTabAndSelection(tab, paneState) {
         location: cloneLocationSnapshot(tab.location),
         selectedIds: new Set(paneState.selection.selectedIds),
         tabState: cloneExplorerTabState(getExplorerTabState(tab)),
+    };
+}
+
+/**
+ * Snapshots workspace split flags and pane tab lists before attempting a tab move.
+ * @param {UiSplitWorkspaceState} workspace Workspace state.
+ * @returns {WorkspaceMoveSnapshot}
+ */
+export function snapshotWorkspaceForMove(workspace) {
+    return {
+        focusedPaneId: workspace.focusedPaneId,
+        leftActiveTabId: workspace.panes.left.activeTabId,
+        leftTabs: [...workspace.panes.left.tabs],
+        rightActiveTabId: workspace.panes.right.activeTabId,
+        rightTabs: [...workspace.panes.right.tabs],
+        split: workspace.split,
     };
 }
 
@@ -530,13 +575,28 @@ function isVisibleRowIndexCurrent(paneState) {
 
 /**
  * @typedef {{
+ *   focusedPaneId: ViewportPaneId,
+ *   leftActiveTabId: string | null,
+ *   leftTabs: Array<UiWorkspaceTab>,
+ *   rightActiveTabId: string | null,
+ *   rightTabs: Array<UiWorkspaceTab>,
+ *   split: boolean,
+ * }} WorkspaceMoveSnapshot
+ */
+
+/**
+ * @typedef {{
+ *   activeVaultEpoch: number | null,
+ *   activeVaultPath: string | null,
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
  *   clipboard: { entries: Array<import("./fs_adapter.js").ExplorerEntry>, mode: "copy" | "cut" },
  *   config: import("./file_browser_model.js").NormalizedPluginConfig,
  *   configEpoch: number,
  *   dirtyWhileInactive: boolean,
  *   entryMenuEpoch: number,
+ *   hasHostSessionState: boolean,
  *   historyEpoch: number,
+ *   isHostSessionStateEnabled: () => boolean,
  *   leftFooterRefs: import("./file_browser_chrome_view.js").LeftFooterRefs | null,
  *   leftRefs: import("./file_browser_chrome_view.js").LeftPanelRefs | null,
  *   mountCleanups: Set<() => void>,
@@ -545,10 +605,13 @@ function isVisibleRowIndexCurrent(paneState) {
  *   placesEpoch: number,
  *   redoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
  *   refreshTimerId: ReturnType<typeof setTimeout> | null,
+ *   restoringSession: boolean,
  *   rightInspectorRefs: { body: HTMLElement, root: HTMLElement } | null,
  *   sessionRestoreApplied: boolean,
+ *   sessionRestoreEpoch: number,
  *   sessionSaveTimerId: ReturnType<typeof setTimeout> | null,
  *   settingsRefs: import("./file_browser_chrome_view.js").SettingsRefs | null,
+ *   splitRatio: number,
  *   startSplitApplied: boolean,
  *   statusNode: HTMLElement | null,
  *   trimMemoryTimerId: ReturnType<typeof setTimeout> | null,

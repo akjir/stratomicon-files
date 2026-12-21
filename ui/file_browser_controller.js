@@ -14,15 +14,19 @@ import {
 } from "./file_browser_model.js";
 import { createFileOperations } from "./file_browser_ops.js";
 import {
-    hideSidebarPlace, invalidateSessionPersistEpoch, loadNormalizedConfigOptions, persistConfigOption,
-    pinSidebarFolders, reorderSidebarPinnedPath, resolveValidatedSessionRestore, scheduleSessionPersist,
+    applyLegacySessionRestore, hideSidebarPlace, invalidateSessionPersistEpoch, loadNormalizedConfigOptions,
+    persistConfigOption, pinSidebarFolders, reorderSidebarPinnedPath, scheduleSessionPersist,
     setRestoreSessionPreference, toggleSidebarPin,
 } from "./file_browser_session.js";
 import {
     clearRefreshTimer, createInitialExplorerState, createPaneRuntimeState, getSelectedEntries,
     resetPaneRuntimeState, resolveCurrentFocusPath, resolvePaneViewMode, resolveReturnFocusPath,
-    restoreTabAndSelection, snapshotTabAndSelection, trimPaneRuntimeCaches,
+    restoreTabAndSelection, restoreWorkspaceFromMoveSnapshot, snapshotTabAndSelection,
+    snapshotWorkspaceForMove, trimPaneRuntimeCaches,
 } from "./file_browser_state.js";
+import {
+    clampSplitRatio, hasHostWorkspaceStateApi, registerExplorerWorkspaceStateProvider,
+} from "./file_browser_workspace_state.js";
 import { createFsAdapter } from "./fs_adapter.js";
 
 export { clearRefreshTimer, createInitialExplorerState, createPaneRuntimeState, getSelectedEntries, resolvePaneViewMode };
@@ -112,9 +116,14 @@ export function createFileExplorerController(options) {
     const runtime = {
         clearSelection,
         focusPane: (paneId) => focusExplorerPane(runtime, paneId),
-        isActiveOwner, lifecycleSignal, loader, notifyStatus,
-        persistOption: (key, value) => persistConfigOption(config, key, value, logWarning),
-        renderChromeOnly, renderPaneOnly, resetTypeahead, shell, state, syncAllViews, syncSelectionView,
+        isActiveOwner, lifecycleSignal, loader,
+        markHostStateDirty: () => context.state?.markDirty?.(),
+        notifyStatus,
+        persistOption: (key, value) => {
+            state.configEpoch += 1;
+            return persistConfigOption(config, key, value, logWarning);
+        },
+        renderChromeOnly, renderPaneOnly, resetTypeahead, shell, state, syncAllViews, syncSelectionView, syncShellTabs,
     };
 
     const loadConfigOptions = () => loadNormalizedConfigOptions(config, state, pluginId, lifecycleSignal, logWarning);
@@ -147,7 +156,8 @@ export function createFileExplorerController(options) {
         handleSetRestoreSession: (nextValue) => setRestoreSessionPreference(runtime, nextValue),
         handleTogglePin: (directoryPath) => toggleSidebarPin(runtime, directoryPath),
         handleToggleSplit: (optionalRightLocation) => handleToggleSplit(runtime, optionalRightLocation),
-        isActiveOwner, lifecycleSignal, navigateHistory, navigatePane, notifyStatus, overlays,
+        isActiveOwner, lifecycleSignal, markSessionStateDirty: () => scheduleSessionPersist(runtime),
+        navigateHistory, navigatePane, notifyStatus, overlays,
         persistOption: runtime.persistOption, rebuildAllRows, refreshAllPanes, refreshInspectorApps,
         refreshPane, refreshPlaces, renderPaneOnly, resolveViewMode, schedulePaneSearch, shell, state,
         syncAllViews, syncSelectionView,
@@ -166,12 +176,24 @@ export function createFileExplorerController(options) {
             );
         },
         disposeWatches, handleFsChangedEvent,
-        initialize: () => initializeExplorer(runtime, adapter, loadConfigOptions, () => { initialized = true; }),
-        isActiveOwner, isInteractionBlocked, loadConfigOptions, refreshAllPanes,
-        refreshInspectorApps, refreshPane, releaseRightPaneResources,
+        initialize: () => initializeExplorer(runtime, context, adapter, loadConfigOptions, () => { initialized = true; }),
+        isActiveOwner, isInteractionBlocked, loadConfigOptions,
+        markSessionStateDirty: () => scheduleSessionPersist(runtime),
+        refreshAllPanes, refreshInspectorApps, refreshPane,
+        registerSessionStateProvider: () =>
+            state.hasHostSessionState ? registerExplorerWorkspaceStateProvider(context, runtime, adapter) : () => {},
+        releaseRightPaneResources,
         resetForVaultChange: (resetOptions = {}) =>
             applyResetForVaultChange(state, loader, clearSelection, navigateTab, resetTypeahead, resetOptions),
-        scheduleRefresh, syncAllViews, syncSelectionView, syncShellTabs,
+        scheduleRefresh,
+        setSplitRatio: (nextRatio) => {
+            const clamped = clampSplitRatio(nextRatio);
+            if (state.splitRatio !== clamped) {
+                state.splitRatio = clamped;
+                scheduleSessionPersist(runtime);
+            }
+        },
+        syncAllViews, syncSelectionView, syncShellTabs,
         trimMemory: () => trimExplorerMemory(runtime),
     };
 }
@@ -193,6 +215,7 @@ function applyResetForVaultChange(state, loader, clearSelection, navigateTab, re
     state.historyEpoch += 1;
     state.placesEpoch += 1;
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     state.clipboard = { entries: [], mode: "copy" };
     state.undoStack.length = 0;
     state.redoStack.length = 0;
@@ -241,6 +264,7 @@ function focusExplorerPane(runtime, paneId) {
     if (isActiveOwner()) {
         shell.setFocusedViewportPane?.(paneId);
     }
+    scheduleSessionPersist(runtime);
     renderChromeOnly();
 }
 
@@ -257,6 +281,7 @@ async function handleActivateTab(runtime, paneId, tabId) {
         return;
     }
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     saveActiveTabFocusPath(state, paneId);
     if (state.ui.splitWorkspace.activateTab(state.workspace, paneId, tabId)) {
         preparePaneForTabSwitch(runtime, paneId);
@@ -280,6 +305,7 @@ async function handleCloseOtherTabs(runtime, paneId, keepTabId) {
         return;
     }
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     if (previousActiveTabId !== keepTabId) {
         preparePaneForTabSwitch(runtime, paneId);
     }
@@ -300,6 +326,7 @@ async function handleCloseSplitPane(runtime, paneId) {
         return;
     }
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     saveActiveTabFocusPath(state, "left");
     saveActiveTabFocusPath(state, "right");
     state.ui.splitWorkspace.closeSplit(state.workspace, paneId === "left" ? "right" : "left");
@@ -334,6 +361,7 @@ async function handleCloseTab(runtime, paneId, tabId) {
         return;
     }
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     if (outcome.splitChanged) {
         resetTypeahead();
         if (!(await releaseCollapsedRightPane(runtime))) {
@@ -374,6 +402,7 @@ async function handleMoveTab(runtime, moveRequest) {
         return;
     }
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     if (outcome.splitChanged && !state.workspace.split) {
         if (!(await releaseCollapsedRightPane(runtime))) {
             return;
@@ -416,6 +445,7 @@ async function handleMoveTab(runtime, moveRequest) {
 async function handleNewTab(runtime, paneId, location = null) {
     const { loader, state } = runtime;
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     saveActiveTabFocusPath(state, paneId);
     const normalized = location ? createExplorerLocation(location, state.capabilities.homeLabel) : null;
     const resolvedPaneId = paneId === "right" && state.workspace.split ? "right" : "left";
@@ -435,6 +465,7 @@ async function handleNewTab(runtime, paneId, location = null) {
 async function handleToggleSplit(runtime, optionalRightLocation = null) {
     const { lifecycleSignal, loader, resetTypeahead, state, syncAllViews } = runtime;
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     resetTypeahead();
     if (state.workspace.split) {
         state.ui.splitWorkspace.closeSplit(state.workspace, "left");
@@ -464,14 +495,21 @@ async function handleToggleSplit(runtime, optionalRightLocation = null) {
 }
 
 /**
- * Discovers host capabilities, loads config, restores any validated session, and runs the initial refresh.
+ * Discovers host capabilities, loads config, restores any legacy session, and runs the initial refresh.
  * @param {ControllerRuntime} runtime Controller runtime context.
+ * @param {ShellPluginContext} context Plugin activation context.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
  * @param {() => Promise<void>} loadConfigOptions Normalized config loader callback.
  * @param {() => void} markInitialized Callback marking the controller initialized.
  */
-async function initializeExplorer(runtime, adapter, loadConfigOptions, markInitialized) {
-    const { isActiveOwner, lifecycleSignal, loader, state } = runtime;
+async function initializeExplorer(runtime, context, adapter, loadConfigOptions, markInitialized) {
+    const { lifecycleSignal, loader, shell, state } = runtime;
+    state.hasHostSessionState = hasHostWorkspaceStateApi(context, state.ui);
+    state.isHostSessionStateEnabled = state.hasHostSessionState
+        ? () => Boolean(context.state?.isEnabled?.())
+        : () => false;
+    state.activeVaultPath = shell.getVaultSnapshot?.()?.vaultPath ?? null;
+    state.activeVaultEpoch = typeof shell.getVaultEpoch === "function" ? shell.getVaultEpoch() : null;
     state.capabilities = await adapter.getCapabilities();
     if (lifecycleSignal.aborted) {
         return;
@@ -486,21 +524,10 @@ async function initializeExplorer(runtime, adapter, loadConfigOptions, markIniti
         homeLabel
     );
     state.workspace.defaultLocation = homeLocation;
-    const restoredSession = await resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal);
-    if (lifecycleSignal.aborted) {
+    if (state.hasHostSessionState) {
+        state.ui.splitWorkspace.navigateTab(state.workspace, "left", homeLocation, { replaceHistory: true });
+    } else if (!(await applyLegacySessionRestore(runtime, adapter, homeLocation, (split, focus) => syncSplitWithShell(runtime, split, focus)))) {
         return;
-    }
-    state.ui.splitWorkspace.navigateTab(state.workspace, "left", restoredSession.leftLocation, { replaceHistory: true });
-    if (restoredSession.shouldSplit) {
-        state.ui.splitWorkspace.openSplit(state.workspace, restoredSession.rightLocation ?? homeLocation);
-        state.workspace.focusedPaneId = "left";
-        state.startSplitApplied = true;
-        state.sessionRestoreApplied = true;
-        if (isActiveOwner() && !syncSplitWithShell(runtime, true, "left")) {
-            state.ui.splitWorkspace.closeSplit(state.workspace, "left");
-        }
-    } else if (restoredSession.restored) {
-        state.sessionRestoreApplied = true;
     }
     markInitialized();
     await loader.refreshAllPanes();
@@ -614,6 +641,7 @@ async function runNavigationWithRollback(runtime, paneId, mutateTab) {
         return "aborted";
     }
     state.entryMenuEpoch += 1;
+    state.sessionRestoreEpoch += 1;
     resetTypeahead();
     loader.cancelPaneSearchJob(paneId);
     state.panes[paneId].editingAddress = false;
@@ -628,20 +656,6 @@ async function runNavigationWithRollback(runtime, paneId, mutateTab) {
 }
 
 /**
- * Restores split/tab pane arrays and active tab pointers captured before a rejected cross-pane move.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {WorkspaceMoveSnapshot} snapshot Snapshot returned by `snapshotWorkspaceForMove`.
- */
-function restoreWorkspaceFromMoveSnapshot(workspace, snapshot) {
-    workspace.split = snapshot.split;
-    workspace.focusedPaneId = snapshot.focusedPaneId;
-    workspace.panes.left.tabs = snapshot.leftTabs;
-    workspace.panes.left.activeTabId = snapshot.leftActiveTabId;
-    workspace.panes.right.tabs = snapshot.rightTabs;
-    workspace.panes.right.activeTabId = snapshot.rightActiveTabId;
-}
-
-/**
  * Persists the current cursor/selection path on `paneId`'s active tab history entry.
  * @param {ExplorerRuntimeState} state Explorer state.
  * @param {ViewportPaneId} paneId Target pane.
@@ -653,22 +667,6 @@ function saveActiveTabFocusPath(state, paneId) {
 }
 
 /**
- * Snapshots workspace split flags and pane tab lists before attempting a tab move.
- * @param {UiSplitWorkspaceState} workspace Workspace state.
- * @returns {WorkspaceMoveSnapshot}
- */
-function snapshotWorkspaceForMove(workspace) {
-    return {
-        focusedPaneId: workspace.focusedPaneId,
-        leftActiveTabId: workspace.panes.left.activeTabId,
-        leftTabs: [...workspace.panes.left.tabs],
-        rightActiveTabId: workspace.panes.right.activeTabId,
-        rightTabs: [...workspace.panes.right.tabs],
-        split: workspace.split,
-    };
-}
-
-/**
  * Requests a vertical split transition from App Shell while owning the active Viewport.
  * @param {ControllerRuntime} runtime Controller runtime context.
  * @param {boolean} desiredSplit Desired split state.
@@ -676,11 +674,11 @@ function snapshotWorkspaceForMove(workspace) {
  * @returns {boolean}
  */
 function syncSplitWithShell(runtime, desiredSplit, focusTarget = "right") {
-    const { isActiveOwner, shell } = runtime;
+    const { isActiveOwner, shell, state } = runtime;
     if (!isActiveOwner() || typeof shell.setViewportSplit !== "function") {
         return true;
     }
-    return shell.setViewportSplit(desiredSplit, { focusPane: focusTarget }) !== false;
+    return shell.setViewportSplit(desiredSplit, { focusPane: focusTarget, ratio: state.splitRatio }) !== false;
 }
 
 /**
@@ -736,18 +734,8 @@ function trimExplorerMemory(runtime) {
  *   resetTypeahead: () => void,
  *   shell: ShellPluginApi,
  *   syncAllViews: () => void,
+ *   syncShellTabs: () => void,
  * }} ControllerRuntime
- */
-
-/**
- * @typedef {{
- *   focusedPaneId: ViewportPaneId,
- *   leftActiveTabId: string | null,
- *   leftTabs: Array<UiWorkspaceTab>,
- *   rightActiveTabId: string | null,
- *   rightTabs: Array<UiWorkspaceTab>,
- *   split: boolean,
- * }} WorkspaceMoveSnapshot
  */
 
 /**
@@ -762,12 +750,15 @@ function trimExplorerMemory(runtime) {
  *   isActiveOwner: () => boolean,
  *   isInteractionBlocked: () => boolean,
  *   loadConfigOptions: () => Promise<void>,
+ *   markSessionStateDirty: () => void,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshInspectorApps: (paneId: ViewportPaneId) => Promise<boolean>,
  *   refreshPane: (paneId: ViewportPaneId) => Promise<"aborted" | "error" | "ok">,
+ *   registerSessionStateProvider: () => () => void,
  *   releaseRightPaneResources: () => Promise<void>,
  *   resetForVaultChange: (options?: { clearPlaces?: boolean, resetTabsToRoot?: boolean }) => void,
  *   scheduleRefresh: () => void,
+ *   setSplitRatio: (ratio: number) => void,
  *   syncAllViews: () => void,
  *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,
  *   syncShellTabs: () => void,

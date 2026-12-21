@@ -622,9 +622,6 @@ function startEntryPointerDrag(pointerEvent, itemElement, paneId, state, dragCon
     if (!entryPath) {
         return;
     }
-    if (!state.capabilities.canWrite && !state.capabilities.canCopy && !state.capabilities.canTrash) {
-        return;
-    }
     const paneState = state.panes[paneId];
     const entry = findVisibleEntry(paneState, entryPath);
     if (!entry || entry.trashId !== null) {
@@ -642,6 +639,10 @@ function startEntryPointerDrag(pointerEvent, itemElement, paneId, state, dragCon
         });
     }
     if (items.length === 0) {
+        return;
+    }
+    const canMutateEntries = state.capabilities.canWrite || state.capabilities.canCopy || state.capabilities.canTrash;
+    if (!canMutateEntries && !canSessionPinFolders(state, { items, mode: "move", sourceZone: paneId })) {
         return;
     }
     const label = items.length === 1 ? entry.name : `${items.length} items`;

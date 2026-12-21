@@ -14,11 +14,11 @@ import {
     resolveExplorerDropTarget,
 } from "./file_browser_interactions.js";
 import { PLUGIN_ID } from "./file_browser_model.js";
+import { subscribeToShellEvents } from "./file_browser_shell_events.js";
 import {
     registerShellContributions,
     renderChromeViews,
     renderMountedPane,
-    subscribeToShellEvents,
     syncMountedPaneSelection,
 } from "./file_browser_shell_surfaces.js";
 import { clearRefreshTimer, createInitialExplorerState } from "./file_browser_state.js";
@@ -200,6 +200,7 @@ export async function activate(context) {
                 shortcutManager?.resetTypeahead?.();
             },
             overlays,
+            pluginId,
             recentlyMountedPanes,
             renderChromeOnly,
             shell,
@@ -207,6 +208,9 @@ export async function activate(context) {
         });
 
         await controller.initialize();
+        if (!lifecycleController.signal.aborted) {
+            disposers.push(controller.registerSessionStateProvider());
+        }
     } catch (error) {
         dispose();
         throw error;

@@ -169,6 +169,11 @@ export function buildSettingsDom(documentObject, ui) {
     const hiddenToggle = buildToggleRow(documentObject, ui, scope, "Show hidden files", "data-sf-settings-hidden");
     const startSplitToggle = buildToggleRow(documentObject, ui, scope, "Start with vertical split", "data-sf-settings-split");
     const restoreSessionToggle = buildToggleRow(documentObject, ui, scope, "Restore last session", "data-sf-settings-restore-session");
+    const sessionStateNote = uiDom.createElement(documentObject, "p", {
+        attrs: { "data-sf-settings-session-state": "true" },
+        className: scope.className("muted"),
+        hidden: true,
+    });
 
     const resetRow = uiDom.createElement(documentObject, "div", {
         className: scope.className("settings-row"),
@@ -184,15 +189,15 @@ export function buildSettingsDom(documentObject, ui) {
     const root = ui.components.createCard(documentObject, {
         children: [
             heading, modeNote, sortRow.row, viewRow.row,
-            foldersFirstToggle.root, hiddenToggle.root, startSplitToggle.root, restoreSessionToggle.root,
-            resetRow,
+            foldersFirstToggle.root, hiddenToggle.root, startSplitToggle.root,
+            restoreSessionToggle.root, sessionStateNote, resetRow,
         ],
         className: scope.className("settings-card"),
     });
 
     return {
         foldersFirstToggle, hiddenToggle, modeNote, resetHiddenButton, restoreSessionToggle,
-        root, sortSelect: sortRow.select, startSplitToggle, viewModeSelect: viewRow.select,
+        root, sessionStateNote, sortSelect: sortRow.select, startSplitToggle, viewModeSelect: viewRow.select,
     };
 }
 
@@ -286,11 +291,12 @@ export function renderLeftSidebar(documentObject, ui, refs, model) {
 }
 
 /**
- * Synchronizes Settings card controls with persisted plugin configuration and backend mode.
+ * Synchronizes Settings card controls with persisted plugin configuration, backend mode, and host session state.
  * @param {SettingsRefs} refs Mounted Settings card refs.
  * @param {{
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
  *   config: import("./file_browser_model.js").NormalizedPluginConfig,
+ *   hostSessionState?: { enabled: boolean } | null,
  * }} state Current settings state.
  */
 export function renderSettingsState(refs, state) {
@@ -299,7 +305,17 @@ export function renderSettingsState(refs, state) {
     refs.foldersFirstToggle.setChecked(state.config.foldersFirst);
     refs.hiddenToggle.setChecked(state.config.showHidden);
     refs.startSplitToggle.setChecked(state.config.startSplit);
-    refs.restoreSessionToggle.setChecked(Boolean(state.config.restoreSession));
+    if (state.hostSessionState) {
+        refs.restoreSessionToggle.root.hidden = true;
+        refs.sessionStateNote.hidden = false;
+        const statusWord = state.hostSessionState.enabled ? "enabled" : "disabled";
+        refs.sessionStateNote.textContent =
+            `Session restore is managed by Stratomicon (${statusWord} for this vault) under Settings -> General -> Restore workspace state.`;
+    } else {
+        refs.restoreSessionToggle.root.hidden = false;
+        refs.sessionStateNote.hidden = true;
+        refs.restoreSessionToggle.setChecked(Boolean(state.config.restoreSession));
+    }
     refs.resetHiddenButton.disabled = state.config.hiddenPlaces.length === 0;
     if (state.capabilities.mode === "system") {
         const grants = ["Read"];
@@ -740,6 +756,7 @@ function resolveViewModeCycleMeta(rawMode) {
  *   resetHiddenButton: HTMLButtonElement,
  *   restoreSessionToggle: UiToggleHandle,
  *   root: HTMLElement,
+ *   sessionStateNote: HTMLElement,
  *   sortSelect: HTMLSelectElement,
  *   startSplitToggle: UiToggleHandle,
  *   viewModeSelect: HTMLSelectElement,

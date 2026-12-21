@@ -474,6 +474,7 @@ export function createMockPluginContext(options = {}) {
 
     let activeViewportId = options.initialActiveViewportId ?? "app-base:nom-workspace";
     let viewportSplit = false;
+    let viewportSplitRatio = Number.isFinite(options.initialSplitRatio) ? options.initialSplitRatio : 0.5;
     let focusedPaneId = "left";
     let tabsState = null;
     let modalOpen = Boolean(options.modalOpen);
@@ -482,6 +483,13 @@ export function createMockPluginContext(options = {}) {
     let rightPanelOpen = false;
     let currentFiles = Array.isArray(options.files) ? [...options.files] : [];
     let currentFolders = Array.isArray(options.folders) ? [...options.folders] : [];
+    let currentVaultPath = options.vaultPath ?? "/home/stefan/Vault";
+    let currentVaultEpoch = Number.isInteger(options.initialVaultEpoch) ? options.initialVaultEpoch : 1;
+    let hostStateEnabled = options.initialHostStateEnabled !== false;
+    let hostStateDirtyCount = 0;
+    let registeredStateProvider = null;
+    let storedHostState = options.initialHostState ?? null;
+    const splitCalls = [];
 
     const viewportHosts = {
         left: documentObject.createElement("div"),
@@ -602,6 +610,9 @@ export function createMockPluginContext(options = {}) {
         getTheme() {
             return "dark";
         },
+        getVaultEpoch() {
+            return currentVaultEpoch;
+        },
         getVaultSnapshot() {
             return {
                 documents: [],
@@ -614,13 +625,14 @@ export function createMockPluginContext(options = {}) {
                     linkCount: 0,
                     templateCount: 0,
                 },
-                vaultPath: options.vaultPath ?? "/home/stefan/Vault",
+                vaultPath: currentVaultPath,
             };
         },
         getViewportLayout() {
             return {
                 focusedPaneId,
                 split: viewportSplit,
+                splitRatio: viewportSplitRatio,
                 viewportId: activeViewportId,
             };
         },
@@ -771,6 +783,14 @@ export function createMockPluginContext(options = {}) {
             const nextSplit = Boolean(split);
             if (nextSplit && !owned.splittable) {
                 return false;
+            }
+            splitCalls.push({
+                focusPane: splitOptions?.focusPane ?? null,
+                ratio: Number.isFinite(splitOptions?.ratio) ? splitOptions.ratio : null,
+                split: nextSplit,
+            });
+            if (nextSplit && Number.isFinite(splitOptions?.ratio)) {
+                viewportSplitRatio = splitOptions.ratio;
             }
             if (nextSplit === viewportSplit) {
                 if (nextSplit && splitOptions?.focusPane) {
@@ -1013,6 +1033,64 @@ export function createMockPluginContext(options = {}) {
     if (options.systemFs) {
         contextObject.systemFs = options.systemFs;
     }
+    if (options.state) {
+        contextObject.state = options.state;
+    } else if (options.enableHostState) {
+        contextObject.state = Object.freeze({
+            async clear() {
+                storedHostState = null;
+                return true;
+            },
+            isEnabled: () => hostStateEnabled,
+            async load() {
+                return hostStateEnabled && storedHostState
+                    ? JSON.parse(JSON.stringify(storedHostState))
+                    : null;
+            },
+            markDirty() {
+                if (hostStateEnabled) {
+                    hostStateDirtyCount += 1;
+                }
+            },
+            registerProvider(provider) {
+                registeredStateProvider = provider;
+                return () => {
+                    if (registeredStateProvider === provider) {
+                        registeredStateProvider = null;
+                    }
+                };
+            },
+            async runRestore() {
+                if (!registeredStateProvider) {
+                    return false;
+                }
+                if (!hostStateEnabled || !storedHostState) {
+                    await registeredStateProvider.resetToDefault?.();
+                    return false;
+                }
+                const result = await registeredStateProvider.restore(
+                    JSON.parse(JSON.stringify(storedHostState))
+                );
+                if (result === false) {
+                    await registeredStateProvider.resetToDefault?.();
+                    storedHostState = null;
+                    return false;
+                }
+                return true;
+            },
+            async save(data, saveOptions = {}) {
+                if (!hostStateEnabled) {
+                    return false;
+                }
+                storedHostState = {
+                    data: JSON.parse(JSON.stringify(data)),
+                    updatedUtc: null,
+                    version: Number.isInteger(saveOptions?.version) ? saveOptions.version : 1,
+                };
+                return true;
+            },
+        });
+    }
 
     return {
         configStore,
@@ -1023,6 +1101,11 @@ export function createMockPluginContext(options = {}) {
         deletedDocuments,
         emitEvent,
         eventListeners,
+        getHostStateDirtyCount: () => hostStateDirtyCount,
+        getRegisteredStateProvider: () => registeredStateProvider,
+        getSplitCalls: () => [...splitCalls],
+        getSplitRatio: () => viewportSplitRatio,
+        getStoredHostState: () => storedHostState,
         getTabsState: () => tabsState,
         logEntries,
         movedFiles,
@@ -1048,13 +1131,39 @@ export function createMockPluginContext(options = {}) {
         setFolders(nextFolders) {
             currentFolders = [...nextFolders];
         },
+        setHostStateEnabled(nextEnabled) {
+            hostStateEnabled = Boolean(nextEnabled);
+            emitEvent("session-state:changed", { enabled: hostStateEnabled });
+        },
         setModalOpen(nextModalOpen) {
             modalOpen = Boolean(nextModalOpen);
+        },
+        setSplitRatio(nextRatio) {
+            viewportSplitRatio = nextRatio;
+            emitEvent("viewport:split-ratio-changed", {
+                pluginId: "stratomicon-files",
+                ratio: nextRatio,
+                viewportId: activeViewportId,
+            });
+        },
+        setVaultContext({ vaultEpoch: nextEpoch, vaultPath: nextPath }) {
+            if (typeof nextPath === "string") {
+                currentVaultPath = nextPath;
+            }
+            if (Number.isInteger(nextEpoch)) {
+                currentVaultEpoch = nextEpoch;
+            }
         },
         statusHistory,
         triggerExternalFileDrop(payload) {
             const owned = findOwnedViewport();
             owned?.onExternalFileDrop?.(payload);
+        },
+        triggerHostStateReset() {
+            return registeredStateProvider?.resetToDefault?.();
+        },
+        triggerHostStateRestore(saved) {
+            return registeredStateProvider?.restore?.(saved);
         },
         vaultContents,
         viewportHosts,
