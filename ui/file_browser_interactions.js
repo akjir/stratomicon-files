@@ -17,6 +17,7 @@ import { getPaneScrollContainer } from "./file_browser_pane_view.js";
 import { createExplorerShortcutManager } from "./file_browser_shortcuts.js";
 import { findVisibleEntry, getVisibleRowIds } from "./file_browser_state.js";
 import { isPointInPositiveRect, resolveEventElement } from "./file_browser_ui_helpers.js";
+import { getActiveTab } from "./file_browser_workspace.js";
 
 const MARQUEE_THRESHOLD_PX = 5;
 const MAX_PINNED_PATHS = 64;
@@ -39,6 +40,20 @@ export function bindPaneInteractions(options) {
             actions.focusPane(paneId);
         }
     }, { signal });
+    refs.root.addEventListener("mouseup", (event) => {
+        if (controller.isInteractionBlocked()) {
+            return;
+        }
+        const mouseEvent = /** @type {MouseEvent} */ (event);
+        if (mouseEvent.button === 3) {
+            mouseEvent.preventDefault?.();
+            actions.goBack(paneId);
+        } else if (mouseEvent.button === 4) {
+            mouseEvent.preventDefault?.();
+            actions.goForward(paneId);
+        }
+    }, { signal });
+    bindPaneTabBarListeners(refs, paneId, controller, signal);
     refs.backButton.addEventListener("click", () => actions.goBack(paneId), { signal });
     refs.forwardButton.addEventListener("click", () => actions.goForward(paneId), { signal });
     refs.upButton.addEventListener("click", () => actions.goUp(paneId), { signal });
@@ -95,7 +110,6 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
     }
     clearPinnedReorderIndicator(state.leftRefs);
 
-    const { getActiveTab } = state.ui.splitWorkspace;
     const canDropDirectory = canDropSessionIntoDirectory(state, session);
 
     // 1. Check Trash, sidebar directory targets, and drag-to-pin drop zones.
@@ -734,7 +748,7 @@ function startMarqueeSelection(startEvent, options) {
         state.panes[paneId].pendingFocusPath = null;
         const hitBox = clippedBox ?? { bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 };
         selectByMarqueeRect(state.panes[paneId].selection, cachedItemRects, hitBox, { additive, baseSelectedIds });
-        setTabFocusPath(state.ui.splitWorkspace, state.workspace, paneId, state.panes[paneId].selection.cursorId);
+        setTabFocusPath(state.workspace, paneId, state.panes[paneId].selection.cursorId);
         controller.syncSelectionView(paneId);
     }, { signal: marqueeAbort.signal });
 
@@ -757,6 +771,58 @@ function startMarqueeSelection(startEvent, options) {
     if (typeof windowTarget?.addEventListener === "function") {
         windowTarget.addEventListener("blur", cleanup, { signal: marqueeAbort.signal });
     }
+}
+
+/**
+ * Wires delegated click, middle-click close, contextmenu, and new-tab handlers on one pane tab bar.
+ * @param {import("./file_browser_pane_view.js").PaneDomRefs} refs Mounted pane refs.
+ * @param {ViewportPaneId} paneId Owning pane ID.
+ * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
+ * @param {AbortSignal} signal Cleanup abort signal.
+ */
+function bindPaneTabBarListeners(refs, paneId, controller, signal) {
+    const { actions } = controller;
+    refs.newTabButton?.addEventListener("click", () => {
+        if (!controller.isInteractionBlocked()) {
+            actions.menuActions.newTab(paneId);
+        }
+    }, { signal });
+    refs.tabList?.addEventListener("click", (event) => {
+        if (controller.isInteractionBlocked()) {
+            return;
+        }
+        const target = resolveEventElement(event.target);
+        const closeButton = target?.closest?.("[data-sf-tab-close]");
+        if (closeButton) {
+            event.stopPropagation?.();
+            actions.menuActions.closeTab(paneId, closeButton.getAttribute("data-sf-tab-close") ?? "");
+            return;
+        }
+        const tabElement = target?.closest?.("[data-sf-tab-id]");
+        const tabId = tabElement?.getAttribute("data-sf-tab-id");
+        if (tabId) {
+            actions.activateTab(paneId, tabId);
+        }
+    }, { signal });
+    refs.tabList?.addEventListener("auxclick", (event) => {
+        const mouseEvent = /** @type {MouseEvent} */ (event);
+        if (mouseEvent.button !== 1 || controller.isInteractionBlocked()) {
+            return;
+        }
+        const tabElement = resolveEventElement(event.target)?.closest?.("[data-sf-tab-id]");
+        const tabId = tabElement?.getAttribute("data-sf-tab-id");
+        if (tabId) {
+            mouseEvent.preventDefault?.();
+            actions.menuActions.closeTab(paneId, tabId);
+        }
+    }, { signal });
+    refs.tabList?.addEventListener("contextmenu", (event) => {
+        const tabElement = resolveEventElement(event.target)?.closest?.("[data-sf-tab-id]");
+        const tabId = tabElement?.getAttribute("data-sf-tab-id");
+        if (tabId) {
+            actions.openTabContextMenu(paneId, tabId, event);
+        }
+    }, { signal });
 }
 
 /** @typedef {{ controller: import("./file_browser_controller.js").FileExplorerController, documentObject: Document, dragController: UiPointerDragController, globalObject?: Record<string, unknown>, paneId: ViewportPaneId, refs: import("./file_browser_pane_view.js").PaneDomRefs, signal: AbortSignal, state: import("./file_browser_state.js").ExplorerRuntimeState }} PaneInteractionOptions */

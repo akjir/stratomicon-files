@@ -45,18 +45,45 @@ export function createVaultFallbackAdapter(context) {
     const recentEntriesByVault = new Map();
     /** @type {Promise<{ files: Array<VaultFileEntry>, folders: Array<string> }> | null} */
     let pendingSnapshotPromise = null;
+    let lastKnownVaultPath = "";
 
-    const resolveActiveVaultKey = () => {
-        const vaultPath = shell.getVaultSnapshot?.()?.vaultPath;
-        return typeof vaultPath === "string" ? vaultPath : "";
+    const resolveActiveVaultKeySync = () => {
+        const maybeSnapshot = shell.getVaultSnapshot?.();
+        if (maybeSnapshot && typeof maybeSnapshot === "object" && !("then" in maybeSnapshot)) {
+            const syncPath = /** @type {VaultSnapshot} */ (maybeSnapshot).vaultPath;
+            if (typeof syncPath === "string" && syncPath.length > 0) {
+                lastKnownVaultPath = syncPath;
+                return syncPath;
+            }
+        }
+        if (lastKnownVaultPath.length > 0) {
+            return lastKnownVaultPath;
+        }
+        if (typeof shell.getVaultEpoch === "function") {
+            const epoch = shell.getVaultEpoch();
+            if (Number.isFinite(epoch)) {
+                return `epoch:${epoch}`;
+            }
+        }
+        return "";
     };
 
-    const recordRecent = (entry) => {
-        recordVaultRecentEntry(recentEntriesByVault, resolveActiveVaultKey(), entry);
+    const resolveActiveVaultKeyAsync = async () => {
+        const snapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
+        if (typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0) {
+            lastKnownVaultPath = snapshot.vaultPath;
+            return snapshot.vaultPath;
+        }
+        return resolveActiveVaultKeySync();
+    };
+
+    const recordRecent = async (entry) => {
+        const vaultKey = await resolveActiveVaultKeyAsync();
+        recordVaultRecentEntry(recentEntriesByVault, vaultKey, entry);
     };
 
     const pruneRecentPath = (targetPath, isDir = false) => {
-        pruneVaultRecentPath(recentEntriesByVault, resolveActiveVaultKey(), targetPath, isDir);
+        pruneVaultRecentPath(recentEntriesByVault, resolveActiveVaultKeySync(), targetPath, isDir);
     };
 
     const loadVaultProjection = async (includeHidden) => {
@@ -108,10 +135,19 @@ export function createVaultFallbackAdapter(context) {
             if (!isSafeVaultRelativePath(targetPath)) {
                 throw new Error("Target file path is invalid.");
             }
-            if (typeof transport?.saveRawTextFile !== "function") {
-                throw new Error("File creation is unavailable in this host.");
+            if (typeof files?.createRawTextFile === "function") {
+                await files.createRawTextFile(targetPath, "");
+                return;
             }
-            await transport.saveRawTextFile(targetPath, "");
+            if (typeof transport?.createRawTextFile === "function") {
+                await transport.createRawTextFile(targetPath, "");
+                return;
+            }
+            if (typeof transport?.saveRawTextFile === "function") {
+                await transport.saveRawTextFile(targetPath, "");
+                return;
+            }
+            throw new Error("File creation is unavailable in this host.");
         },
         async deletePermanently(entries) {
             for (const entry of entries) {
@@ -184,7 +220,8 @@ export function createVaultFallbackAdapter(context) {
             return places;
         },
         async listRecents() {
-            const active = recentEntriesByVault.get(resolveActiveVaultKey());
+            const vaultKey = await resolveActiveVaultKeyAsync();
+            const active = recentEntriesByVault.get(vaultKey);
             return active ? [...active] : [];
         },
         async listTrash() {
@@ -205,11 +242,27 @@ export function createVaultFallbackAdapter(context) {
             if (!isSafeVaultRelativePath(entry?.path)) {
                 throw new Error("Invalid entry path.");
             }
+            if (typeof shell?.openVaultFile === "function") {
+                await Promise.resolve(shell.openVaultFile(entry.path));
+                await recordRecent(entry);
+                return;
+            }
+            if (typeof transport?.openFileExternally === "function") {
+                await transport.openFileExternally(entry.path);
+                await recordRecent(entry);
+                return;
+            }
+            throw new Error("Opening files is unavailable in this host.");
+        },
+        async openExternally(entry) {
+            if (!isSafeVaultRelativePath(entry?.path)) {
+                throw new Error("Invalid entry path.");
+            }
             if (typeof transport?.openFileExternally !== "function") {
                 throw new Error("Opening files externally is unavailable in this host.");
             }
             await transport.openFileExternally(entry.path);
-            recordRecent(entry);
+            await recordRecent(entry);
         },
         async openTerminal() {
             throw new Error("Open Terminal Here requires Stratomicon os:launch host support.");
@@ -326,25 +379,34 @@ function addVaultAncestorFolders(folderPath, targetSet) {
  * @param {Readonly<PluginFilesApi> | undefined} files Plugin files API.
  * @param {ShellPluginApi} shell Host Shell API.
  * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
- * @returns {import("./fs_adapter.js").ExplorerCapabilities}
+ * @returns {Promise<import("./fs_adapter.js").ExplorerCapabilities>}
  */
-function buildVaultCapabilities(files, shell, transport) {
-    const platformCaps = shell.getPlatformCapabilities?.();
+async function buildVaultCapabilities(files, shell, transport) {
+    const platformCaps = await Promise.resolve(shell.getPlatformCapabilities?.()).catch(() => null);
+    const hasTextCreate =
+        typeof files?.createRawTextFile === "function" ||
+        typeof transport?.createRawTextFile === "function" ||
+        typeof transport?.saveRawTextFile === "function";
     return {
         canChmod: false,
         canCompress: false,
         canCopy:
             typeof files?.copyVaultFile === "function" ||
-            (typeof transport?.readVaultFileBase64 === "function" &&
-                typeof transport?.saveRawTextFile === "function"),
+            (typeof transport?.readVaultFileBase64 === "function" && hasTextCreate),
         canDeleteNonNom: typeof files?.deleteVaultFile === "function",
         canMoveFolder: typeof files?.moveFolder === "function",
+        canOpenExternally: Boolean(
+            typeof transport?.openFileExternally === "function" && platformCaps?.externalOpenSupported !== false
+        ),
         canOpenTerminal: false,
         canOpenWith: false,
         canRecents: true,
-        canReveal: Boolean(platformCaps?.revealInExplorerSupported),
+        canReveal: Boolean(
+            typeof transport?.revealFileInExplorer === "function" &&
+                platformCaps?.revealInExplorerSupported !== false
+        ),
         canTrash: false,
-        canWatch: Boolean(transport?.hasEventStream),
+        canWatch: Boolean(transport?.hasEventStream || transport?.kind === "plugin-bridge/1"),
         canWrite: Boolean(
             typeof transport?.createFolder === "function" || typeof files?.moveVaultFile === "function"
         ),
@@ -352,7 +414,7 @@ function buildVaultCapabilities(files, shell, transport) {
         homePath: "",
         mode: "vault",
         pathSeparator: "/",
-        platform: platformCaps?.platform ?? "linux",
+        platform: platformCaps?.os ?? platformCaps?.platform ?? "linux",
     };
 }
 
@@ -518,7 +580,7 @@ async function loadRawVaultSnapshot(transport, shell) {
     } catch {
         // Fall through to cached vault snapshot if transport listing transiently fails.
     }
-    const snapshot = shell.getVaultSnapshot?.();
+    const snapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
     return {
         files: Array.isArray(snapshot?.files) ? snapshot.files : [],
         folders: Array.isArray(snapshot?.folders) ? snapshot.folders : [],

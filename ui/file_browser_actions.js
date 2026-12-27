@@ -23,6 +23,7 @@ import { completeAddressPath, computeAddressCompletionSeed } from "./file_browse
 import { getPaneScrollContainer, scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
 import { findVisibleEntry, getVisibleRowIds, resetAddressCompletionState, resolveCurrentFocusPath } from "./file_browser_state.js";
 import { isPointInPositiveRect } from "./file_browser_ui_helpers.js";
+import { getActiveTab, getOppositePaneId, getPane } from "./file_browser_workspace.js";
 
 const POSIX_ROOT_ONLY_PATTERN = /^\/+$/;
 const TRAILING_SEPARATORS_PATTERN = /[\\/]+$/;
@@ -35,13 +36,13 @@ const WINDOWS_DRIVE_ROOT_TRAILING_PATTERN = /^[A-Za-z]:[\\/]+$/;
  */
 export function buildExplorerActions(deps) {
     const {
-        fileOps, focusPane, handleSetRestoreSession, isActiveOwner, lifecycleSignal, navigateHistory,
-        navigatePane, overlays, persistOption, rebuildAllRows, refreshAllPanes, refreshInspectorApps,
-        refreshPlaces, resolveViewMode, schedulePaneSearch, shell, state, syncAllViews, syncSelectionView,
+        contextMenu = null, fileOps, focusPane, handleActivateTab, handleSetRestoreSession, isActiveOwner,
+        lifecycleSignal, navigateHistory, navigatePane, overlays, persistOption, rebuildAllRows, refreshAllPanes,
+        refreshInspectorApps, refreshPlaces, resolveViewMode, schedulePaneSearch, shell, state, syncAllViews,
+        syncSelectionView,
     } = deps;
     const ui = state.ui;
     const { clearSelection, moveCursor, selectAll, selectRange, selectSingle, toggleItem } = ui.selection;
-    const { getActiveTab, getOppositePaneId } = ui.splitWorkspace;
 
     const syncSelectionAndInspector = (paneId) => {
         syncSelectionView(paneId);
@@ -57,7 +58,7 @@ export function buildExplorerActions(deps) {
         const paneState = state.panes[paneId];
         paneState.pendingFocusPath = null;
         const focusPath = explicitFocusPath === undefined ? paneState.selection.cursorId : explicitFocusPath;
-        setTabFocusPath(ui.splitWorkspace, state.workspace, paneId, focusPath);
+        setTabFocusPath(state.workspace, paneId, focusPath);
         syncSelectionAndInspector(paneId);
         if (scrollToCursor) {
             scrollPaneCursorIntoView(paneState.refs, focusPath);
@@ -97,9 +98,10 @@ export function buildExplorerActions(deps) {
 
     const menuActions = buildMenuActionHandlers({ ...deps, setShowHidden });
     const openTabContextMenu = (paneId, tabId, event) =>
-        openTabContextMenuAction({ event, isActiveOwner, menuActions, overlays, paneId, shell, state, tabId });
+        openTabContextMenuAction({ contextMenu, event, isActiveOwner, menuActions, overlays, paneId, shell, state, tabId });
 
     const actions = {
+        activateTab: (paneId, tabId) => void handleActivateTab?.(paneId, tabId),
         cancelAddressEditor(paneId) {
             resetAddressCompletionState(state.panes[paneId]);
             if (state.panes[paneId].editingAddress) {
@@ -170,6 +172,7 @@ export function buildExplorerActions(deps) {
         openPlaceContextMenu: (placePath, event) => openPlaceContextMenuAction(deps, menuActions, placePath, event),
         openShortcutsModal: () => overlays.showShortcutsModal("Keyboard shortcuts", buildShortcutsCatalog()),
         openSortPopover: (anchorElement) => openSortPopoverAction(deps, actions, anchorElement),
+        openTabContextMenu,
         openTerminalForPane: (paneId) => openTerminalForPaneAction(deps, menuActions, paneId),
         redo: () => void fileOps.runRedo(),
         resetAddressCompletion: (paneId) => resetAddressCompletionState(state.panes[paneId]),
@@ -323,7 +326,7 @@ function commitAddressBarAction(deps, paneId, rawValue) {
     resetAddressCompletionState(paneState);
     paneState.editingAddress = false;
     syncAddressBarDom(state, paneId, false);
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const tab = getActiveTab(state.workspace, paneId);
     const trimmed = String(rawValue ?? "").trim();
     if (trimmed.length === 0 && tab && tab.location.kind !== "directory") {
         return;
@@ -399,7 +402,7 @@ async function completeAddressBarAction(deps, paneId, rawValue, options = {}) {
  */
 function cycleTabAction(deps, paneId, delta) {
     const { handleActivateTab, state } = deps;
-    const pane = state.ui.splitWorkspace.getPane(state.workspace, paneId);
+    const pane = getPane(state.workspace, paneId);
     if (!pane || pane.tabs.length <= 1 || typeof handleActivateTab !== "function" || !Number.isFinite(delta) || delta === 0) {
         return;
     }
@@ -435,7 +438,7 @@ function getListTreeTabState(deps, paneId) {
     if (deps.resolveViewMode(paneId) !== "list") {
         return null;
     }
-    const tab = deps.state.ui.splitWorkspace.getActiveTab(deps.state.workspace, paneId);
+    const tab = getActiveTab(deps.state.workspace, paneId);
     if (!tab || tab.location.kind !== "directory") {
         return null;
     }
@@ -497,12 +500,37 @@ function handleExternalFileDropAction(deps, payload) {
     ) {
         return;
     }
-    const paneId = payload.paneId === "right" && state.workspace.split ? "right" : "left";
+    const paneId = resolveExternalDropPaneId(state, payload);
     focusPane(paneId);
     const hoveredFolder = resolveHoveredDropDirPath(
         state.panes[paneId].refs ?? null, payload.clientX, payload.clientY, state.ui.dom.readBoundingRect
     );
     void fileOps.importExternalDrop(paneId, payload.paths, hoveredFolder);
+}
+
+/**
+ * Resolves the target pane (`"left"` or `"right"`) for an OS external file drop event.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
+ * @param {{ clientX?: number, clientY?: number, paneId?: ViewportPaneId }} payload External drop payload.
+ * @returns {ViewportPaneId}
+ */
+function resolveExternalDropPaneId(state, payload) {
+    if (!state.workspace.split) {
+        return "left";
+    }
+    if (payload.paneId === "right" || payload.paneId === "left") {
+        return payload.paneId;
+    }
+    if (Number.isFinite(payload.clientX) && Number.isFinite(payload.clientY)) {
+        const readRect = state.ui.dom.readBoundingRect;
+        if (isPointInPositiveRect(readRect(state.panes.right.refs?.root), payload.clientX, payload.clientY)) {
+            return "right";
+        }
+        if (isPointInPositiveRect(readRect(state.panes.left.refs?.root), payload.clientX, payload.clientY)) {
+            return "left";
+        }
+    }
+    return state.workspace.focusedPaneId;
 }
 
 /**
@@ -560,7 +588,7 @@ function refreshExpandedListsIfNeeded(deps, paneId) {
         if (targetPaneId === "right" && !state.workspace.split) {
             continue;
         }
-        const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, targetPaneId);
+        const tab = getActiveTab(state.workspace, targetPaneId);
         const needsListRefresh = resolveViewMode(targetPaneId) === "list" && tab?.location.kind === "directory" &&
             getExplorerTabState(tab).expandedDirs.size > 0 && state.panes[targetPaneId].expandedChildren.size === 0;
         if (needsListRefresh) {
@@ -620,7 +648,6 @@ async function setSortByAction(deps, nextSort, persistSortState) {
  */
 async function setViewModeAction(deps, nextMode, paneId) {
     const { lifecycleSignal, markSessionStateDirty, persistOption, rebuildAllRows, renderPaneOnly, state, syncAllViews } = deps;
-    const { getActiveTab, getOppositePaneId, getPane } = state.ui.splitWorkspace;
     const normalized = normalizeViewMode(nextMode);
     if (paneId) {
         const tab = getActiveTab(state.workspace, paneId);
@@ -687,7 +714,7 @@ function toggleExpandFolderAction(deps, paneId, dirPath) {
     if (typeof dirPath !== "string" || dirPath.length === 0) {
         return;
     }
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const tab = getActiveTab(state.workspace, paneId);
     if (!tab || tab.location.kind !== "directory") {
         return;
     }
@@ -711,7 +738,7 @@ function toggleExpandFolderAction(deps, paneId, dirPath) {
  */
 function toggleSearchAction(deps, paneId, forceOpen) {
     const { cancelPaneSearchJob, refreshPane, renderPaneOnly, state } = deps;
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const tab = getActiveTab(state.workspace, paneId);
     if (!tab) {
         return;
     }
@@ -779,4 +806,4 @@ async function toggleSortDirectionAction(deps, persistSortState) {
 }
 
 /** @typedef {(nextSortBy: "kind" | "name" | "newest" | "oldest" | "size", nextSortDirection: "asc" | "desc") => Promise<void>} SortPersistCallback */
-/** @typedef {Omit<import("./file_browser_menu_actions.js").MenuActionBuilderDeps, "setShowHidden"> & { cancelPaneSearchJob: (paneId: ViewportPaneId) => void, documentObject: Document, focusPane: (paneId: ViewportPaneId) => void, getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>, handleActivateTab?: (paneId: ViewportPaneId, tabId: string) => Promise<void>, handlePinFolders?: (paths: ReadonlyArray<string>) => Promise<void>, handleReorderPinnedPath?: (draggedPath: string, targetPath: string, position: "after" | "before") => Promise<void>, handleSetRestoreSession?: (nextValue: boolean) => Promise<void>, isActiveOwner: () => boolean, markSessionStateDirty?: () => void, navigateHistory: (paneId: ViewportPaneId, direction: "back" | "forward") => Promise<void>, overlays: UiOverlayService, rebuildAllRows: () => void, refreshInspectorApps: (paneId: ViewportPaneId) => Promise<boolean>, renderPaneOnly: (paneId: ViewportPaneId) => void, resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list", schedulePaneSearch: (paneId: ViewportPaneId) => void, shell: ShellPluginApi, syncAllViews: () => void }} ControllerActionsDeps */
+/** @typedef {Omit<import("./file_browser_menu_actions.js").MenuActionBuilderDeps, "setShowHidden"> & { cancelPaneSearchJob: (paneId: ViewportPaneId) => void, contextMenu?: import("./file_browser_context_menu.js").ExplorerContextMenuController | null, documentObject: Document, focusPane: (paneId: ViewportPaneId) => void, getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>, handleActivateTab?: (paneId: ViewportPaneId, tabId: string) => Promise<void>, handlePinFolders?: (paths: ReadonlyArray<string>) => Promise<void>, handleReorderPinnedPath?: (draggedPath: string, targetPath: string, position: "after" | "before") => Promise<void>, handleSetRestoreSession?: (nextValue: boolean) => Promise<void>, isActiveOwner: () => boolean, markSessionStateDirty?: () => void, navigateHistory: (paneId: ViewportPaneId, direction: "back" | "forward") => Promise<void>, overlays: UiOverlayService, rebuildAllRows: () => void, refreshInspectorApps: (paneId: ViewportPaneId) => Promise<boolean>, renderPaneOnly: (paneId: ViewportPaneId) => void, resolveViewMode: (paneId: ViewportPaneId) => "columns" | "grid" | "list", schedulePaneSearch: (paneId: ViewportPaneId) => void, shell: ShellPluginApi, syncAllViews: () => void }} ControllerActionsDeps */

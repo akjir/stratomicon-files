@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
+import { createSplitWorkspace, getActiveTab } from "../ui/file_browser_workspace.js";
 import {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
@@ -623,20 +624,20 @@ test("STRAT-UIKIT location, tab-state, and history-focus helpers normalize and i
     assert.equal(clonedState.viewMode, "grid");
     assert.equal(cloneExplorerTabState({ viewMode: "invalid" }).viewMode, null);
 
-    const workspace = STRATOMICON_UI.splitWorkspace.createSplitWorkspace(dirLoc, {
+    const workspace = createSplitWorkspace(dirLoc, {
         cloneTabState: (tabState) => cloneExplorerTabState(tabState),
         createTabState: () => createExplorerTabState(),
         tabIdPrefix: "sf-tab",
     });
-    const tab = STRATOMICON_UI.splitWorkspace.getActiveTab(workspace, "left");
+    const tab = getActiveTab(workspace, "left");
     assert.ok(tab);
     assert.equal(getExplorerTabState(tab).expandedDirs instanceof Set, true);
-    assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), null);
+    assert.equal(getTabFocusPath(workspace, "left"), null);
 
-    setTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left", "/home/stefan/docs/a.md");
-    assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), "/home/stefan/docs/a.md");
-    setTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left", "");
-    assert.equal(getTabFocusPath(STRATOMICON_UI.splitWorkspace, workspace, "left"), null);
+    setTabFocusPath(workspace, "left", "/home/stefan/docs/a.md");
+    assert.equal(getTabFocusPath(workspace, "left"), "/home/stefan/docs/a.md");
+    setTabFocusPath(workspace, "left", "");
+    assert.equal(getTabFocusPath(workspace, "left"), null);
 });
 
 test("extractBasename and O(1) visible-row state index handle indexed lookups and synthetic fallbacks", () => {

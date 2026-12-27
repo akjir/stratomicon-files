@@ -25,6 +25,7 @@ import {
     setTabFocusPath,
 } from "./file_browser_model.js";
 import { findVisibleEntry } from "./file_browser_state.js";
+import { getActiveTab, getOppositePaneId, getPane } from "./file_browser_workspace.js";
 
 /**
  * Builds the `MenuActionHandlers` dispatch table shared across entry, empty-pane, sidebar-place,
@@ -72,15 +73,17 @@ export function buildMenuActionHandlers(deps) {
  * @param {MouseEvent} event Triggering contextmenu event.
  */
 export function openEmptyContextMenuAction(deps, menuActions, paneId, event) {
-    const { focusPane, isActiveOwner, overlays, shell, state } = deps;
+    const { contextMenu = null, focusPane, isActiveOwner, overlays, shell, state } = deps;
     if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
         return;
     }
     state.entryMenuEpoch += 1;
     event.preventDefault();
     focusPane(paneId);
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
-    shell.showContextMenu(
+    const tab = getActiveTab(state.workspace, paneId);
+    showContextMenuItems(
+        contextMenu,
+        shell,
         event.clientX ?? 0,
         event.clientY ?? 0,
         buildEmptyPaneContextMenu({
@@ -107,8 +110,10 @@ export function openEmptyContextMenuAction(deps, menuActions, paneId, event) {
  * @param {MouseEvent} event Triggering contextmenu event.
  */
 export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath, event) {
-    const { focusPane, getSelected, isActiveOwner, lifecycleSignal, overlays, refreshInspectorApps, shell, state, syncSelectionView } =
-        deps;
+    const {
+        contextMenu = null, focusPane, getSelected, isActiveOwner, lifecycleSignal, overlays,
+        refreshInspectorApps, shell, state, syncSelectionView,
+    } = deps;
     if (
         !isActiveOwner() ||
         shell.isModalOpen?.() ||
@@ -130,10 +135,10 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
     if (!paneState.selection.selectedIds.has(entryPath)) {
         paneState.pendingFocusPath = null;
         state.ui.selection.selectSingle(paneState.selection, entryPath);
-        setTabFocusPath(state.ui.splitWorkspace, state.workspace, paneId, entryPath);
+        setTabFocusPath(state.workspace, paneId, entryPath);
         syncSelectionView(paneId);
     }
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const tab = getActiveTab(state.workspace, paneId);
     const clientX = event.clientX ?? 0;
     const clientY = event.clientY ?? 0;
     const openMenuNow = () => {
@@ -149,7 +154,7 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
         if (!currentEntry || selectedEntries.length === 0) {
             return;
         }
-        const currentTab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+        const currentTab = getActiveTab(state.workspace, paneId);
         const tabSearchQuery = currentTab ? getExplorerTabState(currentTab).searchQuery.trim() : "";
         const showRevealContainingFolder = Boolean(
             currentEntry.trashId === null &&
@@ -157,7 +162,9 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
                     (currentTab?.location.kind === "directory" && tabSearchQuery.length > 0)) &&
                 getParentPath(currentEntry.path, state.capabilities.mode) !== null
         );
-        shell.showContextMenu(
+        showContextMenuItems(
+            contextMenu,
+            shell,
             clientX,
             clientY,
             buildEntryContextMenu(currentEntry, {
@@ -213,7 +220,7 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
  * @param {MouseEvent} event Triggering contextmenu event.
  */
 export function openPlaceContextMenuAction(deps, menuActions, placePath, event) {
-    const { isActiveOwner, overlays, shell, state } = deps;
+    const { contextMenu = null, isActiveOwner, overlays, shell, state } = deps;
     if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
         return;
     }
@@ -223,7 +230,9 @@ export function openPlaceContextMenuAction(deps, menuActions, placePath, event) 
     }
     state.entryMenuEpoch += 1;
     event.preventDefault();
-    shell.showContextMenu(
+    showContextMenuItems(
+        contextMenu,
+        shell,
         event.clientX ?? 0,
         event.clientY ?? 0,
         buildSidebarPlaceContextMenu(place, {
@@ -269,6 +278,7 @@ export function openSortPopoverAction(deps, actions, anchorElement) {
 /**
  * Opens the context menu for a workspace tab after checking active-owner and modal guards.
  * @param {{
+ *   contextMenu?: import("./file_browser_context_menu.js").ExplorerContextMenuController | null,
  *   event: MouseEvent,
  *   isActiveOwner: () => boolean,
  *   menuActions: import("./file_browser_menus.js").MenuActionHandlers,
@@ -280,14 +290,16 @@ export function openSortPopoverAction(deps, actions, anchorElement) {
  * }} options Tab menu trigger options.
  */
 export function openTabContextMenuAction(options) {
-    const { event, isActiveOwner, menuActions, overlays, paneId, shell, state, tabId } = options;
+    const { contextMenu = null, event, isActiveOwner, menuActions, overlays, paneId, shell, state, tabId } = options;
     if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
         return;
     }
     event?.preventDefault?.();
     state.entryMenuEpoch += 1;
-    const pane = state.ui.splitWorkspace.getPane(state.workspace, paneId);
-    shell.showContextMenu(
+    const pane = getPane(state.workspace, paneId);
+    showContextMenuItems(
+        contextMenu,
+        shell,
         event?.clientX ?? 0,
         event?.clientY ?? 0,
         buildTabContextMenu(paneId, tabId, {
@@ -314,7 +326,7 @@ export function openTerminalForPaneAction(deps, menuActions, paneId) {
         menuActions.openTerminal(selected[0].path);
         return;
     }
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const tab = getActiveTab(state.workspace, paneId);
     const directoryPath = tab?.location.kind === "directory" ? getLocationPath(tab.location) : "";
     if (directoryPath.length > 0) {
         menuActions.openTerminal(directoryPath);
@@ -369,14 +381,13 @@ function buildClipboardMenuHandlers(deps) {
 /**
  * Builds tab, split-pane, launch, reveal, and view-refresh handlers for context menus and shortcuts.
  * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
- * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "closeOtherTabs" | "closeSplitPane" | "closeTab" | "moveTabToPane" | "newTab" | "openContainingFolder" | "openEntry" | "openInNewTab" | "openInOppositePane" | "openTerminal" | "previewEntry" | "refreshPane" | "revealInExplorer" | "splitFromTab" | "toggleShowHidden" | "toggleSplit">}
+ * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "closeOtherTabs" | "closeSplitPane" | "closeTab" | "moveTabToPane" | "newTab" | "openContainingFolder" | "openEntry" | "openEntryExternally" | "openInNewTab" | "openInOppositePane" | "openTerminal" | "previewEntry" | "refreshPane" | "revealInExplorer" | "splitFromTab" | "toggleShowHidden" | "toggleSplit">}
  */
 function buildNavigationMenuHandlers(deps) {
     const {
         adapter, fileOps, handleCloseOtherTabs, handleCloseSplitPane, handleCloseTab, handleMoveTab,
         handleNewTab, handleToggleSplit, navigatePane, notifyStatus, refreshPane, setShowHidden, state,
     } = deps;
-    const { getOppositePaneId, getPane } = state.ui.splitWorkspace;
     return {
         closeOtherTabs: (paneId, tabId) => void handleCloseOtherTabs(paneId, tabId),
         closeSplitPane: (paneId) => void handleCloseSplitPane(paneId),
@@ -386,6 +397,7 @@ function buildNavigationMenuHandlers(deps) {
         newTab: (paneId) => void handleNewTab(paneId),
         openContainingFolder: (paneId, entry) => openContainingFolderAction(deps, paneId, entry),
         openEntry: (paneId, entry, appId) => void fileOps.openEntry(paneId, entry, appId),
+        openEntryExternally: (entry) => void fileOps.openEntryExternally(entry),
         openInNewTab: (path) =>
             void handleNewTab(
                 state.workspace.focusedPaneId,
@@ -601,6 +613,22 @@ function toggleEntryExecutableFlag(options) {
                 notifyStatus(formatPluginError(error), "error");
             }
         });
+}
+
+/**
+ * Opens a floating context menu through the in-iframe controller, falling back to `shell.showContextMenu` if provided.
+ * @param {import("./file_browser_context_menu.js").ExplorerContextMenuController | null | undefined} contextMenu Local in-iframe context menu controller.
+ * @param {Partial<ShellPluginApi> | null | undefined} shell Optional host Shell API.
+ * @param {number} clientX Pointer X coordinate.
+ * @param {number} clientY Pointer Y coordinate.
+ * @param {Array<ContextMenuItem>} items Menu item descriptors.
+ */
+function showContextMenuItems(contextMenu, shell, clientX, clientY, items) {
+    if (contextMenu && typeof contextMenu.show === "function") {
+        contextMenu.show({ clientX, clientY }, items);
+        return;
+    }
+    shell?.showContextMenu?.(clientX, clientY, items);
 }
 
 /**

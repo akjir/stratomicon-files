@@ -11,10 +11,12 @@ import {
     createExplorerLocation,
     getExplorerTabState,
     PLUGIN_ID,
-    VIEWPORT_ID,
+    WINDOW_SLOT_ID,
+    WINDOW_TYPE_ID,
 } from "../ui/file_browser_model.js";
 import { isRelevantConfigChange, resolveVaultTransition } from "../ui/file_browser_shell_events.js";
 import { createInitialExplorerState } from "../ui/file_browser_state.js";
+import { getActiveTab, navigateTab, openSplit, openTab } from "../ui/file_browser_workspace.js";
 import {
     captureExplorerWorkspaceState,
     clampSplitRatio,
@@ -37,65 +39,6 @@ async function flushMicrotasks(rounds = 8) {
     }
 }
 
-function createSystemFsFixture(directories = {}) {
-    const dirMap = new Map(Object.entries(directories));
-    return {
-        async getCapabilities() {
-            return {
-                canChmod: true,
-                canCompress: true,
-                canOpenTerminal: true,
-                canOpenWith: false,
-                canRead: true,
-                canRecents: true,
-                canTrash: true,
-                canWatch: false,
-                canWrite: true,
-                pathSeparator: "/",
-                platform: "linux",
-            };
-        },
-        async listDirectory(targetPath) {
-            const entries = dirMap.get(targetPath);
-            if (!entries) {
-                throw new Error(`Directory not found: ${targetPath}`);
-            }
-            return { entries, parentPath: null, path: targetPath, truncated: false };
-        },
-        async listPlaces() {
-            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
-        },
-        async listRecents() {
-            return [];
-        },
-        async listTrash() {
-            return [];
-        },
-        async statPath(targetPath) {
-            if (!dirMap.has(targetPath)) {
-                return null;
-            }
-            return {
-                childCount: dirMap.get(targetPath).length,
-                createdAtMs: 1,
-                extension: "",
-                isDir: true,
-                isExecutable: false,
-                isHidden: false,
-                isReadonly: false,
-                isSymlink: false,
-                mimeType: "inode/directory",
-                modifiedAtMs: 1,
-                name: targetPath.split("/").pop() || "/",
-                path: targetPath,
-                permissionsText: "drwxr-xr-x",
-                sizeBytes: 0,
-                symlinkTarget: null,
-            };
-        },
-    };
-}
-
 test("clampSplitRatio and hasHostWorkspaceStateApi validate bounds and host API shape", () => {
     assert.equal(clampSplitRatio(undefined), DEFAULT_SPLIT_RATIO);
     assert.equal(clampSplitRatio(Number.NaN), DEFAULT_SPLIT_RATIO);
@@ -103,19 +46,17 @@ test("clampSplitRatio and hasHostWorkspaceStateApi validate bounds and host API 
     assert.equal(clampSplitRatio(0.95), 0.8);
     assert.equal(clampSplitRatio(0.35791), 0.3579);
 
-    assert.equal(hasHostWorkspaceStateApi({}, STRATOMICON_UI), false);
+    assert.equal(hasHostWorkspaceStateApi({}), false);
     assert.equal(
-        hasHostWorkspaceStateApi(
-            { state: { isEnabled: () => true, markDirty: () => {}, registerProvider: () => () => {} } },
-            STRATOMICON_UI
-        ),
+        hasHostWorkspaceStateApi({
+            state: { isEnabled: () => true, markDirty: () => {}, registerProvider: () => () => {} },
+        }),
         true
     );
     assert.equal(
-        hasHostWorkspaceStateApi(
-            { state: { isEnabled: () => true, markDirty: () => {}, registerProvider: () => () => {} } },
-            { ...STRATOMICON_UI, splitWorkspace: { ...STRATOMICON_UI.splitWorkspace, serializeSplitWorkspace: undefined } }
-        ),
+        hasHostWorkspaceStateApi({
+            state: { isEnabled: () => true, markDirty: () => {} },
+        }),
         false
     );
 });
@@ -126,51 +67,34 @@ test("captureExplorerWorkspaceState strips transient state, preserves splitRatio
     state.splitRatio = 0.35;
     state.workspace.defaultLocation = createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault");
 
-    STRATOMICON_UI.splitWorkspace.navigateTab(
+    navigateTab(
         state.workspace,
         "left",
         createExplorerLocation({ kind: "directory", path: "notes", title: "notes" }, "Vault")
     );
-    const leftTab = STRATOMICON_UI.splitWorkspace.getActiveTab(state.workspace, "left");
+    const leftTab = getActiveTab(state.workspace, "left");
     const leftTabState = getExplorerTabState(leftTab);
     leftTabState.viewMode = "grid";
     leftTabState.searchOpen = true;
     leftTabState.searchQuery = "ephemeral";
     leftTabState.expandedDirs.add("notes/sub");
 
-    STRATOMICON_UI.splitWorkspace.openSplit(
+    openSplit(
         state.workspace,
         createExplorerLocation({ kind: "directory", path: "assets", title: "assets" }, "Vault")
     );
     state.workspace.focusedPaneId = "right";
 
-    // When another viewport owns Shell, capture must ignore Shell's splitRatio and keep plugin's splitRatio.
-    const otherOwnerShell = {
-        getViewportLayout: () => ({
-            focusedPaneId: "left",
-            split: true,
-            splitRatio: 0.72,
-            viewportId: "app-base:nom-workspace",
-        }),
-    };
-    const capturedOtherOwner = captureExplorerWorkspaceState(state, otherOwnerShell);
-    assert.equal(capturedOtherOwner.mode, "vault");
-    assert.equal(capturedOtherOwner.splitRatio, 0.35);
-    assert.equal(capturedOtherOwner.workspace.split, true);
-    assert.equal(capturedOtherOwner.workspace.focusedPaneId, "right");
-    assert.deepEqual(capturedOtherOwner.workspace.panes.left.tabs[0].state, { viewMode: "grid" });
+    const captured = captureExplorerWorkspaceState(state);
+    assert.equal(captured.mode, "vault");
+    assert.equal(captured.splitRatio, 0.35);
+    assert.equal(captured.workspace.split, true);
+    assert.equal(captured.workspace.focusedPaneId, "right");
+    assert.deepEqual(captured.workspace.panes.left.tabs[0].state, { viewMode: "grid" });
 
-    // When files-browser owns Shell and is split, capture reads live shell splitRatio.
-    const filesOwnerShell = {
-        getViewportLayout: () => ({
-            focusedPaneId: "right",
-            split: true,
-            splitRatio: 0.62,
-            viewportId: VIEWPORT_ID,
-        }),
-    };
-    const capturedFilesOwner = captureExplorerWorkspaceState(state, filesOwnerShell);
-    assert.equal(capturedFilesOwner.splitRatio, 0.62);
+    state.splitRatio = 0.62;
+    const capturedResized = captureExplorerWorkspaceState(state);
+    assert.equal(capturedResized.splitRatio, 0.62);
 
     // Oversized multi-tab + deep-history workspace must compact cleanly under MAX_SERIALIZED_STATE_BYTES.
     const hugeState = createInitialExplorerState(STRATOMICON_UI);
@@ -180,14 +104,14 @@ test("captureExplorerWorkspaceState strips transient state, preserves splitRatio
     const longSegment = "segment-unicode-äöü-".repeat(8);
     for (let tabIndex = 0; tabIndex < 24; tabIndex += 1) {
         if (tabIndex > 0) {
-            STRATOMICON_UI.splitWorkspace.openTab(
+            openTab(
                 hugeState.workspace,
                 "left",
                 createExplorerLocation({ kind: "directory", path: `/home/stefan/t${tabIndex}` }, "Home")
             );
         }
         for (let histIndex = 0; histIndex < 24; histIndex += 1) {
-            STRATOMICON_UI.splitWorkspace.navigateTab(
+            navigateTab(
                 hugeState.workspace,
                 "left",
                 createExplorerLocation(
@@ -197,7 +121,7 @@ test("captureExplorerWorkspaceState strips transient state, preserves splitRatio
             );
         }
     }
-    const compacted = captureExplorerWorkspaceState(hugeState, otherOwnerShell);
+    const compacted = captureExplorerWorkspaceState(hugeState);
     const encodedBytes = Buffer.byteLength(JSON.stringify(compacted), "utf8");
     assert.ok(
         encodedBytes <= MAX_SERIALIZED_STATE_BYTES,
@@ -235,7 +159,11 @@ test("restoreExplorerWorkspaceState reconciles paths, collapses empty split pane
     const abortController = new AbortController();
     let releasedRight = 0;
     let refreshedAll = 0;
+    let appliedSplitCount = 0;
     const runtime = {
+        applySplitLayout() {
+            appliedSplitCount += 1;
+        },
         clearSelection: STRATOMICON_UI.selection.clearSelection,
         isActiveOwner: () => false,
         lifecycleSignal: abortController.signal,
@@ -261,13 +189,21 @@ test("restoreExplorerWorkspaceState reconciles paths, collapses empty split pane
     );
     assert.equal(
         await restoreExplorerWorkspaceState(runtime, adapter, {
-            data: { mode: "system", splitRatio: 0.4, workspace: { focusedPaneId: "left", panes: { left: { activeTabIndex: 0, tabs: [] }, right: { activeTabIndex: 0, tabs: [] } }, split: false, version: 1 } },
+            data: {
+                mode: "system",
+                splitRatio: 0.4,
+                workspace: {
+                    focusedPaneId: "left",
+                    panes: { left: { activeTabIndex: 0, tabs: [] }, right: { activeTabIndex: 0, tabs: [] } },
+                    split: false,
+                    version: 1,
+                },
+            },
             version: EXPLORER_WORKSPACE_STATE_VERSION,
         }),
         false
     );
 
-    // Valid snapshot with missing directory, disallowed trash view, and deduplicated "notes" directory.
     const saved = {
         data: {
             mode: "vault",
@@ -334,6 +270,7 @@ test("restoreExplorerWorkspaceState reconciles paths, collapses empty split pane
     assert.equal(releasedRight, 1);
     assert.equal(state.dirtyWhileInactive, true);
     assert.equal(refreshedAll, 0);
+    assert.equal(appliedSplitCount, 0);
 
     // Superseded mid-await restore must return undefined (NOT false) so host does not wipe saved state.
     const releaseGates = [];
@@ -445,7 +382,7 @@ test("isRelevantConfigChange and resolveVaultTransition filter unrelated events 
     assert.equal(state.activeVaultEpoch, 3);
 });
 
-test("plugin integrates with context.state, preserves splitRatio across viewport switches, filters config events, and guards same-vault startup", async () => {
+test("plugin lazily isolates Settings iframe from context.state and persists splitRatio, tabs, and close-state on window mount", async () => {
     let vaultListCalls = 0;
     const harness = createMockPluginContext({
         enableHostState: true,
@@ -468,14 +405,14 @@ test("plugin integrates with context.state, preserves splitRatio across viewport
     const handle = await activate(harness.context);
     await flushMicrotasks();
 
-    const provider = harness.getRegisteredStateProvider();
-    assert.ok(provider, "plugin must register a context.state provider when host supports context.state");
+    // Mounting only Settings (isolated Settings iframe) must NOT register context.state provider!
+    assert.equal(harness.getRegisteredStateProvider(), null, "activate() must not register context.state before window mount");
+    const unmountSettings = harness.mountSettings();
+    await flushMicrotasks();
+    assert.equal(harness.getRegisteredStateProvider(), null, "Settings iframe must not register context.state provider");
 
-    // Mount Settings card and verify legacy toggle is hidden and host-managed status note updates live.
-    const settingsContainer = harness.context.documentObject.createElement("div");
-    harness.registered.settingsSections[0].mount(settingsContainer);
-    const legacyToggleBtn = settingsContainer.querySelector("[data-sf-settings-restore-session]");
-    const sessionNote = settingsContainer.querySelector("[data-sf-settings-session-state]");
+    const legacyToggleBtn = harness.settingsHost.querySelector("[data-sf-settings-restore-session]");
+    const sessionNote = harness.settingsHost.querySelector("[data-sf-settings-session-state]");
     assert.ok(sessionNote, "Settings card must render host session-state note");
     assert.equal(legacyToggleBtn.parentNode.hidden, true, "legacy restore_session toggle must be hidden under context.state");
     assert.equal(sessionNote.hidden, false);
@@ -485,33 +422,47 @@ test("plugin integrates with context.state, preserves splitRatio across viewport
     assert.match(sessionNote.textContent, /disabled for this vault/i);
     harness.setHostStateEnabled(true);
     assert.match(sessionNote.textContent, /enabled for this vault/i);
+    unmountSettings();
 
-    // Activate files-browser viewport, navigate into "notes", open split, resize splitRatio, switch away & back.
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    // Mounting files-browser window initializes explorer runtime and registers context.state provider.
+    const win = harness.mountWindow();
     await flushMicrotasks();
 
+    const provider = harness.getRegisteredStateProvider();
+    assert.ok(provider, "mounted files-browser window must register context.state provider");
+
     const dirtyBefore = harness.getHostStateDirtyCount();
-    const notesRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="notes"]');
+    const notesRow = harness.getPaneRoot("left").querySelector('[data-sf-entry-path="notes"]');
     assert.ok(notesRow);
     notesRow.dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
     assert.ok(harness.getHostStateDirtyCount() > dirtyBefore, "navigating directory must call context.state.markDirty()");
     assert.equal(harness.configStore.has("session_left_path"), false, "host-state mode must not write session paths to config.nom");
 
-    // Open split via left pane split button and commit a custom split ratio via Shell event.
-    const splitButton = harness.viewportHosts.left.querySelector('[data-sf-toggle-split="left"]');
+    // Open in-window vertical split and resize via split gutter keyboard ArrowLeft (0.5 -> 0.45).
+    const splitButton = harness.getPaneRoot("left").querySelector('[data-sf-toggle-split="left"]');
     assert.ok(splitButton);
     splitButton.click();
     await flushMicrotasks();
+    assert.ok(harness.getPaneRoot("right"), "split toggle must mount right pane inside window");
 
+    const gutter = harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]');
+    assert.ok(gutter && gutter.hidden === false, "split gutter must be visible when split");
     const dirtyBeforeRatio = harness.getHostStateDirtyCount();
-    harness.setSplitRatio(0.36);
-    assert.ok(harness.getHostStateDirtyCount() > dirtyBeforeRatio, "viewport:split-ratio-changed must mark session state dirty");
+    gutter.dispatchEvent({ key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+    assert.ok(harness.getHostStateDirtyCount() > dirtyBeforeRatio, "split gutter resize must mark state dirty");
+    assert.equal(gutter.getAttribute("aria-valuenow"), "45");
 
-    // Same-vault startup vault:opened must NOT wipe navigated tabs.
-    harness.emitEvent("vault:opened", { vaultPath: "/vault-a" });
+    // Capture close state for Tile Shell Undo and verify round-trip snapshot.
+    const capturedClose = win.captureCloseState();
+    assert.equal(capturedClose.splitRatio, 0.45);
+    assert.equal(capturedClose.workspace.split, true);
+
+    // Same-vault startup core:vault:opened must NOT wipe navigated tabs.
+    harness.emitEvent("core:vault:opened", { vaultPath: "/vault-a" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "notes");
+    const leftActiveTab = harness.getPaneRoot("left").querySelector(".sf-tab-active");
+    assert.equal(leftActiveTab?.textContent?.trim(), "notes");
 
     // Unrelated core:config:changed must NOT reload vault files.
     const listCallsBeforeConfig = vaultListCalls;
@@ -521,45 +472,59 @@ test("plugin integrates with context.state, preserves splitRatio across viewport
     await flushMicrotasks();
     assert.equal(vaultListCalls, listCallsBeforeConfig, "unrelated module config change must not trigger full pane reload");
 
-    // Switch away to app-base and back to files-browser: split ratio 0.36 must be passed back to setViewportSplit.
-    harness.context.shell.activateViewport("app-base:nom-workspace");
-    await flushMicrotasks();
-    harness.context.shell.activateViewport(VIEWPORT_ID);
-    await flushMicrotasks();
-    const lastSplitCall = harness.getSplitCalls().at(-1);
-    assert.equal(lastSplitCall.split, true);
-    assert.equal(lastSplitCall.ratio, 0.36);
-
     // Switching to a different vault resets Vault-mode tabs back to root.
     harness.setVaultContext({ vaultEpoch: 2, vaultPath: "/vault-b" });
-    harness.emitEvent("vault:opened", { vaultPath: "/vault-b" });
+    harness.emitEvent("core:vault:opened", { vaultPath: "/vault-b" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "Vault");
+    assert.equal(harness.getPaneRoot("left").querySelector(".sf-tab-active")?.textContent?.trim(), "Vault");
+
+    // Reopen window using captured close state (Tile Shell layout Undo) restores split + ratio + directory!
+    win.close();
+    await flushMicrotasks();
+    harness.mountWindow({ restoredState: capturedClose });
+    await flushMicrotasks(12);
+    assert.ok(harness.getPaneRoot("right"), "restoredState must reopen vertical split");
+    assert.equal(harness.getPaneRoot("left").querySelector(".sf-tab-active")?.textContent?.trim(), "notes");
+    assert.equal(
+        harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]').getAttribute("aria-valuenow"),
+        "45"
+    );
 
     handle.dispose();
 });
 
-test("real Stratomicon createShellHost persists and restores stratomicon-files workspace state across restarts, reset, toggle, and mode change", async (t) => {
-    const shellHostPath = path.join(STRATOMICON_REPO_ROOT, "frontend", "shell_host.js");
+test("real Stratomicon Tile Shell createShellHost runs stratomicon-files inside isolated plugin-bridge/1 iframe sandbox and persists context.state across restarts", async (t) => {
+    const shellHostPath = path.join(STRATOMICON_REPO_ROOT, "frontend", "shell", "host.js");
     const mockDomPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "mock_dom.mjs");
     const shellHarnessPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "shell_harness.mjs");
-    if (!fs.existsSync(shellHostPath) || !fs.existsSync(mockDomPath) || !fs.existsSync(shellHarnessPath)) {
-        t.skip("Sibling Stratomicon shell_host test harness is not present.");
+    const sandboxBridgePath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "sandbox_bridge.mjs");
+    if (
+        !fs.existsSync(shellHostPath) ||
+        !fs.existsSync(mockDomPath) ||
+        !fs.existsSync(shellHarnessPath) ||
+        !fs.existsSync(sandboxBridgePath)
+    ) {
+        t.skip("Sibling Stratomicon Tile Shell sandbox test harness is not present.");
         return;
     }
 
-    const [{ createShellHost }, { createMockDocumentFromIndexHtml }, { createSkeletonTransport }] =
-        await Promise.all([
-            import(pathToFileURL(shellHostPath).href),
-            import(pathToFileURL(mockDomPath).href),
-            import(pathToFileURL(shellHarnessPath).href),
-        ]);
+    const [
+        { createShellHost },
+        { createMockDocumentFromIndexHtml },
+        { createSkeletonTransport },
+        { createSandboxTestHarness, settleSandboxMessages },
+    ] = await Promise.all([
+        import(pathToFileURL(shellHostPath).href),
+        import(pathToFileURL(mockDomPath).href),
+        import(pathToFileURL(shellHarnessPath).href),
+        import(pathToFileURL(sandboxBridgePath).href),
+    ]);
     const pluginModule = await import("../ui/stratomicon-files.js");
     const sharedWorkspaceState = new Map();
 
-    const makePluginDescriptor = (approvedHostPermissions = []) => ({
+    const makePluginDescriptor = () => ({
         active: true,
-        approvedHostPermissions,
+        approvedHostPermissions: [],
         enabled: true,
         id: PLUGIN_ID,
         name: "Stratomicon files",
@@ -579,22 +544,55 @@ test("real Stratomicon createShellHost persists and restores stratomicon-files w
         riskLevel: "high",
         status: "active",
         ui: { entry: "ui/stratomicon-files.js", styles: null, tagName: null },
-        uiSlots: [],
+        uiSlots: [
+            {
+                capabilities: [],
+                default: false,
+                icon: "folder",
+                id: WINDOW_SLOT_ID,
+                minHeight: 260,
+                minWidth: 360,
+                order: 35,
+                placement: "top",
+                region: "window",
+                tagName: null,
+                title: "Stratomicon files",
+                windowMode: "single",
+            },
+            {
+                capabilities: [],
+                default: false,
+                icon: null,
+                id: "files-settings",
+                minHeight: null,
+                minWidth: null,
+                order: 40,
+                placement: "none",
+                region: "settings",
+                tagName: null,
+                title: "Stratomicon files",
+                windowMode: "single",
+            },
+        ],
         version: "0.1.0",
         wasmDeclared: false,
         wasmMode: "none",
     });
 
-    const bootShell = async ({ approvedHostPermissions = [], systemFs = null } = {}) => {
+    const bootShell = async () => {
         const documentObject = createMockDocumentFromIndexHtml();
-        const globalObject = {
-            addEventListener: documentObject.addEventListener.bind(documentObject),
-            innerHeight: 900,
-            innerWidth: 1400,
-            localStorage: new Map(),
-            navigator: { clipboard: { writeText: async () => {} } },
-            removeEventListener: documentObject.removeEventListener.bind(documentObject),
-        };
+        const sandbox = createSandboxTestHarness({
+            baseGlobal: {
+                addEventListener: documentObject.addEventListener.bind(documentObject),
+                innerHeight: 900,
+                innerWidth: 1400,
+                localStorage: new Map(),
+                navigator: { clipboard: { writeText: async () => {} } },
+                removeEventListener: documentObject.removeEventListener.bind(documentObject),
+            },
+            modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+            testContext: t,
+        });
         const vaultFiles = [
             { documentId: "d1", fileName: "alpha.nom", isNom: true, relativePath: "docs/alpha.nom", sizeBytes: 12 },
             { documentId: "d2", fileName: "beta.nom", isNom: true, relativePath: "notes/beta.nom", sizeBytes: 24 },
@@ -608,7 +606,7 @@ test("real Stratomicon createShellHost persists and restores stratomicon-files w
                 return [...vaultFolders];
             },
             async listPlugins() {
-                return [makePluginDescriptor(approvedHostPermissions)];
+                return [makePluginDescriptor()];
             },
             async listVaultFiles() {
                 return [...vaultFiles];
@@ -622,30 +620,7 @@ test("real Stratomicon createShellHost persists and restores stratomicon-files w
                     vaultPath: rawPath ?? "/tmp/demo-vault",
                 };
             },
-            ...(systemFs
-                ? {
-                      async pluginSystemFsGetCapabilities() {
-                          return systemFs.getCapabilities();
-                      },
-                      async pluginSystemFsListDirectory(_pluginId, targetPath) {
-                          return systemFs.listDirectory(targetPath);
-                      },
-                      async pluginSystemFsListPlaces() {
-                          return systemFs.listPlaces();
-                      },
-                      async pluginSystemFsListRecents() {
-                          return systemFs.listRecents();
-                      },
-                      async pluginSystemFsListTrash() {
-                          return systemFs.listTrash();
-                      },
-                      async pluginSystemFsStatPath(_pluginId, targetPath) {
-                          return systemFs.statPath(targetPath);
-                      },
-                  }
-                : {}),
         });
-        // Share persisted per-vault state across simulated restarts.
         baseTransport.workspaceStateByVault.clear();
         for (const [key, value] of sharedWorkspaceState.entries()) {
             baseTransport.workspaceStateByVault.set(key, JSON.parse(JSON.stringify(value)));
@@ -653,12 +628,14 @@ test("real Stratomicon createShellHost persists and restores stratomicon-files w
 
         const shell = createShellHost({
             documentObject,
-            globalObject,
+            fetchPluginAssetText: sandbox.fetchPluginAssetText,
+            globalObject: sandbox.globalObject,
             importPluginModule: async () => pluginModule,
+            onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
             sessionStateDebounceMs: 0,
         });
         await shell.bootstrap(baseTransport);
-        await flushMicrotasks();
+        await settleSandboxMessages(10);
 
         const syncBack = () => {
             sharedWorkspaceState.clear();
@@ -666,53 +643,59 @@ test("real Stratomicon createShellHost persists and restores stratomicon-files w
                 sharedWorkspaceState.set(key, JSON.parse(JSON.stringify(value)));
             }
         };
-        return { documentObject, shell, syncBack, transport: baseTransport };
+        return { documentObject, sandbox, shell, syncBack, transport: baseTransport };
     };
 
-    // Session 1: navigate, add tab, open split, switch view mode, persist state.
+    const waitForCondition = async (predicate, maxRounds = 120) => {
+        for (let round = 0; round < maxRounds; round += 1) {
+            const value = predicate();
+            if (value) {
+                return value;
+            }
+            await settleSandboxMessages(2);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return predicate();
+    };
+
+    // Session 1: spawn stratomicon-files window in real isolated iframe sandbox, navigate, split, resize, persist.
     const first = await bootShell();
-    const filesRibbonBtn = first.documentObject.querySelector('[data-ribbon-action-id="files-ribbon"]');
-    assert.ok(filesRibbonBtn, "files ribbon action must be registered in real ShellHost");
-    filesRibbonBtn.click();
-    await flushMicrotasks();
+    const spawned = first.shell.workspaceStore.spawnWindow(WINDOW_TYPE_ID);
+    assert.ok(spawned, "stratomicon-files window type must be registered and spawnable in real Tile Shell");
 
-    const leftPaneHost = first.shell.elements.viewportPaneLeftHost;
-    const docsRow = leftPaneHost.querySelector('[data-sf-entry-path="docs"]');
-    assert.ok(docsRow, "docs directory should be listed in Vault root");
-    docsRow.dispatchEvent({ type: "dblclick" });
-    await flushMicrotasks();
+    const windowFrame = await waitForCondition(() =>
+        first.sandbox.frames.find((frame) => frame.surface === "window" && frame.pluginId === PLUGIN_ID)
+    );
+    assert.ok(windowFrame, "real Tile Shell must mount stratomicon-files inside an isolated window iframe");
+    const frameDoc = windowFrame.frameDocument;
 
-    // Switch focused pane view mode via left footer cycle button (list -> grid).
-    const viewModeBtn = first.documentObject.querySelector('[data-sf-footer-view-mode="true"]');
-    assert.ok(viewModeBtn);
-    viewModeBtn.click();
-    await flushMicrotasks();
+    const docsRow = await waitForCondition(() => frameDoc.querySelector('[data-sf-entry-path="docs"]'));
+    assert.ok(docsRow, "docs folder must render inside isolated window iframe");
+    docsRow.dispatchEvent({ bubbles: true, type: "dblclick" });
+    await waitForCondition(() => frameDoc.querySelector('[data-sf-entry-path="docs/alpha.nom"]'));
 
-    // Open split pane and navigate right pane to "notes".
-    const splitBtn = leftPaneHost.querySelector('[data-sf-toggle-split="left"]');
-    assert.ok(splitBtn);
+    const splitBtn = frameDoc.querySelector('[data-sf-toggle-split="left"]');
+    assert.ok(splitBtn, "in-window split button must exist");
     splitBtn.click();
-    await flushMicrotasks();
 
-    const rightPaneHost = first.shell.elements.viewportPaneRightHost;
-    const rightUpBtn = rightPaneHost.querySelector('[data-sf-nav-up="right"]');
+    const rightPane = await waitForCondition(() => frameDoc.querySelector('[data-sf-pane="right"]'));
+    assert.ok(rightPane, "in-window right split pane must mount");
+    const rightUpBtn = await waitForCondition(() => rightPane.querySelector('[data-sf-nav-up="right"]'));
     assert.ok(rightUpBtn);
     rightUpBtn.click();
-    await flushMicrotasks();
-    const notesRow = rightPaneHost.querySelector('[data-sf-entry-path="notes"]');
+    const notesRow = await waitForCondition(() => rightPane.querySelector('[data-sf-entry-path="notes"]'));
     assert.ok(notesRow);
-    notesRow.dispatchEvent({ type: "dblclick" });
-    await flushMicrotasks();
+    notesRow.dispatchEvent({ bubbles: true, type: "dblclick" });
+    await waitForCondition(() => rightPane.querySelector('[data-sf-entry-path="notes/beta.nom"]'));
 
-    // Adjust viewport split ratio via real Shell divider resize handle (Shift+ArrowLeft: 0.5 -> 0.4).
-    const splitResizeHandle = first.shell.elements.viewportSplitResizeHandle;
-    assert.ok(splitResizeHandle, "real ShellHost must expose viewportSplitResizeHandle");
-    splitResizeHandle.dispatchEvent({ key: "ArrowLeft", shiftKey: true, type: "keydown" });
-    await flushMicrotasks();
-
-    // Wait for debounced session state flush and snapshot persisted store.
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushMicrotasks();
+    const gutter = frameDoc.querySelector('[data-sf-split-gutter="true"]');
+    assert.ok(gutter);
+    gutter.dispatchEvent({ key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+    gutter.dispatchEvent({ key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+    await waitForCondition(() => {
+        const persisted = first.transport.workspaceStateByVault.get("/tmp/demo-vault")?.plugins?.[PLUGIN_ID];
+        return persisted?.data?.splitRatio === 0.4 && persisted?.data?.workspace?.split === true;
+    }, 120);
     first.syncBack();
 
     const persistedVault = sharedWorkspaceState.get("/tmp/demo-vault");
@@ -723,54 +706,29 @@ test("real Stratomicon createShellHost persists and restores stratomicon-files w
     assert.equal(persistedVault.plugins[PLUGIN_ID].data.workspace.split, true);
 
     first.shell.dispose();
+    first.sandbox.dispose();
 
-    // Session 2: simulated restart must auto-restore files-browser viewport, split panes, ratio, paths, and viewMode.
+    // Session 2: simulated restart restores Tile Window + isolated iframe + split panes + splitRatio 0.4.
     const second = await bootShell();
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushMicrotasks();
-
-    const restoredLeft = second.shell.elements.viewportPaneLeftHost;
-    const restoredRight = second.shell.elements.viewportPaneRightHost;
-    assert.ok(restoredLeft.querySelector('[data-sf-entry-path="docs/alpha.nom"]'), "left pane must restore 'docs'");
-    assert.ok(restoredRight.querySelector('[data-sf-entry-path="notes/beta.nom"]'), "right pane must restore 'notes'");
-    assert.ok(restoredLeft.querySelector(".sf-grid-view"), "left pane must restore per-tab grid viewMode");
+    const restoredFrame = await waitForCondition(() =>
+        second.sandbox.frames.find((frame) => frame.surface === "window" && frame.pluginId === PLUGIN_ID)
+    );
+    assert.ok(restoredFrame, "Session 2 must restore stratomicon-files window iframe");
+    const restoredDoc = restoredFrame.frameDocument;
+    assert.ok(
+        await waitForCondition(() => restoredDoc.querySelector('[data-sf-entry-path="docs/alpha.nom"]')),
+        "left pane must restore 'docs'"
+    );
+    assert.ok(
+        await waitForCondition(() => restoredDoc.querySelector('[data-sf-entry-path="notes/beta.nom"]')),
+        "right pane must restore 'notes'"
+    );
     assert.equal(
-        second.shell.elements.viewportSplitResizeHandle.getAttribute("aria-valuenow"),
+        restoredDoc.querySelector('[data-sf-split-gutter="true"]')?.getAttribute("aria-valuenow"),
         "40",
-        "saved splitRatio 0.4 must restore onto Shell split divider"
+        "saved splitRatio 0.4 must restore onto in-window split gutter"
     );
 
-    // Reset saved state via Settings button clears saved state and resets explorer to single Home pane.
-    const resetBtn = second.documentObject.getElementById("settings-reset-workspace-state-button");
-    resetBtn.click();
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushMicrotasks();
-    second.syncBack();
-    assert.equal(sharedWorkspaceState.has("/tmp/demo-vault"), false);
-
-    // Toggle Restore workspace state OFF then ON via Settings checkbox.
-    const restoreCheckbox = second.documentObject.getElementById("settings-restore-workspace-state-checkbox");
-    restoreCheckbox.checked = false;
-    restoreCheckbox.dispatchEvent({ type: "change" });
-    await flushMicrotasks();
-    restoreCheckbox.checked = true;
-    restoreCheckbox.dispatchEvent({ type: "change" });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushMicrotasks();
-    second.syncBack();
-    assert.ok(sharedWorkspaceState.get("/tmp/demo-vault")?.plugins?.[PLUGIN_ID]);
     second.shell.dispose();
-
-    // Session 3: mode transition (saved Vault state, now booting with system_fs:read approved) resets cleanly and clears incompatible entry.
-    const sysFs = createSystemFsFixture({ "/home/stefan": [] });
-    const third = await bootShell({ approvedHostPermissions: ["system_fs:read"], systemFs: sysFs });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushMicrotasks();
-    third.syncBack();
-    assert.equal(
-        sharedWorkspaceState.get("/tmp/demo-vault")?.plugins?.[PLUGIN_ID],
-        undefined,
-        "incompatible Vault-mode saved state must be cleared when switching to System-FS mode"
-    );
-    third.shell.dispose();
+    second.sandbox.dispose();
 });

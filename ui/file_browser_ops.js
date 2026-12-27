@@ -19,6 +19,7 @@ import {
 import {
     buildUndoMoveRecords, formatTransferStatus, partitionTransferEntries, runTransferBatch,
 } from "./file_browser_transfer.js";
+import { getActiveTab, getOppositePaneId } from "./file_browser_workspace.js";
 
 const MAX_COPY_PATHS = 2000;
 const MAX_COPY_PATH_CHARS = 4096;
@@ -36,7 +37,6 @@ export function createFileOperations(deps) {
         navigatePane, notifyStatus, overlays, refreshAllPanes, shell, state,
     } = deps;
     const { clearSelection } = state.ui.selection;
-    const { getActiveTab, getOppositePaneId } = state.ui.splitWorkspace;
     const history = createUndoHistoryController({ lifecycleSignal, notifyStatus, refreshAllPanes, state });
 
     /** @type {FileOperationsRuntime} */
@@ -133,6 +133,23 @@ export function createFileOperations(deps) {
         }
     };
 
+    const openEntryExternally = async (entry) => {
+        if (!entry || entry.isDir || entry.trashId !== null) {
+            return;
+        }
+        try {
+            if (typeof adapter.openExternally === "function") {
+                await adapter.openExternally(entry);
+            } else {
+                await adapter.openEntry(entry, null);
+            }
+        } catch (error) {
+            if (!lifecycleSignal.aborted) {
+                notifyStatus(formatPluginError(error), "error");
+            }
+        }
+    };
+
     return {
         compressEntries: (paneId, entries) => runCompressEntries(runtime, paneId, entries),
         async copyPath(entryOrEntries) {
@@ -175,6 +192,7 @@ export function createFileOperations(deps) {
             await executeTransfer(dropEntries, targetDir, "copy");
         },
         openEntry,
+        openEntryExternally,
         async paste(paneId, explicitTargetDir = null) {
             if (state.clipboard.entries.length === 0) {
                 return;
@@ -718,7 +736,7 @@ function validateTransferCapability(capabilities, mode) {
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
- *   getActiveTab: StratomiconUiSplitWorkspaceApi["getActiveTab"],
+ *   getActiveTab: typeof import("./file_browser_workspace.js").getActiveTab,
  *   history: ReturnType<typeof createUndoHistoryController>,
  *   lifecycleSignal: AbortSignal,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
@@ -756,6 +774,7 @@ function validateTransferCapability(capabilities, mode) {
  *   executeTransfer: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, targetDir: string, mode: "copy" | "move", options?: { onBeforeRefresh?: (result: import("./file_browser_transfer.js").TransferExecutionSummary) => void }) => Promise<{ cancelled: boolean, failed: Array<SystemFsBatchOutcome>, outcomes: Array<SystemFsBatchOutcome>, skipped: Array<SystemFsBatchOutcome>, succeeded: Array<SystemFsBatchOutcome> }>,
  *   importExternalDrop: (paneId: ViewportPaneId, rawPaths: ReadonlyArray<string>, explicitTargetDir?: string | null) => Promise<void>,
  *   openEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry | null, appId?: string | null) => Promise<void>,
+ *   openEntryExternally: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<void>,
  *   paste: (paneId: ViewportPaneId, explicitTargetDir?: string | null) => Promise<void>,
  *   previewEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry | null) => void,
  *   renameEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<string | null>,

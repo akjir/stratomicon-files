@@ -19,12 +19,14 @@ import {
 } from "./file_browser_state.js";
 import { resolveEventElement } from "./file_browser_ui_helpers.js";
 import { computeGridVerticalDelta } from "./file_browser_virtualizer.js";
+import { getActiveTab } from "./file_browser_workspace.js";
 
 const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]));
 
 /**
- * Creates the Folio + Norton Commander keyboard shortcut manager bound to the active plugin viewport.
+ * Creates the Folio + Norton Commander keyboard shortcut manager bound to the active plugin window.
  * @param {{
+ *   contextMenu?: import("./file_browser_context_menu.js").ExplorerContextMenuController | null,
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject?: Document,
  *   overlays: UiOverlayService,
@@ -34,10 +36,9 @@ const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", 
  * @returns {ExplorerShortcutManager}
  */
 export function createExplorerShortcutManager(options) {
-    const { controller, documentObject, overlays, shell, state } = options;
+    const { contextMenu = null, controller, documentObject, overlays, shell, state } = options;
     const { isEditableTarget } = state.ui.dom;
     const { createShortcutManager } = state.ui.shortcuts;
-    const { getActiveTab } = state.ui.splitWorkspace;
     const { actions } = controller;
     const typeahead = createTypeaheadController();
     let activeDocument = documentObject;
@@ -53,6 +54,7 @@ export function createExplorerShortcutManager(options) {
     const isSuspended = () =>
         Boolean(shell.isModalOpen?.()) ||
         Boolean(shell.isContextMenuOpen?.()) ||
+        Boolean(contextMenu?.isOpen?.()) ||
         overlays.isModalOpen() ||
         overlays.isPopoverOpen();
 
@@ -150,6 +152,9 @@ export function createExplorerShortcutManager(options) {
     };
 
     const handleKeyDown = (event) => {
+        if (!event || event.defaultPrevented) {
+            return false;
+        }
         if (baseManager.handleKeyDown(event)) {
             resetTypeaheadState();
             return true;
@@ -266,11 +271,10 @@ function buildExplorerShortcutBindings(context) {
             section: "MOVING AROUND",
         },
         { action: () => actions.goUp(focused()), combo: "Backspace", description: "Parent folder", section: "MOVING AROUND" },
-        { action: () => actions.goBack(focused()), combo: "Alt+ArrowLeft", description: "Back", section: "MOVING AROUND" },
-        { action: () => actions.goForward(focused()), combo: "Alt+ArrowRight", description: "Forward", section: "MOVING AROUND" },
+        { action: () => actions.goBack(focused()), combo: "Ctrl+[", description: "Back", section: "MOVING AROUND" },
+        { action: () => actions.goForward(focused()), combo: "Ctrl+]", description: "Forward", section: "MOVING AROUND" },
         { action: () => actions.goHome(focused()), combo: "Alt+Home", description: "Go home", section: "MOVING AROUND" },
         { action: () => actions.openAddressEditor(focused()), combo: "Ctrl+L", description: "Edit path", section: "MOVING AROUND" },
-        { action: () => actions.openAddressEditor(focused()), combo: "Alt+D", description: "Edit path", section: "MOVING AROUND" },
         { action: () => actions.toggleSearch(focused(), true), combo: "/", description: "Search", section: "MOVING AROUND" },
         { action: () => actions.switchFocusedPane(), combo: "Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
         { action: () => actions.switchFocusedPane(), combo: "Shift+Tab", description: "Switch split pane", section: "MOVING AROUND", when: () => state.workspace.split },
@@ -464,7 +468,7 @@ function resolveShortcutTarget(event, documentObject) {
  *   actions: Record<string, any>,
  *   focused: () => ViewportPaneId,
  *   getActiveDocument: () => Document | undefined,
- *   getActiveTab: StratomiconUiSplitWorkspaceApi["getActiveTab"],
+ *   getActiveTab: typeof getActiveTab,
  *   isEditableTarget: StratomiconUiDomApi["isEditableTarget"],
  *   isGridView: () => boolean,
  *   isListDirectoryWithoutSearch: () => boolean,

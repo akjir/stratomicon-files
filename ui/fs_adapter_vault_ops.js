@@ -29,12 +29,13 @@ export async function copySingleVaultFile(sourcePath, targetPath, filesApi, tran
         await filesApi.copyVaultFile(sourcePath, targetPath);
         return;
     }
-    if (
-        typeof transport?.readVaultFileBase64 === "function" &&
-        typeof transport?.saveRawTextFile === "function"
-    ) {
+    const hasTextWrite =
+        typeof filesApi?.createRawTextFile === "function" ||
+        typeof transport?.createRawTextFile === "function" ||
+        typeof transport?.saveRawTextFile === "function";
+    if (typeof transport?.readVaultFileBase64 === "function" && hasTextWrite) {
         const decoded = await readValidatedVaultTextPayload(sourcePath, transport);
-        await transport.saveRawTextFile(targetPath, decoded);
+        await writeVaultTextCopy(targetPath, decoded, filesApi, transport);
         return;
     }
     throw createCodedError(
@@ -219,7 +220,9 @@ async function copyVaultEntryWithPolicy(options) {
     const hasNativeCopy = typeof filesApi?.copyVaultFile === "function";
     const hasTextCopy =
         typeof transport?.readVaultFileBase64 === "function" &&
-        typeof transport?.saveRawTextFile === "function";
+        (typeof filesApi?.createRawTextFile === "function" ||
+            typeof transport?.createRawTextFile === "function" ||
+            typeof transport?.saveRawTextFile === "function");
     if (!hasNativeCopy && !hasTextCopy) {
         throw createCodedError(
             "Copying files requires Stratomicon system_fs:write host support.",
@@ -263,7 +266,7 @@ async function copyVaultEntryWithPolicy(options) {
     if (hasNativeCopy) {
         await filesApi.copyVaultFile(entry.path, destinationPath);
     } else {
-        await transport.saveRawTextFile(destinationPath, /** @type {string} */ (decodedPayload));
+        await writeVaultTextCopy(destinationPath, /** @type {string} */ (decodedPayload), filesApi, transport);
     }
     targetSiblings.add(targetName.toLowerCase());
     targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
@@ -459,6 +462,32 @@ function resolveEarlyConflictOutcome(conflictPolicy, sourcePath) {
         return { destinationPath: null, errorCode: null, sourcePath, status: "skipped" };
     }
     return null;
+}
+
+/**
+ * Writes a decoded UTF-8 text copy preferring `createRawTextFile` before legacy `saveRawTextFile`.
+ * @param {string} targetPath Destination vault-relative path.
+ * @param {string} content UTF-8 text payload.
+ * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
+ * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
+ */
+async function writeVaultTextCopy(targetPath, content, filesApi, transport) {
+    if (typeof filesApi?.createRawTextFile === "function") {
+        await filesApi.createRawTextFile(targetPath, content);
+        return;
+    }
+    if (typeof transport?.createRawTextFile === "function") {
+        await transport.createRawTextFile(targetPath, content);
+        return;
+    }
+    if (typeof transport?.saveRawTextFile === "function") {
+        await transport.saveRawTextFile(targetPath, content);
+        return;
+    }
+    throw createCodedError(
+        "Copying files requires Stratomicon system_fs:write host support.",
+        "capability_unavailable"
+    );
 }
 
 /**

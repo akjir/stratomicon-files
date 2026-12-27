@@ -40,6 +40,7 @@ import {
 } from "../ui/file_browser_pane_view.js";
 import { createExplorerShortcutManager } from "../ui/file_browser_shortcuts.js";
 import { createInitialExplorerState, indexVisibleRows } from "../ui/file_browser_state.js";
+import { getActiveTab, openSplit } from "../ui/file_browser_workspace.js";
 import {
     EMPTY_STRING_SET,
     getExplorerStyleScope,
@@ -2496,7 +2497,7 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
         refreshPlaces: async () => {},
         renderPaneOnly() {},
         resolveViewMode: (paneId) => {
-            const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+            const tab = getActiveTab(state.workspace, paneId);
             return (tab && getExplorerTabState(tab).viewMode) || state.config.viewMode;
         },
         schedulePaneSearch() {},
@@ -2554,7 +2555,7 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
     assert.equal(rebuildCount, 1, "stale sort persistence must not trigger extra rebuildAllRows");
 
     // 4. Rapid Shift+ArrowLeft collapses parent on second call using live tabState.expandedDirs.
-    const leftTab = state.ui.splitWorkspace.getActiveTab(state.workspace, "left");
+    const leftTab = getActiveTab(state.workspace, "left");
     const leftTabState = getExplorerTabState(leftTab);
     leftTabState.expandedDirs.add("/home/stefan/parent");
     leftTabState.expandedDirs.add("/home/stefan/parent/child");
@@ -2580,8 +2581,8 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
 
     // 6. setViewMode in split mode snapshots opposite pane's inherited viewMode before mutating config.viewMode.
     state.config.viewMode = "list";
-    state.ui.splitWorkspace.openSplit(state.workspace, createExplorerLocation({ kind: "directory", path: "/home/stefan" }, "~"));
-    const rightTab = state.ui.splitWorkspace.getActiveTab(state.workspace, "right");
+    openSplit(state.workspace, createExplorerLocation({ kind: "directory", path: "/home/stefan" }, "~"));
+    const rightTab = getActiveTab(state.workspace, "right");
     assert.equal(getExplorerTabState(rightTab).viewMode, null);
     const viewModePromise = actions.setViewMode("grid", "left");
     persistResolvers.pop()();

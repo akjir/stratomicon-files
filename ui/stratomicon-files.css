@@ -930,11 +930,290 @@
     color: var(--text-muted);
 }
 
+/* Tile Window root shell, in-window vertical split, per-pane tabs, and bottom status bar */
+.sf-window-shell {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--workspace-bg, var(--bg));
+    color: var(--text);
+}
+
+.sf-split-shell {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.sf-pane-slot {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.sf-split-gutter {
+    flex: 0 0 6px;
+    cursor: col-resize;
+    background: var(--border-subtle, var(--border));
+    border-left: 2px solid var(--workspace-bg, var(--bg));
+    border-right: 2px solid var(--workspace-bg, var(--bg));
+}
+
+.sf-split-gutter:hover,
+.sf-split-gutter:focus-visible {
+    background: var(--accent);
+    outline: none;
+}
+
+.sf-tabbar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 30px;
+    padding: 0 6px;
+    border-bottom: 1px solid var(--border-subtle, var(--border));
+    background: var(--chrome-bg, var(--surface));
+    flex: 0 0 auto;
+    min-width: 0;
+}
+
+.sf-tab-list {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.sf-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 180px;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    flex: 0 1 auto;
+    min-width: 0;
+}
+
+.sf-tab:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+}
+
+.sf-tab-active {
+    background: var(--surface);
+    border-color: var(--border-subtle, var(--border));
+    color: var(--text);
+}
+
+.sf-pane-focused .sf-tab-active {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.sf-tab-label {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+.sf-tab-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    flex: 0 0 auto;
+}
+
+.sf-tab-close:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+}
+
+.sf-tab-new {
+    flex: 0 0 auto;
+}
+
+.sf-left-drawer-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+}
+
+.sf-left-drawer-shell .sf-left-footer {
+    flex: 0 0 auto;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-subtle, var(--border));
+    background: var(--chrome-bg, var(--surface));
+}
+
+.sf-status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    height: 26px;
+    padding: 0 10px;
+    border-top: 1px solid var(--border-subtle, var(--border));
+    background: var(--chrome-bg, var(--surface));
+    flex: 0 0 auto;
+    min-width: 0;
+}
+
+.sf-status-feedback {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    text-align: right;
+}
+
+.sf-status-feedback[data-sf-tone="error"] {
+    color: var(--danger);
+}
+
+.sf-status-feedback[data-sf-tone="warn"] {
+    color: var(--warn);
+}
+
+.sf-status-feedback[data-sf-tone="success"] {
+    color: var(--success);
+}
+
+.sf-status-undo-btn {
+    flex: 0 0 auto;
+}
+
+/* In-iframe floating context menu and cascading submenu */
+.sf-context-menu {
+    position: fixed;
+    z-index: 1150;
+    min-width: 184px;
+    max-width: 280px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+    font-family: var(--font-mono);
+    font-size: 12px;
+}
+
+.sf-context-submenu {
+    z-index: 1160;
+}
+
+.sf-context-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.sf-context-menu-item:hover:not(:disabled),
+.sf-context-menu-item:focus-visible:not(:disabled) {
+    background: var(--surface-hover);
+    outline: none;
+}
+
+.sf-context-menu-item-danger {
+    color: var(--danger);
+}
+
+.sf-context-menu-item-disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.sf-context-menu-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex: 0 0 auto;
+    color: var(--text-muted);
+}
+
+.sf-context-menu-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sf-context-menu-shortcut {
+    flex: 0 0 auto;
+    color: var(--text-muted);
+    font-size: 11px;
+}
+
+.sf-context-menu-submenu-arrow {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    color: var(--text-muted);
+}
+
+.sf-context-menu-separator {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--border-subtle, var(--border));
+}
+
 .sf-status-text {
     font-family: var(--font-mono);
     font-size: 11.5px;
     font-variant-numeric: tabular-nums;
     color: var(--text-muted);
+    white-space: nowrap;
 }
 
 @media (max-width: 820px) {
@@ -961,7 +1240,11 @@
     .sf-btn,
     .sf-inspector-cta,
     .sf-select,
-    .sf-opens-with-select {
+    .sf-opens-with-select,
+    .sf-tab,
+    .sf-tab-close,
+    .sf-split-gutter,
+    .sf-context-menu-item {
         transition: none;
         animation: none;
     }

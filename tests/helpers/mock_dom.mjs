@@ -3,8 +3,9 @@
 
 /**
  * Minimal Mock DOM and ShellPluginContext harness for `stratomicon-files` Node tests.
- * Mirrors Stratomicon's vertical viewport split, pane-aware tabs, panel footers, right panel,
- * context menus, and optional desktop System-FS host capability API.
+ * Mirrors Stratomicon's 3-Region Tile App Shell (`STRAT-PLUGIN 0.4.0`), `windowShell`
+ * opt-in drawers and header actions, isolated external sandbox async RPCs, and optional
+ * desktop System-FS host capability API.
  */
 
 import { STRATOMICON_UI } from "./stratomicon_ui.mjs";
@@ -354,10 +355,10 @@ export class MockElement extends MockNode {
         if (trimmed.startsWith(".")) {
             return this.classList.contains(trimmed.slice(1));
         }
-        const attrMatch = /^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i.exec(trimmed);
+        const attrMatch = /^\[([a-z0-9-]+)(?:=(?:"([^"]*)"|'([^']*)'))?\]$/i.exec(trimmed);
         if (attrMatch) {
             const attrName = attrMatch[1];
-            const expectedValue = attrMatch[2];
+            const expectedValue = attrMatch[2] ?? attrMatch[3];
             if (!this.attributes.has(attrName)) {
                 return false;
             }
@@ -441,46 +442,37 @@ export class MockDocument {
 }
 
 /**
- * Creates a deterministic mocked `ShellPluginContext` mirroring Stratomicon's sandbox,
- * vertical split viewport, pane-aware tabs, panel footers, right panel, and optional System-FS host.
+ * Creates a deterministic mocked `ShellPluginContext` mirroring Stratomicon's Tile App Shell,
+ * `windowShell` drawers/header actions, isolated external sandbox RPCs, and optional System-FS host.
  * @param {object} [options] Optional initial vault files, folders, systemFs mock, and capabilities.
  */
 export function createMockPluginContext(options = {}) {
     const documentObject = new MockDocument();
     const eventListeners = new Map();
     const registered = {
-        leftFooters: [],
-        leftViews: [],
-        ribbonActions: [],
-        rightFooters: [],
-        rightViews: [],
+        commands: [],
+        drawers: { bottom: [], left: [], right: [] },
         settingsSections: [],
-        statusItems: [],
-        viewports: [],
+        windowTypes: [],
     };
     const statusHistory = [];
-    const contextMenus = [];
     const logEntries = [];
     const movedFiles = [];
     const renamedFolders = [];
     const createdFolders = [];
+    const createdRawTextFiles = [];
     const deletedDocuments = [];
     const revealedFiles = [];
     const openedExternally = [];
+    const openedVaultFiles = [];
     const savedRawTextFiles = [];
     const copiedClipboard = [];
+    const spawnedWindows = [];
     const configStore = new Map(Object.entries(options.initialConfig ?? {}));
     const vaultContents = new Map(Object.entries(options.fileContents ?? {}));
 
-    let activeViewportId = options.initialActiveViewportId ?? "app-base:nom-workspace";
-    let viewportSplit = false;
-    let viewportSplitRatio = Number.isFinite(options.initialSplitRatio) ? options.initialSplitRatio : 0.5;
-    let focusedPaneId = "left";
-    let tabsState = null;
     let modalOpen = Boolean(options.modalOpen);
-    let contextMenuOpen = Boolean(options.contextMenuOpen);
-    let leftPanelOpen = true;
-    let rightPanelOpen = false;
+    let settingsClosedCount = 0;
     let currentFiles = Array.isArray(options.files) ? [...options.files] : [];
     let currentFolders = Array.isArray(options.folders) ? [...options.folders] : [];
     let currentVaultPath = options.vaultPath ?? "/home/stefan/Vault";
@@ -489,22 +481,23 @@ export function createMockPluginContext(options = {}) {
     let hostStateDirtyCount = 0;
     let registeredStateProvider = null;
     let storedHostState = options.initialHostState ?? null;
-    const splitCalls = [];
-
-    const viewportHosts = {
-        left: documentObject.createElement("div"),
-        right: documentObject.createElement("div"),
-    };
-    const viewportCleanups = { left: null, right: null };
-    documentObject.body.append(viewportHosts.left, viewportHosts.right);
+    let nextWindowNumber = 1;
+    /** @type {ActiveMockWindow | null} */
+    let activeWindow = null;
+    let activeSettingsCleanup = null;
+    const settingsHost = documentObject.createElement("div");
+    settingsHost.setAttribute("data-mock-settings-host", "true");
+    documentObject.body.appendChild(settingsHost);
 
     const platformCapabilities = options.platformCapabilities ?? {
+        clipboardWriteSupported: true,
+        embeddedServerSupported: false,
         externalOpenSupported: true,
-        fileChooserSupported: true,
-        folderPickerSupported: true,
-        iosArchitectedUntested: false,
+        isDesktop: true,
+        isMobile: false,
+        nativeDialogSupported: true,
+        os: "linux",
         platform: "linux",
-        revealInExplorerSupported: true,
     };
 
     const pluginDescriptor = {
@@ -534,11 +527,6 @@ export function createMockPluginContext(options = {}) {
         wasmMode: "none",
     };
 
-    const findOwnedViewport = () =>
-        registered.viewports.find((entry) => entry.id === activeViewportId) ?? null;
-
-    const isOwner = () => Boolean(findOwnedViewport());
-
     const runCleanup = (handle) => {
         if (typeof handle === "function") {
             handle();
@@ -547,64 +535,251 @@ export function createMockPluginContext(options = {}) {
         }
     };
 
-    const mountPane = (viewport, paneId) => {
-        runCleanup(viewportCleanups[paneId]);
-        viewportCleanups[paneId] = null;
-        viewportHosts[paneId].replaceChildren();
-        const handle = viewport.mount(
-            Object.freeze({ container: viewportHosts[paneId], paneId })
-        );
-        viewportCleanups[paneId] = handle ?? null;
+    const unmountWindow = () => {
+        if (!activeWindow) {
+            return;
+        }
+        const closing = activeWindow;
+        activeWindow = null;
+        closing.abortController.abort();
+        runCleanup(closing.mountCleanup);
+        for (const cleanup of closing.drawerCleanups) {
+            runCleanup(cleanup);
+        }
+        closing.drawerCleanups.length = 0;
+        closing.windowContainer.remove();
+        closing.drawerHosts.left.remove();
+        closing.drawerHosts.right.remove();
+        closing.drawerHosts.bottom.remove();
+        registered.drawers.left.length = 0;
+        registered.drawers.right.length = 0;
+        registered.drawers.bottom.length = 0;
     };
 
-    const unmountPane = (paneId) => {
-        runCleanup(viewportCleanups[paneId]);
-        viewportCleanups[paneId] = null;
-        viewportHosts[paneId].replaceChildren();
+    const mountWindow = (mountOptions = {}) => {
+        const typeSpec =
+            registered.windowTypes.find((entry) => entry.id === (mountOptions.slotId ?? "files-browser")) ??
+            registered.windowTypes[0] ??
+            null;
+        if (!typeSpec) {
+            throw new Error("No registered window type found for mock mountWindow().");
+        }
+        unmountWindow();
+        const windowId = mountOptions.windowId ?? `win-${nextWindowNumber++}`;
+        const abortController = new AbortController();
+        const windowContainer = documentObject.createElement("div");
+        windowContainer.setAttribute("data-mock-window-id", windowId);
+        const drawerHosts = {
+            bottom: documentObject.createElement("aside"),
+            left: documentObject.createElement("aside"),
+            right: documentObject.createElement("aside"),
+        };
+        drawerHosts.left.setAttribute("data-mock-drawer", "left");
+        drawerHosts.right.setAttribute("data-mock-drawer", "right");
+        drawerHosts.bottom.setAttribute("data-mock-drawer", "bottom");
+        documentObject.body.append(drawerHosts.left, windowContainer, drawerHosts.right, drawerHosts.bottom);
+
+        const drawerCleanups = [];
+        const externalDropHandlers = new Set();
+        const captureCloseHandlers = new Set();
+        const beforeCloseGuards = new Set();
+        const headerState = {
+            actions: [],
+            badge: null,
+            dirty: false,
+            icon: typeSpec.icon ?? "folder",
+            subtitle: null,
+            title: typeSpec.title ?? "Stratomicon files",
+        };
+        const drawerOpenState = {
+            bottom: Boolean(mountOptions.initialDrawerState?.bottomOpen),
+            left: mountOptions.initialDrawerState?.leftOpen ?? true,
+            right: mountOptions.initialDrawerState?.rightOpen ?? true,
+        };
+
+        const windowShell = Object.freeze({
+            activateDrawerView() {},
+            async close() {
+                unmountWindow();
+                return true;
+            },
+            async focus() {
+                return true;
+            },
+            getMetrics() {
+                return {
+                    drawerMode: "docked",
+                    height: 800,
+                    sizeClass: "wide",
+                    width: 1200,
+                };
+            },
+            onBeforeClose(guard) {
+                beforeCloseGuards.add(guard);
+                return () => beforeCloseGuards.delete(guard);
+            },
+            onCaptureCloseState(handler) {
+                captureCloseHandlers.add(handler);
+                return () => captureCloseHandlers.delete(handler);
+            },
+            onExternalFileDrop(handler) {
+                externalDropHandlers.add(handler);
+                return () => externalDropHandlers.delete(handler);
+            },
+            registerDrawerView(side, spec) {
+                const bucket = registered.drawers[side];
+                if (!bucket) {
+                    return () => {};
+                }
+                bucket.push(spec);
+                let cleanup = null;
+                if (drawerOpenState[side] !== false) {
+                    cleanup = spec.mount(drawerHosts[side], { signal: abortController.signal }) ?? null;
+                    if (cleanup) {
+                        drawerCleanups.push(cleanup);
+                    }
+                }
+                return () => {
+                    const index = bucket.indexOf(spec);
+                    if (index >= 0) {
+                        bucket.splice(index, 1);
+                    }
+                    runCleanup(cleanup);
+                    cleanup = null;
+                };
+            },
+            setDirty(dirty) {
+                headerState.dirty = Boolean(dirty);
+            },
+            setDrawerOpen(side, open) {
+                drawerOpenState[side] = Boolean(open);
+            },
+            setHeaderActions(actions) {
+                headerState.actions = Array.isArray(actions) ? [...actions] : [];
+            },
+            setHeaderBadge(text, tone = "info") {
+                headerState.badge = text ? { text, tone } : null;
+            },
+            setIcon(iconName) {
+                headerState.icon = String(iconName ?? "");
+            },
+            setSubtitle(subtitle) {
+                headerState.subtitle = typeof subtitle === "string" ? subtitle : null;
+            },
+            setTitle(title) {
+                headerState.title = String(title ?? "");
+            },
+        });
+
+        const mountCleanup =
+            typeSpec.mount(
+                Object.freeze({
+                    container: windowContainer,
+                    launchParams: mountOptions.launchParams ?? null,
+                    restoredState: mountOptions.restoredState ?? null,
+                    signal: abortController.signal,
+                    windowId,
+                    windowShell,
+                    workspaceId: mountOptions.workspaceId ?? 1,
+                })
+            ) ?? null;
+
+        activeWindow = {
+            abortController,
+            beforeCloseGuards,
+            captureCloseHandlers,
+            drawerCleanups,
+            drawerHosts,
+            externalDropHandlers,
+            headerState,
+            mountCleanup,
+            windowContainer,
+            windowId,
+            windowShell,
+        };
+        return {
+            captureCloseState() {
+                let captured = null;
+                for (const handler of captureCloseHandlers) {
+                    const next = handler();
+                    if (next !== undefined) {
+                        captured = next;
+                    }
+                }
+                return captured;
+            },
+            close: unmountWindow,
+            drawerHosts,
+            headerState,
+            windowContainer,
+            windowId,
+            windowShell,
+        };
+    };
+
+    const mountSettings = () => {
+        runCleanup(activeSettingsCleanup);
+        activeSettingsCleanup = null;
+        settingsHost.replaceChildren();
+        const section = registered.settingsSections[0] ?? null;
+        if (!section) {
+            throw new Error("No registered settings section found for mock mountSettings().");
+        }
+        activeSettingsCleanup = section.mount(settingsHost) ?? null;
+        return () => {
+            runCleanup(activeSettingsCleanup);
+            activeSettingsCleanup = null;
+            settingsHost.replaceChildren();
+        };
     };
 
     const shell = {
-        activatePanelView() {
-            return isOwner();
+        async closeSettings() {
+            settingsClosedCount += 1;
+            return true;
         },
-        activateViewport(viewportId) {
-            const target = registered.viewports.find((entry) => entry.id === viewportId) ?? null;
-            unmountPane("right");
-            unmountPane("left");
-            viewportSplit = false;
-            focusedPaneId = "left";
-            tabsState = null;
-            activeViewportId = viewportId;
-            if (target) {
-                mountPane(target, "left");
+        async closeWindow(windowId) {
+            if (activeWindow && activeWindow.windowId === windowId) {
+                unmountWindow();
+                return true;
             }
-            emitEvent("viewport:changed", {
-                focusedPaneId,
-                split: viewportSplit,
-                viewportId,
-            });
-            return Boolean(target);
+            return false;
         },
-        closeSettings() {},
         createIcon(iconName, extraClass = "") {
             const icon = documentObject.createElement("span");
             icon.className = `mock-icon ${extraClass}`.trim();
             icon.setAttribute("data-icon", iconName);
             return icon;
         },
-        emit() {
-            throw new Error("Reserved event emission should not be called by plugin.");
+        emit(eventName, payload) {
+            if (typeof eventName !== "string" || !eventName.startsWith(`${pluginDescriptor.id}:`)) {
+                throw new Error(`Reserved event emission should not be called by plugin: ${eventName}`);
+            }
+            emitEvent(eventName, payload);
         },
-        getActivePanelViewId(side) {
-            return side === "right" ? "files-inspector" : "files-places";
+        async focusWindow() {
+            return true;
         },
-        getActiveViewportId() {
-            return activeViewportId;
+        async getFocusedWindowId() {
+            return activeWindow?.windowId ?? null;
         },
-        getFocusedViewportPane() {
-            return focusedPaneId;
+        async getOpenWindows() {
+            if (!activeWindow) {
+                return [];
+            }
+            return [
+                {
+                    dirty: activeWindow.headerState.dirty,
+                    icon: activeWindow.headerState.icon,
+                    pluginId: pluginDescriptor.id,
+                    title: activeWindow.headerState.title,
+                    typeId: `${pluginDescriptor.id}:files-browser`,
+                    windowId: activeWindow.windowId,
+                    workspaceId: 1,
+                },
+            ];
         },
-        getPlatformCapabilities() {
+        async getPlatformCapabilities() {
             return { ...platformCapabilities };
         },
         getTheme() {
@@ -613,40 +788,22 @@ export function createMockPluginContext(options = {}) {
         getVaultEpoch() {
             return currentVaultEpoch;
         },
-        getVaultSnapshot() {
+        async getVaultSnapshot() {
             return {
                 documents: [],
+                fileCount: currentFiles.length,
                 files: [...currentFiles],
                 folders: [...currentFolders],
-                stats: {
-                    blockCount: 0,
-                    brokenLinkCount: 0,
-                    documentCount: 0,
-                    linkCount: 0,
-                    templateCount: 0,
-                },
+                vaultName: currentVaultPath.split(/[\\/]/).pop() ?? "Vault",
                 vaultPath: currentVaultPath,
             };
-        },
-        getViewportLayout() {
-            return {
-                focusedPaneId,
-                split: viewportSplit,
-                splitRatio: viewportSplitRatio,
-                viewportId: activeViewportId,
-            };
-        },
-        isContextMenuOpen() {
-            return contextMenuOpen;
         },
         isModalOpen() {
             return modalOpen;
         },
-        isPanelOpen(side) {
-            return side === "right" ? rightPanelOpen : leftPanelOpen;
-        },
-        isViewportSplit() {
-            return viewportSplit;
+        async notify(message, tone = "info") {
+            statusHistory.push({ message, tone });
+            return true;
         },
         on(eventName, handler) {
             let bucket = eventListeners.get(eventName);
@@ -659,33 +816,19 @@ export function createMockPluginContext(options = {}) {
                 bucket.delete(handler);
             };
         },
-        openSettings() {},
-        registerPanelFooter(side, spec) {
-            const bucket = side === "right" ? registered.rightFooters : registered.leftFooters;
-            bucket.push(spec);
-            return () => {
-                const index = bucket.indexOf(spec);
-                if (index >= 0) {
-                    bucket.splice(index, 1);
-                }
-            };
+        async openSettings() {
+            return true;
         },
-        registerPanelView(side, spec) {
-            const bucket = side === "right" ? registered.rightViews : registered.leftViews;
-            bucket.push(spec);
-            return () => {
-                const index = bucket.indexOf(spec);
-                if (index >= 0) {
-                    bucket.splice(index, 1);
-                }
-            };
+        async openVaultFile(relativePath) {
+            openedVaultFiles.push(relativePath);
+            return true;
         },
-        registerRibbonAction(spec) {
-            registered.ribbonActions.push(spec);
+        registerCommand(spec) {
+            registered.commands.push(spec);
             return () => {
-                const index = registered.ribbonActions.indexOf(spec);
+                const index = registered.commands.indexOf(spec);
                 if (index >= 0) {
-                    registered.ribbonActions.splice(index, 1);
+                    registered.commands.splice(index, 1);
                 }
             };
         },
@@ -698,136 +841,24 @@ export function createMockPluginContext(options = {}) {
                 }
             };
         },
-        registerStatusItem(spec) {
-            registered.statusItems.push(spec);
+        registerWindowType(spec) {
+            registered.windowTypes.push(spec);
             return () => {
-                const index = registered.statusItems.indexOf(spec);
+                const index = registered.windowTypes.indexOf(spec);
                 if (index >= 0) {
-                    registered.statusItems.splice(index, 1);
+                    registered.windowTypes.splice(index, 1);
                 }
             };
         },
-        registerTitlebarItem() {
-            return () => {};
-        },
-        registerViewport(spec) {
-            registered.viewports.push(spec);
-            return () => {
-                const index = registered.viewports.indexOf(spec);
-                if (index >= 0) {
-                    registered.viewports.splice(index, 1);
-                }
-            };
-        },
-        setFocusedViewportPane(paneId) {
-            if (!isOwner()) {
-                return false;
-            }
-            if (paneId === "right" && !viewportSplit) {
-                return false;
-            }
-            const previousPaneId = focusedPaneId;
-            focusedPaneId = paneId;
-            const owned = findOwnedViewport();
-            if (previousPaneId !== paneId) {
-                owned?.onFocusPane?.(paneId);
-                emitEvent("viewport:focus-changed", {
-                    paneId,
-                    previousPaneId,
-                    viewportId: activeViewportId,
-                });
-            }
-            return true;
-        },
-        setPanelOpen(side, isOpen) {
-            if (!isOwner()) {
-                return;
-            }
-            if (side === "right") {
-                rightPanelOpen = Boolean(isOpen);
-            } else {
-                leftPanelOpen = Boolean(isOpen);
-            }
-            emitEvent("panel:toggled", { isOpen: Boolean(isOpen), side });
-        },
-        setStatus(message, tone = "info", undoHandler = null) {
-            if (!isOwner()) {
-                throw new Error("Non-owner plugin called setStatus while inactive.");
-            }
-            statusHistory.push({ message, tone, undoHandler });
-        },
-        setTabsState(nextTabsState) {
-            if (!isOwner()) {
-                return;
-            }
-            if (nextTabsState !== null) {
-                if (
-                    typeof nextTabsState !== "object" ||
-                    !nextTabsState.panes ||
-                    !Array.isArray(nextTabsState.panes.left?.tabs)
-                ) {
-                    throw new TypeError("Invalid ShellTabsState payload.");
-                }
-            }
-            tabsState = nextTabsState;
-        },
-        setTitlebarTitle() {},
-        setViewportSplit(split, splitOptions = {}) {
-            if (!isOwner()) {
-                return false;
-            }
-            const owned = findOwnedViewport();
-            if (!owned) {
-                return false;
-            }
-            const nextSplit = Boolean(split);
-            if (nextSplit && !owned.splittable) {
-                return false;
-            }
-            splitCalls.push({
-                focusPane: splitOptions?.focusPane ?? null,
-                ratio: Number.isFinite(splitOptions?.ratio) ? splitOptions.ratio : null,
-                split: nextSplit,
-            });
-            if (nextSplit && Number.isFinite(splitOptions?.ratio)) {
-                viewportSplitRatio = splitOptions.ratio;
-            }
-            if (nextSplit === viewportSplit) {
-                if (nextSplit && splitOptions?.focusPane) {
-                    shell.setFocusedViewportPane(splitOptions.focusPane);
-                }
-                return true;
-            }
-            if (nextSplit) {
-                viewportSplit = true;
-                focusedPaneId = splitOptions?.focusPane === "left" ? "left" : "right";
-                mountPane(owned, "right");
-                emitEvent("viewport:split-changed", {
-                    focusedPaneId,
-                    split: true,
-                    viewportId: activeViewportId,
-                });
-                owned.onFocusPane?.(focusedPaneId);
-                return true;
-            }
-            unmountPane("right");
-            viewportSplit = false;
-            focusedPaneId = "left";
-            emitEvent("viewport:split-changed", {
-                focusedPaneId: "left",
-                split: false,
-                viewportId: activeViewportId,
-            });
-            owned.onFocusPane?.("left");
-            return true;
-        },
-        showContextMenu(clientX, clientY, items) {
-            if (!isOwner()) {
-                throw new Error("Non-owner plugin called showContextMenu while inactive.");
-            }
-            contextMenus.push({ clientX, clientY, items });
+        async spawnWindow(typeId, spawnOptions = {}) {
+            spawnedWindows.push({ spawnOptions, typeId });
+            const mounted = mountWindow({ launchParams: spawnOptions?.launchParams ?? null });
+            return mounted.windowId;
         },
     };
+    if (options.disableOpenVaultFile) {
+        delete shell.openVaultFile;
+    }
     if (typeof options.copyText === "function") {
         shell.copyText = options.copyText;
     }
@@ -848,8 +879,7 @@ export function createMockPluginContext(options = {}) {
             currentFiles = currentFiles.filter((entry) => entry.documentId !== documentId);
             return {};
         },
-        hasEventStream: true,
-        kind: "tauri",
+        kind: "plugin-bridge/1",
         async listFolders() {
             if (typeof options.listFolders === "function") {
                 return options.listFolders();
@@ -879,10 +909,6 @@ export function createMockPluginContext(options = {}) {
         resolvePluginAssetUrl() {
             return null;
         },
-        async revealFileInExplorer(relativePath) {
-            revealedFiles.push(relativePath);
-            return null;
-        },
         async saveRawTextFile(relativePath, content) {
             savedRawTextFiles.push({ content, relativePath });
             vaultContents.set(relativePath, content);
@@ -899,8 +925,30 @@ export function createMockPluginContext(options = {}) {
             return { content, relativePath };
         },
     };
+    if (options.allowRevealInExplorer) {
+        transport.revealFileInExplorer = async (relativePath) => {
+            revealedFiles.push(relativePath);
+            return null;
+        };
+    }
 
     const filesApi = {
+        async createRawTextFile(relativePath, content = "") {
+            createdRawTextFiles.push({ content, relativePath });
+            savedRawTextFiles.push({ content, relativePath });
+            vaultContents.set(relativePath, content);
+            const existing = currentFiles.find((entry) => entry.relativePath === relativePath);
+            if (!existing) {
+                currentFiles.push({
+                    documentId: null,
+                    fileName: relativePath.split("/").pop() ?? relativePath,
+                    isNom: relativePath.endsWith(".nom"),
+                    relativePath,
+                    sizeBytes: Buffer.byteLength(content, "utf8"),
+                });
+            }
+            return { content, relativePath };
+        },
         async moveVaultFile(oldPath, newPath) {
             movedFiles.push({ newPath, oldPath });
             currentFiles = currentFiles.map((entry) =>
@@ -1093,38 +1141,48 @@ export function createMockPluginContext(options = {}) {
     }
 
     return {
+        captureCloseState() {
+            if (!activeWindow) {
+                return null;
+            }
+            let captured = null;
+            for (const handler of activeWindow.captureCloseHandlers) {
+                const next = handler();
+                if (next !== undefined) {
+                    captured = next;
+                }
+            }
+            return captured;
+        },
         configStore,
         context: contextObject,
-        contextMenus,
         copiedClipboard,
         createdFolders,
+        createdRawTextFiles,
         deletedDocuments,
         emitEvent,
         eventListeners,
+        getActiveWindow: () => activeWindow,
+        getContextMenuRoot: () => documentObject.body.querySelector('[data-sf-context-menu="true"]'),
+        getDrawerHost: (side) => activeWindow?.drawerHosts?.[side] ?? null,
+        getHeaderState: () => activeWindow?.headerState ?? null,
         getHostStateDirtyCount: () => hostStateDirtyCount,
+        getPaneRoot: (paneId) =>
+            activeWindow?.windowContainer?.querySelector(`[data-sf-pane="${paneId}"]`) ?? null,
         getRegisteredStateProvider: () => registeredStateProvider,
-        getSplitCalls: () => [...splitCalls],
-        getSplitRatio: () => viewportSplitRatio,
+        getSettingsClosedCount: () => settingsClosedCount,
         getStoredHostState: () => storedHostState,
-        getTabsState: () => tabsState,
+        getWindowContainer: () => activeWindow?.windowContainer ?? null,
         logEntries,
+        mountSettings,
+        mountWindow,
         movedFiles,
         openedExternally,
+        openedVaultFiles,
         registered,
         renamedFolders,
         revealedFiles,
         savedRawTextFiles,
-        setActiveViewportId(nextId) {
-            activeViewportId = nextId;
-            emitEvent("viewport:changed", {
-                focusedPaneId,
-                split: viewportSplit,
-                viewportId: nextId,
-            });
-        },
-        setContextMenuOpen(nextOpen) {
-            contextMenuOpen = Boolean(nextOpen);
-        },
         setFiles(nextFiles) {
             currentFiles = [...nextFiles];
         },
@@ -1138,14 +1196,6 @@ export function createMockPluginContext(options = {}) {
         setModalOpen(nextModalOpen) {
             modalOpen = Boolean(nextModalOpen);
         },
-        setSplitRatio(nextRatio) {
-            viewportSplitRatio = nextRatio;
-            emitEvent("viewport:split-ratio-changed", {
-                pluginId: "stratomicon-files",
-                ratio: nextRatio,
-                viewportId: activeViewportId,
-            });
-        },
         setVaultContext({ vaultEpoch: nextEpoch, vaultPath: nextPath }) {
             if (typeof nextPath === "string") {
                 currentVaultPath = nextPath;
@@ -1154,10 +1204,16 @@ export function createMockPluginContext(options = {}) {
                 currentVaultEpoch = nextEpoch;
             }
         },
+        settingsHost,
+        spawnedWindows,
         statusHistory,
         triggerExternalFileDrop(payload) {
-            const owned = findOwnedViewport();
-            owned?.onExternalFileDrop?.(payload);
+            if (!activeWindow) {
+                return;
+            }
+            for (const handler of activeWindow.externalDropHandlers) {
+                handler(payload);
+            }
         },
         triggerHostStateReset() {
             return registeredStateProvider?.resetToDefault?.();
@@ -1165,7 +1221,7 @@ export function createMockPluginContext(options = {}) {
         triggerHostStateRestore(saved) {
             return registeredStateProvider?.restore?.(saved);
         },
+        unmountWindow,
         vaultContents,
-        viewportHosts,
     };
 }

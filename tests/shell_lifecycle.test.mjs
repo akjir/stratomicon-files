@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMockPluginContext } from "./helpers/mock_dom.mjs";
-import { VIEWPORT_ID } from "../ui/file_browser_model.js";
+import { WINDOW_SLOT_ID } from "../ui/file_browser_model.js";
 import { activate } from "../ui/stratomicon-files.js";
 
 async function flushMicrotasks() {
@@ -13,7 +13,77 @@ async function flushMicrotasks() {
     await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-test("activate registers all seven Shell surfaces, renders Folio views, and disposes cleanly", async () => {
+function getPane(harness, paneId) {
+    return harness.getPaneRoot(paneId);
+}
+
+function isSplitActive(harness) {
+    const splitShell = harness.getWindowContainer()?.querySelector('[data-sf-split-shell="true"]');
+    return Boolean(splitShell?.classList.contains("sf-split-active")) && harness.getPaneRoot("right") !== null;
+}
+
+function getFocusedPane(harness) {
+    return harness.getPaneRoot("right")?.classList.contains("sf-pane-focused") ? "right" : "left";
+}
+
+function getStatusSummaryText(harness) {
+    return harness.getWindowContainer()?.querySelector('[data-sf-status-summary="true"]')?.textContent ?? "";
+}
+
+function getStatusUndoButton(harness) {
+    return harness.getWindowContainer()?.querySelector('[data-sf-status-undo="true"]') ?? null;
+}
+
+function getPaneTabs(harness, paneId) {
+    const pane = harness.getPaneRoot(paneId);
+    if (!pane) {
+        return { activeTabId: null, tabs: [] };
+    }
+    const items = pane.querySelectorAll("[data-sf-tab-id]");
+    let activeTabId = null;
+    const tabs = items.map((el) => {
+        const id = el.getAttribute("data-sf-tab-id");
+        const selectBtn = el.querySelector("[data-sf-tab-select]");
+        const closeBtn = el.querySelector("[data-sf-tab-close]");
+        if (el.classList.contains("sf-tab-active") || el.getAttribute("aria-selected") === "true") {
+            activeTabId = id;
+        }
+        return {
+            closeBtn,
+            el,
+            id,
+            selectBtn,
+            title: selectBtn?.textContent ?? "",
+        };
+    });
+    return { activeTabId, tabs };
+}
+
+function getContextMenuButtons(harness) {
+    const root = harness.getContextMenuRoot();
+    return root ? root.querySelectorAll(".sf-context-menu-item") : [];
+}
+
+function getContextMenuLabels(harness) {
+    return getContextMenuButtons(harness).map(
+        (button) => button.querySelector(".sf-context-menu-label")?.textContent ?? button.textContent
+    );
+}
+
+function findContextMenuButton(harness, label) {
+    return (
+        getContextMenuButtons(harness).find(
+            (button) => (button.querySelector(".sf-context-menu-label")?.textContent ?? button.textContent) === label
+        ) ?? null
+    );
+}
+
+function getSubmenuButtons(harness) {
+    const submenu = harness.context.documentObject.body.querySelector('[data-sf-context-submenu="true"]');
+    return submenu ? submenu.querySelectorAll(".sf-context-menu-item") : [];
+}
+
+test("activate registers Tile Window and Settings slots, mounts drawers and Folio views, and disposes cleanly", async () => {
     const harness = createMockPluginContext({
         files: [
             { documentId: "doc-1", fileName: "notes.nom", isNom: true, relativePath: "docs/notes.nom", sizeBytes: 512 },
@@ -24,65 +94,58 @@ test("activate registers all seven Shell surfaces, renders Folio views, and disp
     });
 
     const handle = await activate(harness.context);
-    assert.equal(harness.registered.ribbonActions.length, 1);
-    assert.equal(harness.registered.viewports.length, 1);
-    assert.equal(harness.registered.viewports[0].default, false);
-    assert.equal(harness.registered.viewports[0].tabs, true);
-    assert.equal(harness.registered.viewports[0].splittable, true);
-    assert.equal(harness.registered.leftViews.length, 1);
-    assert.equal(harness.registered.leftFooters.length, 1);
-    assert.equal(harness.registered.rightViews.length, 1);
-    assert.equal(harness.registered.statusItems.length, 1);
+    assert.equal(harness.registered.windowTypes.length, 1);
+    assert.equal(harness.registered.windowTypes[0].id, WINDOW_SLOT_ID);
+    assert.equal(harness.registered.windowTypes[0].default, false);
+    assert.equal(harness.registered.windowTypes[0].windowMode, "single");
+    assert.equal(harness.registered.windowTypes[0].placement, "top");
     assert.equal(harness.registered.settingsSections.length, 1);
+    assert.equal(harness.registered.drawers.left.length, 0, "drawers mount lazily with the window");
 
-    // Mount all surfaces and activate plugin Viewport.
-    const leftPanelHost = harness.context.documentObject.createElement("div");
-    const leftFooterHost = harness.context.documentObject.createElement("div");
-    const rightPanelHost = harness.context.documentObject.createElement("div");
-    const statusHost = harness.context.documentObject.createElement("div");
-    const settingsHost = harness.context.documentObject.createElement("div");
-    harness.context.documentObject.body.append(leftPanelHost, leftFooterHost, rightPanelHost, statusHost, settingsHost);
-
-    harness.registered.leftViews[0].mount(leftPanelHost);
-    harness.registered.leftFooters[0].mount(leftFooterHost);
-    harness.registered.rightViews[0].mount(rightPanelHost);
-    harness.registered.statusItems[0].mount(statusHost);
-    harness.registered.settingsSections[0].mount(settingsHost);
-
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountSettings();
+    harness.mountWindow();
     await flushMicrotasks();
 
-    // Verify shell Titlebar tabs published and breadcrumbs render inside left pane.
-    const tabsState = harness.getTabsState();
-    assert.ok(tabsState && tabsState.panes.left.tabs.length === 1);
-    assert.equal(tabsState.panes.left.tabs[0].title, "Vault");
-    assert.ok(harness.viewportHosts.left.textContent.includes("docs"));
-    assert.ok(harness.viewportHosts.left.textContent.includes("readme.md"));
-    assert.ok(leftPanelHost.textContent.includes("HOME"));
-    assert.ok(leftPanelHost.textContent.includes("Recents"));
-    assert.ok(leftPanelHost.textContent.includes("Trash"));
+    assert.equal(harness.registered.drawers.left.length, 1);
+    assert.equal(harness.registered.drawers.right.length, 1);
+    assert.ok(harness.registered.commands.length >= 4, "window mount registers Command Palette entries");
+
+    const leftDrawer = harness.getDrawerHost("left");
+    const rightDrawer = harness.getDrawerHost("right");
+    assert.ok(leftDrawer && rightDrawer);
+
+    // Verify in-window tab strip, breadcrumbs, header metadata, and sidebar views render.
+    const leftTabs = getPaneTabs(harness, "left");
+    assert.equal(leftTabs.tabs.length, 1);
+    assert.equal(leftTabs.tabs[0].title, "Vault");
+    assert.ok(getPane(harness, "left").textContent.includes("docs"));
+    assert.ok(getPane(harness, "left").textContent.includes("readme.md"));
+    assert.ok(leftDrawer.textContent.includes("HOME"));
+    assert.ok(leftDrawer.textContent.includes("Recents"));
+    assert.ok(leftDrawer.textContent.includes("Trash"));
+    assert.equal(harness.getHeaderState()?.subtitle, "Vault");
 
     // Navigate into images/ via sidebar click and verify XSS payload renders safely as textContent.
-    const imagesPlaceBtn = leftPanelHost.querySelector('[data-sf-place-path="images"]');
+    const imagesPlaceBtn = leftDrawer.querySelector('[data-sf-place-path="images"]');
     assert.ok(imagesPlaceBtn);
     imagesPlaceBtn.click();
     await flushMicrotasks();
-    assert.ok(harness.viewportHosts.left.textContent.includes("<img onerror=alert(1)>.png"));
+    assert.ok(getPane(harness, "left").textContent.includes("<img onerror=alert(1)>.png"));
 
-    // Cycle view modes via Left panel footer: list -> grid -> columns -> list.
-    const viewCycleBtn = leftFooterHost.querySelector("[data-sf-footer-view-mode]");
+    // Cycle view modes via sticky Left drawer footer: list -> grid -> columns -> list.
+    const viewCycleBtn = leftDrawer.querySelector("[data-sf-footer-view-mode]");
     assert.ok(viewCycleBtn);
     viewCycleBtn.click();
     await flushMicrotasks();
-    assert.ok(harness.viewportHosts.left.querySelector(".sf-grid-view"));
-    assert.ok(harness.viewportHosts.left.querySelector(".sf-placeholder-svg"));
+    assert.ok(getPane(harness, "left").querySelector(".sf-grid-view"));
+    assert.ok(getPane(harness, "left").querySelector(".sf-placeholder-svg"));
 
     viewCycleBtn.click();
     await flushMicrotasks();
-    assert.ok(harness.viewportHosts.left.querySelector(".sf-columns-view"));
+    assert.ok(getPane(harness, "left").querySelector(".sf-columns-view"));
 
     // Open Sort popover and select Size.
-    const sortBtn = leftFooterHost.querySelector("[data-sf-footer-sort]");
+    const sortBtn = leftDrawer.querySelector("[data-sf-footer-sort]");
     sortBtn.click();
     const sizeSortItem = harness.context.documentObject.body.querySelector('[data-sf-sort-option="size"]');
     assert.ok(sizeSortItem);
@@ -91,20 +154,21 @@ test("activate registers all seven Shell surfaces, renders Folio views, and disp
     assert.equal(harness.configStore.get("sort_by"), "size");
 
     // Open Keyboard shortcuts modal via ? button and confirm Escape closes it.
-    const helpBtn = leftFooterHost.querySelector("[data-sf-footer-help]");
+    const helpBtn = leftDrawer.querySelector("[data-sf-footer-help]");
     helpBtn.click();
     assert.ok(harness.context.documentObject.body.textContent.includes("Keyboard shortcuts"));
     harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
     assert.equal(harness.context.documentObject.body.querySelector(".skit-modal-backdrop"), null);
 
-    // Dispose unmounts everything and removes listeners.
+    // Dispose unmounts everything and removes registrations.
     handle.dispose();
-    assert.equal(harness.registered.viewports.length, 0);
-    assert.equal(harness.registered.leftViews.length, 0);
-    assert.equal(harness.registered.leftFooters.length, 0);
-    assert.equal(harness.registered.rightViews.length, 0);
-    assert.equal(leftPanelHost.children.length, 0);
-    assert.equal(statusHost.children.length, 0);
+    assert.equal(harness.registered.windowTypes.length, 0);
+    assert.equal(harness.registered.settingsSections.length, 0);
+    assert.equal(harness.registered.drawers.left.length, 0);
+    assert.equal(harness.registered.drawers.right.length, 0);
+    assert.equal(harness.registered.commands.length, 0);
+    assert.equal(leftDrawer.children.length, 0);
+    assert.equal(harness.getWindowContainer().children.length, 0);
 });
 
 test("vertical split supports Norton Commander F6 cross-pane move and pointer drag-and-drop", async () => {
@@ -117,28 +181,28 @@ test("vertical split supports Norton Commander F6 cross-pane move and pointer dr
     });
 
     const handle = await activate(harness.context);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
     // Toggle vertical split via Ctrl+\.
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.context.shell.isViewportSplit(), true);
-    assert.equal(harness.getTabsState().panes.right?.tabs.length, 1);
+    assert.equal(isSplitActive(harness), true);
+    assert.equal(getPaneTabs(harness, "right").tabs.length, 1);
 
     // Navigate right pane into `archive`.
-    const archiveRowRight = harness.viewportHosts.right.querySelector('[data-sf-entry-path="archive"]');
+    const archiveRowRight = getPane(harness, "right").querySelector('[data-sf-entry-path="archive"]');
     assert.ok(archiveRowRight);
     archiveRowRight.dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.right.tabs[0].title, "archive");
+    assert.equal(getPaneTabs(harness, "right").tabs[0].title, "archive");
 
     // Switch focus back to left pane via Tab, select alpha.txt, and press F6 to move to right pane (archive/).
     harness.context.documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.context.shell.getFocusedViewportPane(), "left");
+    assert.equal(getFocusedPane(harness), "left");
 
-    const alphaRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="alpha.txt"]');
+    const alphaRow = getPane(harness, "left").querySelector('[data-sf-entry-path="alpha.txt"]');
     assert.ok(alphaRow);
     alphaRow.click();
     await flushMicrotasks();
@@ -148,11 +212,11 @@ test("vertical split supports Norton Commander F6 cross-pane move and pointer dr
     assert.deepEqual(harness.movedFiles[0], { newPath: "archive/alpha.txt", oldPath: "alpha.txt" });
 
     // Test pointer drag-and-drop of a file onto a folder target in the opposite pane.
-    const docsFolderRight = harness.viewportHosts.left.querySelector('[data-sf-entry-path="docs"]');
-    assert.ok(docsFolderRight);
-    docsFolderRight.setBoundingRect({ bottom: 260, height: 30, left: 300, right: 500, top: 230, width: 200 });
+    const docsFolderLeft = getPane(harness, "left").querySelector('[data-sf-entry-path="docs"]');
+    assert.ok(docsFolderLeft);
+    docsFolderLeft.setBoundingRect({ bottom: 260, height: 30, left: 300, right: 500, top: 230, width: 200 });
 
-    const movedAlphaInRight = harness.viewportHosts.right.querySelector('[data-sf-entry-path="archive/alpha.txt"]');
+    const movedAlphaInRight = getPane(harness, "right").querySelector('[data-sf-entry-path="archive/alpha.txt"]');
     assert.ok(movedAlphaInRight);
     movedAlphaInRight.dispatchEvent({
         button: 0,
@@ -204,19 +268,19 @@ test("pointer drag honors Ctrl-Copy mode via enableCopyMode with shared Copy gho
     };
 
     const handle = await activate(harness.context);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
     // Open vertical split and navigate right pane into `archive`.
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
     await flushMicrotasks();
-    const archiveRowRight = harness.viewportHosts.right.querySelector('[data-sf-entry-path="archive"]');
+    const archiveRowRight = getPane(harness, "right").querySelector('[data-sf-entry-path="archive"]');
     assert.ok(archiveRowRight);
     archiveRowRight.dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
 
-    const alphaInLeft = harness.viewportHosts.left.querySelector('[data-sf-entry-path="alpha.txt"]');
-    const rightPaneBody = harness.viewportHosts.right.querySelector('[data-sf-pane-body="right"]');
+    const alphaInLeft = getPane(harness, "left").querySelector('[data-sf-entry-path="alpha.txt"]');
+    const rightPaneBody = getPane(harness, "right").querySelector('[data-sf-pane-body="right"]');
     assert.ok(alphaInLeft && rightPaneBody);
     rightPaneBody.setBoundingRect({ bottom: 400, height: 300, left: 600, right: 900, top: 100, width: 300 });
 
@@ -254,47 +318,49 @@ test("pointer drag honors Ctrl-Copy mode via enableCopyMode with shared Copy gho
     handle.dispose();
 });
 
-test("context menus respect active-viewport ownership and shell.isModalOpen() guard", async () => {
+test("in-window context menus respect hidden-window visibility and shell.isModalOpen() guard", async () => {
     const harness = createMockPluginContext({
         files: [{ documentId: null, fileName: "note.txt", isNom: false, relativePath: "note.txt", sizeBytes: 10 }],
         folders: [],
-        initialActiveViewportId: "app-base:nom-workspace",
     });
 
     const handle = await activate(harness.context);
-    const inactivePaneHost = harness.context.documentObject.createElement("div");
-    harness.registered.viewports[0].mount({ container: inactivePaneHost, paneId: "left" });
+    harness.mountWindow();
     await flushMicrotasks();
 
-    // Inactive viewport must not open context menu.
-    const row = inactivePaneHost.querySelector('[data-sf-entry-path="note.txt"]');
+    // Hidden document must not open context menu.
+    harness.context.documentObject.visibilityState = "hidden";
+    const row = getPane(harness, "left").querySelector('[data-sf-entry-path="note.txt"]');
     assert.ok(row);
     row.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
-    assert.equal(harness.contextMenus.length, 0);
+    assert.equal(harness.getContextMenuRoot(), null);
 
-    // Activate viewport, then block with Shell modal open.
-    harness.context.shell.activateViewport(VIEWPORT_ID);
-    await flushMicrotasks();
+    // Visible document with Shell modal open must block context menu.
+    harness.context.documentObject.visibilityState = "visible";
     harness.setModalOpen(true);
-    const activeRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="note.txt"]');
-    activeRow.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
-    assert.equal(harness.contextMenus.length, 0);
+    row.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
+    assert.equal(harness.getContextMenuRoot(), null);
 
-    // Once Shell modal closes, context menu opens with Folio items.
+    // Once Shell modal closes, local floating context menu opens with Folio + Vault items.
     harness.setModalOpen(false);
-    activeRow.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
-    assert.equal(harness.contextMenus.length, 1);
-    const labels = harness.contextMenus[0].items
-        .filter((item) => item.type !== "separator")
-        .map((item) => item.label);
+    row.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
+    assert.ok(harness.getContextMenuRoot());
+    const labels = getContextMenuLabels(harness);
+    assert.ok(labels.includes("Open"));
+    assert.ok(labels.includes("Open externally"));
     assert.ok(labels.includes("Rename..."));
     assert.ok(labels.includes("Preview"));
     assert.ok(labels.includes("Copy path"));
 
+    // Selecting "Open externally" invokes transport.openFileExternally on Vault file.
+    findContextMenuButton(harness, "Open externally").click();
+    await flushMicrotasks();
+    assert.deepEqual(harness.openedExternally, ["note.txt"]);
+
     handle.dispose();
 });
 
-test("desktop System-FS mode exposes Open With submenu, Trash view, and Empty Trash confirmation", async () => {
+test("desktop System-FS mode exposes cascading Open With submenu, Trash view, and Empty Trash confirmation", async () => {
     let emptied = false;
     const mockSystemFs = {
         async emptyTrash() {
@@ -371,36 +437,42 @@ test("desktop System-FS mode exposes Open With submenu, Trash view, and Empty Tr
 
     const harness = createMockPluginContext({ systemFs: mockSystemFs });
     const handle = await activate(harness.context);
-
-    const leftPanelHost = harness.context.documentObject.createElement("div");
-    harness.context.documentObject.body.appendChild(leftPanelHost);
-    harness.registered.leftViews[0].mount(leftPanelHost);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
-    // Select jsconfig.json and verify Open With submenu is populated.
-    const jsonRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/jsconfig.json"]');
+    const leftDrawer = harness.getDrawerHost("left");
+
+    // Select jsconfig.json and verify cascading Open With submenu is populated.
+    const jsonRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/jsconfig.json"]');
     assert.ok(jsonRow);
     jsonRow.click();
     await flushMicrotasks();
-    const refreshedJsonRow = harness.viewportHosts.left.querySelector(
+    const refreshedJsonRow = getPane(harness, "left").querySelector(
         '[data-sf-entry-path="/home/stefan/jsconfig.json"]'
     );
     assert.ok(refreshedJsonRow);
     refreshedJsonRow.dispatchEvent({ clientX: 60, clientY: 60, type: "contextmenu" });
-    assert.equal(harness.contextMenus.length, 1);
-    const openWithItem = harness.contextMenus[0].items.find((item) => item.label === "Open with");
-    assert.ok(openWithItem && Array.isArray(openWithItem.children));
-    assert.equal(openWithItem.children[0].label, "Neovim (default)");
+    const openWithBtn = findContextMenuButton(harness, "Open with");
+    assert.ok(openWithBtn, "Open with submenu trigger must render");
+    openWithBtn.click();
+    const submenuButtons = getSubmenuButtons(harness);
+    assert.equal(submenuButtons.length, 2);
+    assert.equal(
+        submenuButtons[0].querySelector(".sf-context-menu-label")?.textContent,
+        "Neovim (default)"
+    );
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(harness.getContextMenuRoot(), null);
 
     // Open Trash view and trigger Empty Trash confirmation.
-    const trashViewBtn = leftPanelHost.querySelector('[data-sf-view-kind="trash"]');
+    const trashViewBtn = leftDrawer.querySelector('[data-sf-view-kind="trash"]');
     assert.ok(trashViewBtn);
     trashViewBtn.click();
     await flushMicrotasks();
-    assert.ok(harness.viewportHosts.left.textContent.includes("skills.zip"));
+    assert.ok(getPane(harness, "left").textContent.includes("skills.zip"));
 
-    const emptyTrashBtn = harness.viewportHosts.left.querySelector("[data-sf-empty-trash]");
+    const emptyTrashBtn = getPane(harness, "left").querySelector("[data-sf-empty-trash]");
     assert.ok(emptyTrashBtn && !emptyTrashBtn.disabled);
     emptyTrashBtn.click();
     const confirmBtn = harness.context.documentObject.body.querySelector("[data-skit-dialog-confirm]");
@@ -512,11 +584,11 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
                 truncated: true,
             };
         },
-        async listOpenWithApps(filePath) {
+        async listOpenWithApps() {
             return [
                 { id: "org.gnome.TextEditor.desktop", isDefault: true, name: "Text Editor" },
                 { id: "code.desktop", isDefault: false, name: "VS Code" },
-            ].map((app) => ({ ...app, name: `${app.name}` }));
+            ];
         },
         async listPlaces() {
             return [
@@ -576,16 +648,14 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
 
     const harness = createMockPluginContext({ systemFs: mockSystemFs });
     const handle = await activate(harness.context);
-    const leftPanelHost = harness.context.documentObject.createElement("div");
-    const rightPanelHost = harness.context.documentObject.createElement("div");
-    harness.context.documentObject.body.append(leftPanelHost, rightPanelHost);
-    harness.registered.leftViews[0].mount(leftPanelHost);
-    harness.registered.rightViews[0].mount(rightPanelHost);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
+    const leftDrawer = harness.getDrawerHost("left");
+    const rightDrawer = harness.getDrawerHost("right");
+
     // Truncated banner renders and watchDirectory is registered once (not torn down on refresh).
-    assert.ok(harness.viewportHosts.left.querySelector("[data-sf-truncated-banner]"));
+    assert.ok(getPane(harness, "left").querySelector("[data-sf-truncated-banner]"));
     assert.equal(watched.length, 1);
     assert.equal(unwatched.length, 0);
 
@@ -600,17 +670,21 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     assert.equal(unwatched.length, 0);
 
     // First right-click on unselected file loads Open With apps asynchronously before opening menu.
-    const notesRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
+    const notesRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
     assert.ok(notesRow);
     notesRow.dispatchEvent({ clientX: 50, clientY: 60, type: "contextmenu" });
     await flushMicrotasks();
-    assert.equal(harness.contextMenus.length, 1);
-    const openWithSubmenu = harness.contextMenus[0].items.find((item) => item.label === "Open with");
-    assert.ok(openWithSubmenu && Array.isArray(openWithSubmenu.children) && openWithSubmenu.children.length === 2);
+    const openWithTrigger = findContextMenuButton(harness, "Open with");
+    assert.ok(openWithTrigger);
+    openWithTrigger.click();
+    assert.equal(getSubmenuButtons(harness).length, 2);
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(harness.getContextMenuRoot(), null);
 
-    // Right panel Inspector honors selected Opens With dropdown value on primary CTA click.
-    const opensWithSelect = rightPanelHost.querySelector("[data-sf-opens-with]");
-    const openCtaBtn = rightPanelHost.querySelector("[data-sf-inspector-open]");
+    // Right drawer Inspector honors selected Opens With dropdown value on primary CTA click.
+    const opensWithSelect = rightDrawer.querySelector("[data-sf-opens-with]");
+    const openCtaBtn = rightDrawer.querySelector("[data-sf-inspector-open]");
     assert.ok(opensWithSelect && openCtaBtn);
     opensWithSelect.value = "code.desktop";
     openCtaBtn.click();
@@ -618,25 +692,22 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     assert.deepEqual(launched[0], { appId: "code.desktop", filePath: "/home/stefan/notes.txt" });
 
     // Symlink entry displays Symlink target in Details Inspector.
-    const linkRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/current"]');
+    const linkRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/current"]');
     assert.ok(linkRow);
     linkRow.click();
     await flushMicrotasks();
-    assert.ok(rightPanelHost.textContent.includes("/opt/app/v2"));
+    assert.ok(rightDrawer.textContent.includes("/opt/app/v2"));
 
     // Empty pane context menu includes Open terminal here in System-FS mode.
-    const contentHost = harness.viewportHosts.left.querySelector('[data-sf-content-host="left"]');
+    const contentHost = getPane(harness, "left").querySelector('[data-sf-content-host="left"]');
     contentHost.dispatchEvent({ clientX: 80, clientY: 120, type: "contextmenu" });
-    const emptyLabels = harness.contextMenus[harness.contextMenus.length - 1].items
-        .filter((item) => item.type !== "separator")
-        .map((item) => item.label);
-    assert.ok(emptyLabels.includes("Open terminal here"));
+    assert.ok(getContextMenuLabels(harness).includes("Open terminal here"));
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
 
-    // External OS file drop copies non-colliding files cleanly into target pane (prompts only on collision).
+    // External OS file drop copies non-colliding files cleanly into target pane.
     harness.triggerExternalFileDrop({
         clientX: 100,
         clientY: 100,
-        paneId: "left",
         paths: ["/tmp/dropped.pdf"],
     });
     await flushMicrotasks();
@@ -646,7 +717,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     assert.equal(copied[0].options.conflictPolicy, "fail");
 
     // Same-directory copy/paste sends conflictPolicy: "rename".
-    const notesRowForCopy = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
+    const notesRowForCopy = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
     notesRowForCopy.click();
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
@@ -660,13 +731,13 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     await flushMicrotasks();
     assert.equal(watched.length, 2);
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const rightAddrInput = harness.viewportHosts.right.querySelector('[data-sf-address-input="right"]');
+    const rightAddrInput = getPane(harness, "right").querySelector('[data-sf-address-input="right"]');
     rightAddrInput.value = "/home/stefan/Documents";
     rightAddrInput.dispatchEvent({ key: "Enter", type: "keydown" });
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
     await flushMicrotasks();
-    const notesForMove = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
+    const notesForMove = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
     notesForMove.click();
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ key: "F6", type: "keydown" });
@@ -681,7 +752,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     const conflictStatus = harness.statusHistory[harness.statusHistory.length - 1];
     assert.equal(conflictStatus.tone, "info");
     assert.equal(conflictStatus.message, "Move cancelled.");
-    assert.equal(conflictStatus.undoHandler, null);
+    assert.equal(getStatusUndoButton(harness)?.hidden, true, "cancelled conflict must not show status bar Undo");
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "z", type: "keydown" });
     await flushMicrotasks();
     assert.equal(movedCalls.length, 1, "cancelled move conflict must not push an Undo record");
@@ -691,7 +762,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
 
     // Address bar Escape cancels without navigating, and ~/Documents expands to /home/stefan/Documents.
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const addrInput = harness.viewportHosts.left.querySelector('[data-sf-address-input="left"]');
+    const addrInput = getPane(harness, "left").querySelector('[data-sf-address-input="left"]');
     assert.ok(addrInput);
     addrInput.value = "/invalid/should-not-navigate";
     addrInput.dispatchEvent({ key: "Escape", type: "keydown" });
@@ -707,7 +778,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
 
     // Search passes jobId and Escape cancels an in-flight search job without error toast.
     harness.context.documentObject.dispatchEvent({ key: "/", type: "keydown" });
-    const searchInput = harness.viewportHosts.left.querySelector('[data-sf-search-input="left"]');
+    const searchInput = getPane(harness, "left").querySelector('[data-sf-search-input="left"]');
     searchInput.value = "slow";
     searchInput.dispatchEvent({ type: "input" });
     await new Promise((resolve) => setTimeout(resolve, 120));
@@ -719,10 +790,10 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     assert.equal(harness.statusHistory.length, statusCountBeforeCancel, "expected cancellation must not toast an error");
 
     // Trash view omits unsafe Delete... menu item and double-click previews instead of launching .trashinfo.
-    const trashBtn = leftPanelHost.querySelector('[data-sf-view-kind="trash"]');
+    const trashBtn = leftDrawer.querySelector('[data-sf-view-kind="trash"]');
     trashBtn.click();
     await flushMicrotasks();
-    const trashRow = harness.viewportHosts.left.querySelector(
+    const trashRow = getPane(harness, "left").querySelector(
         '[data-sf-entry-path="/home/stefan/.local/share/Trash/info/old.txt.trashinfo"]'
     );
     assert.ok(trashRow);
@@ -734,9 +805,7 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
 
     trashRow.dispatchEvent({ clientX: 60, clientY: 60, type: "contextmenu" });
     await flushMicrotasks();
-    const trashMenuLabels = harness.contextMenus[harness.contextMenus.length - 1].items
-        .filter((item) => item.type !== "separator")
-        .map((item) => item.label);
+    const trashMenuLabels = getContextMenuLabels(harness);
     assert.ok(trashMenuLabels.includes("Restore"));
     assert.ok(!trashMenuLabels.includes("Delete..."));
 
@@ -744,15 +813,15 @@ test("desktop System-FS supports async right-click Open With, Inspector app laun
     assert.ok(unwatched.length >= 1);
 });
 
-test("Vault 0.3.0 reactive entity/folder events refresh panes and partial host permissions gate UI cleanly", async () => {
+test("Vault reactive entity/folder events refresh panes and partial host permissions gate UI cleanly", async () => {
     const harness = createMockPluginContext({
         files: [{ entityId: "ent-1", fileName: "alpha.nom", isNom: true, relativePath: "alpha.nom", sizeBytes: 50 }],
         folders: ["drafts"],
     });
     const handle = await activate(harness.context);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
-    assert.ok(harness.viewportHosts.left.textContent.includes("drafts"));
+    assert.ok(getPane(harness, "left").textContent.includes("drafts"));
 
     harness.setFolders([]);
     harness.setFiles([
@@ -761,8 +830,8 @@ test("Vault 0.3.0 reactive entity/folder events refresh panes and partial host p
     harness.emitEvent("core:entity:created", { event: { entityId: "ent-2", type: "entity_created" } });
     harness.emitEvent("core:folder:deleted", { event: { relativePath: "drafts", type: "folder_deleted" } });
     await new Promise((resolve) => setTimeout(resolve, 90));
-    assert.ok(harness.viewportHosts.left.textContent.includes("beta.nom"));
-    assert.ok(!harness.viewportHosts.left.textContent.includes("drafts"));
+    assert.ok(getPane(harness, "left").textContent.includes("beta.nom"));
+    assert.ok(!getPane(harness, "left").textContent.includes("drafts"));
     handle.dispose();
 
     // Partial desktop approval: system_fs:read approved without system_fs:write or os:launch.
@@ -814,18 +883,16 @@ test("Vault 0.3.0 reactive entity/folder events refresh panes and partial host p
     };
     const roHarness = createMockPluginContext({ systemFs: readOnlySystemFs });
     const roHandle = await activate(roHarness.context);
-    const settingsHost = roHarness.context.documentObject.createElement("div");
-    roHarness.context.documentObject.body.appendChild(settingsHost);
-    roHarness.registered.settingsSections[0].mount(settingsHost);
-    roHarness.context.shell.activateViewport(VIEWPORT_ID);
+    roHarness.mountSettings();
+    roHarness.mountWindow();
     await flushMicrotasks();
 
-    const roRow = roHarness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/readonly.txt"]');
+    const roRow = getPane(roHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/readonly.txt"]');
     roRow.dispatchEvent({ clientX: 50, clientY: 50, type: "contextmenu" });
     await flushMicrotasks();
-    const openItem = roHarness.contextMenus[0].items.find((item) => item.label === "Open externally");
+    const openItem = findContextMenuButton(roHarness, "Open externally");
     assert.equal(openItem?.disabled, true);
-    assert.ok(settingsHost.textContent.includes("Read"));
+    assert.ok(roHarness.settingsHost.textContent.includes("Read"));
     roHandle.dispose();
 });
 
@@ -852,7 +919,7 @@ async function simulateRealisticDoubleClick(targetNode, documentObject, modifier
     await flushMicrotasks();
 }
 
-test("double-clicking folders opens them like Open folder and double-clicking files opens them in the system viewer across views", async () => {
+test("double-clicking folders opens them and double-clicking files opens System viewer or shell.openVaultFile across views", async () => {
     const launched = [];
     const directories = new Map([
         [
@@ -961,15 +1028,13 @@ test("double-clicking folders opens them like Open folder and double-clicking fi
 
     const harness = createMockPluginContext({ systemFs: mockSystemFs });
     const handle = await activate(harness.context);
-    const leftFooterHost = harness.context.documentObject.createElement("div");
-    harness.context.documentObject.body.appendChild(leftFooterHost);
-    harness.registered.leftFooters[0].mount(leftFooterHost);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
-    // 1. Click 1 on a file must preserve the row DOM node so Click 2 + dblclick fires on the same node
-    // and launches the file in the OS default system viewer (appId === null).
-    const fileRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/diagram.png"]');
+    const leftDrawer = harness.getDrawerHost("left");
+
+    // 1. Click 1 on a file must preserve row DOM node so Click 2 + dblclick fires on the same node.
+    const fileRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/diagram.png"]');
     assert.ok(fileRow);
     const fileLabel = fileRow.querySelector(".sf-row-name");
     assert.ok(fileLabel);
@@ -977,13 +1042,9 @@ test("double-clicking folders opens them like Open folder and double-clicking fi
     harness.context.documentObject.dispatchEvent({ button: 0, clientX: 40, clientY: 40, pointerId: 1, type: "pointerup" });
     fileLabel.dispatchEvent({ button: 0, clientX: 40, clientY: 40, detail: 1, type: "click" });
     await flushMicrotasks();
+    assert.equal(getPane(harness, "left").contains(fileRow), true, "single-click selection must not detach entry DOM nodes");
     assert.equal(
-        harness.viewportHosts.left.contains(fileRow),
-        true,
-        "single-click selection must not detach entry DOM nodes"
-    );
-    assert.equal(
-        harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/diagram.png"]') === fileRow,
+        getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/diagram.png"]') === fileRow,
         true,
         "single-click selection must preserve entry DOM node identity"
     );
@@ -997,73 +1058,70 @@ test("double-clicking folders opens them like Open folder and double-clicking fi
     await simulateRealisticDoubleClick(fileLabel, harness.context.documentObject, { ctrlKey: true });
     assert.equal(launched.length, 1, "Ctrl+dblclick must not launch a file");
 
-    const chevronBtn = harness.viewportHosts.left.querySelector('[data-sf-expand-dir="/home/stefan/Documents"]');
+    const chevronBtn = getPane(harness, "left").querySelector('[data-sf-expand-dir="/home/stefan/Documents"]');
     assert.ok(chevronBtn);
     chevronBtn.dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "~", "double-clicking expand chevron must not navigate into folder");
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "~", "double-clicking expand chevron must not navigate into folder");
 
     // 3. Double-clicking while a Shell modal is open must not open folders or launch files.
-    const docsRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/Documents"]');
+    const docsRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/Documents"]');
     assert.ok(docsRow);
     harness.setModalOpen(true);
     docsRow.dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "~", "dblclick must be ignored while modal is open");
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "~", "dblclick must be ignored while modal is open");
     harness.setModalOpen(false);
 
-    // 4. Realistic double-click on a folder in List view opens the folder like "Open folder".
+    // 4. Realistic double-click on a folder in List view opens the folder.
     const docsLabel = docsRow.querySelector(".sf-row-name");
     assert.ok(docsLabel);
     await simulateRealisticDoubleClick(docsLabel, harness.context.documentObject);
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "Documents");
-    assert.ok(harness.viewportHosts.left.textContent.includes("manual.pdf"));
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "Documents");
+    assert.ok(getPane(harness, "left").textContent.includes("manual.pdf"));
 
-    // 5. Switch to Columns view: single-click updates inline inspector without detaching row; double-click launches file.
-    const viewCycleBtn = leftFooterHost.querySelector("[data-sf-footer-view-mode]");
+    // 5. Grid and Columns view double-click launches file while preserving row DOM identity.
+    const viewCycleBtn = leftDrawer.querySelector("[data-sf-footer-view-mode]");
     assert.ok(viewCycleBtn);
     viewCycleBtn.click(); // list -> grid
     await flushMicrotasks();
-    const pdfTile = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
+    const pdfTile = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
     assert.ok(pdfTile);
     await simulateRealisticDoubleClick(pdfTile, harness.context.documentObject);
     assert.deepEqual(launched[1], { appId: null, filePath: "/home/stefan/Documents/manual.pdf" });
 
     viewCycleBtn.click(); // grid -> columns
     await flushMicrotasks();
-    const pdfColRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
+    const pdfColRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
     assert.ok(pdfColRow);
     await simulateRealisticDoubleClick(pdfColRow, harness.context.documentObject);
-    assert.equal(
-        harness.viewportHosts.left.contains(pdfColRow),
-        true,
-        "Columns view selection update must not detach compact row DOM"
-    );
+    assert.equal(getPane(harness, "left").contains(pdfColRow), true, "Columns view selection update must not detach compact row DOM");
     assert.deepEqual(launched[2], { appId: null, filePath: "/home/stefan/Documents/manual.pdf" });
 
     handle.dispose();
 
-    // 6. Vault mode: realistic double-click on folder navigates in-pane, and on file opens via system viewer (openFileExternally).
+    // 6. Vault mode: double-clicking folder navigates in-pane; double-clicking file routes through shell.openVaultFile.
     const vaultHarness = createMockPluginContext({
         files: [{ documentId: null, fileName: "guide.md", isNom: false, relativePath: "docs/guide.md", sizeBytes: 120 }],
         folders: ["docs"],
     });
     const vaultHandle = await activate(vaultHarness.context);
-    vaultHarness.context.shell.activateViewport(VIEWPORT_ID);
+    vaultHarness.mountWindow();
     await flushMicrotasks();
 
-    const vaultFolderRow = vaultHarness.viewportHosts.left.querySelector('[data-sf-entry-path="docs"]');
+    const vaultFolderRow = getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="docs"]');
     assert.ok(vaultFolderRow);
     await simulateRealisticDoubleClick(vaultFolderRow, vaultHarness.context.documentObject);
-    assert.equal(vaultHarness.getTabsState().panes.left.tabs[0].title, "docs");
+    assert.equal(getPaneTabs(vaultHarness, "left").tabs[0].title, "docs");
 
-    const vaultFileRow = vaultHarness.viewportHosts.left.querySelector('[data-sf-entry-path="docs/guide.md"]');
+    const vaultFileRow = getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="docs/guide.md"]');
     assert.ok(vaultFileRow);
     await simulateRealisticDoubleClick(vaultFileRow, vaultHarness.context.documentObject);
-    assert.deepEqual(vaultHarness.openedExternally, ["docs/guide.md"]);
+    assert.deepEqual(vaultHarness.openedVaultFiles, ["docs/guide.md"]);
 
     vaultHandle.dispose();
 });
+
 test("navigating back or up from a folder selects it so ArrowDown moves to the next sibling", async () => {
     const makeDir = (parentPath, name) => ({
         childCount: 1,
@@ -1139,28 +1197,26 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
 
     const harness = createMockPluginContext({ systemFs: mockSystemFs });
     const handle = await activate(harness.context);
-    const leftPanelHost = harness.context.documentObject.createElement("div");
-    harness.context.documentObject.body.appendChild(leftPanelHost);
-    harness.registered.leftViews[0].mount(leftPanelHost);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
+    const leftDrawer = harness.getDrawerHost("left");
     const getSelectedPaths = () =>
-        harness.viewportHosts.left
+        getPane(harness, "left")
             .querySelectorAll(".sf-item-selected")
             .map((node) => node.getAttribute("data-sf-entry-path"));
     const getCursorPath = () =>
-        harness.viewportHosts.left.querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path") ?? null;
+        getPane(harness, "left").querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path") ?? null;
 
     // 1. Open folder B via double-click, then go up with Backspace -> B is selected & cursor, ArrowDown moves to C.
-    const rowB = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B"]');
+    const rowB = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/B"]');
     assert.ok(rowB);
     await simulateRealisticDoubleClick(rowB, harness.context.documentObject);
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "B");
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "B");
 
     harness.context.documentObject.dispatchEvent({ key: "Backspace", type: "keydown" });
     await flushMicrotasks();
-    assert.ok(harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/A"]'));
+    assert.ok(getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/A"]'));
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "returning up from B must select B");
     assert.equal(getCursorPath(), "/home/stefan/B", "returning up from B must place cursor on B");
 
@@ -1169,29 +1225,27 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"], "ArrowDown after returning from B must move to C");
     assert.equal(getCursorPath(), "/home/stefan/C");
 
-    // 2. Navigate into B via keyboard (ArrowUp -> B, Enter), go back with Alt+ArrowLeft -> B selected, ArrowUp moves to A.
+    // 2. Navigate into B via keyboard (ArrowUp -> B, Enter), go back with Ctrl+[ -> B selected, Ctrl+] restores sub2.
     harness.context.documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"]);
     harness.context.documentObject.dispatchEvent({ key: "Enter", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "B");
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "B");
 
-    // Select sub2 inside B so history remembers sub2 for Forward navigation.
     harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
     harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub2"]);
 
-    harness.context.documentObject.dispatchEvent({ altKey: true, key: "ArrowLeft", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "[", type: "keydown" });
     await flushMicrotasks();
-    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "Alt+ArrowLeft from B must select B");
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "Ctrl+[ from B must select B");
     assert.equal(getCursorPath(), "/home/stefan/B");
 
-    // Forward restores sub2 inside B so ArrowDown moves to sub3.
-    harness.context.documentObject.dispatchEvent({ altKey: true, key: "ArrowRight", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "]", type: "keydown" });
     await flushMicrotasks();
-    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub2"], "Alt+ArrowRight must restore sub2 in B");
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub2"], "Ctrl+] must restore sub2 in B");
     harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub3"]);
@@ -1211,9 +1265,9 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
     harness.context.documentObject.dispatchEvent({ key: "ArrowRight", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "sub1");
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "sub1");
 
-    const homeCrumb = harness.viewportHosts.left.querySelector('[data-sf-crumb-path="/home/stefan"]');
+    const homeCrumb = getPane(harness, "left").querySelector('[data-sf-crumb-path="/home/stefan"]');
     assert.ok(homeCrumb);
     homeCrumb.click();
     await flushMicrotasks();
@@ -1222,17 +1276,17 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B", "/home/stefan/C"]);
 
-    // 4. Navigating to Trash and going Back restores B selection in parent folder.
+    // 4. Navigating to Trash and going Back via Ctrl+[ restores B selection in parent folder.
     harness.context.documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"]);
-    const trashBtn = leftPanelHost.querySelector('[data-sf-view-kind="trash"]');
+    const trashBtn = leftDrawer.querySelector('[data-sf-view-kind="trash"]');
     assert.ok(trashBtn);
     trashBtn.click();
     await flushMicrotasks();
-    harness.context.documentObject.dispatchEvent({ altKey: true, key: "ArrowLeft", type: "keydown" });
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "[", type: "keydown" });
     await flushMicrotasks();
-    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "returning from Trash via Back must restore B");
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "returning from Trash via Ctrl+[ must restore B");
     harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
@@ -1241,11 +1295,11 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     harness.context.documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"]);
-    const firstTabId = harness.getTabsState().panes.left.activeTabId;
+    const firstTabId = getPaneTabs(harness, "left").activeTabId;
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), [], "newly opened tab starts without stale selection");
-    harness.getTabsState().onActivate("left", firstTabId);
+    getPane(harness, "left").querySelector(`[data-sf-tab-select="${firstTabId}"]`).click();
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B"], "reactivating first tab must restore B");
     harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
@@ -1253,17 +1307,17 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
 
     // 6. Collapsing an expanded folder while a descendant is selected focuses that folder so ArrowDown moves to C.
-    const expandB = harness.viewportHosts.left.querySelector('[data-sf-expand-dir="/home/stefan/B"]');
+    const expandB = getPane(harness, "left").querySelector('[data-sf-expand-dir="/home/stefan/B"]');
     assert.ok(expandB);
     expandB.click();
     await flushMicrotasks();
-    const childSub1 = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B/sub1"]');
+    const childSub1 = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/B/sub1"]');
     assert.ok(childSub1);
     childSub1.click();
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/B/sub1"]);
 
-    const collapseB = harness.viewportHosts.left.querySelector('[data-sf-expand-dir="/home/stefan/B"]');
+    const collapseB = getPane(harness, "left").querySelector('[data-sf-expand-dir="/home/stefan/B"]');
     assert.ok(collapseB);
     collapseB.click();
     await flushMicrotasks();
@@ -1273,9 +1327,9 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
 
     // 7. Toolbar Back button from B selects B so ArrowDown moves to C, and deleted departed folder clears cleanly.
-    const rowBForBackBtn = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B"]');
+    const rowBForBackBtn = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/B"]');
     await simulateRealisticDoubleClick(rowBForBackBtn, harness.context.documentObject);
-    const backBtn = harness.viewportHosts.left.querySelector('[data-sf-nav-back="left"]');
+    const backBtn = getPane(harness, "left").querySelector('[data-sf-nav-back="left"]');
     assert.ok(backBtn && !backBtn.disabled);
     backBtn.click();
     await flushMicrotasks();
@@ -1284,7 +1338,7 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     await flushMicrotasks();
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/C"]);
 
-    const rowBForDelete = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/B"]');
+    const rowBForDelete = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/B"]');
     await simulateRealisticDoubleClick(rowBForDelete, harness.context.documentObject);
     directories.set("/home/stefan", [makeDir("/home/stefan", "A"), makeDir("/home/stefan", "C")]);
     harness.context.documentObject.dispatchEvent({ key: "Backspace", type: "keydown" });
@@ -1303,16 +1357,16 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
         folders: ["A", "B", "C"],
     });
     const vaultHandle = await activate(vaultHarness.context);
-    vaultHarness.context.shell.activateViewport(VIEWPORT_ID);
+    vaultHarness.mountWindow();
     await flushMicrotasks();
 
-    const vaultB = vaultHarness.viewportHosts.left.querySelector('[data-sf-entry-path="B"]');
+    const vaultB = getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="B"]');
     assert.ok(vaultB);
     await simulateRealisticDoubleClick(vaultB, vaultHarness.context.documentObject);
     vaultHarness.context.documentObject.dispatchEvent({ key: "Backspace", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(
-        vaultHarness.viewportHosts.left
+        getPane(vaultHarness, "left")
             .querySelectorAll(".sf-item-selected")
             .map((node) => node.getAttribute("data-sf-entry-path")),
         ["B"]
@@ -1320,7 +1374,7 @@ test("navigating back or up from a folder selects it so ArrowDown moves to the n
     vaultHarness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
     await flushMicrotasks();
     assert.deepEqual(
-        vaultHarness.viewportHosts.left
+        getPane(vaultHarness, "left")
             .querySelectorAll(".sf-item-selected")
             .map((node) => node.getAttribute("data-sf-entry-path")),
         ["C"]
@@ -1336,7 +1390,6 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
         ["/home/stefan/plugins/extra.nomp", "old-extra"],
     ]);
     const trashedPaths = [];
-    const copyCalls = [];
 
     const makeFile = (filePath) => ({
         childCount: null,
@@ -1358,7 +1411,6 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
 
     const mockSystemFs = {
         async copyEntries(sourcePaths, targetDir, options = {}) {
-            copyCalls.push({ options, sourcePaths, targetDir });
             const policy = options.conflictPolicy ?? "fail";
             return sourcePaths.map((src) => {
                 const name = src.split("/").pop();
@@ -1446,14 +1498,13 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
 
     const harness = createMockPluginContext({ systemFs: mockSystemFs });
     const handle = await activate(harness.context);
-    const leftPanelHost = harness.context.documentObject.createElement("div");
-    harness.context.documentObject.body.appendChild(leftPanelHost);
-    harness.registered.leftViews[0].mount(leftPanelHost);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
+    const leftDrawer = harness.getDrawerHost("left");
+
     // 1. Copy stratomicon-files-0.1.0.nomp -> paste into plugins -> Replace moves old file to Trash then copies new.
-    const nompRow = harness.viewportHosts.left.querySelector(
+    const nompRow = getPane(harness, "left").querySelector(
         '[data-sf-entry-path="/home/stefan/dist/stratomicon-files-0.1.0.nomp"]'
     );
     assert.ok(nompRow);
@@ -1461,7 +1512,7 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
 
-    const pluginsPlace = leftPanelHost.querySelector('[data-sf-place-path="/home/stefan/plugins"]');
+    const pluginsPlace = leftDrawer.querySelector('[data-sf-place-path="/home/stefan/plugins"]');
     assert.ok(pluginsPlace);
     pluginsPlace.click();
     await flushMicrotasks();
@@ -1504,13 +1555,12 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
     assert.equal(harness.statusHistory[harness.statusHistory.length - 1].message, "Skipped 1 item.");
 
     // 4. Cut extra.nomp, paste into plugins, press Escape -> Cut clipboard is preserved so second paste still works.
-    const distPlace = leftPanelHost.querySelector('[data-sf-place-path="/home/stefan/dist"]');
-    distPlace.click();
+    leftDrawer.querySelector('[data-sf-place-path="/home/stefan/dist"]').click();
     await flushMicrotasks();
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/dist/extra.nomp"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/dist/extra.nomp"]').click();
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "x", type: "keydown" });
-    leftPanelHost.querySelector('[data-sf-place-path="/home/stefan/plugins"]').click();
+    leftDrawer.querySelector('[data-sf-place-path="/home/stefan/plugins"]').click();
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
     await flushMicrotasks();
@@ -1518,7 +1568,6 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
     await flushMicrotasks();
     assert.equal(fileContents.get("/home/stefan/dist/extra.nomp"), "new-extra", "cancelled Cut must keep source");
 
-    // Second Ctrl+V still has extra.nomp in Cut clipboard -> choose Replace -> moves cleanly.
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
     await flushMicrotasks();
     const secondReplaceBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]');
@@ -1533,7 +1582,6 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
     harness.triggerExternalFileDrop({
         clientX: 100,
         clientY: 100,
-        paneId: "left",
         paths: ["/tmp/extra.nomp"],
     });
     await flushMicrotasks();
@@ -1551,7 +1599,6 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
     harness.triggerExternalFileDrop({
         clientX: 100,
         clientY: 100,
-        paneId: "left",
         paths: ["/tmp/a.nomp", "/tmp/b.nomp"],
     });
     await flushMicrotasks();
@@ -1585,18 +1632,18 @@ test("Vault mode copy conflict shows Replace, Skip, and Keep both without Trash 
     });
 
     const handle = await activate(harness.context);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="src"]').dispatchEvent({ type: "dblclick" });
+    getPane(harness, "left").querySelector('[data-sf-entry-path="src"]').dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="src/note.md"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="src/note.md"]').click();
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
 
-    harness.viewportHosts.left.querySelector('[data-sf-crumb-path=""]').click();
+    getPane(harness, "left").querySelector('[data-sf-crumb-path=""]').click();
     await flushMicrotasks();
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="dest"]').dispatchEvent({ type: "dblclick" });
+    getPane(harness, "left").querySelector('[data-sf-entry-path="dest"]').dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
     await flushMicrotasks();
@@ -1613,7 +1660,7 @@ test("Vault mode copy conflict shows Replace, Skip, and Keep both without Trash 
     handle.dispose();
 });
 
-test("display and handling fixes cover shifted shortcuts, context menu suspension, popover toggle, empty click clear, Recents search, split restore, and sidebar drive safety", async () => {
+test("display and handling fixes cover shifted shortcuts, local context menu suspension, popover toggle, empty click clear, Recents search, close-state split restore, and sidebar drive safety", async () => {
     const mockSystemFs = {
         getCapabilities() {
             return {
@@ -1736,19 +1783,21 @@ test("display and handling fixes cover shifted shortcuts, context menu suspensio
                 },
             ];
         },
+        async statPath(targetPath) {
+            if (targetPath === "/home/stefan" || targetPath === "/home/stefan/projects") {
+                return { isDir: true, name: targetPath.split("/").pop(), path: targetPath };
+            }
+            return null;
+        },
     };
 
     const harness = createMockPluginContext({ systemFs: mockSystemFs });
     const handle = await activate(harness.context);
-    const leftPanelHost = harness.context.documentObject.createElement("div");
-    const leftFooterHost = harness.context.documentObject.createElement("div");
-    const rightPanelHost = harness.context.documentObject.createElement("div");
-    harness.context.documentObject.body.append(leftPanelHost, leftFooterHost, rightPanelHost);
-    harness.registered.leftViews[0].mount(leftPanelHost);
-    harness.registered.leftFooters[0].mount(leftFooterHost);
-    harness.registered.rightViews[0].mount(rightPanelHost);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
+
+    const leftDrawer = harness.getDrawerHost("left");
+    const rightDrawer = harness.getDrawerHost("right");
 
     // 1. Shifted ? opens Keyboard shortcuts modal; Escape closes it.
     harness.context.documentObject.dispatchEvent({ key: "?", shiftKey: true, type: "keydown" });
@@ -1757,18 +1806,18 @@ test("display and handling fixes cover shifted shortcuts, context menu suspensio
     assert.equal(harness.context.documentObject.body.querySelector(".skit-modal-backdrop"), null);
 
     // 2. Sort popover toggles closed when clicking Sort button a second time.
-    const sortBtn = leftFooterHost.querySelector("[data-sf-footer-sort]");
+    const sortBtn = leftDrawer.querySelector("[data-sf-footer-sort]");
     sortBtn.click();
     assert.ok(harness.context.documentObject.body.querySelector(".skit-popover"));
     sortBtn.click();
     assert.equal(harness.context.documentObject.body.querySelector(".skit-popover"), null);
 
     // 3. Clicking empty pane clears selection; Ctrl+C on empty selection does not toast "0 items".
-    const alphaRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    const alphaRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
     alphaRow.click();
     await flushMicrotasks();
     assert.equal(alphaRow.classList.contains("sf-item-selected"), true);
-    const contentHost = harness.viewportHosts.left.querySelector('[data-sf-content-host="left"]');
+    const contentHost = getPane(harness, "left").querySelector('[data-sf-content-host="left"]');
     contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 5, type: "click" });
     await flushMicrotasks();
     assert.equal(alphaRow.classList.contains("sf-item-selected"), false);
@@ -1777,70 +1826,72 @@ test("display and handling fixes cover shifted shortcuts, context menu suspensio
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
     assert.equal(harness.statusHistory.length, statusCountBeforeEmptyCopy);
 
-    // 4. Shortcuts are suspended when Shell context menu is open.
-    harness.setContextMenuOpen(true);
+    // 4. Explorer shortcuts are suspended while local floating context menu is open.
+    contentHost.dispatchEvent({ clientX: 50, clientY: 50, type: "contextmenu" });
+    assert.ok(harness.getContextMenuRoot());
     harness.context.documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
-    assert.equal(harness.viewportHosts.left.querySelectorAll(".sf-item-selected").length, 0);
-    harness.setContextMenuOpen(false);
+    assert.equal(getPane(harness, "left").querySelectorAll(".sf-item-selected").length, 0);
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(harness.getContextMenuRoot(), null);
 
-    // 5. Right Panel Inspector updates primary CTA label when Opens with dropdown changes.
+    // 5. Right Drawer Inspector updates primary CTA label when Opens with dropdown changes.
     alphaRow.click();
     await flushMicrotasks();
-    const opensWithSelect = rightPanelHost.querySelector("[data-sf-opens-with]");
+    const opensWithSelect = rightDrawer.querySelector("[data-sf-opens-with]");
     assert.ok(opensWithSelect);
     opensWithSelect.value = "code.desktop";
     opensWithSelect.dispatchEvent({ type: "change" });
-    assert.ok(rightPanelHost.querySelector("[data-sf-inspector-open]")?.textContent.includes("Open with VS Code"));
+    assert.ok(rightDrawer.querySelector("[data-sf-inspector-open]")?.textContent.includes("Open with VS Code"));
 
     // 6. Drive place context menu excludes Rename... and Trash.
-    const driveBtn = leftPanelHost.querySelector('[data-sf-place-path="/"]');
+    const driveBtn = leftDrawer.querySelector('[data-sf-place-path="/"]');
     assert.ok(driveBtn);
     driveBtn.dispatchEvent({ clientX: 20, clientY: 20, type: "contextmenu" });
-    const driveLabels = harness.contextMenus[harness.contextMenus.length - 1].items
-        .filter((item) => item.type !== "separator")
-        .map((item) => item.label);
+    const driveLabels = getContextMenuLabels(harness);
     assert.ok(!driveLabels.includes("Rename..."));
     assert.ok(!driveLabels.includes("Trash"));
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
 
-    // 7. Split mode: folder menu includes Copy/Move to opposite pane, and switching viewport away & back restores split.
+    // 7. Split mode: folder menu includes Copy/Move to opposite pane, and window close+reopen restores split via restoredState.
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.context.shell.isViewportSplit(), true);
-    const folderRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    assert.equal(isSplitActive(harness), true);
+    const folderRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects"]');
     folderRow.dispatchEvent({ clientX: 30, clientY: 30, type: "contextmenu" });
-    const folderLabels = harness.contextMenus[harness.contextMenus.length - 1].items
-        .filter((item) => item.type !== "separator")
-        .map((item) => item.label);
+    const folderLabels = getContextMenuLabels(harness);
     assert.ok(folderLabels.includes("Copy to opposite pane"));
     assert.ok(folderLabels.includes("Move to opposite pane"));
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
 
-    harness.context.shell.activateViewport("app-base:nom-workspace");
-    assert.equal(harness.context.shell.isViewportSplit(), false);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    const closedState = harness.captureCloseState();
+    assert.equal(closedState?.workspace?.split, true);
+    harness.unmountWindow();
+    harness.mountWindow({ restoredState: closedState });
     await flushMicrotasks();
     assert.equal(
-        harness.context.shell.isViewportSplit(),
+        isSplitActive(harness),
         true,
-        "returning to stratomicon-files must restore its open dual-pane vertical split"
+        "reopening window with captured close state must restore its open dual-pane vertical split"
     );
 
     // 8. Recents view supports inline / search filtering (including shifted /) and preserves left focus.
-    assert.equal(harness.context.shell.getFocusedViewportPane(), "left");
-    leftPanelHost.querySelector('[data-sf-view-kind="recents"]').click();
+    const reopenedLeftDrawer = harness.getDrawerHost("left");
+    assert.equal(getFocusedPane(harness), "left");
+    reopenedLeftDrawer.querySelector('[data-sf-view-kind="recents"]').click();
     await flushMicrotasks();
     harness.context.documentObject.dispatchEvent({ key: "/", shiftKey: true, type: "keydown" });
-    const recentsSearch = harness.viewportHosts.left.querySelector('[data-sf-search-input="left"]');
+    const recentsSearch = getPane(harness, "left").querySelector('[data-sf-search-input="left"]');
     assert.ok(recentsSearch);
     recentsSearch.value = "ext:png";
     recentsSearch.dispatchEvent({ type: "input" });
     await new Promise((resolve) => setTimeout(resolve, 110));
-    assert.ok(harness.viewportHosts.left.textContent.includes("photo.png"));
-    assert.ok(!harness.viewportHosts.left.textContent.includes("report.md"));
+    assert.ok(getPane(harness, "left").textContent.includes("photo.png"));
+    assert.ok(!getPane(harness, "left").textContent.includes("report.md"));
 
     // 9. Trash view folder rows must not advertise data-sf-drop-dir.
-    leftPanelHost.querySelector('[data-sf-view-kind="trash"]').click();
+    reopenedLeftDrawer.querySelector('[data-sf-view-kind="trash"]').click();
     await flushMicrotasks();
-    const trashedFolderRow = harness.viewportHosts.left.querySelector(
+    const trashedFolderRow = getPane(harness, "left").querySelector(
         '[data-sf-entry-path="/home/stefan/.local/share/Trash/files/old-folder"]'
     );
     assert.ok(trashedFolderRow);
@@ -1865,20 +1916,18 @@ test("activate rejects cleanly when host-provided context.ui (stratomicon-ui) is
     );
 
     const legacyPreSpecUi = {
-        ...missingUiHarness.context.ui,
         dom: { createElement() {}, createSvgIcon() {} },
         overlays: { createOverlayService() {} },
         pointerDrag: { createPointerDragController() {} },
-        selection: { createSelectionState() {} },
+        selection: { createSelectionState() {}, getSelectedIds() {} },
         shortcuts: { createShortcutManager() {} },
-        splitWorkspace: { createSplitWorkspace() {} },
         version: "1.0.0",
     };
     const missingComponentsThemeHarness = createMockPluginContext({ ui: legacyPreSpecUi });
     await assert.rejects(
         () => activate(missingComponentsThemeHarness.context),
         /context\.ui/i,
-        "activate must reject when context.ui lacks STRAT-UIKIT components, theme, or getHistoryState"
+        "activate must reject when context.ui lacks STRAT-UIKIT components or theme"
     );
 });
 
@@ -1983,26 +2032,26 @@ test("2D Grid keyboard navigation jumps by column stride and PageDown/PageUp sca
     const harness = createMockPluginContext({ systemFs: mock.systemFs });
     const handle = await activate(harness.context);
     const documentObject = harness.context.documentObject;
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
     // Switch to Grid view and configure pane body width = 520px (3 columns: floor((520 - 40 + 14) / 158) = 3).
     documentObject.dispatchEvent({ ctrlKey: true, key: "2", type: "keydown" });
     await flushMicrotasks();
-    const paneBody = harness.viewportHosts.left.querySelector('[data-sf-pane-body="left"]');
+    const paneBody = getPane(harness, "left").querySelector('[data-sf-pane-body="left"]');
     assert.ok(paneBody);
     paneBody.clientWidth = 520;
     paneBody.clientHeight = 400;
 
     const getSelectedPaths = () =>
-        harness.viewportHosts.left
+        getPane(harness, "left")
             .querySelectorAll(".sf-item-selected")
             .map((node) => node.getAttribute("data-sf-entry-path"));
     const getCursorPath = () =>
-        harness.viewportHosts.left.querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path") ?? null;
+        getPane(harness, "left").querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path") ?? null;
 
     // Select item-1.txt (index 0); ArrowDown jumps +3 (index 3 -> item-4.txt), ArrowDown again -> index 6 (item-7.txt).
-    const firstTile = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]');
+    const firstTile = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]');
     assert.ok(firstTile);
     firstTile.click();
     await flushMicrotasks();
@@ -2015,11 +2064,9 @@ test("2D Grid keyboard navigation jumps by column stride and PageDown/PageUp sca
     documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-7.txt"]);
 
-    // ArrowUp jumps -3 back to item-4.txt.
     documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-4.txt"], "Grid ArrowUp must step back by 3 columns");
 
-    // Shift+ArrowDown extends selection continuously across rows (indices 3..6).
     documentObject.dispatchEvent({ key: "ArrowDown", shiftKey: true, type: "keydown" });
     assert.deepEqual(
         getSelectedPaths(),
@@ -2033,59 +2080,32 @@ test("2D Grid keyboard navigation jumps by column stride and PageDown/PageUp sca
     );
     assert.equal(getCursorPath(), "/home/stefan/item-7.txt");
 
-    // Ctrl+ArrowDown moves cursor by +3 without changing existing selection.
     firstTile.click();
     await flushMicrotasks();
     documentObject.dispatchEvent({ ctrlKey: true, key: "ArrowDown", type: "keydown" });
-    assert.deepEqual(
-        getSelectedPaths(),
-        ["/home/stefan/item-1.txt"],
-        "Grid Ctrl+ArrowDown must preserve selection"
-    );
-    assert.equal(
-        getCursorPath(),
-        "/home/stefan/item-4.txt",
-        "Grid Ctrl+ArrowDown must move focus cursor down by 3 items"
-    );
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-1.txt"], "Grid Ctrl+ArrowDown must preserve selection");
+    assert.equal(getCursorPath(), "/home/stefan/item-4.txt", "Grid Ctrl+ArrowDown must move focus cursor down by 3 items");
 
-    // Dynamic PageDown/PageUp in Grid view: height 400 -> 2 rows * 3 cols = 6 items; height 600 -> 3 rows * 3 cols = 9 items.
     firstTile.click();
     await flushMicrotasks();
     documentObject.dispatchEvent({ key: "PageDown", type: "keydown" });
-    assert.deepEqual(
-        getSelectedPaths(),
-        ["/home/stefan/item-7.txt"],
-        "Grid PageDown at clientHeight 400 must advance 6 items"
-    );
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-7.txt"], "Grid PageDown at clientHeight 400 must advance 6 items");
     documentObject.dispatchEvent({ key: "PageUp", type: "keydown" });
-    assert.deepEqual(
-        getSelectedPaths(),
-        ["/home/stefan/item-1.txt"],
-        "Grid PageUp at clientHeight 400 must step back 6 items"
-    );
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-1.txt"], "Grid PageUp at clientHeight 400 must step back 6 items");
 
     paneBody.clientHeight = 600;
     documentObject.dispatchEvent({ key: "PageDown", type: "keydown" });
-    assert.deepEqual(
-        getSelectedPaths(),
-        ["/home/stefan/item-10.txt"],
-        "Grid PageDown at clientHeight 600 must scale dynamically to 9 items"
-    );
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-10.txt"], "Grid PageDown at clientHeight 600 must scale dynamically to 9 items");
     documentObject.dispatchEvent({ key: "PageUp", type: "keydown" });
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-1.txt"]);
 
-    // Dynamic PageDown in List view scales with clientHeight (187 -> floor((187-32)/31) = 5 items).
     documentObject.dispatchEvent({ ctrlKey: true, key: "1", type: "keydown" });
     await flushMicrotasks();
     paneBody.clientHeight = 187;
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]').click();
     await flushMicrotasks();
     documentObject.dispatchEvent({ key: "PageDown", type: "keydown" });
-    assert.deepEqual(
-        getSelectedPaths(),
-        ["/home/stefan/item-6.txt"],
-        "List PageDown at clientHeight 187 must advance 5 rows"
-    );
+    assert.deepEqual(getSelectedPaths(), ["/home/stefan/item-6.txt"], "List PageDown at clientHeight 187 must advance 5 rows");
 
     handle.dispose();
 });
@@ -2113,29 +2133,27 @@ test("List inline tree keyboard expand/collapse and clickable Name/Size/Modified
     const harness = createMockPluginContext({ systemFs: mock.systemFs });
     const handle = await activate(harness.context);
     const documentObject = harness.context.documentObject;
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
     const getVisibleNames = () =>
-        harness.viewportHosts.left
+        getPane(harness, "left")
             .querySelectorAll("[data-sf-entry-path]")
             .map((node) => node.getAttribute("data-sf-entry-path")?.split("/").pop());
     const getSelectedPaths = () =>
-        harness.viewportHosts.left
+        getPane(harness, "left")
             .querySelectorAll(".sf-item-selected")
             .map((node) => node.getAttribute("data-sf-entry-path"));
     const getCursorPath = () =>
-        harness.viewportHosts.left.querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path") ?? null;
+        getPane(harness, "left").querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path") ?? null;
 
-    // Default Name ascending sort orders numbers naturally (file2.txt before file10.txt).
     assert.deepEqual(
         getVisibleNames(),
         ["alpha-dir", "file1.txt", "file2.txt", "file10.txt"],
         "default natural sort must place file2.txt before file10.txt"
     );
 
-    // Shift+ArrowRight expands selected folder inline; Shift+ArrowLeft collapses it.
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/alpha-dir"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha-dir"]').click();
     await flushMicrotasks();
     documentObject.dispatchEvent({ key: "ArrowRight", shiftKey: true, type: "keydown" });
     await flushMicrotasks();
@@ -2153,7 +2171,6 @@ test("List inline tree keyboard expand/collapse and clickable Name/Size/Modified
         "Shift+ArrowLeft on expanded folder must collapse it"
     );
 
-    // Shift+ArrowLeft on depth-1 child collapses parent folder and focuses parent.
     documentObject.dispatchEvent({ key: "ArrowRight", shiftKey: true, type: "keydown" });
     await flushMicrotasks();
     documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
@@ -2165,44 +2182,41 @@ test("List inline tree keyboard expand/collapse and clickable Name/Size/Modified
     assert.deepEqual(getSelectedPaths(), ["/home/stefan/alpha-dir"], "collapsing from child must select parent");
     assert.equal(getCursorPath(), "/home/stefan/alpha-dir", "collapsing from child must focus parent");
 
-    // Clicking Name header flips asc -> desc -> asc and persists sort_by / sort_direction.
-    harness.viewportHosts.left.querySelector('[data-sf-sort-column="name"]').click();
+    getPane(harness, "left").querySelector('[data-sf-sort-column="name"]').click();
     await flushMicrotasks();
     assert.equal(harness.configStore.get("sort_by"), "name");
     assert.equal(harness.configStore.get("sort_direction"), "desc");
     assert.equal(
-        harness.viewportHosts.left.querySelector('[data-sf-sort-column="name"]').getAttribute("aria-sort"),
+        getPane(harness, "left").querySelector('[data-sf-sort-column="name"]').getAttribute("aria-sort"),
         "descending"
     );
     assert.deepEqual(getVisibleNames(), ["alpha-dir", "file10.txt", "file2.txt", "file1.txt"]);
 
-    harness.viewportHosts.left.querySelector('[data-sf-sort-column="name"]').click();
+    getPane(harness, "left").querySelector('[data-sf-sort-column="name"]').click();
     await flushMicrotasks();
     assert.equal(harness.configStore.get("sort_by"), "name");
     assert.equal(harness.configStore.get("sort_direction"), "asc");
     assert.deepEqual(getVisibleNames(), ["alpha-dir", "file1.txt", "file2.txt", "file10.txt"]);
 
-    // Clicking Size header sorts descending first, then ascending on second click.
-    harness.viewportHosts.left.querySelector('[data-sf-sort-column="size"]').click();
+    getPane(harness, "left").querySelector('[data-sf-sort-column="size"]').click();
     await flushMicrotasks();
     assert.equal(harness.configStore.get("sort_by"), "size");
     assert.equal(harness.configStore.get("sort_direction"), "desc");
     assert.deepEqual(getVisibleNames(), ["alpha-dir", "file2.txt", "file1.txt", "file10.txt"]);
 
-    harness.viewportHosts.left.querySelector('[data-sf-sort-column="size"]').click();
+    getPane(harness, "left").querySelector('[data-sf-sort-column="size"]').click();
     await flushMicrotasks();
     assert.equal(harness.configStore.get("sort_by"), "size");
     assert.equal(harness.configStore.get("sort_direction"), "asc");
     assert.deepEqual(getVisibleNames(), ["alpha-dir", "file10.txt", "file1.txt", "file2.txt"]);
 
-    // Clicking Modified header toggles newest (desc) -> oldest (asc).
-    harness.viewportHosts.left.querySelector('[data-sf-sort-column="modified"]').click();
+    getPane(harness, "left").querySelector('[data-sf-sort-column="modified"]').click();
     await flushMicrotasks();
     assert.equal(harness.configStore.get("sort_by"), "newest");
     assert.equal(harness.configStore.get("sort_direction"), "desc");
     assert.deepEqual(getVisibleNames(), ["alpha-dir", "file10.txt", "file1.txt", "file2.txt"]);
 
-    harness.viewportHosts.left.querySelector('[data-sf-sort-column="modified"]').click();
+    getPane(harness, "left").querySelector('[data-sf-sort-column="modified"]').click();
     await flushMicrotasks();
     assert.equal(harness.configStore.get("sort_by"), "oldest");
     assert.equal(harness.configStore.get("sort_direction"), "asc");
@@ -2226,7 +2240,7 @@ test("new keyboard shortcuts cover Ctrl+R, Ctrl+Alt+N, Ctrl+Shift+Enter, Ctrl+Ta
     const harness = createMockPluginContext({ systemFs: mock.systemFs });
     const handle = await activate(harness.context);
     const documentObject = harness.context.documentObject;
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
     // 1. Ctrl+R refreshes the active pane and picks up newly added entries.
@@ -2235,7 +2249,7 @@ test("new keyboard shortcuts cover Ctrl+R, Ctrl+Alt+N, Ctrl+Shift+Enter, Ctrl+Ta
     documentObject.dispatchEvent({ ctrlKey: true, key: "r", type: "keydown" });
     await flushMicrotasks();
     assert.ok(mock.listDirCalls.length > listCountBeforeRefresh, "Ctrl+R must re-list focused pane");
-    assert.ok(harness.viewportHosts.left.textContent.includes("synced.txt"));
+    assert.ok(getPane(harness, "left").textContent.includes("synced.txt"));
 
     // 2. Ctrl+Alt+N opens New file prompt and creates the entered file.
     documentObject.dispatchEvent({ altKey: true, ctrlKey: true, key: "n", type: "keydown" });
@@ -2250,13 +2264,13 @@ test("new keyboard shortcuts cover Ctrl+R, Ctrl+Alt+N, Ctrl+Shift+Enter, Ctrl+Ta
     assert.deepEqual(mock.createdFiles[0], { fileName: "scratch.txt", parentPath: "/home/stefan" });
 
     // 3. Ctrl+Shift+Enter opens terminal in selected folder, or current directory for file/empty selection.
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/projects"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects"]').click();
     await flushMicrotasks();
     documentObject.dispatchEvent({ ctrlKey: true, key: "Enter", shiftKey: true, type: "keydown" });
     await flushMicrotasks();
     assert.equal(mock.openedTerminals[0], "/home/stefan/projects");
 
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
     await flushMicrotasks();
     documentObject.dispatchEvent({ ctrlKey: true, key: "Enter", shiftKey: true, type: "keydown" });
     await flushMicrotasks();
@@ -2272,30 +2286,30 @@ test("new keyboard shortcuts cover Ctrl+R, Ctrl+Alt+N, Ctrl+Shift+Enter, Ctrl+Ta
     await flushMicrotasks();
     documentObject.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
     await flushMicrotasks();
-    const tabIds = harness.getTabsState().panes.left.tabs.map((tab) => tab.id);
+    const tabIds = getPaneTabs(harness, "left").tabs.map((tab) => tab.id);
     assert.equal(tabIds.length, 3);
-    assert.equal(harness.getTabsState().panes.left.activeTabId, tabIds[2]);
+    assert.equal(getPaneTabs(harness, "left").activeTabId, tabIds[2]);
 
     documentObject.dispatchEvent({ ctrlKey: true, key: "Tab", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.activeTabId, tabIds[0], "Ctrl+Tab must wrap to first tab");
+    assert.equal(getPaneTabs(harness, "left").activeTabId, tabIds[0], "Ctrl+Tab must wrap to first tab");
 
     documentObject.dispatchEvent({ ctrlKey: true, key: "Tab", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.activeTabId, tabIds[1]);
+    assert.equal(getPaneTabs(harness, "left").activeTabId, tabIds[1]);
 
     documentObject.dispatchEvent({ ctrlKey: true, key: "Tab", shiftKey: true, type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.activeTabId, tabIds[0]);
+    assert.equal(getPaneTabs(harness, "left").activeTabId, tabIds[0]);
 
     documentObject.dispatchEvent({ ctrlKey: true, key: "Tab", shiftKey: true, type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.activeTabId, tabIds[2], "Ctrl+Shift+Tab must wrap to last tab");
+    assert.equal(getPaneTabs(harness, "left").activeTabId, tabIds[2], "Ctrl+Shift+Tab must wrap to last tab");
 
     // 5. Ctrl+Shift+C copies newline-separated paths for multi-selection.
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
     await flushMicrotasks();
-    harness.viewportHosts.left
+    getPane(harness, "left")
         .querySelector('[data-sf-entry-path="/home/stefan/notes.md"]')
         .dispatchEvent({ button: 0, ctrlKey: true, type: "click" });
     await flushMicrotasks();
@@ -2311,7 +2325,7 @@ test("new keyboard shortcuts cover Ctrl+R, Ctrl+Alt+N, Ctrl+Shift+Enter, Ctrl+Ta
     handle.dispose();
 });
 
-test("Open containing folder works from search results and Recents, and status bar shows selected file byte totals only", async () => {
+test("Open containing folder works from search results and Recents, and in-window status bar shows selected file byte totals only", async () => {
     const deepReport = createShellEntry("/home/stefan/projects", "deep-report.md", { sizeBytes: 2048 });
     const recentGuide = createShellEntry("/home/stefan/docs", "recent-guide.pdf", { sizeBytes: 4096 });
     const directories = new Map([
@@ -2335,94 +2349,87 @@ test("Open containing folder works from search results and Recents, and status b
     const harness = createMockPluginContext({ systemFs: mock.systemFs });
     const handle = await activate(harness.context);
     const documentObject = harness.context.documentObject;
-    const leftPanelHost = documentObject.createElement("div");
-    const statusHost = documentObject.createElement("div");
-    documentObject.body.append(leftPanelHost, statusHost);
-    harness.registered.leftViews[0].mount(leftPanelHost);
-    harness.registered.statusItems[0].mount(statusHost);
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
-    // 1. Status bar shows total byte size for file selections and omits bytes for folder-only selection.
-    assert.equal(statusHost.textContent, "Files (System): 4 items");
+    const leftDrawer = harness.getDrawerHost("left");
 
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
+    // 1. In-window status bar shows total byte size for file selections and omits bytes for folder-only selection.
+    assert.equal(getStatusSummaryText(harness), "Files (System): 4 items");
+
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
     await flushMicrotasks();
-    harness.viewportHosts.left
+    getPane(harness, "left")
         .querySelector('[data-sf-entry-path="/home/stefan/beta.txt"]')
         .dispatchEvent({ button: 0, ctrlKey: true, type: "click" });
     await flushMicrotasks();
     assert.equal(
-        statusHost.textContent,
+        getStatusSummaryText(harness),
         "Files (System): 2 selected (2.5 KB) / 4 items",
         "multi-file selection must display formatted byte total in status bar"
     );
 
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/docs"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/docs"]').click();
     await flushMicrotasks();
-    harness.viewportHosts.left
+    getPane(harness, "left")
         .querySelector('[data-sf-entry-path="/home/stefan/projects"]')
         .dispatchEvent({ button: 0, ctrlKey: true, type: "click" });
     await flushMicrotasks();
     assert.equal(
-        statusHost.textContent,
+        getStatusSummaryText(harness),
         "Files (System): 2 selected / 4 items",
         "folder-only selection must omit byte totals from status bar"
     );
 
     // Normal unfiltered directory entry context menu must NOT show Open containing folder.
-    harness.viewportHosts.left
+    getPane(harness, "left")
         .querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]')
         .dispatchEvent({ clientX: 20, clientY: 20, type: "contextmenu" });
     await flushMicrotasks();
-    const regularMenu = harness.contextMenus[harness.contextMenus.length - 1].items;
     assert.equal(
-        regularMenu.some((item) => item.label === "Open containing folder"),
+        getContextMenuLabels(harness).includes("Open containing folder"),
         false,
         "regular directory listing must omit Open containing folder"
     );
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
 
     // 2. Search result right-click shows Open containing folder, navigating to parent and focusing entry.
     documentObject.dispatchEvent({ key: "/", type: "keydown" });
-    const searchInput = harness.viewportHosts.left.querySelector('[data-sf-search-input="left"]');
+    const searchInput = getPane(harness, "left").querySelector('[data-sf-search-input="left"]');
     assert.ok(searchInput);
     searchInput.value = "deep";
     searchInput.dispatchEvent({ type: "input" });
     await new Promise((resolve) => setTimeout(resolve, 110));
 
-    const searchRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/projects/deep-report.md"]');
+    const searchRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects/deep-report.md"]');
     assert.ok(searchRow);
     searchRow.dispatchEvent({ clientX: 30, clientY: 30, type: "contextmenu" });
     await flushMicrotasks();
-    const searchOpenFolder = harness.contextMenus[harness.contextMenus.length - 1].items.find(
-        (item) => item.label === "Open containing folder"
-    );
+    const searchOpenFolder = findContextMenuButton(harness, "Open containing folder");
     assert.ok(searchOpenFolder, "search result context menu must expose Open containing folder");
-    searchOpenFolder.onSelect();
+    searchOpenFolder.click();
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "projects");
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "projects");
     assert.equal(
-        harness.viewportHosts.left.querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path"),
+        getPane(harness, "left").querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path"),
         "/home/stefan/projects/deep-report.md",
         "Open containing folder from search must focus the matched entry"
     );
 
     // 3. Recents entry right-click shows Open containing folder, navigating to parent and focusing entry.
-    leftPanelHost.querySelector('[data-sf-view-kind="recents"]').click();
+    leftDrawer.querySelector('[data-sf-view-kind="recents"]').click();
     await flushMicrotasks();
-    const recentRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/docs/recent-guide.pdf"]');
+    const recentRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/docs/recent-guide.pdf"]');
     assert.ok(recentRow);
     recentRow.dispatchEvent({ clientX: 35, clientY: 35, type: "contextmenu" });
     await flushMicrotasks();
-    const recentsOpenFolder = harness.contextMenus[harness.contextMenus.length - 1].items.find(
-        (item) => item.label === "Open containing folder"
-    );
+    const recentsOpenFolder = findContextMenuButton(harness, "Open containing folder");
     assert.ok(recentsOpenFolder, "Recents context menu must expose Open containing folder");
-    recentsOpenFolder.onSelect();
+    recentsOpenFolder.click();
     await flushMicrotasks();
-    assert.equal(harness.getTabsState().panes.left.tabs[0].title, "docs");
+    assert.equal(getPaneTabs(harness, "left").tabs[0].title, "docs");
     assert.equal(
-        harness.viewportHosts.left.querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path"),
+        getPane(harness, "left").querySelector(".sf-item-cursor")?.getAttribute("data-sf-entry-path"),
         "/home/stefan/docs/recent-guide.pdf",
         "Open containing folder from Recents must focus the target entry"
     );
@@ -2454,43 +2461,43 @@ test("virtualized pane mounts a bounded subset for 320 items, End scrolls to ite
 
     const handle = await activate(harness.context);
     const documentObject = harness.context.documentObject;
-    harness.context.shell.activateViewport(VIEWPORT_ID);
+    harness.mountWindow();
     await flushMicrotasks();
 
-    const paneBody = harness.viewportHosts.left.querySelector('[data-sf-pane-body="left"]');
+    const paneBody = getPane(harness, "left").querySelector('[data-sf-pane-body="left"]');
     assert.ok(paneBody);
-    const initialMounted = harness.viewportHosts.left.querySelectorAll("[data-sf-entry-path]");
+    const initialMounted = getPane(harness, "left").querySelectorAll("[data-sf-entry-path]");
     assert.ok(
         initialMounted.length > 0 && initialMounted.length < 80,
         `expected bounded virtualized subset (< 80 of 320), mounted ${initialMounted.length}`
     );
-    assert.ok(harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]'));
+    assert.ok(getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]'));
     assert.equal(
-        harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-320.txt"]'),
+        getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-320.txt"]'),
         null,
         "last item must not be mounted before scrolling"
     );
-    assert.ok(harness.viewportHosts.left.querySelector("[data-sf-virtual-bottom]"));
+    assert.ok(getPane(harness, "left").querySelector("[data-sf-virtual-bottom]"));
     assert.equal(paneBody.listeners.get("scroll")?.size, 1, "virtualizer must register scroll listener");
     assert.equal(activeResizeObservers, 1, "exactly one active ResizeObserver must be bound while mounted");
 
     // Focus first item, then press End to scroll to the bottom and mount item-320.txt as selected and focused.
-    harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]').click();
+    getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]').click();
     await flushMicrotasks();
     documentObject.dispatchEvent({ key: "End", type: "keydown" });
     assert.ok(paneBody.scrollTop > 0, "End key must scroll virtualized pane container");
-    const lastRow = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-320.txt"]');
+    const lastRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-320.txt"]');
     assert.ok(lastRow, "End key must mount item-320.txt into the virtualized slice");
     assert.equal(lastRow.classList.contains("sf-item-selected"), true);
     assert.equal(lastRow.classList.contains("sf-item-cursor"), true);
-    assert.ok(harness.viewportHosts.left.querySelector("[data-sf-virtual-top]"));
-    assert.equal(harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]'), null);
-    const bottomMountedCount = harness.viewportHosts.left.querySelectorAll("[data-sf-entry-path]").length;
+    assert.ok(getPane(harness, "left").querySelector("[data-sf-virtual-top]"));
+    assert.equal(getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]'), null);
+    const bottomMountedCount = getPane(harness, "left").querySelectorAll("[data-sf-entry-path]").length;
     assert.ok(bottomMountedCount > 0 && bottomMountedCount < 80);
 
     // Pressing Home scrolls back to the top and remounts item-1.txt.
     documentObject.dispatchEvent({ key: "Home", type: "keydown" });
-    const firstRowAgain = harness.viewportHosts.left.querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]');
+    const firstRowAgain = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]');
     assert.ok(firstRowAgain, "Home key must scroll back and remount item-1.txt");
     assert.equal(firstRowAgain.classList.contains("sf-item-selected"), true);
 

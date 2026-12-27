@@ -1,11 +1,11 @@
 NOM 1.0.0
 
 plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id stratomicon-files
     name "Stratomicon files"
     version 0.1.0
-    description "Desktop dual-pane file explorer plugin modeled on Folio, Omafile, and Norton Commander using Stratomicon App Shell splits and tabs."
+    description "Desktop dual-pane file explorer plugin modeled on Folio, Omafile, and Norton Commander for Stratomicon's Tile App Shell."
     origin external
     permissions config:read config:write file:read file:write system_fs:read system_fs:write system_fs:trash os:launch
 
@@ -14,54 +14,17 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
         styles "ui/stratomicon-files.css"
     }
 
-    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
-        id files-ribbon
-        region ribbon
-        title "Files"
-        icon folder
-        order 35
-    }
-
-    ui_slot slot-viewport 2026-12-06T00:00:00Z {
+    ui_slot slot-window 2026-12-06T00:00:00Z {
         id files-browser
-        region viewport
+        region window
         title "Stratomicon files"
-        tabs true
+        icon folder
+        window_mode single
+        placement top
+        min_width 360
+        min_height 260
         default false
         order 35
-    }
-
-    ui_slot slot-left 2026-12-06T00:00:00Z {
-        id files-places
-        region left_panel
-        title "Places"
-        icon folder
-        default true
-        order 10
-    }
-
-    ui_slot slot-left-footer 2026-12-06T00:00:00Z {
-        id files-left-footer
-        region left_panel_footer
-        title "File browser controls"
-        order 10
-    }
-
-    ui_slot slot-right 2026-12-06T00:00:00Z {
-        id files-inspector
-        region right_panel
-        title "Details"
-        icon file-text
-        default true
-        order 10
-    }
-
-    ui_slot slot-status 2026-12-06T00:00:00Z {
-        id files-status
-        region status_bar
-        title "Files summary"
-        align right
-        order 40
     }
 
     ui_slot slot-settings 2026-12-06T00:00:00Z {

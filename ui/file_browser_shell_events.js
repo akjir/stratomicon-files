@@ -2,11 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Reactive Core and App Shell event subscriptions, config-scope filtering, vault-transition
- * tracking, and split/ratio/focus/session-state synchronization for `stratomicon-files`.
+ * Reactive Core and Tile App Shell event subscriptions, config-scope filtering, and
+ * vault-transition tracking for `stratomicon-files`.
  */
-
-import { VIEWPORT_ID } from "./file_browser_model.js";
 
 const CORE_REFRESH_TOPICS = Object.freeze([
     "core:document:created",
@@ -27,7 +25,6 @@ const CORE_REFRESH_TOPICS = Object.freeze([
     "core:resync",
     "core:vault:closed",
     "core:vault:opened",
-    "vault:opened",
 ]);
 
 /**
@@ -59,10 +56,10 @@ export function isRelevantConfigChange(rawEnvelope, pluginId) {
 
 /**
  * Updates tracked vault path and epoch on `state` and reports whether the active vault changed.
- * Same-vault startup `vault:opened` deliveries return `false` so restored tabs are preserved.
+ * Same-vault startup `core:vault:opened` deliveries return `false` so restored tabs are preserved.
  * @param {{ activeVaultEpoch: number | null, activeVaultPath: string | null }} state Tracked vault identity.
  * @param {Partial<ShellPluginApi> | null | undefined} shell Shell plugin API.
- * @param {unknown} rawPayload Optional `vault:opened` or `core:vault:opened` event payload.
+ * @param {unknown} rawPayload Optional `core:vault:opened` event payload.
  * @returns {boolean}
  */
 export function resolveVaultTransition(state, shell, rawPayload) {
@@ -85,97 +82,16 @@ export function resolveVaultTransition(state, shell, rawPayload) {
 }
 
 /**
- * Subscribes to Core reactive topics and Shell split, ratio, focus, session-state, and viewport events.
+ * Subscribes to Core reactive topics, config changes, and session-state events inside a mounted window.
  * @param {ShellEventDeps} deps Subscription dependencies.
  */
 export function subscribeToShellEvents(deps) {
     subscribeCoreTopics(deps);
     subscribeConfigAndSessionEvents(deps);
-    subscribeViewportEvents(deps);
 }
 
 /**
- * Handles `viewport:changed` activation, split/ratio restoration, start-split preference, and refresh.
- * @param {ShellEventDeps} deps Subscription dependencies.
- */
-function handleViewportChanged(deps) {
-    const { controller, dragController, onViewportLeave, overlays, recentlyMountedPanes, shell, state } = deps;
-    if (!controller.isActiveOwner()) {
-        dragController.cancel();
-        overlays.closeAll();
-        onViewportLeave?.();
-        return;
-    }
-    const needsDirtyFlush = state.dirtyWhileInactive;
-    state.dirtyWhileInactive = false;
-    if (state.workspace.split && typeof shell.setViewportSplit === "function" && !shell.isViewportSplit?.()) {
-        const restored = shell.setViewportSplit(true, {
-            focusPane: state.workspace.focusedPaneId,
-            ratio: state.splitRatio,
-        });
-        if (!restored) {
-            state.ui.splitWorkspace.closeSplit(state.workspace, "left");
-            void controller.releaseRightPaneResources();
-        }
-        controller.syncShellTabs();
-        if (needsDirtyFlush || !recentlyMountedPanes.has("left")) {
-            void controller.refreshAllPanes();
-        }
-        return;
-    }
-    if (
-        state.config.startSplit &&
-        !state.startSplitApplied &&
-        !state.sessionRestoreApplied &&
-        !state.workspace.split
-    ) {
-        state.startSplitApplied = true;
-        void controller.actions.menuActions.toggleSplit();
-        return;
-    }
-    controller.syncShellTabs();
-    if (needsDirtyFlush || !recentlyMountedPanes.has("left")) {
-        void controller.refreshAllPanes();
-    } else if (state.workspace.split && !recentlyMountedPanes.has("right")) {
-        void controller.refreshPane("right");
-    }
-}
-
-/**
- * Handles `viewport:split-changed` events emitted by App Shell while owning the active Viewport.
- * @param {ShellEventDeps} deps Subscription dependencies.
- * @param {unknown} rawPayload Shell split change payload.
- */
-function handleViewportSplitChanged(deps, rawPayload) {
-    const { controller, recentlyMountedPanes, renderChromeOnly, state } = deps;
-    if (!controller.isActiveOwner()) {
-        return;
-    }
-    const payload = /** @type {{ focusedPaneId?: ViewportPaneId, split?: boolean } | null} */ (rawPayload);
-    if (payload?.split === true) {
-        const openedSplit = !state.workspace.split;
-        if (openedSplit) {
-            state.ui.splitWorkspace.openSplit(state.workspace);
-            controller.markSessionStateDirty();
-        }
-        if (payload.focusedPaneId === "left" || payload.focusedPaneId === "right") {
-            state.workspace.focusedPaneId = payload.focusedPaneId;
-        }
-        if (openedSplit || !recentlyMountedPanes.has("right")) {
-            controller.syncShellTabs();
-            void controller.refreshPane("right");
-        }
-        renderChromeOnly();
-    } else if (payload?.split === false && state.workspace.split) {
-        state.ui.splitWorkspace.closeSplit(state.workspace, "left");
-        void controller.releaseRightPaneResources();
-        controller.syncAllViews();
-        controller.markSessionStateDirty();
-    }
-}
-
-/**
- * Extracts a numeric vault epoch from a reactive event envelope or `shell.getVaultEpoch()`.
+ * Extracts a numeric vault epoch from a reactive event envelope or synchronous `shell.getVaultEpoch()`.
  * @param {unknown} rawPayload Event payload.
  * @param {Partial<ShellPluginApi> | null | undefined} shell Shell plugin API.
  * @returns {number | null}
@@ -197,7 +113,7 @@ function readIncomingVaultEpoch(rawPayload, shell) {
 }
 
 /**
- * Extracts a vault path string from a `vault:opened` / `core:vault:opened` payload or Shell snapshot.
+ * Extracts a vault path string from a `core:vault:opened` payload or synchronous snapshot when available.
  * @param {unknown} rawPayload Event payload.
  * @param {Partial<ShellPluginApi> | null | undefined} shell Shell plugin API.
  * @returns {string | null}
@@ -217,31 +133,57 @@ function readIncomingVaultPath(rawPayload, shell) {
             return nested;
         }
     }
-    const snapshotPath = shell?.getVaultSnapshot?.()?.vaultPath;
-    return typeof snapshotPath === "string" && snapshotPath.length > 0 ? snapshotPath : null;
+    const maybeSnapshot = shell?.getVaultSnapshot?.();
+    if (maybeSnapshot && typeof maybeSnapshot === "object" && !("then" in maybeSnapshot)) {
+        const snapshotPath = /** @type {VaultSnapshot} */ (maybeSnapshot).vaultPath;
+        if (typeof snapshotPath === "string" && snapshotPath.length > 0) {
+            return snapshotPath;
+        }
+    }
+    return null;
 }
 
 /**
- * Subscribes to `core:config:changed` (scope-filtered) and Shell `session-state:changed`.
+ * Subscribes to `core:config:changed` (scope-filtered), sibling-iframe config notifications,
+ * and Shell `session-state:changed`.
  * @param {ShellEventDeps} deps Subscription dependencies.
  */
 function subscribeConfigAndSessionEvents(deps) {
     const { controller, disposers, lifecycleSignal, pluginId, renderChromeOnly, shell, state } = deps;
-    disposers.push(
-        shell.on("core:config:changed", (rawEnvelope) => {
-            if (!isRelevantConfigChange(rawEnvelope, pluginId)) {
+    const reloadConfig = () => {
+        const wasRestoreSession = state.config.restoreSession;
+        void controller.loadConfigOptions().then(() => {
+            if (lifecycleSignal.aborted) {
                 return;
             }
-            void controller.loadConfigOptions().then(() => {
-                if (lifecycleSignal.aborted) {
-                    return;
+            if (!state.hasHostSessionState) {
+                if (!state.config.restoreSession && state.sessionSaveTimerId !== null) {
+                    clearTimeout(state.sessionSaveTimerId);
+                    state.sessionSaveTimerId = null;
+                } else if (!wasRestoreSession && state.config.restoreSession) {
+                    controller.markSessionStateDirty();
                 }
-                if (!controller.isActiveOwner()) {
-                    state.dirtyWhileInactive = true;
-                    return;
-                }
-                void controller.refreshAllPanes();
-            });
+            }
+            if (!controller.isActiveOwner()) {
+                state.dirtyWhileInactive = true;
+                return;
+            }
+            void controller.refreshAllPanes();
+        });
+    };
+    disposers.push(
+        shell.on("core:config:changed", (rawEnvelope) => {
+            if (isRelevantConfigChange(rawEnvelope, pluginId)) {
+                reloadConfig();
+            }
+        })
+    );
+    disposers.push(
+        shell.on(`${pluginId}:config-updated`, (payload) => {
+            const source = /** @type {Record<string, unknown> | null | undefined} */ (payload)?.source;
+            if (source !== "window") {
+                reloadConfig();
+            }
         })
     );
     disposers.push(
@@ -254,11 +196,11 @@ function subscribeConfigAndSessionEvents(deps) {
 }
 
 /**
- * Subscribes to Core vault, filesystem, document, entity, and resync reactive topics.
+ * Subscribes to Core vault, filesystem, document, entity, plugin, and resync reactive topics.
  * @param {ShellEventDeps} deps Subscription dependencies.
  */
 function subscribeCoreTopics(deps) {
-    const { controller, disposers, shell, state } = deps;
+    const { controller, disposers, lifecycleSignal, shell, state } = deps;
     for (const topic of CORE_REFRESH_TOPICS) {
         if (topic === "core:vault:closed") {
             disposers.push(
@@ -272,7 +214,7 @@ function subscribeCoreTopics(deps) {
                     controller.syncAllViews();
                 })
             );
-        } else if (topic === "core:vault:opened" || topic === "vault:opened") {
+        } else if (topic === "core:vault:opened") {
             disposers.push(
                 shell.on(topic, (rawPayload) => {
                     const vaultChanged = resolveVaultTransition(state, shell, rawPayload);
@@ -282,7 +224,7 @@ function subscribeCoreTopics(deps) {
                             controller.syncAllViews();
                         }
                         void controller.loadConfigOptions().then(() => {
-                            if (!deps.lifecycleSignal.aborted) {
+                            if (!lifecycleSignal.aborted) {
                                 controller.scheduleRefresh();
                             }
                         });
@@ -300,55 +242,11 @@ function subscribeCoreTopics(deps) {
 }
 
 /**
- * Subscribes to Shell viewport activation, split, split-ratio, and pane-focus events.
- * @param {ShellEventDeps} deps Subscription dependencies.
- */
-function subscribeViewportEvents(deps) {
-    const { controller, disposers, renderChromeOnly, shell, state } = deps;
-    disposers.push(shell.on("viewport:changed", () => handleViewportChanged(deps)));
-    disposers.push(shell.on("viewport:split-changed", (rawPayload) => handleViewportSplitChanged(deps, rawPayload)));
-    disposers.push(
-        shell.on("viewport:split-ratio-changed", (rawPayload) => {
-            if (!controller.isActiveOwner()) {
-                return;
-            }
-            const payload = /** @type {{ ratio?: number, viewportId?: string } | null} */ (rawPayload);
-            if (payload?.viewportId && payload.viewportId !== VIEWPORT_ID) {
-                return;
-            }
-            if (typeof payload?.ratio === "number" && Number.isFinite(payload.ratio)) {
-                controller.setSplitRatio(payload.ratio);
-            }
-        })
-    );
-    disposers.push(
-        shell.on("viewport:focus-changed", (rawPayload) => {
-            if (!controller.isActiveOwner()) {
-                return;
-            }
-            const payload = /** @type {{ paneId?: ViewportPaneId } | null} */ (rawPayload);
-            if (payload?.paneId === "left" || payload?.paneId === "right") {
-                const changed = state.workspace.focusedPaneId !== payload.paneId;
-                state.workspace.focusedPaneId = payload.paneId;
-                if (changed) {
-                    controller.markSessionStateDirty();
-                }
-                renderChromeOnly();
-            }
-        })
-    );
-}
-
-/**
  * @typedef {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
- *   dragController: UiPointerDragController,
  *   lifecycleSignal: AbortSignal,
- *   onViewportLeave?: () => void,
- *   overlays: UiOverlayService,
  *   pluginId: string,
- *   recentlyMountedPanes: Set<ViewportPaneId>,
  *   renderChromeOnly: () => void,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,

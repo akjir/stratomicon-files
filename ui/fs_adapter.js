@@ -128,7 +128,8 @@ async function buildSystemCapabilities(systemFs, shell, currentHomePath) {
     }
     const homePlace = places.find((place) => place.kind === "home") ?? places[0] ?? null;
     const homePath = homePlace && isSafeSystemPath(homePlace.path) ? homePlace.path : currentHomePath;
-    const platform = rawCapabilities?.platform || shell.getPlatformCapabilities?.()?.platform || "linux";
+    const platformCaps = await Promise.resolve(shell.getPlatformCapabilities?.()).catch(() => null);
+    const platform = rawCapabilities?.platform || platformCaps?.os || platformCaps?.platform || "linux";
     const separator = rawCapabilities?.pathSeparator === "\\" ? "\\" : "/";
     return {
         capabilities: {
@@ -139,6 +140,7 @@ async function buildSystemCapabilities(systemFs, shell, currentHomePath) {
                 rawCapabilities?.canWrite && typeof systemFs.deletePermanently === "function"
             ),
             canMoveFolder: Boolean(rawCapabilities?.canWrite && typeof systemFs.moveEntries === "function"),
+            canOpenExternally: Boolean(rawCapabilities?.canOpenWith && typeof systemFs.openWithApp === "function"),
             canOpenTerminal: Boolean(
                 rawCapabilities?.canOpenTerminal && typeof systemFs.openTerminal === "function"
             ),
@@ -326,6 +328,9 @@ function createSystemFsAdapter(context, systemFs) {
             }
             throw new Error("Opening files externally requires Stratomicon os:launch support.");
         },
+        async openExternally(entry) {
+            await this.openEntry(entry, null);
+        },
         async openTerminal(dirPath) {
             if (typeof systemFs.openTerminal !== "function") {
                 throw new Error("Open Terminal Here requires Stratomicon os:launch support.");
@@ -477,6 +482,7 @@ function resolveListingPaths(rawListing, validDirPath) {
  *   canCopy: boolean,
  *   canDeleteNonNom: boolean,
  *   canMoveFolder: boolean,
+ *   canOpenExternally: boolean,
  *   canOpenTerminal: boolean,
  *   canOpenWith: boolean,
  *   canRecents: boolean,
@@ -510,6 +516,7 @@ function resolveListingPaths(rawListing, validDirPath) {
  *   listTrash: () => Promise<Array<ExplorerEntry>>,
  *   moveEntries: (entries: ReadonlyArray<ExplorerEntry>, targetDir: string, options?: { conflictPolicy?: string, jobId?: string }) => Promise<TransferBatchResult>,
  *   openEntry: (entry: ExplorerEntry, appId?: string | null) => Promise<void>,
+ *   openExternally?: (entry: ExplorerEntry) => Promise<void>,
  *   openTerminal: (dirPath: string) => Promise<void>,
  *   renameEntry: (entry: ExplorerEntry, newName: string) => Promise<ExplorerEntry | null>,
  *   restoreTrashEntries: (trashIds: Array<string>) => Promise<void>,

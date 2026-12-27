@@ -26,6 +26,7 @@ const EXPECTED_RUNTIME_FILES = [
     "rulesets/config.nom",
     "ui/file_browser_actions.js",
     "ui/file_browser_chrome_view.js",
+    "ui/file_browser_context_menu.js",
     "ui/file_browser_controller.js",
     "ui/file_browser_inspector_view.js",
     "ui/file_browser_interactions.js",
@@ -48,6 +49,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_transfer.js",
     "ui/file_browser_ui_helpers.js",
     "ui/file_browser_virtualizer.js",
+    "ui/file_browser_workspace.js",
     "ui/file_browser_workspace_state.js",
     "ui/file_icons.js",
     "ui/fs_adapter.js",
@@ -138,13 +140,13 @@ function collectDirectoryEntries(rootDir, prefix = "") {
     return collected;
 }
 
-test("plugin.nom conforms to STRAT-PLUGIN 0.3.0 external manifest invariants without WASM", () => {
+test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants without WASM", () => {
     const rawBytes = fs.readFileSync(MANIFEST_PATH);
     assert.ok(rawBytes.length <= 256 * 1024, "plugin.nom must stay <= 256 KiB");
     const manifest = rawBytes.toString("utf8");
 
     assert.ok(manifest.startsWith("NOM 1.0.0\n"), "manifest must begin with NOM 1.0.0");
-    assert.match(manifest, /plugin_spec\s+0\.3\.0/);
+    assert.match(manifest, /plugin_spec\s+0\.4\.0/);
     assert.match(manifest, /\bid\s+stratomicon-files\b/);
     assert.match(manifest, /\bversion\s+0\.1\.0\b/);
     assert.match(manifest, /\borigin\s+external\b/);
@@ -160,17 +162,25 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.3.0 external manifest invariants wit
     assert.doesNotMatch(manifest, /\bribbon_bottom\b/);
     assert.doesNotMatch(manifest, /\blog:read\b/);
     assert.doesNotMatch(manifest, /\blog:manage\b/);
-    assert.doesNotMatch(manifest, /\bbottom_panel\b/);
+    assert.doesNotMatch(manifest, /\bregion\s+(?:ribbon|viewport|left_panel|left_panel_footer|right_panel|bottom_panel|status_bar)\b/);
     assert.doesNotMatch(manifest, /\bwasm:execute\b/);
     assert.doesNotMatch(manifest, /^\s*wasm\s+/m);
 
-    const viewportBlock = manifest.match(/ui_slot\s+slot-viewport[\s\S]*?\}/);
-    assert.ok(viewportBlock, "viewport ui_slot block must exist");
-    assert.match(viewportBlock[0], /\btabs\s+true\b/);
-    assert.match(viewportBlock[0], /\bdefault\s+false\b/);
+    const windowBlock = manifest.match(/ui_slot\s+slot-window[\s\S]*?\}/);
+    assert.ok(windowBlock, "window ui_slot block must exist");
+    assert.match(windowBlock[0], /\bid\s+files-browser\b/);
+    assert.match(windowBlock[0], /\bregion\s+window\b/);
+    assert.match(windowBlock[0], /\bicon\s+folder\b/);
+    assert.match(windowBlock[0], /\bwindow_mode\s+single\b/);
+    assert.match(windowBlock[0], /\bplacement\s+top\b/);
+    assert.match(windowBlock[0], /\bmin_width\s+360\b/);
+    assert.match(windowBlock[0], /\bmin_height\s+260\b/);
+    assert.match(windowBlock[0], /\bdefault\s+false\b/);
 
-    assert.match(manifest, /\bregion\s+left_panel_footer\b/);
-    assert.match(manifest, /\bregion\s+right_panel\b/);
+    const settingsBlock = manifest.match(/ui_slot\s+slot-settings[\s\S]*?\}/);
+    assert.ok(settingsBlock, "settings ui_slot block must exist");
+    assert.match(settingsBlock[0], /\bid\s+files-settings\b/);
+    assert.match(settingsBlock[0], /\bregion\s+settings\b/);
 });
 
 test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing", () => {
@@ -178,7 +188,7 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
     assert.ok(ruleset.startsWith("NOM 1.0.0\n"));
     assert.match(ruleset, /\bruleset_spec\s+0\.5\.0\b/);
     assert.match(ruleset, /\bnamespace\s+stratomicon-files\b/);
-    assert.match(ruleset, /\bdirective\s+stratomicon-files_config\b/);
+    assert.match(ruleset, /\bdirective\s+stratomicon-files::config\b/);
     assert.match(ruleset, /\bvalues\s+name\s+kind\s+newest\s+oldest\s+size\b/);
     assert.match(ruleset, /\bvalues\s+list\s+grid\s+columns\b/);
     assert.match(ruleset, /\bmin_args\s+1\b/);
@@ -216,7 +226,7 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
     assert.match(sessionRightPathBlock[0], /\blength\s+1\s+512\b/);
 });
 
-test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.3.0 .nomp archive with unpacked SHA-256 parity", () => {
+test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.4.0 .nomp archive with unpacked SHA-256 parity", () => {
     assert.ok(fs.existsSync(DEFAULT_NOMP_PATH), "dist/plugins/stratomicon-files-0.1.0.nomp must exist");
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-pack-"));
     try {

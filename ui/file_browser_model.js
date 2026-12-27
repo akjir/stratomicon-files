@@ -43,6 +43,7 @@ import {
     VALID_SORT_DIRECTIONS,
     VALID_SORT_FIELDS,
 } from "./file_browser_sort.js";
+import { getHistoryState, setHistoryState } from "./file_browser_workspace.js";
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const BYTES_PER_KB = 1024;
@@ -66,7 +67,8 @@ export const OPTION_START_SPLIT = "start_split";
 export const OPTION_VIEW_MODE = "view_mode";
 export const PLUGIN_ID = "stratomicon-files";
 export const VALID_VIEW_MODES = createReadonlyStringSet(INTERNAL_VIEW_MODES);
-export const VIEWPORT_ID = "stratomicon-files:files-browser";
+export const WINDOW_SLOT_ID = "files-browser";
+export const WINDOW_TYPE_ID = "stratomicon-files:files-browser";
 
 export {
     buildBreadcrumbSegments,
@@ -364,14 +366,13 @@ export function getExplorerTabState(tab) {
 }
 
 /**
- * Reads the remembered focused entry path from `splitWorkspace.getHistoryState(workspace, paneId)`.
- * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
+ * Reads the remembered focused entry path from the active tab history state.
  * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
  * @param {ViewportPaneId} paneId Target pane identifier.
  * @returns {string | null}
  */
-export function getTabFocusPath(splitWorkspace, workspace, paneId) {
-    const stored = splitWorkspace.getHistoryState(workspace, paneId);
+export function getTabFocusPath(workspace, paneId) {
+    const stored = getHistoryState(workspace, paneId);
     return typeof stored === "string" && stored.length > 0 ? stored : null;
 }
 
@@ -430,14 +431,13 @@ export function normalizeViewMode(rawMode) {
 }
 
 /**
- * Stores the focused entry path in `splitWorkspace.setHistoryState(workspace, paneId, ...)`.
- * @param {Readonly<StratomiconUiSplitWorkspaceApi>} splitWorkspace Host split-workspace API.
+ * Stores the focused entry path in the active tab history state.
  * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
  * @param {ViewportPaneId} paneId Target pane identifier.
  * @param {string | null} focusPath Focused item path to remember, or `null` to clear.
  */
-export function setTabFocusPath(splitWorkspace, workspace, paneId, focusPath) {
-    splitWorkspace.setHistoryState(
+export function setTabFocusPath(workspace, paneId, focusPath) {
+    setHistoryState(
         workspace,
         paneId,
         typeof focusPath === "string" && focusPath.length > 0 ? focusPath : null

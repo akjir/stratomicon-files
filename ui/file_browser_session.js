@@ -26,6 +26,7 @@ import {
     reorderPinnedPaths,
     resolveSessionRestorePlan,
 } from "./file_browser_navigation_helpers.js";
+import { closeSplit, getActiveTab, navigateTab, openSplit } from "./file_browser_workspace.js";
 
 const MAX_PINNED = 64;
 const MAX_SESSION_PATH_SCALARS = 512;
@@ -48,14 +49,14 @@ export async function applyLegacySessionRestore(runtime, adapter, homeLocation, 
     if (lifecycleSignal.aborted) {
         return false;
     }
-    state.ui.splitWorkspace.navigateTab(state.workspace, "left", restoredSession.leftLocation, { replaceHistory: true });
+    navigateTab(state.workspace, "left", restoredSession.leftLocation, { replaceHistory: true });
     if (restoredSession.shouldSplit) {
-        state.ui.splitWorkspace.openSplit(state.workspace, restoredSession.rightLocation ?? homeLocation);
+        openSplit(state.workspace, restoredSession.rightLocation ?? homeLocation);
         state.workspace.focusedPaneId = "left";
         state.startSplitApplied = true;
         state.sessionRestoreApplied = true;
         if (isActiveOwner() && !syncSplit(true, "left")) {
-            state.ui.splitWorkspace.closeSplit(state.workspace, "left");
+            closeSplit(state.workspace, "left");
         }
     } else if (restoredSession.restored) {
         state.sessionRestoreApplied = true;
@@ -564,7 +565,7 @@ function isSafePinnedPath(candidatePath, mode) {
  * @returns {string | null}
  */
 function readPersistablePanePath(state, paneId) {
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const tab = getActiveTab(state.workspace, paneId);
     if (!tab) {
         return null;
     }

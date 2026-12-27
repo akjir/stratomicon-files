@@ -32,8 +32,8 @@ const PATHBAR_ACTION_BUTTONS = Object.freeze([
 ]);
 
 const PATHBAR_NAVIGATION_BUTTONS = Object.freeze([
-    Object.freeze({ activeTab: false, iconName: "arrow-left", markerAttribute: "data-sf-nav-back", title: "Back (Alt+Left)" }),
-    Object.freeze({ activeTab: false, iconName: "arrow-right", markerAttribute: "data-sf-nav-forward", title: "Forward (Alt+Right)" }),
+    Object.freeze({ activeTab: false, iconName: "arrow-left", markerAttribute: "data-sf-nav-back", title: "Back (Ctrl+[)" }),
+    Object.freeze({ activeTab: false, iconName: "arrow-right", markerAttribute: "data-sf-nav-forward", title: "Forward (Ctrl+])" }),
     Object.freeze({ activeTab: false, iconName: "arrow-up", markerAttribute: "data-sf-nav-up", title: "Parent folder (Backspace)" }),
 ]);
 
@@ -60,27 +60,85 @@ export function buildPaneDom(documentObject, ui, paneId) {
         className: scope.className("pane"),
         plane: "workspace",
     });
+    const tabBar = buildPaneTabBar(documentObject, ui, scope, paneId);
     const { bar: pathBarElement, ...pathBarRefs } = buildPathToolbar(documentObject, ui, scope, paneId);
     const searchBar = buildSearchBar(documentObject, ui, scope, paneId);
     const trashBanner = buildTrashBanner(documentObject, ui, scope, paneId);
     const truncatedBanner = buildTruncatedBanner(documentObject, ui, scope, paneId);
     const { body, contentHost, marqueeBox } = buildPaneBody(documentObject, ui.dom, scope, paneId);
-    root.append(pathBarElement, searchBar.bar, trashBanner.banner, truncatedBanner, body);
+    root.append(tabBar.bar, pathBarElement, searchBar.bar, trashBanner.banner, truncatedBanner, body);
     return {
         ...pathBarRefs,
         body,
         contentHost,
         emptyTrashButton: trashBanner.emptyButton,
         marqueeBox,
+        newTabButton: tabBar.newTabButton,
         paneId,
         root,
         searchBar: searchBar.bar,
         searchClearButton: searchBar.clearButton,
         searchCount: searchBar.countNode,
         searchInput: searchBar.input,
+        tabBar: tabBar.bar,
+        tabList: tabBar.list,
         trashBanner: trashBanner.banner,
         truncatedBanner,
     };
+}
+
+/**
+ * Renders the per-pane in-window tab strip for `paneId` using safe DOM nodes.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {PaneDomRefs} refs Mounted pane DOM refs.
+ * @param {{ activeTabId: string | null, isSplit: boolean, tabs: ReadonlyArray<UiWorkspaceTab> }} model Tab strip snapshot.
+ */
+export function renderPaneTabs(documentObject, ui, refs, model) {
+    if (!refs.tabList) {
+        return;
+    }
+    const scope = getExplorerStyleScope(ui);
+    const fragment = documentObject.createDocumentFragment();
+    const canCloseSingle = model.isSplit || model.tabs.length > 1;
+    for (const tab of model.tabs) {
+        const isActive = tab.id === model.activeTabId;
+        const item = ui.dom.createElement(documentObject, "div", {
+            attrs: {
+                "aria-selected": String(isActive),
+                "data-sf-tab-id": tab.id,
+                "data-sf-tab-pane": refs.paneId,
+                role: "tab",
+            },
+            className: isActive
+                ? ui.dom.composeClasses(scope.className("tab"), scope.className("tab-active"))
+                : scope.className("tab"),
+            title: tab.location.tooltip || tab.location.title,
+        });
+        const label = ui.dom.createElement(documentObject, "button", {
+            attrs: { "data-sf-tab-select": tab.id },
+            className: scope.className("tab-label"),
+            textContent: tab.location.title || "Files",
+            title: tab.location.tooltip || tab.location.title,
+            type: "button",
+        });
+        item.appendChild(label);
+        if (canCloseSingle) {
+            const closeBtn = ui.dom.createElement(documentObject, "button", {
+                attrs: {
+                    "aria-label": `Close ${tab.location.title || "tab"}`,
+                    "data-sf-tab-close": tab.id,
+                },
+                className: scope.className("tab-close"),
+                title: "Close tab (Ctrl+W)",
+                type: "button",
+            });
+            closeBtn.appendChild(createUiIcon(documentObject, ui.dom, "close"));
+            item.appendChild(closeBtn);
+        }
+        fragment.appendChild(item);
+    }
+    refs.tabList.replaceChildren(fragment);
 }
 
 /**
@@ -174,6 +232,35 @@ function buildBreadcrumbButton(documentObject, uiDom, segment, isLast, paneId) {
         textContent: segment.label,
         type: "button",
     });
+}
+
+/**
+ * Builds the compact per-pane in-window tab strip above the path toolbar.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
+ * @param {ViewportPaneId} paneId Owning pane ID.
+ * @returns {{ bar: HTMLElement, list: HTMLElement, newTabButton: HTMLButtonElement }}
+ */
+function buildPaneTabBar(documentObject, ui, scope, paneId) {
+    const bar = ui.dom.createElement(documentObject, "div", {
+        attrs: { "data-sf-tabbar": paneId },
+        className: scope.className("tabbar"),
+    });
+    const list = ui.dom.createElement(documentObject, "div", {
+        attrs: { "aria-label": `${paneId} pane tabs`, "data-sf-tab-list": paneId, role: "tablist" },
+        className: scope.className("tab-list"),
+    });
+    const newTabButton = ui.components.createIconButton(documentObject, {
+        ariaLabel: "New tab",
+        attrs: { "data-sf-new-tab": paneId },
+        className: scope.className("tab-new"),
+        icon: createUiIcon(documentObject, ui.dom, "plus"),
+        size: "sm",
+        title: "New tab (Ctrl+T)",
+    });
+    bar.append(list, newTabButton);
+    return { bar, list, newTabButton };
 }
 
 /**
@@ -515,6 +602,7 @@ function syncPaneToolbarState(refs, model) {
  *   forwardButton: HTMLButtonElement,
  *   marqueeBox: HTMLElement,
  *   newFolderButton: HTMLButtonElement,
+ *   newTabButton: HTMLButtonElement,
  *   paneId: ViewportPaneId,
  *   root: HTMLElement,
  *   searchBar: HTMLElement,
@@ -523,6 +611,8 @@ function syncPaneToolbarState(refs, model) {
  *   searchInput: HTMLInputElement,
  *   searchToggleButton: HTMLButtonElement,
  *   splitButton: HTMLButtonElement,
+ *   tabBar: HTMLElement,
+ *   tabList: HTMLElement,
  *   trashBanner: HTMLElement,
  *   truncatedBanner: HTMLElement,
  *   upButton: HTMLButtonElement,

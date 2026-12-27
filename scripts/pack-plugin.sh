@@ -45,7 +45,7 @@ if len(manifest_bytes) > MAX_MANIFEST_BYTES:
     sys.exit(1)
 
 manifest_text = manifest_bytes.decode("utf-8")
-spec_match = re.search(r"(?m)^\s*plugin_spec\s+0\.3\.0\s*$", manifest_text)
+spec_match = re.search(r"(?m)^\s*plugin_spec\s+0\.4\.0\s*$", manifest_text)
 id_match = re.search(r"(?m)^\s*id\s+([a-z][a-z0-9-]{0,31})\s*$", manifest_text)
 version_match = re.search(
     r"(?m)^\s*version\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*$",
@@ -53,7 +53,7 @@ version_match = re.search(
 )
 if not spec_match or not id_match or not version_match:
     sys.stderr.write(
-        "Could not extract STRAT-PLUGIN 0.3.0 plugin_spec, id, and version from plugin.nom\n"
+        "Could not extract STRAT-PLUGIN 0.4.0 plugin_spec, id, and version from plugin.nom\n"
     )
     sys.exit(1)
 

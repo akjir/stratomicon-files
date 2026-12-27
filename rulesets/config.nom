@@ -7,7 +7,7 @@ ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {
     description "Declarative configuration schema for the stratomicon-files desktop file explorer plugin."
 
     block_rule cfg-stratomicon-files 2026-12-06T00:00:00Z {
-        directive stratomicon-files_config
+        directive stratomicon-files::config
         applies_to config
         description "File explorer display, sorting, split, and sidebar place options for stratomicon-files."
         unknown_fields reject

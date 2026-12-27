@@ -56,6 +56,8 @@ test("fs_adapter in Vault v1 fallback mode projects directories, counts items, a
     assert.deepEqual(harness.movedFiles[1], { newPath: "docs/README.md", oldPath: "README.md" });
 
     await adapter.openEntry({ documentId: "doc-1", isDir: false, name: "guide.nom", path: "docs/guide.nom" });
+    assert.deepEqual(harness.openedVaultFiles, ["docs/guide.nom"]);
+    await adapter.openExternally({ documentId: "doc-1", isDir: false, name: "guide.nom", path: "docs/guide.nom" });
     assert.deepEqual(harness.openedExternally, ["docs/guide.nom"]);
     const recents = await adapter.listRecents();
     assert.equal(recents.length, 1);
@@ -718,6 +720,7 @@ test("fs_adapter Vault mode prevents overwrite data loss, isolates recents per v
     let failExternalOpen = false;
 
     const harness = createMockPluginContext({
+        allowRevealInExplorer: true,
         fileContents: {
             "dest/Note.md": "existing-case-variant",
             "dest/target.bin": "precious-existing-target",
@@ -927,10 +930,10 @@ test("fs_adapter Vault mode prevents overwrite data loss, isolates recents per v
     const docsSearchGuide = await adapter.searchDirectory("docs/", "guide");
     assert.equal(docsSearchGuide.length, 1);
 
-    // 6. openEntry records recent ONLY after success, isolates per vaultPath, and prunes on rename/delete/move.
+    // 6. openExternally/openEntry record recent ONLY after success, isolate per vaultPath, and prune on rename/delete/move.
     failExternalOpen = true;
-    await assert.rejects(() => adapter.openEntry(docsList.entries[0]), /launch failed/);
-    assert.equal((await adapter.listRecents()).length, 0, "failed openEntry must not record recent");
+    await assert.rejects(() => adapter.openExternally(docsList.entries[0]), /launch failed/);
+    assert.equal((await adapter.listRecents()).length, 0, "failed openExternally must not record recent");
 
     failExternalOpen = false;
     await adapter.openEntry(docsList.entries[0]);
@@ -1017,4 +1020,96 @@ test("fs_adapter Vault mode prevents overwrite data loss, isolates recents per v
     const truncatedListing = await limitedAdapter.listDirectory("");
     assert.equal(truncatedListing.truncated, true);
     assert.equal(truncatedListing.entries.length, 20_000);
+});
+
+test("fs_adapter handles async external plugin-bridge/1 RPCs, createRawTextFile, openVaultFile, and gated reveal", async () => {
+    const createdRawFiles = [];
+    const openedVaultFiles = [];
+    const openedExternally = [];
+    const context = {
+        files: {
+            async createRawTextFile(relativePath, content) {
+                createdRawFiles.push({ content, relativePath });
+                return { relativePath };
+            },
+            async moveVaultFile() {
+                return {};
+            },
+            async renameFolder() {
+                return { folders: [] };
+            },
+        },
+        shell: {
+            async getPlatformCapabilities() {
+                return {
+                    clipboardWriteSupported: true,
+                    externalOpenSupported: true,
+                    isDesktop: true,
+                    isMobile: false,
+                    nativeDialogSupported: true,
+                    os: "windows",
+                };
+            },
+            getVaultEpoch() {
+                return 4;
+            },
+            async getVaultSnapshot() {
+                return { fileCount: 1, vaultName: "Work", vaultPath: "/vaults/work" };
+            },
+            async openVaultFile(relativePath) {
+                openedVaultFiles.push(relativePath);
+                return true;
+            },
+        },
+        transport: {
+            async call() {
+                return null;
+            },
+            async createFolder() {
+                return [];
+            },
+            kind: "plugin-bridge/1",
+            async listFolders() {
+                return ["notes"];
+            },
+            async listVaultFiles() {
+                return [
+                    {
+                        documentId: "doc-1",
+                        fileName: "plan.nom",
+                        isNom: true,
+                        relativePath: "notes/plan.nom",
+                        sizeBytes: 64,
+                    },
+                ];
+            },
+            async openFileExternally(relativePath) {
+                openedExternally.push(relativePath);
+                return null;
+            },
+        },
+    };
+
+    const adapter = createFsAdapter(context);
+    const caps = await adapter.getCapabilities();
+    assert.equal(caps.mode, "vault");
+    assert.equal(caps.platform, "windows", "async getPlatformCapabilities os field must be awaited");
+    assert.equal(caps.canWatch, true, "plugin-bridge/1 transport supports reactive core:* events");
+    assert.equal(caps.canReveal, false, "external sandbox without transport.revealFileInExplorer must set canReveal false");
+    assert.equal(caps.canOpenExternally, true);
+
+    await adapter.createFile("notes", "draft.md");
+    assert.deepEqual(createdRawFiles, [{ content: "", relativePath: "notes/draft.md" }]);
+
+    const entry = { documentId: "doc-1", isDir: false, name: "plan.nom", path: "notes/plan.nom" };
+    await adapter.openEntry(entry);
+    assert.deepEqual(openedVaultFiles, ["notes/plan.nom"], "Vault openEntry must prefer shell.openVaultFile");
+    assert.deepEqual(openedExternally, []);
+
+    await adapter.openExternally(entry);
+    assert.deepEqual(openedExternally, ["notes/plan.nom"], "openExternally must invoke transport.openFileExternally");
+
+    const recents = await adapter.listRecents();
+    assert.equal(recents.length, 1);
+    assert.equal(recents[0].path, "notes/plan.nom");
 });

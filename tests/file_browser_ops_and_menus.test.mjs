@@ -31,9 +31,9 @@ import {
     partitionTransferEntries,
     runTransferBatch,
 } from "../ui/file_browser_transfer.js";
+import { getActiveTab, navigateTab, openSplit } from "../ui/file_browser_workspace.js";
 
 const { createOverlayService } = STRATOMICON_UI.overlays;
-const { navigateTab, openSplit } = STRATOMICON_UI.splitWorkspace;
 
 function makeEntry(overrides = {}) {
     const path = overrides.path ?? "/home/stefan/file.txt";
@@ -2955,7 +2955,7 @@ test("Vault createFile rejects hidden .env via statPath probe, avoids search fal
         "left",
         createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault")
     );
-    const rootTab = harness.state.ui.splitWorkspace.getActiveTab(harness.state.workspace, "left");
+    const rootTab = getActiveTab(harness.state.workspace, "left");
     getExplorerTabState(rootTab).searchQuery = "report";
     harness.state.panes.left.entries = [makeEntry({ name: "report.txt", path: "sub/report.txt" })];
     let validateError = "not-called";
@@ -3026,7 +3026,7 @@ test("state timers clear searchTimerId and trimPaneRuntimeCaches reports accurat
     }
 
     // trimPaneRuntimeCaches returns false when already empty on inactive pane, true when clearing cache.
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, "left");
+    const tab = getActiveTab(state.workspace, "left");
     assert.equal(trimPaneRuntimeCaches(pane, tab, false), false, "empty inactive pane must return false");
 
     pane.expandedChildren.set("/dir", [makeEntry({ path: "/dir/a.txt" })]);
@@ -3175,7 +3175,7 @@ test("createPaneLoader keeps pinned places overlapping host places, filters cros
         createExplorerLocation({ kind: "directory", path: "C:\\Users\\Stefan", title: "Stefan" }, "Stefan"),
         { replaceHistory: true }
     );
-    const sysTab = sysState.ui.splitWorkspace.getActiveTab(sysState.workspace, "left");
+    const sysTab = getActiveTab(sysState.workspace, "left");
     getExplorerTabState(sysTab).expandedDirs.add("c:/users/stefan/docs");
     await sysLoader.refreshPane("left");
     assert.ok(
@@ -3233,7 +3233,7 @@ test("createPaneLoader keeps pinned places overlapping host places, filters cros
         state: depthState,
         syncSelectionView: () => {},
     });
-    const depthTab = depthState.ui.splitWorkspace.getActiveTab(depthState.workspace, "left");
+    const depthTab = getActiveTab(depthState.workspace, "left");
     for (const path of depthPaths) {
         getExplorerTabState(depthTab).expandedDirs.add(path);
     }

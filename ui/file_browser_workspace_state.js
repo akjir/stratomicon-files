@@ -15,10 +15,14 @@ import {
     isWithinScalarLimit,
     normalizePathCompareKey,
     VALID_VIEW_MODES,
-    VIEWPORT_ID,
 } from "./file_browser_model.js";
 import { verifyDirectoryExists } from "./file_browser_session.js";
 import { createExplorerWorkspaceOptions, resetPaneRuntimeState } from "./file_browser_state.js";
+import {
+    createSplitWorkspace,
+    hydrateSplitWorkspace,
+    serializeSplitWorkspace,
+} from "./file_browser_workspace.js";
 
 const COMPACT_HISTORY_LIMIT = 4;
 const DEFAULT_HISTORY_LIMIT = 16;
@@ -37,17 +41,11 @@ export const MAX_SERIALIZED_STATE_BYTES = 56_000;
  * Captures the live explorer workspace into a JSON-serializable `version: 1` snapshot
  * stripped of transient state and progressively compacted below Stratomicon's 64 KiB cap.
  * @param {ExplorerRuntimeState} state Explorer runtime state.
- * @param {Partial<ShellPluginApi> | null | undefined} shell Shell plugin API.
  * @returns {ExplorerWorkspaceStateData}
  */
-export function captureExplorerWorkspaceState(state, shell) {
-    const layout = typeof shell?.getViewportLayout === "function" ? shell.getViewportLayout() : null;
-    const useLiveShellRatio =
-        layout?.viewportId === VIEWPORT_ID &&
-        layout.split === true &&
-        Number.isFinite(layout.splitRatio);
-    const splitRatio = clampSplitRatio(useLiveShellRatio ? layout.splitRatio : state.splitRatio);
-    const serialized = state.ui.splitWorkspace.serializeSplitWorkspace(state.workspace, {
+export function captureExplorerWorkspaceState(state) {
+    const splitRatio = clampSplitRatio(state.splitRatio);
+    const serialized = serializeSplitWorkspace(state.workspace, {
         serializeLocationData,
         serializeTabState,
     });
@@ -73,20 +71,16 @@ export function clampSplitRatio(rawRatio) {
 }
 
 /**
- * Returns true when Stratomicon provides both `context.state` and `splitWorkspace` snapshot codecs.
+ * Returns true when Stratomicon provides `context.state` session persistence APIs.
  * @param {Partial<ShellPluginContext> | null | undefined} context Plugin activation context.
- * @param {Readonly<StratomiconUiApi> | null | undefined} ui Host-provided `context.ui` namespace.
  * @returns {boolean}
  */
-export function hasHostWorkspaceStateApi(context, ui) {
+export function hasHostWorkspaceStateApi(context) {
     const hostState = context?.state;
-    const splitWorkspace = ui?.splitWorkspace;
     return Boolean(
         typeof hostState?.registerProvider === "function" &&
             typeof hostState?.markDirty === "function" &&
-            typeof hostState?.isEnabled === "function" &&
-            typeof splitWorkspace?.serializeSplitWorkspace === "function" &&
-            typeof splitWorkspace?.hydrateSplitWorkspace === "function"
+            typeof hostState?.isEnabled === "function"
     );
 }
 
@@ -98,12 +92,12 @@ export function hasHostWorkspaceStateApi(context, ui) {
  * @returns {() => void}
  */
 export function registerExplorerWorkspaceStateProvider(context, runtime, adapter) {
-    if (!hasHostWorkspaceStateApi(context, runtime.state.ui) || !context.state) {
+    if (!hasHostWorkspaceStateApi(context) || !context.state) {
         return () => {};
     }
     return context.state.registerProvider({
         autoRestore: true,
-        capture: () => captureExplorerWorkspaceState(runtime.state, runtime.shell),
+        capture: () => captureExplorerWorkspaceState(runtime.state),
         resetToDefault: () => resetExplorerWorkspaceState(runtime),
         restore: (saved) => restoreExplorerWorkspaceState(runtime, adapter, saved),
         version: EXPLORER_WORKSPACE_STATE_VERSION,
@@ -116,7 +110,7 @@ export function registerExplorerWorkspaceStateProvider(context, runtime, adapter
  * @returns {Promise<void>}
  */
 export async function resetExplorerWorkspaceState(runtime) {
-    const { clearSelection, isActiveOwner, lifecycleSignal, loader, renderChromeOnly, shell, state, syncShellTabs } =
+    const { applySplitLayout, clearSelection, isActiveOwner, lifecycleSignal, loader, renderChromeOnly, state, syncShellTabs } =
         runtime;
     if (lifecycleSignal.aborted) {
         return;
@@ -134,7 +128,7 @@ export async function resetExplorerWorkspaceState(runtime) {
         state.startSplitApplied = false;
         state.splitRatio = DEFAULT_SPLIT_RATIO;
         resetBothPanes(state, loader, clearSelection);
-        state.workspace = state.ui.splitWorkspace.createSplitWorkspace(
+        state.workspace = createSplitWorkspace(
             state.workspace.defaultLocation,
             createExplorerWorkspaceOptions()
         );
@@ -143,7 +137,7 @@ export async function resetExplorerWorkspaceState(runtime) {
             return;
         }
         if (isActiveOwner()) {
-            shell.setViewportSplit?.(false, { focusPane: "left" });
+            applySplitLayout();
             syncShellTabs();
             await loader.refreshAllPanes();
         } else {
@@ -186,7 +180,7 @@ export async function restoreExplorerWorkspaceState(runtime, adapter, saved) {
         return undefined;
     }
     const homeLocation = state.workspace.defaultLocation;
-    const hydrated = state.ui.splitWorkspace.hydrateSplitWorkspace(parsed.workspace, homeLocation, {
+    const hydrated = hydrateSplitWorkspace(parsed.workspace, homeLocation, {
         ...createExplorerWorkspaceOptions(),
         hydrateTabState,
         reconcileLocation: (location) =>
@@ -582,17 +576,8 @@ function stripWorkspaceTooltips(workspace) {
  * @returns {Promise<void>}
  */
 async function syncActiveRestoredViewport(runtime) {
-    const { lifecycleSignal, loader, shell, state, syncShellTabs } = runtime;
-    if (typeof shell.setViewportSplit === "function") {
-        const applied = shell.setViewportSplit(state.workspace.split, {
-            focusPane: state.workspace.focusedPaneId,
-            ratio: state.splitRatio,
-        });
-        if (state.workspace.split && applied === false) {
-            state.ui.splitWorkspace.closeSplit(state.workspace, "left");
-            await loader.releaseRightPaneResources();
-        }
-    }
+    const { applySplitLayout, lifecycleSignal, loader, syncShellTabs } = runtime;
+    applySplitLayout();
     if (lifecycleSignal.aborted) {
         return;
     }
@@ -673,6 +658,7 @@ async function verifyWorkspaceDirectoryPaths(adapter, workspace, mode, lifecycle
 
 /**
  * @typedef {{
+ *   applySplitLayout: () => void,
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
  *   isActiveOwner: () => boolean,
  *   lifecycleSignal: AbortSignal,

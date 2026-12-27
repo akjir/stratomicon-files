@@ -19,9 +19,9 @@ const SHORTCUTS_CATALOG = Object.freeze(
                 { description: "First or last item", keys: ["Home", "/", "End"] },
                 { description: "Open", keys: ["↵"] },
                 { description: "Go to the parent folder", keys: ["Backspace"] },
-                { description: "Back / forward", keys: ["Alt", "←", "/", "Alt", "→"] },
+                { description: "Back / forward", keys: ["Ctrl", "[", "/", "Ctrl", "]"] },
                 { description: "Go home", keys: ["Alt", "Home"] },
-                { description: "Type a path or location", keys: ["Ctrl", "L", "/", "Alt", "D"] },
+                { description: "Type a path or location", keys: ["Ctrl", "L"] },
                 { description: "Complete path in address bar", keys: ["Tab"], note: "while editing path" },
                 { description: "Search this folder and below", keys: ["/"] },
                 { description: "Search by extension, alone or after a name", keys: ["/"], note: "ext:jpg,png" },
@@ -428,7 +428,12 @@ function buildEditClipboardItems(entry, options, flags) {
 function buildFileEntryMenu(entry, options) {
     const { actions, capabilities, openWithApps, paneId, selectedEntries } = options;
     const defaultApp = openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
-    const openLabel = defaultApp ? `Open with ${defaultApp.name}` : "Open externally";
+    const isVaultMode = capabilities.mode === "vault";
+    const openLabel = isVaultMode
+        ? "Open"
+        : defaultApp
+          ? `Open with ${defaultApp.name}`
+          : "Open externally";
     const openDisabled = capabilities.mode === "system" && !capabilities.canOpenWith;
     const flags = resolveSelectionCapabilities(entry, selectedEntries, capabilities);
 
@@ -437,11 +442,18 @@ function buildFileEntryMenu(entry, options) {
         {
             disabled: openDisabled,
             label: openLabel,
-            onSelect: () => actions.openEntry(paneId, entry, defaultApp?.id ?? null),
+            onSelect: () => actions.openEntry(paneId, entry, isVaultMode ? null : (defaultApp?.id ?? null)),
             shortcut: "↵",
         },
     ];
-    if (openWithApps.length > 0) {
+    if (isVaultMode && capabilities.canOpenExternally && typeof actions.openEntryExternally === "function") {
+        items.push({
+            icon: "external",
+            label: "Open externally",
+            onSelect: () => actions.openEntryExternally(entry),
+        });
+    }
+    if (!isVaultMode && openWithApps.length > 0) {
         items.push({
             children: openWithApps.map((app) => ({
                 disabled: openDisabled,
@@ -746,6 +758,7 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
  *   newTab: (paneId: ViewportPaneId) => void,
  *   openContainingFolder?: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   openEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry, appId: string | null) => void,
+ *   openEntryExternally?: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   openInNewTab: (path: string) => void,
  *   openInOppositePane: (path: string) => void,
  *   openTerminal: (path: string) => void,

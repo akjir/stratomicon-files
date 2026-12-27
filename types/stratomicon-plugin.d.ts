@@ -3,17 +3,24 @@
 
 /**
  * Ambient TypeScript type contracts for Stratomicon external plugin UI modules.
- * Mirrors Stratomicon `frontend/types/*.d.ts` (`STRAT-PLUGIN 0.3.0`, `STRAT-UIKIT 0.1.0-draft`,
- * per-vault workspace session state, vertical viewport split, pane-aware tabs, and desktop System-FS host APIs).
+ * Mirrors Stratomicon `frontend/types/*.d.ts` (`STRAT-PLUGIN 0.4.0`, Tile App Shell
+ * `UI Framework 0.2.0`, isolated `plugin-bridge/1` external iframe sandbox, 7-namespace
+ * `STRAT-UI` kit, per-vault workspace session state, and desktop System-FS host APIs).
  */
 
 interface PlatformCapabilities {
+    clipboardWriteSupported?: boolean;
+    embeddedServerSupported?: boolean;
     externalOpenSupported: boolean;
-    fileChooserSupported: boolean;
-    folderPickerSupported: boolean;
-    iosArchitectedUntested: boolean;
-    platform: string;
-    revealInExplorerSupported: boolean;
+    fileChooserSupported?: boolean;
+    folderPickerSupported?: boolean;
+    iosArchitectedUntested?: boolean;
+    isDesktop?: boolean;
+    isMobile?: boolean;
+    nativeDialogSupported?: boolean;
+    os?: string;
+    platform?: string;
+    revealInExplorerSupported?: boolean;
 }
 
 interface VaultFileEntry {
@@ -31,23 +38,26 @@ interface VaultFileEntry {
 }
 
 interface VaultSnapshot {
-    documents: unknown[];
+    documents?: unknown[];
     entities?: unknown[];
-    files: VaultFileEntry[];
-    folders: string[];
-    stats: {
+    fileCount?: number;
+    files?: VaultFileEntry[];
+    folders?: string[];
+    stats?: {
         blockCount: number;
         brokenLinkCount: number;
         documentCount: number;
         linkCount: number;
         templateCount: number;
     };
+    vaultName?: string;
     vaultPath: string;
 }
 
 interface ConfigScope {
     kind: string;
     name: string;
+    tier?: "device" | "vault_local";
 }
 
 type ConfigValue = boolean | number | string | string[];
@@ -85,10 +95,16 @@ interface PluginConfigApi {
 
 interface PluginFilesApi {
     copyVaultFile?: (sourceRelativePath: string, targetRelativePath: string) => Promise<VaultFileEntry | unknown>;
+    createBinaryVaultFile?: (relativePath: string, bytesBase64: string) => Promise<VaultFileEntry | unknown>;
+    createRawTextFile?: (relativePath: string, content?: string) => Promise<unknown>;
     deleteFolder?: (relativePath: string, options?: boolean | { recursive?: boolean }) => Promise<unknown>;
-    deleteVaultFile?: (relativePath: string) => Promise<unknown>;
+    deleteVaultFile?: (relativePath: string, expectedRevision?: string | null) => Promise<unknown>;
     moveFolder?: (oldRelativePath: string, newRelativePath: string) => Promise<unknown>;
-    moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<{
+    moveVaultFile: (
+        oldRelativePath: string,
+        newRelativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<{
         fileName: string;
         isNom: boolean;
         newRelativePath: string;
@@ -280,6 +296,7 @@ interface ScopedPluginTransport {
     createDocument?: (request: Record<string, unknown>) => Promise<unknown>;
     createEntity?: (request: Record<string, unknown>) => Promise<unknown>;
     createFolder?: (relativePath: string) => Promise<string[]>;
+    createRawTextFile?: (relativePath: string, content?: string) => Promise<unknown>;
     deleteDocument?: (documentId: string) => Promise<unknown>;
     deleteEntity?: (entityId: string) => Promise<unknown>;
     hasEventStream?: boolean;
@@ -310,7 +327,7 @@ interface ScopedPluginTransport {
         relativePath: string;
         sizeBytes: number;
     }>;
-    resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
+    resolvePluginAssetUrl?: (pluginId: string, assetPath: string) => string | null;
     revealFileInExplorer?: (relativePath: string) => Promise<null>;
     saveRawTextFile?: (relativePath: string, content: string) => Promise<unknown>;
 }
@@ -332,6 +349,8 @@ type ContextMenuItem =
       };
 
 type ViewportPaneId = "left" | "right";
+type TileWindowMode = "multi" | "single";
+type WindowDrawerSide = "bottom" | "left" | "right";
 
 interface ShellTabEntry {
     closable?: boolean;
@@ -343,11 +362,6 @@ interface ShellTabEntry {
     tooltip?: string;
 }
 
-interface ShellTabPaneState {
-    activeTabId: string | null;
-    tabs: ShellTabEntry[];
-}
-
 interface ShellTabMoveRequest {
     sourcePaneId: ViewportPaneId;
     tabId: string;
@@ -355,28 +369,93 @@ interface ShellTabMoveRequest {
     targetPaneId: ViewportPaneId;
 }
 
-interface ShellTabsState {
-    onActivate?: (paneId: ViewportPaneId, tabId: string) => void;
-    onClose?: (paneId: ViewportPaneId, tabId: string) => void;
-    onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
-    onMoveTab?: (moveRequest: ShellTabMoveRequest) => void;
-    onNewTab?: (paneId: ViewportPaneId) => void;
-    panes: {
-        left: ShellTabPaneState;
-        right?: ShellTabPaneState | null;
-    };
+interface ExternalFileDropEvent {
+    clientX?: number;
+    clientY?: number;
+    paneId?: ViewportPaneId;
+    paths: string[];
 }
 
-interface ShellViewportPaneMountContext {
+interface WindowDrawerViewSpec {
+    default?: boolean;
+    icon?: string;
+    id: string;
+    mount: (
+        container: HTMLElement,
+        context?: { signal: AbortSignal }
+    ) => (() => void) | { dispose: () => void } | void;
+    onActivate?: () => void;
+    order?: number;
+    title: string;
+}
+
+interface WindowMetrics {
+    drawerMode: "docked" | "overlay";
+    height: number;
+    sizeClass: "compact" | "medium" | "wide";
+    width: number;
+}
+
+interface WindowHeaderActionDescriptor {
+    icon?: string;
+    id: string;
+    label?: string;
+    onClick?: () => void;
+    pressed?: boolean;
+    title?: string;
+}
+
+interface WindowShellApi {
+    activateDrawerView: (side: WindowDrawerSide, viewId: string) => void;
+    close: () => Promise<boolean> | void;
+    focus: () => Promise<boolean> | void;
+    getMetrics: () => WindowMetrics;
+    onBeforeClose: (guard: () => Promise<boolean> | boolean) => () => void;
+    onCaptureCloseState: (handler: () => unknown) => () => void;
+    onExternalFileDrop: (handler: (event: ExternalFileDropEvent) => void) => () => void;
+    registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
+    setDirty: (dirty: boolean) => Promise<unknown> | void;
+    setDrawerOpen: (side: WindowDrawerSide, open: boolean) => void;
+    setHeaderActions: (actions: Array<WindowHeaderActionDescriptor>) => Promise<unknown> | void;
+    setHeaderBadge: (
+        text: string | null,
+        tone?: "error" | "info" | "success" | "warn"
+    ) => Promise<unknown> | void;
+    setIcon: (iconName: string) => Promise<unknown> | void;
+    setSubtitle: (subtitle: string | null) => Promise<unknown> | void;
+    setTitle: (nextTitle: string) => Promise<unknown> | void;
+}
+
+interface WindowMountContext {
     container: HTMLElement;
-    paneId: ViewportPaneId;
+    launchParams?: Record<string, unknown> | null;
+    restoredState?: unknown;
+    readonly signal?: AbortSignal;
+    windowId: string;
+    windowShell: Readonly<WindowShellApi>;
+    workspaceId: number;
 }
 
-interface ShellViewportLayout {
-    focusedPaneId: ViewportPaneId;
-    split: boolean;
-    splitRatio?: number;
-    viewportId: string | null;
+interface ShellCommandSpec {
+    category?: string;
+    description?: string;
+    icon?: string;
+    id: string;
+    keywords?: string[];
+    run: () => Promise<void> | void;
+    shortcut?: string;
+    title: string;
+    when?: () => boolean;
+}
+
+interface ShellOpenWindowInfo {
+    dirty: boolean;
+    icon: string;
+    pluginId: string;
+    title: string;
+    typeId: string;
+    windowId: string;
+    workspaceId: number;
 }
 
 interface ShellDialogSpec {
@@ -407,54 +486,48 @@ interface ShellPopoverSpec {
 }
 
 interface ShellPluginApi {
-    activatePanelView: (side: "left" | "right", viewId: string) => boolean;
-    activateViewport: (viewportId: string) => boolean;
-    closeSettings: () => void;
+    closeSettings?: () => Promise<boolean> | void;
+    closeWindow?: (windowId: string) => Promise<boolean>;
     copyText?: (text: string) => Promise<boolean>;
-    createIcon: (iconName: string, extraClass?: string) => Element;
+    createIcon?: (iconName: string, extraClass?: string) => Element;
     emit: (eventName: string, payload?: unknown) => void;
-    getActivePanelViewId: (side: "left" | "right") => string | null;
-    getActiveViewportId: () => string | null;
-    getFocusedViewportPane?: () => ViewportPaneId;
-    getPlatformCapabilities?: () => PlatformCapabilities | null;
+    focusWindow?: (windowId: string) => Promise<boolean> | boolean;
+    getFocusedWindowId?: () => Promise<string | null> | string | null;
+    getOpenWindows?: () =>
+        | Promise<ReadonlyArray<Readonly<ShellOpenWindowInfo>>>
+        | ReadonlyArray<Readonly<ShellOpenWindowInfo>>;
+    getPlatformCapabilities?: () => Promise<PlatformCapabilities | null> | PlatformCapabilities | null;
     getTheme: () => string;
     getVaultEpoch?: () => number;
-    getVaultSnapshot: () => VaultSnapshot | null;
-    getViewportLayout?: () => ShellViewportLayout;
+    getVaultSnapshot?: () => Promise<VaultSnapshot | null> | VaultSnapshot | null;
     isContextMenuOpen?: () => boolean;
     isModalOpen?: () => boolean;
-    isPanelAvailable?: (side: "left" | "right") => boolean;
-    isPanelOpen?: (side: "left" | "right") => boolean;
-    isViewportSplit?: () => boolean;
+    isNodeInContextMenu?: (node: Node | null | undefined) => boolean;
+    notify?: (message: string, tone?: string, undoHandler?: (() => void) | null) => Promise<boolean> | void;
     on: (eventName: string, handler: (payload?: unknown) => void) => () => void;
-    openSettings: (tabId?: string) => void;
-    registerPanelFooter: (
-        side: "left" | "right",
-        spec: {
-            id: string;
-            mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
-            order?: number;
-        }
-    ) => () => void;
-    registerPanelView: (
-        side: "left" | "right",
-        spec: {
-            default?: boolean;
-            icon?: string;
-            id: string;
-            mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
-            onActivate?: () => void;
-            order?: number;
-            title?: string;
-        }
-    ) => () => void;
-    registerRibbonAction: (spec: {
+    openEntity?: (
+        entityId: string,
+        blockId?: string | null,
+        openOptions?: { newWindow?: boolean; placement?: string }
+    ) => Promise<boolean> | boolean;
+    openExternalLink?: (
+        kind: "external_url" | "local_path",
+        target: string,
+        openOptions?: { label?: string | null; newWindow?: boolean; placement?: string }
+    ) => Promise<boolean>;
+    openSettings?: (tabId?: string) => Promise<boolean> | void;
+    openVaultFile?: (
+        relativePath: string,
+        openOptions?: { mimeType?: string | null; newWindow?: boolean; placement?: string }
+    ) => Promise<boolean> | boolean;
+    registerCommand?: (spec: ShellCommandSpec) => () => void;
+    registerRibbonAction?: (spec: {
         icon?: string;
         id: string;
         isActive?: () => boolean;
         onClick: () => void;
         order?: number;
-        placement?: "top" | "bottom";
+        placement?: "bottom" | "top";
         title?: string;
         tooltip?: string;
     }) => () => void;
@@ -467,51 +540,37 @@ interface ShellPluginApi {
         order?: number;
         title?: string;
     }) => () => void;
-    registerStatusItem: (spec: {
-        align?: "left" | "right";
+    registerTopBarStatusItem?: (spec: {
         id: string;
         mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
         order?: number;
     }) => () => void;
-    registerTitlebarItem: (spec: {
-        id: string;
-        mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
-        order?: number;
-        pane?: ViewportPaneId;
-    }) => () => void;
-    registerViewport: (spec: {
+    registerWindowType: (spec: {
         canRestore?: () => boolean;
+        capabilities?: string[];
         default?: boolean;
+        description?: string;
+        icon?: string;
         id: string;
+        minHeight?: number;
+        minWidth?: number;
         mount: (
-            mountContext: Readonly<ShellViewportPaneMountContext> | HTMLElement
+            context: Readonly<WindowMountContext>
         ) => (() => void) | { dispose: () => void } | void;
-        onExternalFileDrop?: (payload: {
-            clientX: number;
-            clientY: number;
-            paneId: ViewportPaneId;
-            paths: string[];
-        }) => void;
-        onFocusPane?: (paneId: ViewportPaneId) => void;
         order?: number;
-        splittable?: boolean;
-        tabs?: boolean;
+        placement?: "bottom" | "none" | "top";
         title?: string;
+        windowMode?: TileWindowMode;
     }) => () => void;
-    setFocusedViewportPane?: (paneId: ViewportPaneId) => boolean;
-    setPanelOpen: (side: "left" | "right", isOpen: boolean) => void;
-    setStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
-    setTabsState?: (nextTabsState: ShellTabsState | null) => void;
-    setTitlebarTitle: (title: string, paneId?: ViewportPaneId) => void;
-    setViewportSplit?: (
-        split: boolean,
-        splitOptions?: { focusPane?: ViewportPaneId; ratio?: number }
-    ) => boolean;
     showConfirm?: (spec: ShellDialogSpec) => Promise<boolean>;
-    showContextMenu: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
+    showContextMenu?: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
     showDialog?: (spec: ShellDialogSpec) => { close: () => void };
     showPopover?: (spec: ShellPopoverSpec) => { close: () => void };
     showPrompt?: (spec: ShellPromptSpec) => Promise<string | null>;
+    spawnWindow?: (
+        typeId: string,
+        spawnOptions?: Record<string, unknown>
+    ) => Promise<string | null> | string | null;
 }
 
 interface ShellPluginContext {
@@ -578,8 +637,11 @@ interface UiThemeTokenMap {
     readonly dangerSoft: string;
     readonly fontMono: string;
     readonly fontSans: string;
+    readonly onAccent?: string;
+    readonly onDanger?: string;
     readonly radius: string;
     readonly radiusSm: string;
+    readonly selectChevron?: string;
     readonly shadowPopover: string;
     readonly success: string;
     readonly successSoft: string;
@@ -685,6 +747,7 @@ interface UiFieldOptions {
     control: HTMLElement | null;
     error?: string | null;
     hint?: string;
+    id?: string;
     label: string;
 }
 
@@ -743,7 +806,7 @@ interface UiInputOptions {
     readOnly?: boolean;
     signal?: AbortSignal;
     title?: string;
-    type?: "email" | "number" | "search" | "text" | "url";
+    type?: "email" | "number" | "password" | "search" | "text" | "url";
     value?: string;
 }
 
@@ -760,6 +823,23 @@ interface UiListRowOptions {
     title: string;
     titleTooltip?: string;
     trailing?: UiChildInput;
+}
+
+interface UiProgressBarOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    label?: string;
+    max?: number;
+    tone?: "accent" | "danger" | "success" | "warn";
+    value?: number | null;
+}
+
+interface UiProgressBarHandle {
+    root: HTMLElement;
+    setLabel: (label: string | null | undefined) => void;
+    setTone: (tone: "accent" | "danger" | "success" | "warn") => void;
+    setValue: (value: number | null | undefined, max?: number) => void;
 }
 
 interface UiSectionOptions {
@@ -803,6 +883,32 @@ interface UiSurfaceOptions {
     plane?: "chrome" | "contained" | "surface" | "workspace";
 }
 
+interface UiTabItem {
+    badge?: string;
+    disabled?: boolean;
+    icon?: Node | null;
+    id: string;
+    label: string;
+}
+
+interface UiTabsOptions {
+    activeId?: string;
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    onChange?: (id: string) => void;
+    signal?: AbortSignal;
+    tabs: ReadonlyArray<UiTabItem>;
+    variant?: "segmented" | "tabs";
+}
+
+interface UiTabsHandle {
+    dispose: () => void;
+    getActiveId: () => string | null;
+    root: HTMLElement;
+    setActiveId: (id: string) => void;
+}
+
 interface UiTextareaOptions {
     ariaLabel?: string;
     attrs?: Readonly<Record<string, string | null | undefined>>;
@@ -837,6 +943,7 @@ interface UiToggleHandle {
     isChecked: () => boolean;
     root: HTMLElement;
     setChecked: (checked: boolean) => void;
+    setDisabled?: (disabled: boolean) => void;
 }
 
 interface UiToolbarOptions {
@@ -845,6 +952,27 @@ interface UiToolbarOptions {
     className?: string | ReadonlyArray<string | false | null | undefined>;
     left?: UiChildInput;
     right?: UiChildInput;
+}
+
+interface UiVirtualListOptions<T = unknown> {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    emptyState?: Node | string | null;
+    itemHeight: number;
+    items?: ReadonlyArray<T>;
+    overscan?: number;
+    renderItem: (item: T, index: number) => HTMLElement;
+    signal?: AbortSignal;
+}
+
+interface UiVirtualListHandle<T = unknown> {
+    dispose: () => void;
+    getVisibleRange: () => { endIndex: number; startIndex: number };
+    refresh: () => void;
+    root: HTMLElement;
+    scrollToIndex: (index: number, align?: "auto" | "center" | "end" | "start") => void;
+    setItems: (nextItems: ReadonlyArray<T>) => void;
 }
 
 interface UiSelectionRect {
@@ -1040,16 +1168,6 @@ interface UiSplitWorkspaceOptions {
     tabIdPrefix?: string;
 }
 
-interface UiSplitWorkspaceTabCallbacks {
-    defaultTitle?: string;
-    mapTab?: (tab: UiWorkspaceTab, paneId: ViewportPaneId) => Partial<ShellTabEntry>;
-    onActivate: (paneId: ViewportPaneId, tabId: string) => void;
-    onClose: (paneId: ViewportPaneId, tabId: string) => void;
-    onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
-    onMoveTab?: (moveRequest: ShellTabMoveRequest) => void;
-    onNewTab: (paneId: ViewportPaneId) => void;
-}
-
 interface UiSerializedWorkspaceTab {
     history: UiWorkspaceLocation[];
     historyIndex: number;
@@ -1093,12 +1211,18 @@ interface StratomiconUiComponentsApi {
     createIconButton: (documentObject: Document, options: UiIconButtonOptions) => HTMLButtonElement;
     createInput: (documentObject: Document, options?: UiInputOptions) => HTMLInputElement;
     createListRow: (documentObject: Document, options: UiListRowOptions) => HTMLElement;
+    createProgressBar?: (documentObject: Document, options?: UiProgressBarOptions) => UiProgressBarHandle;
     createSection: (documentObject: Document, options: UiSectionOptions) => UiSectionHandle;
     createSelect: (documentObject: Document, options: UiSelectOptions) => HTMLSelectElement;
     createSurface: (documentObject: Document, options?: UiSurfaceOptions) => HTMLElement;
+    createTabs?: (documentObject: Document, options: UiTabsOptions) => UiTabsHandle;
     createTextarea: (documentObject: Document, options?: UiTextareaOptions) => HTMLTextAreaElement;
     createToggle: (documentObject: Document, options: UiToggleOptions) => UiToggleHandle;
     createToolbar: (documentObject: Document, options?: UiToolbarOptions) => HTMLElement;
+    createVirtualList?: <T = unknown>(
+        documentObject: Document,
+        options: UiVirtualListOptions<T>
+    ) => UiVirtualListHandle<T>;
 }
 
 interface StratomiconUiDomApi {
@@ -1184,95 +1308,6 @@ interface StratomiconUiShortcutsApi {
     formatShortcutKey: (keyName: string) => string;
 }
 
-interface StratomiconUiSplitWorkspaceApi {
-    activateTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        tabId: string
-    ) => boolean;
-    buildShellTabsPayload: (
-        workspace: UiSplitWorkspaceState,
-        callbacks: UiSplitWorkspaceTabCallbacks
-    ) => ShellTabsState;
-    canGoBack: (tab: UiWorkspaceTab | null | undefined) => boolean;
-    canGoForward: (tab: UiWorkspaceTab | null | undefined) => boolean;
-    closeOtherTabs: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        keepTabId: string
-    ) => boolean;
-    closeSplit: (workspace: UiSplitWorkspaceState, keepPaneId?: ViewportPaneId) => boolean;
-    closeTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        tabId: string,
-        fallbackLocation?: UiWorkspaceLocationInput
-    ) => { closed: boolean; splitChanged: boolean };
-    createSplitWorkspace: (
-        initialLocation: UiWorkspaceLocationInput,
-        options?: UiSplitWorkspaceOptions | null
-    ) => UiSplitWorkspaceState;
-    getActiveTab: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => UiWorkspaceTab | null;
-    getHistoryState: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => unknown;
-    getOppositePaneId: (paneId: ViewportPaneId) => ViewportPaneId;
-    getPane: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId
-    ) => UiWorkspacePaneTabState | null;
-    goBack: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
-    goForward: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
-    hydrateSplitWorkspace: (
-        rawSnapshot: unknown,
-        defaultLocation: UiWorkspaceLocationInput,
-        options?:
-            | (UiSplitWorkspaceOptions & {
-                  hydrateTabState?: (
-                      rawState: Record<string, unknown>,
-                      location: UiWorkspaceLocation
-                  ) => Record<string, unknown>;
-                  reconcileLocation?: (location: UiWorkspaceLocation) => UiWorkspaceLocation | null;
-              })
-            | null
-    ) => UiSplitWorkspaceState | null;
-    moveTab: (
-        workspace: UiSplitWorkspaceState,
-        moveRequest: ShellTabMoveRequest
-    ) => { moved: boolean; splitChanged: boolean };
-    navigateTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        nextLocation: UiWorkspaceLocationInput,
-        options?: { replaceHistory?: boolean }
-    ) => UiWorkspaceTab | null;
-    openSplit: (
-        workspace: UiSplitWorkspaceState,
-        rightLocation?: UiWorkspaceLocationInput | null
-    ) => boolean;
-    openTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        location?: UiWorkspaceLocationInput | null
-    ) => UiWorkspaceTab;
-    serializeSplitWorkspace: (
-        workspace: UiSplitWorkspaceState,
-        serializeOptions?: {
-            serializeLocationData?: (
-                data: Record<string, unknown>,
-                location: UiWorkspaceLocation
-            ) => Record<string, unknown>;
-            serializeTabState?: (
-                state: Record<string, unknown>,
-                location: UiWorkspaceLocation
-            ) => Record<string, unknown>;
-        } | null
-    ) => UiSerializedSplitWorkspace;
-    setHistoryState: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        nextState: unknown
-    ) => void;
-}
-
 interface StratomiconUiThemeApi {
     readonly UI_TOKENS: Readonly<UiThemeTokenMap>;
     readonly UI_Z_INDEX: Readonly<UiZIndexTiers>;
@@ -1297,7 +1332,6 @@ interface StratomiconUiApi {
     readonly pointerDrag: Readonly<StratomiconUiPointerDragApi>;
     readonly selection: Readonly<StratomiconUiSelectionApi>;
     readonly shortcuts: Readonly<StratomiconUiShortcutsApi>;
-    readonly splitWorkspace: Readonly<StratomiconUiSplitWorkspaceApi>;
     readonly theme: Readonly<StratomiconUiThemeApi>;
     readonly version: string;
 }

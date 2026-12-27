@@ -14,6 +14,7 @@ import {
 import { isPathCompatibleWithMode } from "./file_browser_navigation_helpers.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
 import { findVisibleEntry, indexVisibleRows, resetPaneRuntimeState } from "./file_browser_state.js";
+import { getActiveTab } from "./file_browser_workspace.js";
 
 const FS_EVENT_DEBOUNCE_MS = 50;
 const MAX_SUBTREE_CONCURRENCY = 6;
@@ -42,7 +43,6 @@ export function createPaneLoader(deps) {
         syncSelectionView,
     } = deps;
     const { clearSelection, reconcileSelection, selectSingle } = state.ui.selection;
-    const { getActiveTab } = state.ui.splitWorkspace;
 
     /** @type {PaneLoaderRuntime} */
     const runtime = {
@@ -106,7 +106,7 @@ export function createPaneLoader(deps) {
             rebuildVisibleRows(paneId);
             const focusedTarget = applyPendingFocusPath(paneState, selectSingle);
             if (focusedTarget !== null) {
-                setTabFocusPath(state.ui.splitWorkspace, state.workspace, paneId, focusedTarget);
+                setTabFocusPath(state.workspace, paneId, focusedTarget);
             }
             renderPaneOnly(paneId);
             if (focusedTarget !== null) {
@@ -733,7 +733,7 @@ async function syncDirectoryWatchForPane(runtime, paneId, location, expectedEpoc
 /**
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
- *   getActiveTab: StratomiconUiSplitWorkspaceApi["getActiveTab"],
+ *   getActiveTab: typeof import("./file_browser_workspace.js").getActiveTab,
  *   getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>,
  *   lifecycleSignal: AbortSignal,
  *   logWarning: (eventName: string, error: unknown) => void,

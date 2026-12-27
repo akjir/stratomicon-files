@@ -138,10 +138,27 @@ const UI_ICON_SHAPES = new Map([
         ],
     ],
     [
+        "external",
+        [
+            ["path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" }],
+            ["polyline", { points: "15 3 21 3 21 9" }],
+            ["line", { x1: "10", x2: "21", y1: "14", y2: "3" }],
+        ],
+    ],
+    [
         "file",
         [
             ["path", { d: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" }],
             ["polyline", { points: "14 3 14 8 19 8" }],
+        ],
+    ],
+    [
+        "file-plus",
+        [
+            ["path", { d: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" }],
+            ["polyline", { points: "14 3 14 8 19 8" }],
+            ["line", { x1: "12", x2: "12", y1: "11", y2: "17" }],
+            ["line", { x1: "9", x2: "15", y1: "14", y2: "14" }],
         ],
     ],
     [
@@ -227,10 +244,24 @@ const UI_ICON_SHAPES = new Map([
         ],
     ],
     [
+        "paste",
+        [
+            ["rect", { height: "14", rx: "2", width: "12", x: "6", y: "6" }],
+            ["path", { d: "M9 6V4h6v2" }],
+        ],
+    ],
+    [
         "pin",
         [
             ["path", { d: "M12 17v5" }],
             ["path", { d: "M7 4h10l-1.5 6 2.5 3H6l2.5-3z" }],
+        ],
+    ],
+    [
+        "plus",
+        [
+            ["line", { x1: "12", x2: "12", y1: "5", y2: "19" }],
+            ["line", { x1: "5", x2: "19", y1: "12", y2: "12" }],
         ],
     ],
     [
@@ -261,6 +292,13 @@ const UI_ICON_SHAPES = new Map([
     ],
     [
         "split",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
+        ],
+    ],
+    [
+        "split-vertical",
         [
             ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
             ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],

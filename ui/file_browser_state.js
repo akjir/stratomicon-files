@@ -16,6 +16,7 @@ import {
     normalizeViewMode,
     resolveImmediateChildPath,
 } from "./file_browser_model.js";
+import { createSplitWorkspace, getActiveTab } from "./file_browser_workspace.js";
 
 /**
  * Clears pending per-pane filesystem-watch and search debounce timers on `paneState`.
@@ -48,6 +49,10 @@ export function clearRefreshTimer(state) {
     if (state.trimMemoryTimerId !== null) {
         clearTimeout(state.trimMemoryTimerId);
         state.trimMemoryTimerId = null;
+    }
+    if (state.statusMessageTimerId !== null) {
+        clearTimeout(state.statusMessageTimerId);
+        state.statusMessageTimerId = null;
     }
     clearPaneTimers(state.panes.left);
     clearPaneTimers(state.panes.right);
@@ -104,6 +109,7 @@ export function createInitialExplorerState(ui) {
             canCopy: false,
             canDeleteNonNom: false,
             canMoveFolder: false,
+            canOpenExternally: false,
             canOpenTerminal: false,
             canOpenWith: false,
             canRecents: true,
@@ -144,11 +150,17 @@ export function createInitialExplorerState(ui) {
         settingsRefs: null,
         splitRatio: 0.5,
         startSplitApplied: false,
+        statusMessage: null,
+        statusMessageTimerId: null,
         statusNode: null,
+        statusUndoHandler: null,
         trimMemoryTimerId: null,
         ui,
         undoStack: [],
-        workspace: ui.splitWorkspace.createSplitWorkspace(
+        windowMounted: false,
+        windowShell: null,
+        windowSurfaceRefs: null,
+        workspace: createSplitWorkspace(
             createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault"),
             createExplorerWorkspaceOptions()
         ),
@@ -281,7 +293,7 @@ export function resetAddressCompletionState(paneState) {
 }
 
 /**
- * Resets transient explorer tab state when `splitWorkspace` navigates, steps history, or reuses a tab.
+ * Resets transient explorer tab state when `file_browser_workspace` navigates, steps history, or reuses a tab.
  * @param {UiWorkspaceTab} tab Mutated workspace tab.
  * @param {UiWorkspaceLocation} _location Target location.
  * @param {"back" | "forward" | "navigate" | "reuse"} reason Navigation reason.
@@ -343,7 +355,7 @@ export function resolveCurrentFocusPath(selection) {
  * @returns {"columns" | "grid" | "list"}
  */
 export function resolvePaneViewMode(state, paneId) {
-    const tab = state.ui.splitWorkspace.getActiveTab(state.workspace, paneId);
+    const tab = getActiveTab(state.workspace, paneId);
     const tabViewMode = tab ? getExplorerTabState(tab).viewMode : null;
     return tabViewMode ? normalizeViewMode(tabViewMode) : normalizeViewMode(state.config?.viewMode);
 }
@@ -390,20 +402,6 @@ export function restoreTabAndSelection(tab, paneState, snapshot) {
     paneState.selection.selectedIds = new Set(snapshot.selectedIds);
     paneState.selection.anchorId = snapshot.anchorId;
     paneState.selection.cursorId = snapshot.cursorId;
-}
-
-/**
- * Restores split/tab pane arrays and active tab pointers captured before a rejected cross-pane move.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {WorkspaceMoveSnapshot} snapshot Snapshot returned by `snapshotWorkspaceForMove`.
- */
-export function restoreWorkspaceFromMoveSnapshot(workspace, snapshot) {
-    workspace.split = snapshot.split;
-    workspace.focusedPaneId = snapshot.focusedPaneId;
-    workspace.panes.left.tabs = snapshot.leftTabs;
-    workspace.panes.left.activeTabId = snapshot.leftActiveTabId;
-    workspace.panes.right.tabs = snapshot.rightTabs;
-    workspace.panes.right.activeTabId = snapshot.rightActiveTabId;
 }
 
 /**
@@ -613,10 +611,16 @@ function isVisibleRowIndexCurrent(paneState) {
  *   settingsRefs: import("./file_browser_chrome_view.js").SettingsRefs | null,
  *   splitRatio: number,
  *   startSplitApplied: boolean,
+ *   statusMessage: { text: string, tone: string } | null,
+ *   statusMessageTimerId: ReturnType<typeof setTimeout> | null,
  *   statusNode: HTMLElement | null,
+ *   statusUndoHandler: (() => void) | null,
  *   trimMemoryTimerId: ReturnType<typeof setTimeout> | null,
  *   ui: Readonly<StratomiconUiApi>,
  *   undoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
+ *   windowMounted: boolean,
+ *   windowShell: Readonly<WindowShellApi> | null,
+ *   windowSurfaceRefs: import("./file_browser_shell_surfaces.js").WindowSurfaceRefs | null,
  *   workspace: UiSplitWorkspaceState,
  * }} ExplorerRuntimeState
  */
