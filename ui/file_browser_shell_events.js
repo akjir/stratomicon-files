@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Reactive Core and Tile App Shell event subscriptions, config-scope filtering, and
- * vault-transition tracking for `stratomicon-files`.
+ * Reactive Core, Tile App Shell, and multi-window sibling coordination event subscriptions,
+ * config-scope filtering, and vault-transition tracking for `stratomicon-files`.
  */
+
+import { broadcastWindowStateSnapshot } from "./file_browser_workspace_state.js";
 
 const CORE_REFRESH_TOPICS = Object.freeze([
     "core:document:created",
@@ -27,6 +29,8 @@ const CORE_REFRESH_TOPICS = Object.freeze([
     "core:vault:closed",
     "core:vault:opened",
 ]);
+const FORBIDDEN_KEYS = Object.freeze(new Set(["__proto__", "constructor", "prototype"]));
+const MAX_SIBLING_STATES = 16;
 
 /**
  * Returns true when a `core:config:changed` envelope could affect `pluginId` (matching plugin
@@ -57,7 +61,7 @@ export function isRelevantConfigChange(rawEnvelope, pluginId) {
 
 /**
  * Updates tracked vault path and epoch on `state` and reports whether the active vault changed.
- * Same-vault startup `core:vault:opened` deliveries return `false` so restored tabs are preserved.
+ * Same-vault startup `core:vault:opened` deliveries return `false` so restored folders are preserved.
  * @param {{ activeVaultEpoch: number | null, activeVaultPath: string | null }} state Tracked vault identity.
  * @param {Partial<ShellPluginApi> | null | undefined} shell Shell plugin API.
  * @param {unknown} rawPayload Optional `core:vault:opened` event payload.
@@ -83,12 +87,14 @@ export function resolveVaultTransition(state, shell, rawPayload) {
 }
 
 /**
- * Subscribes to Core reactive topics, config changes, and session-state events inside a mounted window.
+ * Subscribes to Core reactive topics, config changes, session-state events, and multi-window
+ * sibling coordination events inside a mounted `files-browser` window.
  * @param {ShellEventDeps} deps Subscription dependencies.
  */
 export function subscribeToShellEvents(deps) {
     subscribeCoreTopics(deps);
     subscribeConfigAndSessionEvents(deps);
+    subscribeSiblingWindowEvents(deps);
 }
 
 /**
@@ -180,9 +186,13 @@ function subscribeConfigAndSessionEvents(deps) {
         })
     );
     disposers.push(
-        shell.on(`${pluginId}:config-updated`, (payload) => {
-            const source = /** @type {Record<string, unknown> | null | undefined} */ (payload)?.source;
-            if (source !== "window") {
+        shell.on(`${pluginId}:config-updated`, (rawPayload) => {
+            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
+            const isOwnEcho =
+                payload?.source === "window" &&
+                (payload?.sourceWindowId === undefined ||
+                    (state.windowId !== null && payload?.sourceWindowId === state.windowId));
+            if (!isOwnEcho) {
                 reloadConfig();
             }
         })
@@ -211,7 +221,7 @@ function subscribeCoreTopics(deps) {
                     if (state.capabilities.mode !== "vault") {
                         return;
                     }
-                    controller.resetForVaultChange({ clearPlaces: true, resetTabsToRoot: true });
+                    controller.resetForVaultChange({ clearPlaces: true, resetToRoot: true });
                     controller.syncAllViews();
                 })
             );
@@ -232,7 +242,7 @@ function subscribeCoreTopics(deps) {
                     }
                     if (vaultChanged) {
                         if (state.capabilities.mode === "vault") {
-                            controller.resetForVaultChange({ clearPlaces: false, resetTabsToRoot: true });
+                            controller.resetForVaultChange({ clearPlaces: false, resetToRoot: true });
                             controller.syncAllViews();
                         }
                         void controller.loadConfigOptions().then(() => {
@@ -254,10 +264,97 @@ function subscribeCoreTopics(deps) {
 }
 
 /**
+ * Subscribes to cross-window sibling synchronization topics (`fs-mutated`, `window-state`,
+ * `window-state-request`, `window-closed`, and `run-command`).
+ * @param {ShellEventDeps} deps Subscription dependencies.
+ */
+function subscribeSiblingWindowEvents(deps) {
+    const {
+        controller, disposers, lifecycleSignal, onRunForwardedCommand, onSiblingWindowClosed,
+        pluginId, shell, state,
+    } = deps;
+    disposers.push(
+        shell.on(`${pluginId}:fs-mutated`, (rawPayload) => {
+            if (lifecycleSignal.aborted) {
+                return;
+            }
+            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
+            if (state.windowId !== null && payload?.sourceWindowId === state.windowId) {
+                return;
+            }
+            controller.scheduleRefresh();
+        })
+    );
+    disposers.push(
+        shell.on(`${pluginId}:window-state`, (rawPayload) => {
+            if (lifecycleSignal.aborted) {
+                return;
+            }
+            const payload = /** @type {Record<string, any> | null | undefined} */ (rawPayload);
+            const siblingId = payload?.windowId;
+            if (
+                typeof siblingId !== "string" ||
+                siblingId.length === 0 ||
+                FORBIDDEN_KEYS.has(siblingId) ||
+                siblingId === state.windowId ||
+                payload?.mode !== state.capabilities.mode ||
+                !payload?.snapshot ||
+                typeof payload.snapshot !== "object"
+            ) {
+                return;
+            }
+            if (state.siblingWindowStates.has(siblingId) || state.siblingWindowStates.size < MAX_SIBLING_STATES) {
+                state.siblingWindowStates.set(siblingId, payload.snapshot);
+            }
+        })
+    );
+    disposers.push(
+        shell.on(`${pluginId}:window-state-request`, (rawPayload) => {
+            if (lifecycleSignal.aborted || !state.windowId) {
+                return;
+            }
+            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
+            if (payload?.requesterWindowId !== state.windowId) {
+                broadcastWindowStateSnapshot(shell, pluginId, state);
+            }
+        })
+    );
+    disposers.push(
+        shell.on(`${pluginId}:window-closed`, (rawPayload) => {
+            if (lifecycleSignal.aborted) {
+                return;
+            }
+            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
+            const closedId = payload?.windowId;
+            if (typeof closedId === "string" && closedId !== state.windowId) {
+                const removed = state.siblingWindowStates.delete(closedId);
+                onSiblingWindowClosed?.();
+                if (removed && state.hasHostSessionState) {
+                    controller.markSessionStateDirty();
+                }
+            }
+        })
+    );
+    disposers.push(
+        shell.on(`${pluginId}:run-command`, (rawPayload) => {
+            if (lifecycleSignal.aborted || !state.windowId) {
+                return;
+            }
+            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
+            if (payload?.targetWindowId === state.windowId && typeof payload?.commandId === "string") {
+                onRunForwardedCommand?.(payload.commandId);
+            }
+        })
+    );
+}
+
+/**
  * @typedef {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
  *   lifecycleSignal: AbortSignal,
+ *   onRunForwardedCommand?: (commandId: string) => void,
+ *   onSiblingWindowClosed?: () => void,
  *   pluginId: string,
  *   renderChromeOnly: () => void,
  *   shell: ShellPluginApi,

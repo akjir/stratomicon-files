@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context menu item builders and Folio/Norton Commander keyboard shortcut catalog
+ * Context menu item builders and Folio-aligned keyboard shortcut catalog
  * for `stratomicon-files`.
  */
 
@@ -26,8 +26,6 @@ const SHORTCUTS_CATALOG = Object.freeze(
                 { description: "Search this folder and below", keys: ["/"] },
                 { description: "Search by extension, alone or after a name", keys: ["/"], note: "ext:jpg,png" },
                 { description: "Jump to matching name", keys: [], note: "type characters" },
-                { description: "Switch active split pane", keys: ["Tab", "/", "Shift", "Tab"] },
-                { description: "Next or previous tab", keys: ["Ctrl", "Tab", "/", "Ctrl", "Shift", "Tab"] },
             ],
             title: "MOVING AROUND",
         },
@@ -44,7 +42,7 @@ const SHORTCUTS_CATALOG = Object.freeze(
         {
             items: [
                 { description: "Copy, cut, paste", keys: ["Ctrl", "C", "/", "Ctrl", "X", "/", "Ctrl", "V"] },
-                { description: "Copy / move to opposite pane", keys: ["F5", "/", "F6"] },
+                { description: "Move or copy across windows", keys: ["Ctrl"], note: "drag items; hold Ctrl to copy" },
                 { description: "Copy selected path(s) as text", keys: ["Ctrl", "Shift", "C"] },
                 { description: "Rename", keys: ["F2"] },
                 { description: "Duplicate", keys: ["Ctrl", "Shift", "D"] },
@@ -62,11 +60,9 @@ const SHORTCUTS_CATALOG = Object.freeze(
         },
         {
             items: [
-                { description: "Toggle vertical dual-pane split", keys: ["Ctrl", "\\"] },
-                { description: "New tab / close tab", keys: ["Ctrl", "T", "/", "Ctrl", "W"] },
                 { description: "Cycle list, grid, and columns view", keys: ["Ctrl", "1", "/", "2", "/", "3"] },
                 { description: "Toggle hidden files", keys: ["Ctrl", "H"] },
-                { description: "Refresh current pane", keys: ["Ctrl", "R"] },
+                { description: "Refresh current window", keys: ["Ctrl", "R"] },
                 { description: "Keyboard shortcuts", keys: ["?"] },
             ],
             title: "VIEW",
@@ -76,7 +72,7 @@ const SHORTCUTS_CATALOG = Object.freeze(
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
 
 /**
- * Builds the context menu when right-clicking empty space inside a directory pane.
+ * Builds the context menu when right-clicking empty space inside a directory window.
  * @param {{
  *   actions: MenuActionHandlers,
  *   canOpenTerminal?: boolean,
@@ -85,8 +81,6 @@ const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
  *   capabilities?: import("./fs_adapter.js").ExplorerCapabilities,
  *   clipboard?: ClipboardMenuState,
  *   currentDirPath?: string | null,
- *   isSplit: boolean,
- *   paneId: ViewportPaneId,
  *   showHidden: boolean,
  * }} options Menu state and callbacks.
  * @returns {Array<ContextMenuItem>}
@@ -100,8 +94,6 @@ export function buildEmptyPaneContextMenu(options) {
         capabilities,
         clipboard,
         currentDirPath = null,
-        isSplit,
-        paneId,
         showHidden,
     } = options;
     const hasDirTarget = typeof currentDirPath === "string";
@@ -113,21 +105,21 @@ export function buildEmptyPaneContextMenu(options) {
             disabled: !canMutateDir,
             icon: "folder-plus",
             label: "New folder",
-            onSelect: () => actions.createFolder(paneId),
+            onSelect: () => actions.createFolder(),
             shortcut: "Ctrl+Shift+N",
         },
         {
             disabled: !canMutateDir,
             icon: "file-plus",
             label: "New file",
-            onSelect: () => actions.createFile(paneId),
+            onSelect: () => actions.createFile(),
             shortcut: "Ctrl+Alt+N",
         },
         {
             disabled: !pasteAllowed,
             icon: "paste",
             label: "Paste",
-            onSelect: () => actions.paste(paneId),
+            onSelect: () => actions.paste(),
             shortcut: "Ctrl+V",
         },
     ];
@@ -145,10 +137,9 @@ export function buildEmptyPaneContextMenu(options) {
     items.push(
         { type: "separator" },
         {
-            icon: "split-vertical",
-            label: isSplit ? "Close split pane" : "Split right",
-            onSelect: () => actions.toggleSplit(),
-            shortcut: "Ctrl+\\",
+            icon: "plus",
+            label: "Open in new window",
+            onSelect: () => actions.openInNewWindow(hasDirTarget ? currentDirPath : null),
         },
         {
             checked: showHidden,
@@ -158,7 +149,7 @@ export function buildEmptyPaneContextMenu(options) {
         {
             icon: "refresh",
             label: "Refresh",
-            onSelect: () => actions.refreshPane(paneId),
+            onSelect: () => actions.refreshPane(),
             shortcut: "Ctrl+R",
         }
     );
@@ -193,7 +184,7 @@ export function buildShortcutsCatalog() {
 }
 
 /**
- * Builds the sidebar place context menu matching Folio screenshot `10-49-09` (`Rename...`, `Hide`, `Trash`).
+ * Builds the sidebar place context menu matching Folio (`Open in new window`, `Rename...`, `Hide`, `Trash`).
  * @param {SystemPlaceEntry} place Sidebar place descriptor.
  * @param {SidebarPlaceMenuOptions} options Place menu state.
  * @returns {Array<ContextMenuItem>}
@@ -203,12 +194,9 @@ export function buildSidebarPlaceContextMenu(place, options) {
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
-            label: "Open in new tab",
-            onSelect: () => actions.openInNewTab(place.path),
-        },
-        {
-            label: "Open in opposite pane",
-            onSelect: () => actions.openInOppositePane(place.path),
+            icon: "plus",
+            label: "Open in new window",
+            onSelect: () => actions.openInNewWindow(place.path),
         },
     ];
     const managementItems = buildSidebarManagementItems(place, options);
@@ -219,78 +207,20 @@ export function buildSidebarPlaceContextMenu(place, options) {
 }
 
 /**
- * Builds the Shell Titlebar tab context menu supporting split, cross-pane move, and close actions.
- * @param {ViewportPaneId} paneId Owning pane identifier.
- * @param {string} tabId Target tab identifier.
- * @param {{
- *   actions: MenuActionHandlers,
- *   isSplit: boolean,
- *   tabCount: number,
- * }} options Tab state and handlers.
- * @returns {Array<ContextMenuItem>}
- */
-export function buildTabContextMenu(paneId, tabId, options) {
-    const { actions, isSplit, tabCount } = options;
-    /** @type {Array<ContextMenuItem>} */
-    const items = [
-        {
-            label: "New tab",
-            onSelect: () => actions.newTab(paneId),
-            shortcut: "Ctrl+T",
-        },
-        { type: "separator" },
-    ];
-    if (!isSplit) {
-        items.push({
-            icon: "split-vertical",
-            label: "Split right",
-            onSelect: () => actions.splitFromTab(paneId, tabId),
-            shortcut: "Ctrl+\\",
-        });
-    } else {
-        const targetPane = paneId === "left" ? "right" : "left";
-        items.push(
-            {
-                label: targetPane === "right" ? "Move to right pane" : "Move to left pane",
-                onSelect: () => actions.moveTabToPane(paneId, tabId, targetPane),
-            },
-            {
-                label: "Close pane",
-                onSelect: () => actions.closeSplitPane(paneId),
-            }
-        );
-    }
-    items.push(
-        { type: "separator" },
-        {
-            label: "Close tab",
-            onSelect: () => actions.closeTab(paneId, tabId),
-            shortcut: "Ctrl+W",
-        },
-        {
-            disabled: tabCount <= 1,
-            label: "Close other tabs",
-            onSelect: () => actions.closeOtherTabs(paneId, tabId),
-        }
-    );
-    return items;
-}
-
-/**
  * Builds the trailing Compress, platform-specific executable/terminal, Reveal, and Trash/Delete items.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked file or folder entry.
  * @param {EntryMenuOptions} options Entry menu options.
  * @returns {Array<ContextMenuItem>}
  */
 function buildArchiveAndRevealItems(entry, options) {
-    const { actions, capabilities, paneId, selectedEntries } = options;
+    const { actions, capabilities, selectedEntries } = options;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         { type: "separator" },
         {
             disabled: !capabilities.canCompress || selectedEntries.length === 0,
             label: "Compress",
-            onSelect: () => actions.compressEntries(paneId, selectedEntries),
+            onSelect: () => actions.compressEntries(selectedEntries),
         },
     ];
     if (entry.isDir) {
@@ -305,7 +235,7 @@ function buildArchiveAndRevealItems(entry, options) {
             checked: entry.isExecutable,
             disabled: !capabilities.canChmod || entry.isSymlink,
             label: entry.isExecutable ? "Remove executable" : "Make executable",
-            onSelect: () => actions.toggleExecutable(paneId, entry),
+            onSelect: () => actions.toggleExecutable(entry),
         });
     }
     if (capabilities.canReveal) {
@@ -314,7 +244,7 @@ function buildArchiveAndRevealItems(entry, options) {
             onSelect: () => actions.revealInExplorer(entry),
         });
     }
-    items.push({ type: "separator" }, buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions));
+    items.push({ type: "separator" }, buildDeleteMenuItem(selectedEntries, capabilities, actions));
     return items;
 }
 
@@ -341,19 +271,18 @@ function buildCopyPathItem(entry, selectedEntries, actions) {
 
 /**
  * Chooses Trash vs Permanent Delete item depending on active host capabilities.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active adapter capabilities.
  * @param {MenuActionHandlers} actions Menu action handlers.
  * @returns {ContextMenuItem}
  */
-function buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions) {
+function buildDeleteMenuItem(selectedEntries, capabilities, actions) {
     if (capabilities.canTrash) {
         return {
             danger: true,
             disabled: selectedEntries.length === 0,
             label: "Trash",
-            onSelect: () => actions.trashEntries(paneId, selectedEntries),
+            onSelect: () => actions.trashEntries(selectedEntries),
             shortcut: "Delete",
         };
     }
@@ -365,7 +294,7 @@ function buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions) {
         danger: true,
         disabled: !canDelete,
         label: "Delete...",
-        onSelect: () => actions.deleteEntriesPermanently(paneId, selectedEntries),
+        onSelect: () => actions.deleteEntriesPermanently(selectedEntries),
         shortcut: "Shift+Delete",
     };
 }
@@ -378,20 +307,20 @@ function buildDeleteMenuItem(paneId, selectedEntries, capabilities, actions) {
  * @returns {Array<ContextMenuItem>}
  */
 function buildEditClipboardItems(entry, options, flags) {
-    const { actions, canPaste, capabilities, clipboard, paneId, selectedEntries } = options;
+    const { actions, canPaste, capabilities, clipboard, selectedEntries } = options;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         { type: "separator" },
         {
             disabled: !capabilities.canWrite || selectedEntries.length > 1,
             label: "Rename...",
-            onSelect: () => actions.renameEntry(paneId, entry),
+            onSelect: () => actions.renameEntry(entry),
             shortcut: "F2",
         },
         {
             disabled: !flags.canCopySelection,
             label: "Duplicate",
-            onSelect: () => actions.duplicateEntries(paneId, selectedEntries),
+            onSelect: () => actions.duplicateEntries(selectedEntries),
             shortcut: "Ctrl+Shift+D",
         },
         {
@@ -412,7 +341,7 @@ function buildEditClipboardItems(entry, options, flags) {
         items.push({
             disabled: !pasteAllowed,
             label: "Paste into folder",
-            onSelect: () => actions.pasteIntoFolder(paneId, entry.path),
+            onSelect: () => actions.pasteIntoFolder(entry.path),
         });
     }
     items.push(buildCopyPathItem(entry, selectedEntries, actions));
@@ -426,7 +355,7 @@ function buildEditClipboardItems(entry, options, flags) {
  * @returns {Array<ContextMenuItem>}
  */
 function buildFileEntryMenu(entry, options) {
-    const { actions, capabilities, openWithApps, paneId, selectedEntries } = options;
+    const { actions, capabilities, openWithApps, selectedEntries } = options;
     const defaultApp = openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
     const isVaultMode = capabilities.mode === "vault";
     const useFileHandling = options.useFileHandling === true || isVaultMode;
@@ -444,7 +373,7 @@ function buildFileEntryMenu(entry, options) {
         {
             disabled: openDisabled,
             label: openLabel,
-            onSelect: () => actions.openEntry(paneId, entry, useFileHandling ? null : (defaultApp?.id ?? null)),
+            onSelect: () => actions.openEntry(entry, useFileHandling ? null : (defaultApp?.id ?? null)),
             shortcut: "↵",
         },
     ];
@@ -460,7 +389,7 @@ function buildFileEntryMenu(entry, options) {
             children: openWithApps.map((app) => ({
                 disabled: openWithDisabled,
                 label: app.isDefault ? `${app.name} (default)` : app.name,
-                onSelect: () => actions.openEntry(paneId, entry, app.id),
+                onSelect: () => actions.openEntry(entry, app.id),
             })),
             disabled: openWithDisabled,
             label: "Open with",
@@ -470,43 +399,39 @@ function buildFileEntryMenu(entry, options) {
         ...buildRevealContainingFolderItems(entry, options),
         {
             label: "Preview",
-            onSelect: () => actions.previewEntry(paneId, entry),
+            onSelect: () => actions.previewEntry(entry),
             shortcut: "Space",
         },
         ...buildEditClipboardItems(entry, options, flags),
-        ...buildSplitTransferItems(options, flags),
         ...buildArchiveAndRevealItems(entry, options)
     );
     return items;
 }
 
 /**
- * Builds the folder context menu matching Folio screenshot `10-48-15`.
+ * Builds the folder context menu matching Folio (`Open folder`, `Open in new window`, `Preview`, `Pin`, etc.).
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Folder entry.
  * @param {EntryMenuOptions} options Menu options.
  * @returns {Array<ContextMenuItem>}
  */
 function buildFolderEntryMenu(entry, options) {
-    const { actions, capabilities, isPinned, isSplit, paneId, selectedEntries } = options;
+    const { actions, capabilities, isPinned, selectedEntries } = options;
     const flags = resolveSelectionCapabilities(entry, selectedEntries, capabilities);
     return [
         {
             label: "Open folder",
-            onSelect: () => actions.openEntry(paneId, entry, null),
+            onSelect: () => actions.openEntry(entry, null),
             shortcut: "↵",
         },
         {
-            label: "Open in new tab",
-            onSelect: () => actions.openInNewTab(entry.path),
-        },
-        {
-            label: isSplit ? "Open in opposite pane" : "Open to the right",
-            onSelect: () => actions.openInOppositePane(entry.path),
+            icon: "plus",
+            label: "Open in new window",
+            onSelect: () => actions.openInNewWindow(entry.path),
         },
         ...buildRevealContainingFolderItems(entry, options),
         {
             label: "Preview",
-            onSelect: () => actions.previewEntry(paneId, entry),
+            onSelect: () => actions.previewEntry(entry),
             shortcut: "Space",
         },
         {
@@ -515,7 +440,6 @@ function buildFolderEntryMenu(entry, options) {
             shortcut: "Ctrl+P",
         },
         ...buildEditClipboardItems(entry, options, flags),
-        ...buildSplitTransferItems(options, flags),
         ...buildArchiveAndRevealItems(entry, options),
     ];
 }
@@ -527,7 +451,7 @@ function buildFolderEntryMenu(entry, options) {
  * @returns {Array<ContextMenuItem>}
  */
 function buildRevealContainingFolderItems(entry, options) {
-    const { actions, capabilities, paneId, showRevealContainingFolder } = options;
+    const { actions, capabilities, showRevealContainingFolder } = options;
     if (
         showRevealContainingFolder !== true ||
         typeof actions.openContainingFolder !== "function" ||
@@ -542,7 +466,7 @@ function buildRevealContainingFolderItems(entry, options) {
     return [
         {
             label: "Open containing folder",
-            onSelect: () => actions.openContainingFolder?.(paneId, entry),
+            onSelect: () => actions.openContainingFolder?.(entry),
         },
     ];
 }
@@ -578,56 +502,28 @@ function buildSidebarManagementItems(place, options) {
 }
 
 /**
- * Builds Norton Commander split-pane transfer items (`F5` / `F6`) when dual-pane split is open.
- * @param {EntryMenuOptions} options Entry menu options.
- * @param {{ canCopySelection: boolean, canCutOrMoveSelection: boolean }} flags Selection capability gates.
- * @returns {Array<ContextMenuItem>}
- */
-function buildSplitTransferItems(options, flags) {
-    const { actions, isSplit, paneId } = options;
-    if (!isSplit) {
-        return [];
-    }
-    return [
-        { type: "separator" },
-        {
-            disabled: !flags.canCopySelection,
-            label: "Copy to opposite pane",
-            onSelect: () => actions.copyToOppositePane(paneId),
-            shortcut: "F5",
-        },
-        {
-            disabled: !flags.canCutOrMoveSelection,
-            label: "Move to opposite pane",
-            onSelect: () => actions.moveToOppositePane(paneId),
-            shortcut: "F6",
-        },
-    ];
-}
-
-/**
  * Builds the Trash view entry menu matching Folio screenshot `10-49-02`.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Trashed entry.
  * @param {EntryMenuOptions} options Menu options.
  * @returns {Array<ContextMenuItem>}
  */
 function buildTrashEntryMenu(entry, options) {
-    const { actions, capabilities, paneId, selectedEntries } = options;
+    const { actions, capabilities, selectedEntries } = options;
     return [
         {
             disabled: !capabilities.canTrash || selectedEntries.length === 0,
             label: "Restore",
-            onSelect: () => actions.restoreTrashEntries(paneId, selectedEntries),
+            onSelect: () => actions.restoreTrashEntries(selectedEntries),
         },
         {
             disabled: !capabilities.canTrash,
             label: "Empty Trash...",
-            onSelect: () => actions.emptyTrash(paneId),
+            onSelect: () => actions.emptyTrash(),
         },
         { type: "separator" },
         {
             label: "Preview",
-            onSelect: () => actions.previewEntry(paneId, entry),
+            onSelect: () => actions.previewEntry(entry),
             shortcut: "Space",
         },
         { type: "separator" },
@@ -741,43 +637,33 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
 
 /**
  * @typedef {{
- *   closeOtherTabs: (paneId: ViewportPaneId, tabId: string) => void,
- *   closeSplitPane: (paneId: ViewportPaneId) => void,
- *   closeTab: (paneId: ViewportPaneId, tabId: string) => void,
- *   compressEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
+ *   compressEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   copyPath: (entryOrEntries: import("./fs_adapter.js").ExplorerEntry | ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   copyToClipboard: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
- *   copyToOppositePane: (paneId: ViewportPaneId) => void,
- *   createFile: (paneId: ViewportPaneId) => void,
- *   createFolder: (paneId: ViewportPaneId) => void,
+ *   createFile: () => void,
+ *   createFolder: () => void,
  *   cutToClipboard: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
- *   deleteEntriesPermanently: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
- *   duplicateEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
- *   emptyTrash: (paneId: ViewportPaneId) => void,
+ *   deleteEntriesPermanently: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
+ *   duplicateEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
+ *   emptyTrash: () => void,
  *   hidePlace: (path: string) => void,
- *   moveTabToPane: (sourcePaneId: ViewportPaneId, tabId: string, targetPaneId: ViewportPaneId) => void,
- *   moveToOppositePane: (paneId: ViewportPaneId) => void,
- *   newTab: (paneId: ViewportPaneId) => void,
- *   openContainingFolder?: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry) => void,
- *   openEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry, appId: string | null) => void,
+ *   openContainingFolder?: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
+ *   openEntry: (entry: import("./fs_adapter.js").ExplorerEntry, appId: string | null) => void,
  *   openEntryExternally?: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
- *   openInNewTab: (path: string) => void,
- *   openInOppositePane: (path: string) => void,
+ *   openInNewWindow: (path?: string | null) => void,
  *   openTerminal: (path: string) => void,
- *   paste: (paneId: ViewportPaneId) => void,
- *   pasteIntoFolder: (paneId: ViewportPaneId, targetDir: string) => void,
- *   previewEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry) => void,
- *   refreshPane: (paneId: ViewportPaneId) => void,
- *   renameEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry) => void,
+ *   paste: () => void,
+ *   pasteIntoFolder: (targetDir: string) => void,
+ *   previewEntry: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
+ *   refreshPane: () => void,
+ *   renameEntry: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   renamePlace: (place: SystemPlaceEntry) => void,
- *   restoreTrashEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
+ *   restoreTrashEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   revealInExplorer: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
- *   splitFromTab: (paneId: ViewportPaneId, tabId: string) => void,
- *   toggleExecutable: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry) => void,
+ *   toggleExecutable: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   togglePin: (path: string) => void,
  *   toggleShowHidden: () => void,
- *   toggleSplit: () => void,
- *   trashEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
+ *   trashEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   trashPlace: (place: SystemPlaceEntry) => void,
  * }} MenuActionHandlers
  */
@@ -789,10 +675,8 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
  *   clipboard?: ClipboardMenuState,
  *   isPinned: boolean,
- *   isSplit: boolean,
  *   isTrashView: boolean,
  *   openWithApps: ReadonlyArray<SystemAppInfo>,
- *   paneId: ViewportPaneId,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   showRevealContainingFolder?: boolean,
  *   useFileHandling?: boolean,

@@ -458,6 +458,10 @@ export function createMockPluginContext(options = {}) {
     const statusHistory = [];
     const logEntries = [];
     const movedFiles = [];
+    const movedFolders = [];
+    const copiedVaultFiles = [];
+    const deletedVaultFiles = [];
+    const deletedFolders = [];
     const renamedFolders = [];
     const createdFolders = [];
     const createdRawTextFiles = [];
@@ -482,9 +486,20 @@ export function createMockPluginContext(options = {}) {
     let registeredStateProvider = null;
     let storedHostState = options.initialHostState ?? null;
     let nextWindowNumber = 1;
-    /** @type {ActiveMockWindow | null} */
-    let activeWindow = null;
+    let nextTransferSessionNumber = 1;
+    /** @type {Map<string, any>} */
+    const mountedWindows = new Map();
+    /** @type {string | null} */
+    let activeWindowId = null;
+    /** @type {any} */
+    let activeTransferSession = null;
     let activeSettingsCleanup = null;
+    const getActiveWindowRecord = (targetWindowId = null) => {
+        if (typeof targetWindowId === "string" && mountedWindows.has(targetWindowId)) {
+            return mountedWindows.get(targetWindowId);
+        }
+        return activeWindowId !== null ? (mountedWindows.get(activeWindowId) ?? null) : null;
+    };
     const settingsHost = documentObject.createElement("div");
     settingsHost.setAttribute("data-mock-settings-host", "true");
     documentObject.body.appendChild(settingsHost);
@@ -535,25 +550,284 @@ export function createMockPluginContext(options = {}) {
         }
     };
 
-    const unmountWindow = () => {
-        if (!activeWindow) {
-            return;
+    const unmountSingleWindow = (targetWindowId) => {
+        const closing = mountedWindows.get(targetWindowId);
+        if (!closing) {
+            return false;
         }
-        const closing = activeWindow;
-        activeWindow = null;
+        mountedWindows.delete(targetWindowId);
+        if (activeWindowId === targetWindowId) {
+            const remainingIds = [...mountedWindows.keys()];
+            activeWindowId = remainingIds.length > 0 ? remainingIds[remainingIds.length - 1] : null;
+        }
         closing.abortController.abort();
         runCleanup(closing.mountCleanup);
         for (const cleanup of closing.drawerCleanups) {
             runCleanup(cleanup);
         }
         closing.drawerCleanups.length = 0;
+        closing.dropTargets.length = 0;
         closing.windowContainer.remove();
         closing.drawerHosts.left.remove();
         closing.drawerHosts.right.remove();
         closing.drawerHosts.bottom.remove();
-        registered.drawers.left.length = 0;
-        registered.drawers.right.length = 0;
-        registered.drawers.bottom.length = 0;
+        if (mountedWindows.size === 0) {
+            registered.drawers.left.length = 0;
+            registered.drawers.right.length = 0;
+            registered.drawers.bottom.length = 0;
+        }
+        return true;
+    };
+
+    const unmountWindow = (targetWindowId = null) => {
+        if (typeof targetWindowId === "string" && targetWindowId.length > 0) {
+            unmountSingleWindow(targetWindowId);
+            return;
+        }
+        for (const windowId of [...mountedWindows.keys()]) {
+            unmountSingleWindow(windowId);
+        }
+    };
+
+    const resolveRequestedEffect = (allowedEffects, ctrlKey) => {
+        const allowed = Array.isArray(allowedEffects) && allowedEffects.length > 0 ? allowedEffects : ["move"];
+        if (ctrlKey && allowed.includes("copy")) {
+            return "copy";
+        }
+        return allowed.includes("move") ? "move" : allowed[0];
+    };
+
+    const normalizeMockEvaluation = (raw, allowedEffects, requestedEffect) => {
+        if (raw === true) {
+            return { accepted: true, effect: requestedEffect, label: null };
+        }
+        if (raw && typeof raw === "object" && raw.accepted) {
+            const effect =
+                raw.effect === "copy" || raw.effect === "move"
+                    ? raw.effect
+                    : requestedEffect;
+            return {
+                accepted: allowedEffects.includes(effect),
+                effect: allowedEffects.includes(effect) ? effect : "none",
+                label: typeof raw.label === "string" ? raw.label : null,
+            };
+        }
+        return { accepted: false, effect: "none", label: null };
+    };
+
+    const findMatchingDropTarget = (windowRecord, offeredTypes) => {
+        if (!windowRecord || !Array.isArray(offeredTypes) || offeredTypes.length === 0) {
+            return null;
+        }
+        for (const target of windowRecord.dropTargets) {
+            if (Array.isArray(target.accepts) && offeredTypes.some((type) => target.accepts.includes(type))) {
+                return target;
+            }
+        }
+        return null;
+    };
+
+    const buildMockOffer = (session, targetWindowId, coords = {}) => {
+        const localX = Number.isFinite(coords.localX) ? coords.localX : 10;
+        const localY = Number.isFinite(coords.localY) ? coords.localY : 10;
+        const allowedEffects = Array.isArray(session.spec.allowedEffects)
+            ? session.spec.allowedEffects
+            : ["move"];
+        const requestedEffect = resolveRequestedEffect(allowedEffects, Boolean(coords.ctrlKey));
+        const isSamePlugin = session.sourcePluginId === pluginDescriptor.id;
+        const isSameWindow = session.sourceWindowId === targetWindowId;
+        return Object.freeze({
+            allowedEffects,
+            clientX: localX,
+            clientY: localY,
+            hints: session.spec.hints ?? {},
+            isSamePlugin,
+            isSameWindow,
+            itemCount: Number.isInteger(session.spec.itemCount) ? session.spec.itemCount : 1,
+            localX,
+            localY,
+            requestedEffect,
+            ...(isSamePlugin && session.spec.samePluginMeta !== undefined
+                ? { samePluginMeta: session.spec.samePluginMeta }
+                : {}),
+            sessionId: session.sessionId,
+            sourcePluginId: session.sourcePluginId,
+            sourceWindowId: session.sourceWindowId,
+            types: [...(session.spec.types ?? [])],
+        });
+    };
+
+    const leaveTransferTarget = (targetWindowId = null) => {
+        const windowId = targetWindowId ?? activeTransferSession?.hoveredWindowId ?? null;
+        if (!windowId) {
+            return;
+        }
+        const windowRecord = mountedWindows.get(windowId);
+        if (windowRecord) {
+            for (const target of windowRecord.dropTargets) {
+                target.onDragLeave?.();
+            }
+        }
+        if (activeTransferSession && activeTransferSession.hoveredWindowId === windowId) {
+            activeTransferSession.hoveredWindowId = null;
+        }
+    };
+
+    const cancelTransfer = () => {
+        if (!activeTransferSession) {
+            return null;
+        }
+        const session = activeTransferSession;
+        leaveTransferTarget(session.hoveredWindowId);
+        activeTransferSession = null;
+        const result = Object.freeze({
+            accepted: false,
+            cancelled: true,
+            effect: "none",
+            targetWindowId: null,
+        });
+        session.resolve(result);
+        return result;
+    };
+
+    const hoverTransfer = (targetWindowId, coords = {}) => {
+        if (!activeTransferSession) {
+            throw new Error("No active mock transfer drag session.");
+        }
+        const session = activeTransferSession;
+        const windowRecord = mountedWindows.get(targetWindowId);
+        if (session.hoveredWindowId && session.hoveredWindowId !== targetWindowId) {
+            leaveTransferTarget(session.hoveredWindowId);
+        }
+        session.hoveredWindowId = targetWindowId;
+        const target = findMatchingDropTarget(windowRecord, session.spec.types);
+        if (!target) {
+            return { accepted: false, effect: "none", label: null };
+        }
+        const offer = buildMockOffer(session, targetWindowId, coords);
+        const raw = target.onDragOver(offer);
+        return normalizeMockEvaluation(raw, offer.allowedEffects, offer.requestedEffect);
+    };
+
+    const dropTransfer = async (targetWindowId, coords = {}) => {
+        if (!activeTransferSession) {
+            throw new Error("No active mock transfer drag session.");
+        }
+        const session = activeTransferSession;
+        const windowRecord = mountedWindows.get(targetWindowId);
+        const target = findMatchingDropTarget(windowRecord, session.spec.types);
+        let settledResult = Object.freeze({
+            accepted: false,
+            cancelled: false,
+            effect: "none",
+            targetWindowId: null,
+        });
+        if (target) {
+            const offer = buildMockOffer(session, targetWindowId, coords);
+            const evaluation = normalizeMockEvaluation(
+                target.onDragOver(offer),
+                offer.allowedEffects,
+                offer.requestedEffect
+            );
+            if (evaluation.accepted) {
+                const transferPayload = Object.freeze({
+                    ...offer,
+                    effect: evaluation.effect,
+                    payload: session.spec.payload,
+                });
+                const commitResult = await target.onDrop(transferPayload);
+                if (commitResult && commitResult.accepted) {
+                    settledResult = Object.freeze({
+                        accepted: true,
+                        cancelled: false,
+                        effect: commitResult.effect === "copy" ? "copy" : evaluation.effect,
+                        targetWindowId,
+                    });
+                }
+            }
+        }
+        leaveTransferTarget(session.hoveredWindowId);
+        activeTransferSession = null;
+        session.resolve(settledResult);
+        return settledResult;
+    };
+
+    const dispatchExternalTransferHover = (targetWindowId, offerOverrides = {}) => {
+        const windowRecord = getActiveWindowRecord(targetWindowId);
+        const types = Array.isArray(offerOverrides.types)
+            ? offerOverrides.types
+            : ["stratomicon/vault-files"];
+        const target = findMatchingDropTarget(windowRecord, types);
+        if (!target) {
+            return { accepted: false, effect: "none", label: null };
+        }
+        const allowedEffects = Array.isArray(offerOverrides.allowedEffects)
+            ? offerOverrides.allowedEffects
+            : ["move"];
+        const requestedEffect =
+            offerOverrides.requestedEffect ??
+            resolveRequestedEffect(allowedEffects, Boolean(offerOverrides.ctrlKey));
+        const offer = Object.freeze({
+            allowedEffects,
+            clientX: offerOverrides.localX ?? 10,
+            clientY: offerOverrides.localY ?? 10,
+            hints: offerOverrides.hints ?? { kinds: ["file"] },
+            isSamePlugin: Boolean(offerOverrides.isSamePlugin),
+            isSameWindow: Boolean(offerOverrides.isSameWindow),
+            itemCount: offerOverrides.itemCount ?? 1,
+            localX: offerOverrides.localX ?? 10,
+            localY: offerOverrides.localY ?? 10,
+            requestedEffect,
+            sessionId: offerOverrides.sessionId ?? `ext-session-${nextTransferSessionNumber++}`,
+            sourcePluginId: offerOverrides.sourcePluginId ?? "app-docs",
+            sourceWindowId: offerOverrides.sourceWindowId ?? "win-app-docs-1",
+            types,
+        });
+        return normalizeMockEvaluation(target.onDragOver(offer), allowedEffects, requestedEffect);
+    };
+
+    const dispatchExternalTransferDrop = async (targetWindowId, transferOverrides = {}) => {
+        const windowRecord = getActiveWindowRecord(targetWindowId);
+        const types = Array.isArray(transferOverrides.types)
+            ? transferOverrides.types
+            : ["stratomicon/vault-files"];
+        const target = findMatchingDropTarget(windowRecord, types);
+        if (!target) {
+            return { accepted: false, effect: "none" };
+        }
+        const allowedEffects = Array.isArray(transferOverrides.allowedEffects)
+            ? transferOverrides.allowedEffects
+            : ["move"];
+        const requestedEffect =
+            transferOverrides.requestedEffect ??
+            resolveRequestedEffect(allowedEffects, Boolean(transferOverrides.ctrlKey));
+        const offer = Object.freeze({
+            allowedEffects,
+            clientX: transferOverrides.localX ?? 10,
+            clientY: transferOverrides.localY ?? 10,
+            hints: transferOverrides.hints ?? { kinds: ["file"] },
+            isSamePlugin: Boolean(transferOverrides.isSamePlugin),
+            isSameWindow: Boolean(transferOverrides.isSameWindow),
+            itemCount: transferOverrides.itemCount ?? 1,
+            localX: transferOverrides.localX ?? 10,
+            localY: transferOverrides.localY ?? 10,
+            requestedEffect,
+            sessionId: transferOverrides.sessionId ?? `ext-session-${nextTransferSessionNumber++}`,
+            sourcePluginId: transferOverrides.sourcePluginId ?? "app-docs",
+            sourceWindowId: transferOverrides.sourceWindowId ?? "win-app-docs-1",
+            types,
+        });
+        const evaluation = normalizeMockEvaluation(target.onDragOver(offer), allowedEffects, requestedEffect);
+        if (!evaluation.accepted) {
+            return { accepted: false, effect: "none" };
+        }
+        return target.onDrop(
+            Object.freeze({
+                ...offer,
+                effect: transferOverrides.effect ?? evaluation.effect,
+                payload: transferOverrides.payload ?? { entries: [] },
+            })
+        );
     };
 
     const mountWindow = (mountOptions = {}) => {
@@ -564,8 +838,15 @@ export function createMockPluginContext(options = {}) {
         if (!typeSpec) {
             throw new Error("No registered window type found for mock mountWindow().");
         }
-        unmountWindow();
-        const windowId = mountOptions.windowId ?? `win-${nextWindowNumber++}`;
+        if (mountOptions.replace === true) {
+            unmountWindow();
+        }
+        let windowId = mountOptions.windowId ?? null;
+        if (!windowId) {
+            do {
+                windowId = `win-${nextWindowNumber++}`;
+            } while (mountedWindows.has(windowId));
+        }
         const abortController = new AbortController();
         const windowContainer = documentObject.createElement("div");
         windowContainer.setAttribute("data-mock-window-id", windowId);
@@ -580,6 +861,7 @@ export function createMockPluginContext(options = {}) {
         documentObject.body.append(drawerHosts.left, windowContainer, drawerHosts.right, drawerHosts.bottom);
 
         const drawerCleanups = [];
+        const dropTargets = [];
         const externalDropHandlers = new Set();
         const captureCloseHandlers = new Set();
         const beforeCloseGuards = new Set();
@@ -600,11 +882,14 @@ export function createMockPluginContext(options = {}) {
         const windowShell = Object.freeze({
             activateDrawerView() {},
             async close() {
-                unmountWindow();
-                return true;
+                return unmountSingleWindow(windowId);
             },
             async focus() {
-                return true;
+                if (mountedWindows.has(windowId)) {
+                    activeWindowId = windowId;
+                    return true;
+                }
+                return false;
             },
             getMetrics() {
                 return {
@@ -648,6 +933,15 @@ export function createMockPluginContext(options = {}) {
                     cleanup = null;
                 };
             },
+            registerDropTarget(spec) {
+                dropTargets.push(spec);
+                return () => {
+                    const index = dropTargets.indexOf(spec);
+                    if (index >= 0) {
+                        dropTargets.splice(index, 1);
+                    }
+                };
+            },
             setDirty(dirty) {
                 headerState.dirty = Boolean(dirty);
             },
@@ -669,34 +963,59 @@ export function createMockPluginContext(options = {}) {
             setTitle(title) {
                 headerState.title = String(title ?? "");
             },
+            startDrag(pointerEvent, spec) {
+                if (activeTransferSession) {
+                    cancelTransfer();
+                }
+                return new Promise((resolve) => {
+                    activeTransferSession = {
+                        hoveredWindowId: null,
+                        pointerEvent,
+                        resolve,
+                        sessionId: `transfer-${nextTransferSessionNumber++}`,
+                        sourcePluginId: pluginDescriptor.id,
+                        sourceWindowId: windowId,
+                        spec,
+                    };
+                });
+            },
         });
 
-        const mountCleanup =
-            typeSpec.mount(
-                Object.freeze({
-                    container: windowContainer,
-                    launchParams: mountOptions.launchParams ?? null,
-                    restoredState: mountOptions.restoredState ?? null,
-                    signal: abortController.signal,
-                    windowId,
-                    windowShell,
-                    workspaceId: mountOptions.workspaceId ?? 1,
-                })
-            ) ?? null;
-
-        activeWindow = {
+        const windowRecord = {
             abortController,
             beforeCloseGuards,
             captureCloseHandlers,
             drawerCleanups,
             drawerHosts,
+            dropTargets,
             externalDropHandlers,
             headerState,
-            mountCleanup,
+            mountCleanup: null,
             windowContainer,
             windowId,
             windowShell,
         };
+        mountedWindows.set(windowId, windowRecord);
+        activeWindowId = windowId;
+
+        try {
+            windowRecord.mountCleanup =
+                typeSpec.mount(
+                    Object.freeze({
+                        container: windowContainer,
+                        launchParams: mountOptions.launchParams ?? null,
+                        restoredState: mountOptions.restoredState ?? null,
+                        signal: abortController.signal,
+                        windowId,
+                        windowShell,
+                        workspaceId: mountOptions.workspaceId ?? 1,
+                    })
+                ) ?? null;
+        } catch (error) {
+            unmountSingleWindow(windowId);
+            throw error;
+        }
+
         return {
             captureCloseState() {
                 let captured = null;
@@ -708,8 +1027,10 @@ export function createMockPluginContext(options = {}) {
                 }
                 return captured;
             },
-            close: unmountWindow,
+            close: () => unmountSingleWindow(windowId),
             drawerHosts,
+            dropTargets,
+            getPaneRoot: () => windowContainer.querySelector('[data-sf-pane="main"]'),
             headerState,
             windowContainer,
             windowId,
@@ -739,11 +1060,7 @@ export function createMockPluginContext(options = {}) {
             return true;
         },
         async closeWindow(windowId) {
-            if (activeWindow && activeWindow.windowId === windowId) {
-                unmountWindow();
-                return true;
-            }
-            return false;
+            return unmountSingleWindow(windowId);
         },
         createIcon(iconName, extraClass = "") {
             const icon = documentObject.createElement("span");
@@ -757,27 +1074,25 @@ export function createMockPluginContext(options = {}) {
             }
             emitEvent(eventName, payload);
         },
-        async focusWindow() {
+        async focusWindow(windowId) {
+            if (typeof windowId === "string" && mountedWindows.has(windowId)) {
+                activeWindowId = windowId;
+            }
             return true;
         },
         async getFocusedWindowId() {
-            return activeWindow?.windowId ?? null;
+            return activeWindowId;
         },
         async getOpenWindows() {
-            if (!activeWindow) {
-                return [];
-            }
-            return [
-                {
-                    dirty: activeWindow.headerState.dirty,
-                    icon: activeWindow.headerState.icon,
-                    pluginId: pluginDescriptor.id,
-                    title: activeWindow.headerState.title,
-                    typeId: `${pluginDescriptor.id}:files-browser`,
-                    windowId: activeWindow.windowId,
-                    workspaceId: 1,
-                },
-            ];
+            return [...mountedWindows.values()].map((win) => ({
+                dirty: win.headerState.dirty,
+                icon: win.headerState.icon,
+                pluginId: pluginDescriptor.id,
+                title: win.headerState.title,
+                typeId: `${pluginDescriptor.id}:files-browser`,
+                windowId: win.windowId,
+                workspaceId: 1,
+            }));
         },
         async getPlatformCapabilities() {
             return { ...platformCapabilities };
@@ -999,6 +1314,71 @@ export function createMockPluginContext(options = {}) {
             };
         },
     };
+    if (options.enableVaultFilesV3) {
+        filesApi.copyVaultFile = async (sourcePath, destinationPath) => {
+            copiedVaultFiles.push({ destinationPath, sourcePath });
+            const content = vaultContents.get(sourcePath) ?? "";
+            vaultContents.set(destinationPath, content);
+            const existing = currentFiles.find((entry) => entry.relativePath === destinationPath);
+            if (!existing) {
+                currentFiles.push({
+                    documentId: null,
+                    fileName: destinationPath.split("/").pop() ?? destinationPath,
+                    isNom: destinationPath.endsWith(".nom"),
+                    relativePath: destinationPath,
+                    sizeBytes: Buffer.byteLength(content, "utf8"),
+                });
+            }
+            return {
+                fileName: destinationPath.split("/").pop() ?? destinationPath,
+                isNom: destinationPath.endsWith(".nom"),
+                newRelativePath: destinationPath,
+                oldRelativePath: sourcePath,
+                sizeBytes: Buffer.byteLength(content, "utf8"),
+            };
+        };
+        filesApi.deleteFolder = async (relativePath) => {
+            deletedFolders.push(relativePath);
+            currentFolders = currentFolders.filter(
+                (folder) => folder !== relativePath && !folder.startsWith(`${relativePath}/`)
+            );
+            currentFiles = currentFiles.filter((entry) => !entry.relativePath.startsWith(`${relativePath}/`));
+            return { folders: [...currentFolders] };
+        };
+        filesApi.deleteVaultFile = async (relativePath) => {
+            deletedVaultFiles.push(relativePath);
+            vaultContents.delete(relativePath);
+            currentFiles = currentFiles.filter((entry) => entry.relativePath !== relativePath);
+            return {};
+        };
+        filesApi.moveFolder = async (oldRelativePath, newRelativePath) => {
+            movedFolders.push({ newRelativePath, oldRelativePath });
+            currentFolders = currentFolders.map((folder) => {
+                if (folder === oldRelativePath) {
+                    return newRelativePath;
+                }
+                if (folder.startsWith(`${oldRelativePath}/`)) {
+                    return `${newRelativePath}${folder.slice(oldRelativePath.length)}`;
+                }
+                return folder;
+            });
+            currentFiles = currentFiles.map((entry) => {
+                if (entry.relativePath.startsWith(`${oldRelativePath}/`)) {
+                    return {
+                        ...entry,
+                        relativePath: `${newRelativePath}${entry.relativePath.slice(oldRelativePath.length)}`,
+                    };
+                }
+                return entry;
+            });
+            return {
+                folders: [...currentFolders],
+                movedDocumentCount: 0,
+                newRelativePath,
+                oldRelativePath,
+            };
+        };
+    }
 
     const config = {
         async get(_scope, key = null) {
@@ -1141,12 +1521,14 @@ export function createMockPluginContext(options = {}) {
     }
 
     return {
-        captureCloseState() {
-            if (!activeWindow) {
+        cancelTransfer,
+        captureCloseState(targetWindowId = null) {
+            const win = getActiveWindowRecord(targetWindowId);
+            if (!win) {
                 return null;
             }
             let captured = null;
-            for (const handler of activeWindow.captureCloseHandlers) {
+            for (const handler of win.captureCloseHandlers) {
                 const next = handler();
                 if (next !== undefined) {
                     captured = next;
@@ -1157,26 +1539,42 @@ export function createMockPluginContext(options = {}) {
         configStore,
         context: contextObject,
         copiedClipboard,
+        copiedVaultFiles,
         createdFolders,
         createdRawTextFiles,
         deletedDocuments,
+        deletedFolders,
+        deletedVaultFiles,
+        dispatchExternalTransferDrop,
+        dispatchExternalTransferHover,
+        dropTransfer,
         emitEvent,
         eventListeners,
-        getActiveWindow: () => activeWindow,
+        focusWindow(windowId) {
+            if (mountedWindows.has(windowId)) {
+                activeWindowId = windowId;
+            }
+        },
+        getActiveTransferDrag: () => activeTransferSession,
+        getActiveWindow: () => getActiveWindowRecord(null),
         getContextMenuRoot: () => documentObject.body.querySelector('[data-sf-context-menu="true"]'),
-        getDrawerHost: (side) => activeWindow?.drawerHosts?.[side] ?? null,
-        getHeaderState: () => activeWindow?.headerState ?? null,
+        getDrawerHost: (side, targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.drawerHosts?.[side] ?? null,
+        getHeaderState: (targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.headerState ?? null,
         getHostStateDirtyCount: () => hostStateDirtyCount,
-        getPaneRoot: (paneId) =>
-            activeWindow?.windowContainer?.querySelector(`[data-sf-pane="${paneId}"]`) ?? null,
+        getMountedWindows: () => [...mountedWindows.values()],
+        getPaneRoot: (targetWindowId = null) =>
+            getActiveWindowRecord(targetWindowId)?.windowContainer?.querySelector('[data-sf-pane="main"]') ?? null,
         getRegisteredStateProvider: () => registeredStateProvider,
         getSettingsClosedCount: () => settingsClosedCount,
         getStoredHostState: () => storedHostState,
-        getWindowContainer: () => activeWindow?.windowContainer ?? null,
+        getWindowContainer: (targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.windowContainer ?? null,
+        hoverTransfer,
+        leaveTransfer: leaveTransferTarget,
         logEntries,
         mountSettings,
         mountWindow,
         movedFiles,
+        movedFolders,
         openedExternally,
         openedVaultFiles,
         registered,
@@ -1207,11 +1605,12 @@ export function createMockPluginContext(options = {}) {
         settingsHost,
         spawnedWindows,
         statusHistory,
-        triggerExternalFileDrop(payload) {
-            if (!activeWindow) {
+        triggerExternalFileDrop(payload, targetWindowId = null) {
+            const win = getActiveWindowRecord(targetWindowId);
+            if (!win) {
                 return;
             }
-            for (const handler of activeWindow.externalDropHandlers) {
+            for (const handler of win.externalDropHandlers) {
                 handler(payload);
             }
         },

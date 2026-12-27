@@ -132,8 +132,8 @@ export function renderColumnsView(documentObject, ui, host, model, savedScroll) 
     disposePaneVirtualizer(host);
     const uiDom = ui.dom;
     const splitRoot = uiDom.createElement(documentObject, "div", { className: "sf-columns-view" });
-    const listColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": model.paneId, role: "listbox" }, className: "sf-columns-list" });
-    const detailColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-columns-inspector": model.paneId }, className: "sf-columns-detail" });
+    const listColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": "main", role: "listbox" }, className: "sf-columns-list" });
+    const detailColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-columns-inspector": "main" }, className: "sf-columns-detail" });
     const index = createContentDomIndex(splitRoot, "columns", model, listColumn, detailColumn);
     const inspectorState = {
         capabilities: model.capabilities,
@@ -162,7 +162,7 @@ export function renderColumnsView(documentObject, ui, host, model, savedScroll) 
  */
 export function renderGridView(documentObject, ui, host, model, nowMs, scrollContainer = host) {
     disposePaneVirtualizer(host);
-    const gridRoot = ui.dom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": model.paneId, role: "listbox" }, className: "sf-grid-view" });
+    const gridRoot = ui.dom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": "main", role: "listbox" }, className: "sf-grid-view" });
     const index = createContentDomIndex(gridRoot, "grid", model);
     const spec = { buildItemNode: buildGridTile, itemsContainer: gridRoot, nowMs, rootElement: gridRoot, scrollContainer };
     mountCollectionItems(documentObject, ui, host, index, model, spec);
@@ -181,7 +181,7 @@ export function renderListView(documentObject, ui, host, model, nowMs, scrollCon
     disposePaneVirtualizer(host);
     const uiDom = ui.dom;
     const listRoot = uiDom.createElement(documentObject, "div", { className: "sf-list-view" });
-    const itemsContainer = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": model.paneId, role: "listbox" }, className: "sf-list-items" });
+    const itemsContainer = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": "main", role: "listbox" }, className: "sf-list-items" });
     listRoot.append(buildListColumnHeader(documentObject, uiDom, model), itemsContainer);
     const index = createContentDomIndex(listRoot, "list", model);
     const spec = { buildItemNode: buildListRow, itemsContainer, nowMs, rootElement: listRoot, scrollContainer };
@@ -391,10 +391,9 @@ function buildGridTile(documentObject, uiDom, row, model, nowMs) {
 function buildItemElement(documentObject, uiDom, baseClass, entry, model) {
     const selected = model.selectedIds.has(entry.path);
     /** @type {Record<string, string>} */
-    const attrs = { "aria-selected": String(selected), "data-sf-entry-path": entry.path, "data-sf-pane-id": model.paneId, role: "option" };
+    const attrs = { "aria-selected": String(selected), "data-sf-entry-path": entry.path, role: "option" };
     if (entry.isDir && entry.trashId === null && model.location.kind !== "trash") {
         attrs["data-sf-drop-dir"] = entry.path;
-        attrs["data-sf-drop-pane"] = model.paneId;
     }
     const className = buildRowClassName(baseClass, selected, model.cursorId === entry.path, model.cutPaths.has(entry.path), entry.isHidden === true);
     return uiDom.createElement(documentObject, "div", { attrs, className });
@@ -419,7 +418,7 @@ function buildListColumnHeader(documentObject, uiDom, model) {
         const ariaSort = isActive ? (direction === "asc" ? "ascending" : "descending") : "none";
         const className = uiDom.composeClasses("sf-list-header-btn", column.alignRight && "sf-list-header-btn-right", isActive && "sf-list-header-btn-active");
         const button = uiDom.createElement(documentObject, "button", {
-            attrs: { "aria-sort": ariaSort, "data-sf-pane-id": model.paneId, "data-sf-sort-column": column.columnKey },
+            attrs: { "aria-sort": ariaSort, "data-sf-sort-column": column.columnKey },
             className,
             textContent: column.label,
             type: "button",
@@ -471,7 +470,7 @@ function buildListRowChevron(documentObject, uiDom, entry, expanded, model) {
     if (!entry.isDir || model.location.kind !== "directory" || hasActiveSearchQuery(model.searchQuery)) {
         return uiDom.createElement(documentObject, "span", { className: "sf-chevron-spacer" });
     }
-    const attrs = { "aria-expanded": String(expanded), "aria-label": expanded ? `Collapse ${entry.name}` : `Expand ${entry.name}`, "data-sf-expand-dir": entry.path, "data-sf-pane-id": model.paneId };
+    const attrs = { "aria-expanded": String(expanded), "aria-label": expanded ? `Collapse ${entry.name}` : `Expand ${entry.name}`, "data-sf-expand-dir": entry.path };
     const toggle = uiDom.createElement(documentObject, "button", { attrs, className: "sf-chevron-btn", type: "button" });
     toggle.appendChild(createUiIcon(documentObject, uiDom, expanded ? "chevron-down" : "chevron-right", "sf-chevron-icon", "sm"));
     return toggle;

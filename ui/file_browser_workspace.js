@@ -2,270 +2,114 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Plugin-owned dual-pane (`left`/`right`) workspace, per-pane tabs, back/forward history,
- * per-history-entry state, and JSON snapshot serialization/hydration for `stratomicon-files`.
+ * Single-window navigation history, per-history-entry focus state, and JSON snapshot
+ * serialization/hydration (with legacy v1 split-workspace migration) for `stratomicon-files`.
  */
 
 const DEFAULT_MAX_HISTORY = 64;
-const DEFAULT_MAX_TABS_PER_PANE = 32;
-const DEFAULT_TAB_PREFIX = "tab";
-const DEFAULT_TITLE = "Tab";
+const DEFAULT_TITLE = "Files";
 const FORBIDDEN_KEYS = Object.freeze(new Set(["__proto__", "constructor", "prototype"]));
-const VALID_PANE_IDS = Object.freeze(new Set(["left", "right"]));
-/** @type {WeakMap<UiSplitWorkspaceState, ResolvedWorkspaceOptions>} */
-const WORKSPACE_OPTIONS = new WeakMap();
+/** @type {WeakMap<UiWindowNavigationState, ResolvedNavigationOptions>} */
+const NAVIGATION_OPTIONS = new WeakMap();
 
 /**
- * Activates an existing tab inside `paneId` and sets `workspace.focusedPaneId` to `paneId`.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @param {string} tabId Target tab identifier.
+ * Returns true when `navigation` has at least one prior history entry.
+ * @param {UiWindowNavigationState | null | undefined} navigation Window navigation state.
  * @returns {boolean}
  */
-export function activateTab(workspace, paneId, tabId) {
-    const pane = getPane(workspace, paneId);
-    if (!pane || typeof tabId !== "string" || tabId.length === 0) {
-        return false;
-    }
-    if (!pane.tabs.some((tab) => tab.id === tabId)) {
-        return false;
-    }
-    const changed = pane.activeTabId !== tabId || workspace.focusedPaneId !== paneId;
-    pane.activeTabId = tabId;
-    workspace.focusedPaneId = paneId;
-    return changed;
+export function canGoBack(navigation) {
+    return Boolean(navigation && Array.isArray(navigation.history) && navigation.historyIndex > 0);
 }
 
 /**
- * Returns true when `tab` has at least one prior history entry.
- * @param {UiWorkspaceTab | null | undefined} tab Target tab.
+ * Returns true when `navigation` has at least one forward history entry.
+ * @param {UiWindowNavigationState | null | undefined} navigation Window navigation state.
  * @returns {boolean}
  */
-export function canGoBack(tab) {
-    return Boolean(tab && Array.isArray(tab.history) && tab.historyIndex > 0);
-}
-
-/**
- * Returns true when `tab` has at least one forward history entry.
- * @param {UiWorkspaceTab | null | undefined} tab Target tab.
- * @returns {boolean}
- */
-export function canGoForward(tab) {
-    return Boolean(tab && Array.isArray(tab.history) && tab.historyIndex < tab.history.length - 1);
-}
-
-/**
- * Closes every tab in `paneId` except `keepTabId`.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @param {string} keepTabId Tab identifier to retain.
- * @returns {boolean}
- */
-export function closeOtherTabs(workspace, paneId, keepTabId) {
-    const pane = getPane(workspace, paneId);
-    if (!pane || pane.tabs.length <= 1) {
-        return false;
-    }
-    const kept = pane.tabs.find((tab) => tab.id === keepTabId);
-    if (!kept) {
-        return false;
-    }
-    pane.tabs = [kept];
-    pane.activeTabId = kept.id;
-    return true;
-}
-
-/**
- * Collapses split mode, keeping either the left pane or promoting the right pane into left.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} [keepPaneId] Pane whose tabs survive collapse.
- * @returns {boolean}
- */
-export function closeSplit(workspace, keepPaneId = "left") {
-    if (!workspace?.split) {
-        return false;
-    }
-    if (keepPaneId === "right" && workspace.panes.right.tabs.length > 0) {
-        workspace.panes.left = {
-            activeTabId: workspace.panes.right.activeTabId,
-            tabs: workspace.panes.right.tabs,
-        };
-    }
-    workspace.panes.right = { activeTabId: null, tabs: [] };
-    workspace.split = false;
-    workspace.focusedPaneId = "left";
-    return true;
-}
-
-/**
- * Closes one tab in `paneId`, collapsing split mode when closing the final tab of a split pane,
- * or resetting the final unsplit tab to `fallbackLocation`.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Owning pane identifier.
- * @param {string} tabId Target tab identifier.
- * @param {UiWorkspaceLocationInput} [fallbackLocation] Replacement location when resetting sole tab.
- * @returns {{ closed: boolean, splitChanged: boolean }}
- */
-export function closeTab(workspace, paneId, tabId, fallbackLocation = undefined) {
-    const pane = getPane(workspace, paneId);
-    if (!pane) {
-        return { closed: false, splitChanged: false };
-    }
-    const index = pane.tabs.findIndex((tab) => tab.id === tabId);
-    if (index < 0) {
-        return { closed: false, splitChanged: false };
-    }
-    if (pane.tabs.length > 1) {
-        pane.tabs.splice(index, 1);
-        if (pane.activeTabId === tabId) {
-            const nextIndex = Math.min(index, pane.tabs.length - 1);
-            pane.activeTabId = pane.tabs[nextIndex]?.id ?? null;
-        }
-        return { closed: true, splitChanged: false };
-    }
-    if (workspace.split) {
-        closeSplit(workspace, getOppositePaneId(paneId));
-        return { closed: true, splitChanged: true };
-    }
-    const options = resolveWorkspaceOptions(workspace);
-    const targetLocation = normalizeLocation(
-        fallbackLocation ?? workspace.defaultLocation,
-        options.defaultTitle,
-        options.cloneLocationData
+export function canGoForward(navigation) {
+    return Boolean(
+        navigation &&
+            Array.isArray(navigation.history) &&
+            navigation.historyIndex < navigation.history.length - 1
     );
-    const soleTab = pane.tabs[0];
-    soleTab.location = cloneLocation(targetLocation, options.cloneLocationData);
-    soleTab.history = [cloneLocation(targetLocation, options.cloneLocationData)];
-    soleTab.historyIndex = 0;
-    soleTab.historyStates = [null];
-    options.onNavigateTab?.(soleTab, soleTab.location, "reuse");
-    return { closed: true, splitChanged: false };
 }
 
 /**
- * Creates a fresh dual-pane workspace initialized with one tab in the left pane.
- * @param {UiWorkspaceLocationInput} initialLocation Initial directory or view location.
- * @param {UiSplitWorkspaceOptions | null} [rawOptions] Optional workspace configuration.
- * @returns {UiSplitWorkspaceState}
+ * Creates a fresh single-window navigation state initialized at `initialLocation`.
+ * @param {UiWorkspaceLocationInput} initialLocation Initial directory or special view location.
+ * @param {UiWindowNavigationOptions | null} [rawOptions] Optional navigation configuration.
+ * @returns {UiWindowNavigationState}
  */
-export function createSplitWorkspace(initialLocation, rawOptions = null) {
-    const options = normalizeWorkspaceOptions(rawOptions);
+export function createWindowNavigation(initialLocation, rawOptions = null) {
+    const options = normalizeNavigationOptions(rawOptions);
     const defaultLocation = normalizeLocation(
         initialLocation,
         options.defaultTitle,
         options.cloneLocationData
     );
-    /** @type {UiSplitWorkspaceState} */
-    const workspace = {
+    const cloned = cloneLocation(defaultLocation, options.cloneLocationData);
+    /** @type {UiWindowNavigationState} */
+    const navigation = {
         defaultLocation,
-        focusedPaneId: "left",
-        nextTabNumber: 1,
-        panes: {
-            left: { activeTabId: null, tabs: [] },
-            right: { activeTabId: null, tabs: [] },
-        },
-        split: false,
-        tabIdPrefix: options.tabIdPrefix,
+        history: [cloneLocation(cloned, options.cloneLocationData)],
+        historyIndex: 0,
+        historyStates: [null],
+        location: cloned,
+        state: options.createViewState(cloned),
     };
-    WORKSPACE_OPTIONS.set(workspace, options);
-    const initialTab = createWorkspaceTab(workspace, defaultLocation, options);
-    workspace.panes.left.tabs.push(initialTab);
-    workspace.panes.left.activeTabId = initialTab.id;
-    return workspace;
+    NAVIGATION_OPTIONS.set(navigation, options);
+    return navigation;
 }
 
 /**
- * Returns the active tab for `paneId`, or `null` when the pane is empty or invalid.
- * @param {UiSplitWorkspaceState | null | undefined} workspace Workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @returns {UiWorkspaceTab | null}
- */
-export function getActiveTab(workspace, paneId) {
-    const pane = getPane(workspace, paneId);
-    if (!pane || pane.tabs.length === 0) {
-        return null;
-    }
-    const matched = pane.tabs.find((tab) => tab.id === pane.activeTabId);
-    return matched ?? pane.tabs[0] ?? null;
-}
-
-/**
- * Reads the opaque per-history-entry state stored at the active tab's current history index.
- * @param {UiSplitWorkspaceState} workspace Workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
+ * Reads the opaque per-history-entry state stored at the current history index.
+ * @param {UiWindowNavigationState | null | undefined} navigation Window navigation state.
  * @returns {unknown}
  */
-export function getHistoryState(workspace, paneId) {
-    const tab = getActiveTab(workspace, paneId);
-    if (!tab || !Array.isArray(tab.historyStates)) {
+export function getHistoryState(navigation) {
+    if (!navigation || !Array.isArray(navigation.historyStates)) {
         return null;
     }
-    return tab.historyStates[tab.historyIndex] ?? null;
+    return navigation.historyStates[navigation.historyIndex] ?? null;
 }
 
 /**
- * Returns the sibling pane identifier (`"left"` <-> `"right"`).
- * @param {ViewportPaneId} paneId Current pane identifier.
- * @returns {ViewportPaneId}
- */
-export function getOppositePaneId(paneId) {
-    return paneId === "left" ? "right" : "left";
-}
-
-/**
- * Returns the mutable pane tab container for `paneId`, or `null` when invalid or inactive.
- * @param {UiSplitWorkspaceState | null | undefined} workspace Workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @returns {UiWorkspacePaneTabState | null}
- */
-export function getPane(workspace, paneId) {
-    if (!workspace || !VALID_PANE_IDS.has(paneId)) {
-        return null;
-    }
-    if (paneId === "right" && !workspace.split) {
-        return null;
-    }
-    return workspace.panes[paneId] ?? null;
-}
-
-/**
- * Steps one entry backward in the active tab history for `paneId`.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
+ * Steps one entry backward in `navigation` history.
+ * @param {UiWindowNavigationState} navigation Mutable navigation state.
  * @returns {boolean}
  */
-export function goBack(workspace, paneId) {
-    return stepTabHistory(workspace, paneId, -1, "back");
+export function goBack(navigation) {
+    return stepNavigationHistory(navigation, -1, "back");
 }
 
 /**
- * Steps one entry forward in the active tab history for `paneId`.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
+ * Steps one entry forward in `navigation` history.
+ * @param {UiWindowNavigationState} navigation Mutable navigation state.
  * @returns {boolean}
  */
-export function goForward(workspace, paneId) {
-    return stepTabHistory(workspace, paneId, 1, "forward");
+export function goForward(navigation) {
+    return stepNavigationHistory(navigation, 1, "forward");
 }
 
 /**
- * Validates and hydrates a serialized `version: 1` split workspace snapshot.
- * Returns `null` when the payload is malformed or yields zero valid left-pane tabs.
- * @param {unknown} rawSnapshot Raw persisted snapshot.
+ * Validates and hydrates a serialized single-window navigation snapshot (or migrates a legacy
+ * `version: 1` split-workspace snapshot by extracting its active left tab).
+ * @param {unknown} rawSnapshot Raw persisted navigation or legacy workspace snapshot.
  * @param {UiWorkspaceLocationInput} defaultLocation Fallback default location.
- * @param {(UiSplitWorkspaceOptions & {
- *   hydrateTabState?: (rawState: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
+ * @param {(UiWindowNavigationOptions & {
+ *   hydrateViewState?: (rawState: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
  *   reconcileLocation?: (location: UiWorkspaceLocation) => UiWorkspaceLocation | null,
  * }) | null} [rawOptions] Hydration options.
- * @returns {UiSplitWorkspaceState | null}
+ * @returns {UiWindowNavigationState | null}
  */
-export function hydrateSplitWorkspace(rawSnapshot, defaultLocation, rawOptions = null) {
-    if (!isPlainObject(rawSnapshot) || rawSnapshot.version !== 1 || !isPlainObject(rawSnapshot.panes)) {
+export function hydrateWindowNavigation(rawSnapshot, defaultLocation, rawOptions = null) {
+    const candidateRecord = extractSerializedWindowRecord(rawSnapshot);
+    if (!candidateRecord) {
         return null;
     }
-    const options = normalizeWorkspaceOptions(rawOptions);
-    const hydrateTabState =
-        typeof rawOptions?.hydrateTabState === "function" ? rawOptions.hydrateTabState : null;
+    const options = normalizeNavigationOptions(rawOptions);
+    const hydrateViewState =
+        typeof rawOptions?.hydrateViewState === "function" ? rawOptions.hydrateViewState : null;
     const reconcileLocation =
         typeof rawOptions?.reconcileLocation === "function" ? rawOptions.reconcileLocation : null;
     const normalizedDefault = normalizeLocation(
@@ -273,218 +117,144 @@ export function hydrateSplitWorkspace(rawSnapshot, defaultLocation, rawOptions =
         options.defaultTitle,
         options.cloneLocationData
     );
-    const counter = { nextTabNumber: 1 };
-    const leftPane = hydratePaneSnapshot(rawSnapshot.panes.left, counter, {
-        hydrateTabState,
-        options,
-        reconcileLocation,
-    });
-    const wantsSplit = rawSnapshot.split === true;
-    const rightPane = wantsSplit
-        ? hydratePaneSnapshot(rawSnapshot.panes.right, counter, {
-              hydrateTabState,
-              options,
-              reconcileLocation,
-          })
-        : null;
-    const hasLeftTabs = Boolean(leftPane && leftPane.tabs.length > 0);
-    const hasRightTabs = Boolean(wantsSplit && rightPane && rightPane.tabs.length > 0);
-    if (!hasLeftTabs && !hasRightTabs) {
+    const activeCandidate = reconcileSingleLocation(candidateRecord.location, options, reconcileLocation);
+    if (!activeCandidate) {
         return null;
     }
-    const promotedRight = !hasLeftTabs && hasRightTabs;
-    const isSplit = Boolean(hasLeftTabs && hasRightTabs);
-    const resolvedLeftPane = promotedRight
-        ? /** @type {UiWorkspacePaneTabState} */ (rightPane)
-        : /** @type {UiWorkspacePaneTabState} */ (leftPane);
-    const focusedPaneId =
-        isSplit && rawSnapshot.focusedPaneId === "right" ? "right" : "left";
-    /** @type {UiSplitWorkspaceState} */
-    const workspace = {
+    const rawHistory = Array.isArray(candidateRecord.history)
+        ? candidateRecord.history
+        : [candidateRecord.location];
+    const rawIndex =
+        typeof candidateRecord.historyIndex === "number" && Number.isInteger(candidateRecord.historyIndex)
+            ? candidateRecord.historyIndex
+            : rawHistory.length - 1;
+    const historyResult = reconcileHistory(rawHistory, rawIndex, activeCandidate, options, reconcileLocation);
+    const rawState = isPlainObject(candidateRecord.state) ? cloneSafeRecord(candidateRecord.state) : {};
+    const viewState = hydrateViewState
+        ? hydrateViewState(rawState, historyResult.location)
+        : options.createViewState(historyResult.location);
+    /** @type {UiWindowNavigationState} */
+    const navigation = {
         defaultLocation: normalizedDefault,
-        focusedPaneId,
-        nextTabNumber: counter.nextTabNumber,
-        panes: {
-            left: resolvedLeftPane,
-            right: isSplit && rightPane ? rightPane : { activeTabId: null, tabs: [] },
-        },
-        split: isSplit,
-        tabIdPrefix: options.tabIdPrefix,
+        history: historyResult.history,
+        historyIndex: historyResult.historyIndex,
+        historyStates: new Array(historyResult.history.length).fill(null),
+        location: historyResult.location,
+        state: viewState,
     };
-    WORKSPACE_OPTIONS.set(workspace, options);
-    return workspace;
+    NAVIGATION_OPTIONS.set(navigation, options);
+    return navigation;
 }
 
 /**
- * Reorders a tab within a pane or moves a tab across panes, opening or collapsing split as needed.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ShellTabMoveRequest} moveRequest Tab move descriptor.
- * @returns {{ moved: boolean, splitChanged: boolean }}
- */
-export function moveTab(workspace, moveRequest) {
-    if (!workspace || !moveRequest) {
-        return { moved: false, splitChanged: false };
-    }
-    const { sourcePaneId, tabId, targetIndex, targetPaneId } = moveRequest;
-    if (!VALID_PANE_IDS.has(sourcePaneId) || !VALID_PANE_IDS.has(targetPaneId)) {
-        return { moved: false, splitChanged: false };
-    }
-    const sourcePane = getPane(workspace, sourcePaneId);
-    if (!sourcePane) {
-        return { moved: false, splitChanged: false };
-    }
-    const sourceIndex = sourcePane.tabs.findIndex((tab) => tab.id === tabId);
-    if (sourceIndex < 0) {
-        return { moved: false, splitChanged: false };
-    }
-    if (sourcePaneId === targetPaneId) {
-        return reorderTabWithinPane(sourcePane, sourceIndex, targetIndex);
-    }
-    return moveTabAcrossPanes(workspace, sourcePaneId, targetPaneId, sourceIndex, targetIndex);
-}
-
-/**
- * Navigates the active tab in `paneId` to `nextLocation`, pushing or replacing history.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
+ * Navigates `navigation` to `nextLocation`, pushing or replacing history.
+ * @param {UiWindowNavigationState} navigation Mutable navigation state.
  * @param {UiWorkspaceLocationInput} nextLocation Destination location.
  * @param {{ replaceHistory?: boolean }} [navOptions] Navigation flags.
- * @returns {UiWorkspaceTab | null}
+ * @returns {UiWindowNavigationState}
  */
-export function navigateTab(workspace, paneId, nextLocation, navOptions = {}) {
-    const tab = getActiveTab(workspace, paneId);
-    if (!tab) {
-        return null;
-    }
-    const options = resolveWorkspaceOptions(workspace);
+export function navigateLocation(navigation, nextLocation, navOptions = {}) {
+    const options = resolveNavigationOptions(navigation);
     const normalized = normalizeLocation(nextLocation, options.defaultTitle, options.cloneLocationData);
     if (navOptions.replaceHistory) {
-        tab.location = cloneLocation(normalized, options.cloneLocationData);
-        tab.history[tab.historyIndex] = cloneLocation(normalized, options.cloneLocationData);
-        tab.historyStates[tab.historyIndex] = null;
-        options.onNavigateTab?.(tab, tab.location, "navigate");
-        return tab;
+        navigation.location = cloneLocation(normalized, options.cloneLocationData);
+        navigation.history[navigation.historyIndex] = cloneLocation(normalized, options.cloneLocationData);
+        navigation.historyStates[navigation.historyIndex] = null;
+        options.onNavigate?.(navigation, navigation.location, "navigate");
+        return navigation;
     }
-    if (options.isSameLocation(tab.location, normalized)) {
-        tab.location = cloneLocation(normalized, options.cloneLocationData);
-        tab.history[tab.historyIndex] = cloneLocation(normalized, options.cloneLocationData);
-        return tab;
+    if (options.isSameLocation(navigation.location, normalized)) {
+        navigation.location = cloneLocation(normalized, options.cloneLocationData);
+        navigation.history[navigation.historyIndex] = cloneLocation(normalized, options.cloneLocationData);
+        return navigation;
     }
-    const retainedHistory = tab.history.slice(0, tab.historyIndex + 1);
-    const retainedStates = tab.historyStates.slice(0, tab.historyIndex + 1);
+    const retainedHistory = navigation.history.slice(0, navigation.historyIndex + 1);
+    const retainedStates = navigation.historyStates.slice(0, navigation.historyIndex + 1);
     retainedHistory.push(cloneLocation(normalized, options.cloneLocationData));
     retainedStates.push(null);
     while (retainedHistory.length > options.maxHistoryEntries) {
         retainedHistory.shift();
         retainedStates.shift();
     }
-    tab.history = retainedHistory;
-    tab.historyStates = retainedStates;
-    tab.historyIndex = retainedHistory.length - 1;
-    tab.location = cloneLocation(normalized, options.cloneLocationData);
-    options.onNavigateTab?.(tab, tab.location, "navigate");
-    return tab;
+    navigation.history = retainedHistory;
+    navigation.historyStates = retainedStates;
+    navigation.historyIndex = retainedHistory.length - 1;
+    navigation.location = cloneLocation(normalized, options.cloneLocationData);
+    options.onNavigate?.(navigation, navigation.location, "navigate");
+    return navigation;
 }
 
 /**
- * Opens split mode by initializing the right pane from `rightLocation` or cloning the active left tab.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {UiWorkspaceLocationInput | null} [rightLocation] Optional initial location for right pane.
- * @returns {boolean}
+ * Resets `navigation` to a single history entry at `fallbackLocation` (or `defaultLocation`).
+ * @param {UiWindowNavigationState} navigation Mutable navigation state.
+ * @param {UiWorkspaceLocationInput} [fallbackLocation] Replacement location.
+ * @returns {UiWindowNavigationState}
  */
-export function openSplit(workspace, rightLocation = null) {
-    if (!workspace || workspace.split) {
-        return false;
-    }
-    const options = resolveWorkspaceOptions(workspace);
-    const activeLeft = getActiveTab(workspace, "left");
-    const targetLocation = rightLocation
-        ? normalizeLocation(rightLocation, options.defaultTitle, options.cloneLocationData)
-        : cloneLocation(activeLeft?.location ?? workspace.defaultLocation, options.cloneLocationData);
-    const rightTab = createWorkspaceTab(workspace, targetLocation, options);
-    if (!rightLocation && activeLeft) {
-        rightTab.state = options.cloneTabState(activeLeft.state, rightTab.location);
-    }
-    workspace.split = true;
-    workspace.panes.right = { activeTabId: rightTab.id, tabs: [rightTab] };
-    workspace.focusedPaneId = "right";
-    return true;
+export function resetWindowNavigation(navigation, fallbackLocation = undefined) {
+    const options = resolveNavigationOptions(navigation);
+    const targetLocation = normalizeLocation(
+        fallbackLocation ?? navigation.defaultLocation,
+        options.defaultTitle,
+        options.cloneLocationData
+    );
+    navigation.location = cloneLocation(targetLocation, options.cloneLocationData);
+    navigation.history = [cloneLocation(targetLocation, options.cloneLocationData)];
+    navigation.historyIndex = 0;
+    navigation.historyStates = [null];
+    options.onNavigate?.(navigation, navigation.location, "reset");
+    return navigation;
 }
 
 /**
- * Opens and activates a new tab inside `paneId`, bounded by `maxTabsPerPane`.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @param {UiWorkspaceLocationInput | null} [location] Optional initial location.
- * @returns {UiWorkspaceTab}
- */
-export function openTab(workspace, paneId, location = null) {
-    const pane = getPane(workspace, paneId) ?? workspace.panes.left;
-    const resolvedPaneId = pane === workspace.panes.right ? "right" : "left";
-    const options = resolveWorkspaceOptions(workspace);
-    const activeTab = getActiveTab(workspace, resolvedPaneId);
-    const targetLocation = location
-        ? normalizeLocation(location, options.defaultTitle, options.cloneLocationData)
-        : cloneLocation(activeTab?.location ?? workspace.defaultLocation, options.cloneLocationData);
-    if (pane.tabs.length >= options.maxTabsPerPane && activeTab) {
-        pane.activeTabId = activeTab.id;
-        workspace.focusedPaneId = resolvedPaneId;
-        navigateTab(workspace, resolvedPaneId, targetLocation);
-        return activeTab;
-    }
-    const created = createWorkspaceTab(workspace, targetLocation, options);
-    pane.tabs.push(created);
-    pane.activeTabId = created.id;
-    workspace.focusedPaneId = resolvedPaneId;
-    return created;
-}
-
-/**
- * Serializes `workspace` into a clean JSON-safe `version: 1` snapshot.
- * @param {UiSplitWorkspaceState} workspace Workspace state.
+ * Serializes `navigation` into a clean JSON-safe `version: 1` snapshot.
+ * @param {UiWindowNavigationState} navigation Window navigation state.
  * @param {{
  *   serializeLocationData?: (data: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
- *   serializeTabState?: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
- * } | null} [serializeOptions] Optional serializers for location data and per-tab state.
- * @returns {UiSerializedSplitWorkspace}
+ *   serializeViewState?: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
+ * } | null} [serializeOptions] Optional serializers for location data and view state.
+ * @returns {UiSerializedWindowNavigation}
  */
-export function serializeSplitWorkspace(workspace, serializeOptions = null) {
+export function serializeWindowNavigation(navigation, serializeOptions = null) {
     const serializeLocationData =
         typeof serializeOptions?.serializeLocationData === "function"
             ? serializeOptions.serializeLocationData
             : null;
-    const serializeTabState =
-        typeof serializeOptions?.serializeTabState === "function"
-            ? serializeOptions.serializeTabState
+    const serializeViewState =
+        typeof serializeOptions?.serializeViewState === "function"
+            ? serializeOptions.serializeViewState
             : null;
+    const serializedLocation = serializeLocation(navigation.location, serializeLocationData);
+    const rawHistory = Array.isArray(navigation.history) && navigation.history.length > 0
+        ? navigation.history
+        : [navigation.location];
+    const clampedIndex = Math.max(0, Math.min(rawHistory.length - 1, Math.trunc(navigation.historyIndex)));
+    const serializedState = serializeViewState
+        ? cloneSafeRecord(serializeViewState(navigation.state, navigation.location))
+        : isPlainObject(navigation.state)
+          ? cloneSafeRecord(navigation.state)
+          : {};
     return {
-        focusedPaneId: workspace.split && workspace.focusedPaneId === "right" ? "right" : "left",
-        panes: {
-            left: serializePane(workspace.panes.left, serializeLocationData, serializeTabState),
-            right: workspace.split
-                ? serializePane(workspace.panes.right, serializeLocationData, serializeTabState)
-                : { activeTabIndex: 0, tabs: [] },
-        },
-        split: Boolean(workspace.split),
+        history: rawHistory.map((item) => serializeLocation(item, serializeLocationData)),
+        historyIndex: clampedIndex,
+        location: serializedLocation,
+        state: serializedState,
         version: 1,
     };
 }
 
 /**
- * Stores opaque per-history-entry state at the active tab's current history index.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
- * @param {unknown} nextState Value to associate with the active history slot.
+ * Stores opaque per-history-entry state at the active history slot.
+ * @param {UiWindowNavigationState | null | undefined} navigation Mutable navigation state.
+ * @param {unknown} nextState Value to associate with the current history index.
  */
-export function setHistoryState(workspace, paneId, nextState) {
-    const tab = getActiveTab(workspace, paneId);
-    if (!tab) {
+export function setHistoryState(navigation, nextState) {
+    if (!navigation) {
         return;
     }
-    if (!Array.isArray(tab.historyStates)) {
-        tab.historyStates = new Array(tab.history.length).fill(null);
+    if (!Array.isArray(navigation.historyStates)) {
+        navigation.historyStates = new Array(navigation.history.length).fill(null);
     }
-    tab.historyStates[tab.historyIndex] = nextState;
+    navigation.historyStates[navigation.historyIndex] = nextState;
 }
 
 /**
@@ -521,103 +291,51 @@ function cloneSafeRecord(source) {
 }
 
 /**
- * Allocates a new `UiWorkspaceTab` with a monotonic identifier and single-entry history.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {UiWorkspaceLocation} location Initial normalized location.
- * @param {ResolvedWorkspaceOptions} options Resolved workspace options.
- * @returns {UiWorkspaceTab}
+ * Extracts a single-window record from either a current navigation snapshot or a legacy v1 split snapshot.
+ * @param {unknown} rawSnapshot Raw serialized payload.
+ * @returns {Record<string, any> | null}
  */
-function createWorkspaceTab(workspace, location, options) {
-    const tabId = `${workspace.tabIdPrefix}-${workspace.nextTabNumber}`;
-    workspace.nextTabNumber += 1;
-    const cloned = cloneLocation(location, options.cloneLocationData);
-    return {
-        history: [cloneLocation(cloned, options.cloneLocationData)],
-        historyIndex: 0,
-        historyStates: [null],
-        id: tabId,
-        location: cloned,
-        state: options.createTabState(cloned),
-    };
-}
-
-/**
- * Hydrates a single serialized pane snapshot into a bounded `UiWorkspacePaneTabState`.
- * @param {unknown} rawPane Raw serialized pane record.
- * @param {{ nextTabNumber: number }} counter Monotonic tab ID counter.
- * @param {{
- *   hydrateTabState: ((rawState: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>) | null,
- *   options: ResolvedWorkspaceOptions,
- *   reconcileLocation: ((location: UiWorkspaceLocation) => UiWorkspaceLocation | null) | null,
- * }} helpers Hydration helpers.
- * @returns {UiWorkspacePaneTabState | null}
- */
-function hydratePaneSnapshot(rawPane, counter, helpers) {
-    if (!isPlainObject(rawPane) || !Array.isArray(rawPane.tabs)) {
+function extractSerializedWindowRecord(rawSnapshot) {
+    if (!isPlainObject(rawSnapshot)) {
         return null;
     }
-    const { options } = helpers;
-    /** @type {Array<UiWorkspaceTab>} */
-    const tabs = [];
-    for (const rawTab of rawPane.tabs) {
-        if (tabs.length >= options.maxTabsPerPane) {
-            break;
+    if (isPlainObject(rawSnapshot.location)) {
+        return rawSnapshot;
+    }
+    if (rawSnapshot.version === 1 && isPlainObject(rawSnapshot.panes)) {
+        const preferredPane =
+            rawSnapshot.focusedPaneId === "right" && isPlainObject(rawSnapshot.panes.right)
+                ? rawSnapshot.panes.right
+                : rawSnapshot.panes.left;
+        const pane =
+            isPlainObject(preferredPane) && Array.isArray(preferredPane.tabs) && preferredPane.tabs.length > 0
+                ? preferredPane
+                : rawSnapshot.panes.left;
+        const tabs = isPlainObject(pane) && Array.isArray(pane.tabs) ? pane.tabs : null;
+        if (!tabs || tabs.length === 0) {
+            return null;
         }
-        const hydratedTab = hydrateTabSnapshot(rawTab, counter, helpers);
-        if (hydratedTab) {
-            tabs.push(hydratedTab);
+        const rawIndex = Number.isInteger(pane.activeTabIndex) ? pane.activeTabIndex : 0;
+        const clamped = Math.max(0, Math.min(tabs.length - 1, rawIndex));
+        const activeTab = tabs[clamped];
+        if (!isPlainObject(activeTab)) {
+            return null;
         }
-    }
-    if (tabs.length === 0) {
-        return { activeTabId: null, tabs: [] };
-    }
-    const rawIndex = typeof rawPane.activeTabIndex === "number" && Number.isInteger(rawPane.activeTabIndex)
-        ? rawPane.activeTabIndex
-        : 0;
-    const clampedIndex = Math.max(0, Math.min(tabs.length - 1, rawIndex));
-    return {
-        activeTabId: tabs[clampedIndex].id,
-        tabs,
-    };
-}
-
-/**
- * Hydrates one serialized tab snapshot, reconciling history entries and active location.
- * @param {unknown} rawTab Raw serialized tab record.
- * @param {{ nextTabNumber: number }} counter Monotonic tab ID counter.
- * @param {{
- *   hydrateTabState: ((rawState: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>) | null,
- *   options: ResolvedWorkspaceOptions,
- *   reconcileLocation: ((location: UiWorkspaceLocation) => UiWorkspaceLocation | null) | null,
- * }} helpers Hydration helpers.
- * @returns {UiWorkspaceTab | null}
- */
-function hydrateTabSnapshot(rawTab, counter, helpers) {
-    if (!isPlainObject(rawTab) || !isPlainObject(rawTab.location)) {
+        if (isPlainObject(activeTab.location)) {
+            return activeTab;
+        }
+        if (Array.isArray(activeTab.history) && activeTab.history.length > 0) {
+            const historyIdx = Number.isInteger(activeTab.historyIndex)
+                ? Math.max(0, Math.min(activeTab.history.length - 1, activeTab.historyIndex))
+                : activeTab.history.length - 1;
+            const inferredLocation = activeTab.history[historyIdx];
+            if (isPlainObject(inferredLocation)) {
+                return { ...activeTab, location: inferredLocation };
+            }
+        }
         return null;
     }
-    const { hydrateTabState, options, reconcileLocation } = helpers;
-    const activeCandidate = reconcileSingleLocation(rawTab.location, options, reconcileLocation);
-    if (!activeCandidate) {
-        return null;
-    }
-    const rawHistory = Array.isArray(rawTab.history) ? rawTab.history : [rawTab.location];
-    const rawIndex = typeof rawTab.historyIndex === "number" && Number.isInteger(rawTab.historyIndex)
-        ? rawTab.historyIndex
-        : rawHistory.length - 1;
-    const historyResult = reconcileTabHistory(rawHistory, rawIndex, activeCandidate, options, reconcileLocation);
-    const tabId = `${options.tabIdPrefix}-${counter.nextTabNumber}`;
-    counter.nextTabNumber += 1;
-    const rawState = isPlainObject(rawTab.state) ? cloneSafeRecord(rawTab.state) : {};
-    const state = hydrateTabState ? hydrateTabState(rawState, historyResult.location) : options.createTabState(historyResult.location);
-    return {
-        history: historyResult.history,
-        historyIndex: historyResult.historyIndex,
-        historyStates: new Array(historyResult.history.length).fill(null),
-        id: tabId,
-        location: historyResult.location,
-        state,
-    };
+    return null;
 }
 
 /**
@@ -630,51 +348,6 @@ function isPlainObject(value) {
 }
 
 /**
- * Moves a tab across panes, opening split when moving into an inactive right pane
- * or collapsing split when emptying the source pane.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} sourcePaneId Source pane identifier.
- * @param {ViewportPaneId} targetPaneId Destination pane identifier.
- * @param {number} sourceIndex Tab index in source pane.
- * @param {number} targetIndex Target insertion index in destination pane.
- * @returns {{ moved: boolean, splitChanged: boolean }}
- */
-function moveTabAcrossPanes(workspace, sourcePaneId, targetPaneId, sourceIndex, targetIndex) {
-    const sourcePane = workspace.panes[sourcePaneId];
-    const options = resolveWorkspaceOptions(workspace);
-    if (!workspace.split) {
-        if (targetPaneId !== "right" || sourcePane.tabs.length <= 1) {
-            return { moved: false, splitChanged: false };
-        }
-        const [movedTab] = sourcePane.tabs.splice(sourceIndex, 1);
-        if (sourcePane.activeTabId === movedTab.id) {
-            sourcePane.activeTabId = sourcePane.tabs[Math.min(sourceIndex, sourcePane.tabs.length - 1)]?.id ?? null;
-        }
-        workspace.split = true;
-        workspace.panes.right = { activeTabId: movedTab.id, tabs: [movedTab] };
-        workspace.focusedPaneId = "right";
-        return { moved: true, splitChanged: true };
-    }
-    const targetPane = workspace.panes[targetPaneId];
-    if (targetPane.tabs.length >= options.maxTabsPerPane) {
-        return { moved: false, splitChanged: false };
-    }
-    const [movedTab] = sourcePane.tabs.splice(sourceIndex, 1);
-    const clampedTarget = Math.max(0, Math.min(targetPane.tabs.length, Math.trunc(targetIndex)));
-    targetPane.tabs.splice(clampedTarget, 0, movedTab);
-    targetPane.activeTabId = movedTab.id;
-    if (sourcePane.tabs.length === 0) {
-        closeSplit(workspace, targetPaneId);
-        return { moved: true, splitChanged: true };
-    }
-    if (sourcePane.activeTabId === movedTab.id) {
-        sourcePane.activeTabId = sourcePane.tabs[Math.min(sourceIndex, sourcePane.tabs.length - 1)]?.id ?? null;
-    }
-    workspace.focusedPaneId = targetPaneId;
-    return { moved: true, splitChanged: false };
-}
-
-/**
  * Normalizes a raw `UiWorkspaceLocationInput` into a monomorphic `UiWorkspaceLocation`.
  * @param {UiWorkspaceLocationInput | Record<string, any>} rawLocation Raw location input.
  * @param {string} defaultTitle Fallback title when omitted.
@@ -682,38 +355,41 @@ function moveTabAcrossPanes(workspace, sourcePaneId, targetPaneId, sourceIndex, 
  * @returns {UiWorkspaceLocation}
  */
 function normalizeLocation(rawLocation, defaultTitle, cloneData) {
-    const kind = typeof rawLocation?.kind === "string" && rawLocation.kind.length > 0
-        ? rawLocation.kind
-        : "directory";
+    const kind =
+        typeof rawLocation?.kind === "string" && rawLocation.kind.length > 0
+            ? rawLocation.kind
+            : "directory";
     const key = typeof rawLocation?.key === "string" ? rawLocation.key : "";
-    const title = typeof rawLocation?.title === "string" && rawLocation.title.length > 0
-        ? rawLocation.title
-        : defaultTitle;
+    const title =
+        typeof rawLocation?.title === "string" && rawLocation.title.length > 0
+            ? rawLocation.title
+            : defaultTitle;
     const tooltip = typeof rawLocation?.tooltip === "string" ? rawLocation.tooltip : title;
-    const icon = typeof rawLocation?.icon === "string" && rawLocation.icon.length > 0
-        ? rawLocation.icon
-        : null;
+    const icon =
+        typeof rawLocation?.icon === "string" && rawLocation.icon.length > 0
+            ? rawLocation.icon
+            : null;
     const data = isPlainObject(rawLocation?.data) ? cloneData(rawLocation.data) : null;
     return { data, icon, key, kind, title, tooltip };
 }
 
 /**
- * Normalizes caller options into complete defaults for a workspace instance.
- * @param {UiSplitWorkspaceOptions | null | undefined} rawOptions Optional caller config.
- * @returns {ResolvedWorkspaceOptions}
+ * Normalizes caller options into complete defaults for a navigation instance.
+ * @param {UiWindowNavigationOptions | null | undefined} rawOptions Optional caller config.
+ * @returns {ResolvedNavigationOptions}
  */
-function normalizeWorkspaceOptions(rawOptions) {
+function normalizeNavigationOptions(rawOptions) {
     const cloneLocationData =
         typeof rawOptions?.cloneLocationData === "function"
             ? rawOptions.cloneLocationData
             : cloneSafeRecord;
-    const createTabState =
-        typeof rawOptions?.createTabState === "function"
-            ? rawOptions.createTabState
+    const createViewState =
+        typeof rawOptions?.createViewState === "function"
+            ? rawOptions.createViewState
             : () => ({});
-    const cloneTabState =
-        typeof rawOptions?.cloneTabState === "function"
-            ? rawOptions.cloneTabState
+    const cloneViewState =
+        typeof rawOptions?.cloneViewState === "function"
+            ? rawOptions.cloneViewState
             : (state) => (isPlainObject(state) ? cloneSafeRecord(state) : {});
     const isSameLocation =
         typeof rawOptions?.isSameLocation === "function"
@@ -725,39 +401,72 @@ function normalizeWorkspaceOptions(rawOptions) {
         rawOptions.maxHistoryEntries > 0
             ? rawOptions.maxHistoryEntries
             : DEFAULT_MAX_HISTORY;
-    const maxTabsPerPane =
-        typeof rawOptions?.maxTabsPerPane === "number" &&
-        Number.isInteger(rawOptions.maxTabsPerPane) &&
-        rawOptions.maxTabsPerPane > 0
-            ? rawOptions.maxTabsPerPane
-            : DEFAULT_MAX_TABS_PER_PANE;
     const defaultTitle =
         typeof rawOptions?.defaultTitle === "string" && rawOptions.defaultTitle.length > 0
             ? rawOptions.defaultTitle
             : DEFAULT_TITLE;
-    const tabIdPrefix =
-        typeof rawOptions?.tabIdPrefix === "string" && rawOptions.tabIdPrefix.length > 0
-            ? rawOptions.tabIdPrefix
-            : DEFAULT_TAB_PREFIX;
-    const onNavigateTab =
-        typeof rawOptions?.onNavigateTab === "function" ? rawOptions.onNavigateTab : null;
+    const onNavigate =
+        typeof rawOptions?.onNavigate === "function" ? rawOptions.onNavigate : null;
     return {
         cloneLocationData,
-        cloneTabState,
-        createTabState,
+        cloneViewState,
+        createViewState,
         defaultTitle,
         isSameLocation,
         maxHistoryEntries,
-        maxTabsPerPane,
-        onNavigateTab,
-        tabIdPrefix,
+        onNavigate,
+    };
+}
+
+/**
+ * Reconciles a serialized history stack, deduplicating adjacent matches and clamping `historyIndex`.
+ * @param {Array<unknown>} rawHistory Raw serialized history array.
+ * @param {number} rawIndex Serialized active history index.
+ * @param {UiWorkspaceLocation} activeLocation Reconciled active location.
+ * @param {ResolvedNavigationOptions} options Navigation options.
+ * @param {((location: UiWorkspaceLocation) => UiWorkspaceLocation | null) | null} reconcileLocation Optional reconciler.
+ * @returns {{ history: Array<UiWorkspaceLocation>, historyIndex: number, location: UiWorkspaceLocation }}
+ */
+function reconcileHistory(rawHistory, rawIndex, activeLocation, options, reconcileLocation) {
+    /** @type {Array<UiWorkspaceLocation>} */
+    const history = [];
+    let resolvedIndex = -1;
+    const limit = Math.min(rawHistory.length, options.maxHistoryEntries);
+    for (let index = 0; index < limit; index += 1) {
+        const reconciled = reconcileSingleLocation(rawHistory[index], options, reconcileLocation);
+        if (!reconciled) {
+            continue;
+        }
+        const previous = history[history.length - 1];
+        if (!previous || !options.isSameLocation(previous, reconciled)) {
+            history.push(reconciled);
+        }
+        if (index <= rawIndex) {
+            resolvedIndex = history.length - 1;
+        }
+    }
+    if (history.length === 0) {
+        return {
+            history: [cloneLocation(activeLocation, options.cloneLocationData)],
+            historyIndex: 0,
+            location: cloneLocation(activeLocation, options.cloneLocationData),
+        };
+    }
+    const clampedIndex = Math.max(0, Math.min(history.length - 1, resolvedIndex < 0 ? history.length - 1 : resolvedIndex));
+    if (!options.isSameLocation(history[clampedIndex], activeLocation)) {
+        history[clampedIndex] = cloneLocation(activeLocation, options.cloneLocationData);
+    }
+    return {
+        history,
+        historyIndex: clampedIndex,
+        location: cloneLocation(history[clampedIndex], options.cloneLocationData),
     };
 }
 
 /**
  * Normalizes and optionally reconciles one serialized location candidate.
  * @param {unknown} rawLocation Serialized location candidate.
- * @param {ResolvedWorkspaceOptions} options Workspace options.
+ * @param {ResolvedNavigationOptions} options Navigation options.
  * @param {((location: UiWorkspaceLocation) => UiWorkspaceLocation | null) | null} reconcileLocation Optional reconciler.
  * @returns {UiWorkspaceLocation | null}
  */
@@ -777,142 +486,62 @@ function reconcileSingleLocation(rawLocation, options, reconcileLocation) {
 }
 
 /**
- * Reconciles a tab's serialized history stack, deduplicating adjacent matches and clamping `historyIndex`.
- * @param {Array<unknown>} rawHistory Raw serialized history array.
- * @param {number} rawIndex Serialized active history index.
- * @param {UiWorkspaceLocation} activeLocation Reconciled active location.
- * @param {ResolvedWorkspaceOptions} options Workspace options.
- * @param {((location: UiWorkspaceLocation) => UiWorkspaceLocation | null) | null} reconcileLocation Optional reconciler.
- * @returns {{ history: Array<UiWorkspaceLocation>, historyIndex: number, location: UiWorkspaceLocation }}
+ * Resolves options associated with `navigation`, falling back to defaults for synthetic objects.
+ * @param {UiWindowNavigationState} navigation Window navigation state.
+ * @returns {ResolvedNavigationOptions}
  */
-function reconcileTabHistory(rawHistory, rawIndex, activeLocation, options, reconcileLocation) {
-    /** @type {Array<UiWorkspaceLocation>} */
-    const history = [];
-    let resolvedIndex = -1;
-    const limit = Math.min(rawHistory.length, options.maxHistoryEntries);
-    for (let index = 0; index < limit; index += 1) {
-        const reconciled = reconcileSingleLocation(rawHistory[index], options, reconcileLocation);
-        if (!reconciled) {
-            continue;
-        }
-        const previous = history[history.length - 1];
-        if (!previous || !options.isSameLocation(previous, reconciled)) {
-            history.push(reconciled);
-        }
-        if (index <= rawIndex) {
-            resolvedIndex = history.length - 1;
-        }
-    }
-    if (history.length === 0) {
-        const cloned = cloneLocation(activeLocation, options.cloneLocationData);
-        return { history: [cloned], historyIndex: 0, location: cloneLocation(cloned, options.cloneLocationData) };
-    }
-    const clampedIndex = Math.max(0, Math.min(history.length - 1, resolvedIndex < 0 ? history.length - 1 : resolvedIndex));
-    if (!options.isSameLocation(history[clampedIndex], activeLocation)) {
-        history[clampedIndex] = cloneLocation(activeLocation, options.cloneLocationData);
-    }
-    return {
-        history,
-        historyIndex: clampedIndex,
-        location: cloneLocation(history[clampedIndex], options.cloneLocationData),
-    };
+function resolveNavigationOptions(navigation) {
+    return NAVIGATION_OPTIONS.get(navigation) ?? normalizeNavigationOptions(null);
 }
 
 /**
- * Reorders one tab inside its current pane without modifying split state.
- * @param {UiWorkspacePaneTabState} pane Mutable pane state.
- * @param {number} sourceIndex Current index.
- * @param {number} targetIndex Desired insertion index.
- * @returns {{ moved: boolean, splitChanged: boolean }}
- */
-function reorderTabWithinPane(pane, sourceIndex, targetIndex) {
-    const clampedTarget = Math.max(0, Math.min(pane.tabs.length - 1, Math.trunc(targetIndex)));
-    if (clampedTarget === sourceIndex) {
-        return { moved: false, splitChanged: false };
-    }
-    const [tab] = pane.tabs.splice(sourceIndex, 1);
-    pane.tabs.splice(clampedTarget, 0, tab);
-    return { moved: true, splitChanged: false };
-}
-
-/**
- * Resolves the stored option table for `workspace`, returning normalized defaults if absent.
- * @param {UiSplitWorkspaceState} workspace Workspace state.
- * @returns {ResolvedWorkspaceOptions}
- */
-function resolveWorkspaceOptions(workspace) {
-    return WORKSPACE_OPTIONS.get(workspace) ?? normalizeWorkspaceOptions({ tabIdPrefix: workspace?.tabIdPrefix });
-}
-
-/**
- * Serializes one pane's tabs and active tab index into a JSON-safe snapshot.
- * @param {UiWorkspacePaneTabState} pane Source pane.
+ * Serializes one `UiWorkspaceLocation` into a plain JSON-safe object.
+ * @param {UiWorkspaceLocation} location Source location.
  * @param {((data: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>) | null} serializeLocationData Optional data serializer.
- * @param {((state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>) | null} serializeTabState Optional tab-state serializer.
- * @returns {{ activeTabIndex: number, tabs: Array<UiSerializedWorkspaceTab> }}
+ * @returns {UiWorkspaceLocation}
  */
-function serializePane(pane, serializeLocationData, serializeTabState) {
-    const mapLocation = (loc) => ({
-        data: loc.data
-            ? serializeLocationData
-                ? serializeLocationData(loc.data, loc)
-                : cloneSafeRecord(loc.data)
-            : null,
-        icon: loc.icon,
-        key: loc.key,
-        kind: loc.kind,
-        title: loc.title,
-        tooltip: loc.tooltip,
-    });
-    const tabs = pane.tabs.map((tab) => ({
-        history: tab.history.map(mapLocation),
-        historyIndex: tab.historyIndex,
-        location: mapLocation(tab.location),
-        state: serializeTabState
-            ? serializeTabState(tab.state, tab.location)
-            : cloneSafeRecord(tab.state),
-    }));
-    const rawActiveIndex = pane.tabs.findIndex((tab) => tab.id === pane.activeTabId);
+function serializeLocation(location, serializeLocationData) {
+    const rawData = isPlainObject(location.data) ? location.data : {};
     return {
-        activeTabIndex: rawActiveIndex >= 0 ? rawActiveIndex : 0,
-        tabs,
+        data: serializeLocationData ? cloneSafeRecord(serializeLocationData(rawData, location)) : cloneSafeRecord(rawData),
+        icon: location.icon,
+        key: location.key,
+        kind: location.kind,
+        title: location.title,
+        tooltip: location.tooltip,
     };
 }
 
 /**
- * Steps the active tab history index by `delta` (`-1` or `+1`) and notifies `onNavigateTab`.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
+ * Steps history index by `delta` (`-1` or `+1`) and invokes `onNavigate`.
+ * @param {UiWindowNavigationState} navigation Mutable navigation state.
  * @param {-1 | 1} delta History step direction.
  * @param {"back" | "forward"} reason Navigation reason.
  * @returns {boolean}
  */
-function stepTabHistory(workspace, paneId, delta, reason) {
-    const tab = getActiveTab(workspace, paneId);
-    if (!tab) {
+function stepNavigationHistory(navigation, delta, reason) {
+    if (!navigation || !Array.isArray(navigation.history)) {
         return false;
     }
-    const nextIndex = tab.historyIndex + delta;
-    if (nextIndex < 0 || nextIndex >= tab.history.length) {
+    const nextIndex = navigation.historyIndex + delta;
+    if (nextIndex < 0 || nextIndex >= navigation.history.length) {
         return false;
     }
-    const options = resolveWorkspaceOptions(workspace);
-    tab.historyIndex = nextIndex;
-    tab.location = cloneLocation(tab.history[nextIndex], options.cloneLocationData);
-    options.onNavigateTab?.(tab, tab.location, reason);
+    const options = resolveNavigationOptions(navigation);
+    navigation.historyIndex = nextIndex;
+    navigation.location = cloneLocation(navigation.history[nextIndex], options.cloneLocationData);
+    options.onNavigate?.(navigation, navigation.location, reason);
     return true;
 }
 
 /**
  * @typedef {{
  *   cloneLocationData: (data: Record<string, unknown>) => Record<string, unknown>,
- *   cloneTabState: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
- *   createTabState: (location: UiWorkspaceLocation) => Record<string, unknown>,
+ *   cloneViewState: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
+ *   createViewState: (location: UiWorkspaceLocation) => Record<string, unknown>,
  *   defaultTitle: string,
  *   isSameLocation: (first: UiWorkspaceLocation, second: UiWorkspaceLocation) => boolean,
  *   maxHistoryEntries: number,
- *   maxTabsPerPane: number,
- *   onNavigateTab: ((tab: UiWorkspaceTab, location: UiWorkspaceLocation, reason: "back" | "forward" | "navigate" | "reuse") => void) | null,
- *   tabIdPrefix: string,
- * }} ResolvedWorkspaceOptions
+ *   onNavigate: ((navigation: UiWindowNavigationState, location: UiWorkspaceLocation, reason: "back" | "forward" | "navigate" | "reset") => void) | null,
+ * }} ResolvedNavigationOptions
  */

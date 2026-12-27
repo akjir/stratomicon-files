@@ -13,9 +13,8 @@ import {
     buildEntryContextMenu,
     buildShortcutsCatalog,
     buildSidebarPlaceContextMenu,
-    buildTabContextMenu,
 } from "../ui/file_browser_menus.js";
-import { createExplorerLocation, getExplorerTabState } from "../ui/file_browser_model.js";
+import { createExplorerLocation, getExplorerViewState } from "../ui/file_browser_model.js";
 import { createFileOperations } from "../ui/file_browser_ops.js";
 import { copyPathText, createMoveUndoAction } from "../ui/file_browser_ops_helpers.js";
 import {
@@ -31,7 +30,7 @@ import {
     partitionTransferEntries,
     runTransferBatch,
 } from "../ui/file_browser_transfer.js";
-import { getActiveTab, navigateTab, openSplit } from "../ui/file_browser_workspace.js";
+import { navigateLocation } from "../ui/file_browser_workspace.js";
 
 const { createOverlayService } = STRATOMICON_UI.overlays;
 
@@ -91,13 +90,9 @@ function createMenuActionRecorder() {
     const record = (name) => (...args) => calls.push({ args, name });
     return {
         actions: {
-            closeOtherTabs: record("closeOtherTabs"),
-            closeSplitPane: record("closeSplitPane"),
-            closeTab: record("closeTab"),
             compressEntries: record("compressEntries"),
             copyPath: record("copyPath"),
             copyToClipboard: record("copyToClipboard"),
-            copyToOppositePane: record("copyToOppositePane"),
             createFile: record("createFile"),
             createFolder: record("createFolder"),
             cutToClipboard: record("cutToClipboard"),
@@ -105,12 +100,9 @@ function createMenuActionRecorder() {
             duplicateEntries: record("duplicateEntries"),
             emptyTrash: record("emptyTrash"),
             hidePlace: record("hidePlace"),
-            moveTabToPane: record("moveTabToPane"),
-            moveToOppositePane: record("moveToOppositePane"),
-            newTab: record("newTab"),
             openEntry: record("openEntry"),
-            openInNewTab: record("openInNewTab"),
-            openInOppositePane: record("openInOppositePane"),
+            openEntryExternally: record("openEntryExternally"),
+            openInNewWindow: record("openInNewWindow"),
             openTerminal: record("openTerminal"),
             paste: record("paste"),
             pasteIntoFolder: record("pasteIntoFolder"),
@@ -120,11 +112,9 @@ function createMenuActionRecorder() {
             renamePlace: record("renamePlace"),
             restoreTrashEntries: record("restoreTrashEntries"),
             revealInExplorer: record("revealInExplorer"),
-            splitFromTab: record("splitFromTab"),
             toggleExecutable: record("toggleExecutable"),
             togglePin: record("togglePin"),
             toggleShowHidden: record("toggleShowHidden"),
-            toggleSplit: record("toggleSplit"),
             trashEntries: record("trashEntries"),
             trashPlace: record("trashPlace"),
         },
@@ -151,8 +141,8 @@ function createOpsHarness(options = {}) {
         },
         state.capabilities.homeLabel
     );
-    state.workspace.defaultLocation = defaultLocation;
-    navigateTab(state.workspace, "left", defaultLocation, { replaceHistory: true });
+    state.navigation.defaultLocation = defaultLocation;
+    navigateLocation(state.navigation, defaultLocation, { replaceHistory: true });
 
     const statuses = [];
     const navigated = [];
@@ -243,16 +233,14 @@ function createOpsHarness(options = {}) {
                   },
               };
 
-    const selectedByPane = { left: [], right: [] };
     const ops = createFileOperations({
         adapter,
         documentObject,
-        getSelected: (paneId) => selectedByPane[paneId],
         globalObject,
         lifecycleSignal: lifecycleController.signal,
-        navigatePane: async (paneId, location) => {
-            navigated.push({ location, paneId });
-            navigateTab(state.workspace, paneId, location);
+        navigatePane: async (location) => {
+            navigated.push({ location });
+            navigateLocation(state.navigation, location);
         },
         notifyStatus: (message, tone = "info", undoHandler = null) => {
             statuses.push({ message, tone, undoHandler });
@@ -277,7 +265,6 @@ function createOpsHarness(options = {}) {
         navigated,
         ops,
         overlays,
-        selectedByPane,
         state,
         statuses,
     };
@@ -417,7 +404,8 @@ test("buildEmptyPaneContextMenu enforces clipboard/capability paste rules and in
     assert.equal(findMenuItem(recentsMenu, "New file")?.disabled, true);
     assert.equal(findMenuItem(recentsMenu, "Paste")?.disabled, true);
     assert.equal(findMenuItem(recentsMenu, "Open terminal here"), null);
-    assert.equal(findMenuItem(recentsMenu, "Close split pane")?.label, "Close split pane");
+    assert.equal(findMenuItem(recentsMenu, "Close split pane"), null);
+    assert.equal(findMenuItem(recentsMenu, "Open in new window")?.label, "Open in new window");
     assert.equal(findMenuItem(recentsMenu, "Show hidden files")?.checked, true);
 
     // Full System-FS directory menu invokes every callback cleanly.
@@ -429,8 +417,6 @@ test("buildEmptyPaneContextMenu enforces clipboard/capability paste rules and in
         capabilities: makeCapabilities(),
         clipboard: { entries: [folderEntry], mode: "copy" },
         currentDirPath: "/home/stefan",
-        isSplit: false,
-        paneId: "left",
         showHidden: false,
     });
     assert.equal(findMenuItem(fullMenu, "Paste")?.disabled, false);
@@ -441,7 +427,7 @@ test("buildEmptyPaneContextMenu enforces clipboard/capability paste rules and in
     }
     assert.deepEqual(
         calls.map((call) => call.name),
-        ["createFolder", "createFile", "paste", "openTerminal", "toggleSplit", "toggleShowHidden", "refreshPane"]
+        ["createFolder", "createFile", "paste", "openTerminal", "openInNewWindow", "toggleShowHidden", "refreshPane"]
     );
 });
 
@@ -479,8 +465,8 @@ test("buildEntryContextMenu gates mixed file+folder selection, Copy, Delete, Pas
     assert.equal(findMenuItem(mixedMenu, "Duplicate")?.disabled, true);
     assert.equal(findMenuItem(mixedMenu, "Copy")?.disabled, true);
     assert.equal(findMenuItem(mixedMenu, "Cut")?.disabled, true);
-    assert.equal(findMenuItem(mixedMenu, "Copy to opposite pane")?.disabled, true);
-    assert.equal(findMenuItem(mixedMenu, "Move to opposite pane")?.disabled, true);
+    assert.equal(findMenuItem(mixedMenu, "Copy to opposite pane"), null);
+    assert.equal(findMenuItem(mixedMenu, "Move to opposite pane"), null);
     assert.equal(findMenuItem(mixedMenu, "Delete...")?.disabled, true);
 
     // Empty selectedEntries must NEVER make Delete... vacuously enabled in Vault mode!
@@ -555,7 +541,7 @@ test("buildEntryContextMenu gates mixed file+folder selection, Copy, Delete, Pas
             child.onSelect?.();
         }
     }
-    assert.ok(calls.some((call) => call.name === "openEntry" && call.args[2] === "code"));
+    assert.ok(calls.some((call) => call.name === "openEntry" && call.args[1] === "code"));
     assert.ok(calls.some((call) => call.name === "toggleExecutable"));
     assert.ok(calls.some((call) => call.name === "revealInExplorer"));
     assert.ok(calls.some((call) => call.name === "trashEntries"));
@@ -598,6 +584,7 @@ test("buildEntryContextMenu gates mixed file+folder selection, Copy, Delete, Pas
             item.onSelect();
         }
     }
+    assert.ok(calls.some((call) => call.name === "openInNewWindow"));
     assert.ok(calls.some((call) => call.name === "pasteIntoFolder"));
     assert.ok(calls.some((call) => call.name === "openTerminal"));
     assert.ok(calls.some((call) => call.name === "togglePin"));
@@ -718,47 +705,8 @@ test("buildSidebarPlaceContextMenu blocks Rename and Trash for filesystem/drive/
     }
     assert.deepEqual(
         calls.map((call) => call.name),
-        ["openInNewTab", "openInOppositePane", "renamePlace", "hidePlace", "trashPlace"]
+        ["openInNewWindow", "renamePlace", "hidePlace", "trashPlace"]
     );
-});
-
-test("buildTabContextMenu handles single vs split modes, tabCount <= 1, and invokes all callbacks", () => {
-    const { actions, calls } = createMenuActionRecorder();
-
-    const singleTabMenu = buildTabContextMenu("left", "tab-1", {
-        actions,
-        isSplit: false,
-        tabCount: 1,
-    });
-    assert.equal(findMenuItem(singleTabMenu, "Close other tabs")?.disabled, true);
-    for (const item of singleTabMenu) {
-        if (item.type !== "separator" && typeof item.onSelect === "function") {
-            item.onSelect();
-        }
-    }
-    assert.deepEqual(
-        calls.map((call) => call.name),
-        ["newTab", "splitFromTab", "closeTab", "closeOtherTabs"]
-    );
-
-    calls.length = 0;
-    const splitRightMenu = buildTabContextMenu("right", "tab-2", {
-        actions,
-        isSplit: true,
-        tabCount: 3,
-    });
-    assert.equal(findMenuItem(splitRightMenu, "Move to left pane")?.label, "Move to left pane");
-    assert.equal(findMenuItem(splitRightMenu, "Close other tabs")?.disabled, false);
-    for (const item of splitRightMenu) {
-        if (item.type !== "separator" && typeof item.onSelect === "function") {
-            item.onSelect();
-        }
-    }
-    assert.deepEqual(
-        calls.map((call) => call.name),
-        ["newTab", "moveTabToPane", "closeSplitPane", "closeTab", "closeOtherTabs"]
-    );
-    assert.deepEqual(calls[1].args, ["right", "tab-2", "left"]);
 });
 
 // --- Section B: file_browser_transfer.js ---
@@ -1294,14 +1242,14 @@ test("runUndo/runRedo enforce re-entrancy lock, historyEpoch guard, stack caps, 
     // Push via renameEntry to trigger pushUndoAction cap and bind toast Undo handler.
     const renamed = makeEntry({ name: "first.txt", path: "/home/stefan/first.txt" });
     harness.overlays.prompt = async () => "second.txt";
-    await harness.ops.renameEntry("left", renamed);
+    await harness.ops.renameEntry(renamed);
     assert.equal(harness.state.undoStack.length, 30, "undoStack must be capped at MAX_UNDO_HISTORY");
     const firstToastUndo = harness.statuses[harness.statuses.length - 1].undoHandler;
     assert.equal(typeof firstToastUndo, "function");
 
     // Push a second rename so firstToastUndo is now stale!
     harness.overlays.prompt = async () => "third.txt";
-    await harness.ops.renameEntry("left", makeEntry({ name: "second.txt", path: "/home/stefan/second.txt" }));
+    await harness.ops.renameEntry(makeEntry({ name: "second.txt", path: "/home/stefan/second.txt" }));
     const stackBeforeStaleClick = harness.state.undoStack.length;
     firstToastUndo();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1369,7 +1317,7 @@ test("createFile prevents Vault 0-byte truncation (case-insensitively), captures
         capabilities: makeCapabilities({ mode: "vault" }),
         initialPath: "docs",
     });
-    harness.state.panes.left.entries = [
+    harness.state.pane.entries = [
         makeEntry({ name: "Notes.txt", path: "docs/Notes.txt" }),
     ];
 
@@ -1378,26 +1326,25 @@ test("createFile prevents Vault 0-byte truncation (case-insensitively), captures
         promptSpec = spec;
         return "notes.txt";
     };
-    await harness.ops.createFile("left");
+    await harness.ops.createFile();
     assert.ok(promptSpec.validate("notes.txt"), "validate must reject case-insensitive duplicate in Vault");
     assert.equal(createdFiles.length, 0, "createFile must NEVER truncate existing file even if prompt bypasses validate");
     assert.equal(harness.statuses[harness.statuses.length - 1].tone, "error");
 
-    // 2. Capturing targetDir before prompt preserves original target even if tab navigates during prompt.
+    // 2. Capturing targetDir before prompt preserves original target even if window navigates during prompt.
     harness.overlays.prompt = async () => {
-        navigateTab(
-            harness.state.workspace,
-            "left",
+        navigateLocation(
+            harness.state.navigation,
             createExplorerLocation({ kind: "directory", path: "other", title: "other" }, "Vault")
         );
         return "fresh.txt";
     };
-    await harness.ops.createFile("left");
+    await harness.ops.createFile();
     assert.deepEqual(createdFiles, [{ name: "fresh.txt", parent: "docs" }]);
 
     // 3. createFolder rejects path traversal returned from non-validating host prompt.
     harness.overlays.prompt = async () => "../escape";
-    await harness.ops.createFolder("left");
+    await harness.ops.createFolder();
     assert.equal(createdDirs.length, 0);
     assert.equal(harness.statuses[harness.statuses.length - 1].tone, "error");
 });
@@ -1422,10 +1369,10 @@ test("duplicateEntries groups expanded tree children by actual parentDir and ref
     const rootFile = makeEntry({ name: "top.txt", path: "docs/top.txt" });
     const nestedFile = makeEntry({ name: "inner.txt", path: "docs/sub/inner.txt" });
     const nestedSibling = makeEntry({ name: "other.txt", path: "docs/sub/other.txt" });
-    harness.state.panes.left.entries = [rootFile, makeEntry({ isDir: true, name: "sub", path: "docs/sub" })];
-    harness.state.panes.left.expandedChildren.set("docs/sub", [nestedFile, nestedSibling]);
+    harness.state.pane.entries = [rootFile, makeEntry({ isDir: true, name: "sub", path: "docs/sub" })];
+    harness.state.pane.expandedChildren.set("docs/sub", [nestedFile, nestedSibling]);
 
-    await harness.ops.duplicateEntries("left", [rootFile, nestedFile]);
+    await harness.ops.duplicateEntries([rootFile, nestedFile]);
     assert.equal(duplicateCalls.length, 2);
     assert.deepEqual(duplicateCalls[0], {
         entries: ["docs/top.txt"],
@@ -1441,7 +1388,7 @@ test("duplicateEntries groups expanded tree children by actual parentDir and ref
     // Partial/thrown error still triggers refreshAllPanes to prevent stale UI.
     shouldFail = true;
     const refreshesBefore = harness.getRefreshCount();
-    await harness.ops.duplicateEntries("left", [rootFile]);
+    await harness.ops.duplicateEntries([rootFile]);
     assert.equal(harness.getRefreshCount(), refreshesBefore + 1);
 });
 
@@ -1468,18 +1415,18 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
     };
     const nonNom = makeEntry({ documentId: null, isNom: false, name: "pic.png", path: "pic.png" });
     const nomDoc = makeEntry({ documentId: "doc-1", isNom: true, name: "note.nom", path: "note.nom" });
-    await vaultHarness.ops.deletePermanently("left", [nomDoc, nonNom]);
+    await vaultHarness.ops.deletePermanently([nomDoc, nonNom]);
     assert.equal(confirmCalls, 0, "must reject non-.nom Vault selection before confirmation");
     assert.equal(deletedCalls, 0);
 
-    await vaultHarness.ops.deletePermanently("left", [nomDoc]);
+    await vaultHarness.ops.deletePermanently([nomDoc]);
     assert.equal(confirmCalls, 1);
     assert.equal(deletedCalls, 1);
 
     // 2. emptyTrash & trashEntries gate !canTrash before confirm/IPC, and trashEntries filters trashed entries.
     await vaultHarness.ops.emptyTrash();
     assert.equal(confirmCalls, 1, "emptyTrash must gate !canTrash before confirmation");
-    await vaultHarness.ops.trashEntries("left", [nomDoc]);
+    await vaultHarness.ops.trashEntries([nomDoc]);
     assert.equal(vaultHarness.statuses[vaultHarness.statuses.length - 1].tone, "error");
 
     const sysHarness = createOpsHarness({
@@ -1522,7 +1469,7 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
         trashId: "t-2",
     });
 
-    await sysHarness.ops.trashEntries("left", [activeFile, trashedFile]);
+    await sysHarness.ops.trashEntries([activeFile, trashedFile]);
     assert.deepEqual(trashedBatches, [["/home/stefan/a.txt"]]);
 
     sysHarness.overlays.confirm = async () => true;
@@ -1531,20 +1478,20 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
 
     // 3. compressEntries blocks path injection when host prompt ignores validate, and gates canCompress.
     sysHarness.overlays.prompt = async () => "../../evil.zip";
-    await sysHarness.ops.compressEntries("left", [activeFile, trashedFile]);
+    await sysHarness.ops.compressEntries([activeFile, trashedFile]);
     assert.equal(compressedCalls.length, 0, "unsafe archiveName must be rejected after prompt");
     sysHarness.overlays.prompt = async () => "  bundle.zip  ";
-    await sysHarness.ops.compressEntries("left", [activeFile, trashedFile]);
+    await sysHarness.ops.compressEntries([activeFile, trashedFile]);
     assert.deepEqual(compressedCalls, [
         { archiveName: "bundle.zip", entries: ["/home/stefan/a.txt"], targetDir: "/home/stefan" },
     ]);
 
     sysHarness.state.capabilities.canCompress = false;
-    await sysHarness.ops.compressEntries("left", [activeFile]);
+    await sysHarness.ops.compressEntries([activeFile]);
     assert.equal(compressedCalls.length, 1);
 
     // 4. openEntry in System mode gates non-dir on canOpenWith.
-    await sysHarness.ops.openEntry("left", activeFile, null);
+    await sysHarness.ops.openEntry(activeFile, null);
     assert.equal(openCalls.length, 0);
     assert.equal(sysHarness.statuses[sysHarness.statuses.length - 1].tone, "error");
 
@@ -1572,7 +1519,7 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
     assert.deepEqual(shellClipHarness.clipboardWritten, []);
 
     // 6. previewEntry on trashed folder must NOT re-open preview modal infinitely when CTA is clicked.
-    sysHarness.ops.previewEntry("left", trashedDir);
+    sysHarness.ops.previewEntry(trashedDir);
     const previewModalsBefore = sysHarness.documentObject.body.querySelectorAll(".skit-modal-backdrop").length;
     const ctaBtn = sysHarness.documentObject.body.querySelector("[data-sf-inspector-open]");
     assert.ok(ctaBtn);
@@ -1586,7 +1533,7 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
 
     // 7. previewEntry loads async openWithApps, updates CTA on select change, and opens with chosen app.
     sysHarness.state.capabilities.canOpenWith = true;
-    sysHarness.ops.previewEntry("left", activeFile);
+    sysHarness.ops.previewEntry(activeFile);
     await new Promise((resolve) => setTimeout(resolve, 0));
     const selectEl = sysHarness.documentObject.body.querySelector("[data-sf-opens-with]");
     const fileOpenBtn = sysHarness.documentObject.body.querySelector("[data-sf-inspector-open]");
@@ -1635,7 +1582,7 @@ test("importExternalDrop strips trailing slashes, deduplicates paths, chunks sta
     // Add duplicate with and without trailing slash.
     droppedPaths.push("/tmp/dir-0", "/tmp/dir-0/");
 
-    await harness.ops.importExternalDrop("left", droppedPaths);
+    await harness.ops.importExternalDrop(droppedPaths);
     assert.equal(peakStatConcurrency <= 16, true, `expected chunk concurrency <= 16, got ${peakStatConcurrency}`);
     assert.equal(copiedBatches.length, 1);
     assert.equal(copiedBatches[0].entries.length, 20, "duplicate drop paths must be deduplicated");
@@ -1658,7 +1605,6 @@ test("importExternalDrop strips trailing slashes, deduplicates paths, chunks sta
         },
     });
     await abortHarness.ops.importExternalDrop(
-        "left",
         Array.from({ length: 20 }, (_, i) => `/tmp/item-${i}`)
     );
     assert.equal(transferAfterAbort, false);
@@ -1671,7 +1617,7 @@ test("paste performs a single refreshAllPanes on Cut and preserves clipboard if 
     // 1. Normal Cut paste calls refreshAllPanes exactly ONCE and clears cut clipboard.
     const harness = createOpsHarness();
     harness.state.clipboard = { entries: [cutFile], mode: "cut" };
-    await harness.ops.paste("left", "/dest");
+    await harness.ops.paste("/dest");
     assert.equal(harness.getRefreshCount(), 1, "Cut paste must call refreshAllPanes once, not twice");
     assert.equal(harness.state.clipboard.entries.length, 0);
     assert.equal(harness.state.clipboard.mode, "copy");
@@ -1692,49 +1638,9 @@ test("paste performs a single refreshAllPanes on Cut and preserves clipboard if 
         },
     });
     raceHarness.state.clipboard = { entries: [cutFile], mode: "cut" };
-    await raceHarness.ops.paste("left", "/dest");
+    await raceHarness.ops.paste("/dest");
     assert.equal(raceHarness.state.clipboard.mode, "copy");
     assert.deepEqual(raceHarness.state.clipboard.entries.map((e) => e.path), [newCopyFile.path]);
-});
-
-test("transferToOppositePane validates split state, opposite directory, and transfers selection", async () => {
-    const transferred = [];
-    const harness = createOpsHarness({
-        adapter: {
-            async copyEntries(entries, targetDir) {
-                transferred.push({ entries: entries.map((e) => e.path), targetDir });
-                const ok = entries.map((e) => ({
-                    destinationPath: `${targetDir}/${e.name}`,
-                    errorCode: null,
-                    sourcePath: e.path,
-                    status: "ok",
-                }));
-                return { failed: [], outcomes: ok, skipped: [], succeeded: ok };
-            },
-        },
-    });
-    const doc = makeEntry({ name: "a.txt", path: "/home/stefan/a.txt" });
-    harness.selectedByPane.left = [doc];
-
-    // Not split -> info toast.
-    await harness.ops.transferToOppositePane("left", "copy");
-    assert.equal(transferred.length, 0);
-    assert.equal(harness.statuses[harness.statuses.length - 1].tone, "info");
-
-    // Split with opposite pane on Recents -> error toast.
-    openSplit(harness.state.workspace, createExplorerLocation({ kind: "recents", title: "Recents" }));
-    await harness.ops.transferToOppositePane("left", "copy");
-    assert.equal(transferred.length, 0);
-    assert.equal(harness.statuses[harness.statuses.length - 1].tone, "error");
-
-    // Opposite pane on directory -> transfers cleanly.
-    navigateTab(
-        harness.state.workspace,
-        "right",
-        createExplorerLocation({ kind: "directory", path: "/dest", title: "dest" }, "Home")
-    );
-    await harness.ops.transferToOppositePane("left", "copy");
-    assert.deepEqual(transferred, [{ entries: ["/home/stefan/a.txt"], targetDir: "/dest" }]);
 });
 
 test("menus cover legacy paste options without capabilities, empty clipboard arrays, and explicit mode overrides", () => {
@@ -1947,11 +1853,11 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
     assert.equal(roHarness.statuses[roHarness.statuses.length - 1].tone, "error");
     await roHarness.ops.executeTransfer([doc], "/dest", "move");
     assert.equal(roHarness.statuses[roHarness.statuses.length - 1].tone, "error");
-    await roHarness.ops.deletePermanently("left", []);
-    await roHarness.ops.deletePermanently("left", [doc]);
+    await roHarness.ops.deletePermanently([]);
+    await roHarness.ops.deletePermanently([doc]);
     assert.equal(roHarness.statuses[roHarness.statuses.length - 1].tone, "error");
-    await roHarness.ops.importExternalDrop("left", []);
-    await roHarness.ops.importExternalDrop("left", ["/tmp/a.txt"]);
+    await roHarness.ops.importExternalDrop([]);
+    await roHarness.ops.importExternalDrop(["/tmp/a.txt"]);
     assert.equal(roHarness.statuses[roHarness.statuses.length - 1].tone, "error");
     await roHarness.ops.runUndo();
     await roHarness.ops.runRedo();
@@ -2005,31 +1911,31 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
 
     failingHarness.overlays.confirm = async () => true;
     const refreshBeforeDelErr = failingHarness.getRefreshCount();
-    await failingHarness.ops.deletePermanently("left", [doc]);
+    await failingHarness.ops.deletePermanently([doc]);
     assert.equal(failingHarness.getRefreshCount(), refreshBeforeDelErr + 1);
 
     const refreshBeforeTrashErr = failingHarness.getRefreshCount();
-    await failingHarness.ops.trashEntries("left", [doc]);
+    await failingHarness.ops.trashEntries([doc]);
     assert.equal(failingHarness.getRefreshCount(), refreshBeforeTrashErr + 1);
 
     await failingHarness.ops.emptyTrash();
     assert.equal(failingHarness.statuses[failingHarness.statuses.length - 1].message, "empty boom");
 
     failingHarness.overlays.prompt = async () => "bad.zip";
-    await failingHarness.ops.compressEntries("left", [doc]);
+    await failingHarness.ops.compressEntries([doc]);
     assert.equal(failingHarness.statuses[failingHarness.statuses.length - 1].message, "zip error");
 
     failingHarness.overlays.prompt = async () => "newdir";
-    await failingHarness.ops.createFolder("left");
+    await failingHarness.ops.createFolder();
     assert.equal(failingHarness.statuses[failingHarness.statuses.length - 1].message, "mkdir boom");
 
     failingHarness.overlays.prompt = async () => "renamed.txt";
-    await failingHarness.ops.renameEntry("left", doc);
+    await failingHarness.ops.renameEntry(doc);
     assert.equal(failingHarness.statuses[failingHarness.statuses.length - 1].message, "rename boom");
 
-    await failingHarness.ops.openEntry("left", doc);
+    await failingHarness.ops.openEntry(doc);
     assert.equal(failingHarness.statuses[failingHarness.statuses.length - 1].message, "launch boom");
-    await failingHarness.ops.openEntry("left", folder);
+    await failingHarness.ops.openEntry(folder);
     assert.equal(failingHarness.navigated.length, 1);
 
     await failingHarness.ops.copyPath(null);
@@ -2038,7 +1944,7 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
 
     // 3. Vault importExternalDrop reports info; Windows external drop deduplicates case-insensitively and strips backslashes.
     const vaultDropHarness = createOpsHarness({ capabilities: makeCapabilities({ mode: "vault" }) });
-    await vaultDropHarness.ops.importExternalDrop("left", ["/tmp/a.txt"]);
+    await vaultDropHarness.ops.importExternalDrop(["/tmp/a.txt"]);
     assert.equal(vaultDropHarness.statuses[vaultDropHarness.statuses.length - 1].tone, "info");
 
     const winCopied = [];
@@ -2058,7 +1964,7 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
         capabilities: makeCapabilities({ homePath: "C:\\Users\\Stefan", pathSeparator: "\\", platform: "windows" }),
         initialPath: "C:\\Users\\Stefan",
     });
-    await winHarness.ops.importExternalDrop("left", ["C:\\Drop\\Folder\\", "c:/drop/folder", "../unsafe"]);
+    await winHarness.ops.importExternalDrop(["C:\\Drop\\Folder\\", "c:/drop/folder", "../unsafe"]);
     assert.deepEqual(winCopied, [{ entries: ["Folder"], targetDir: "C:\\Users\\Stefan" }]);
 
     // 4. renameEntry Undo & Redo + duplicateEntries for unexpanded search results + Copy paste preserves clipboard.
@@ -2077,7 +1983,7 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
         },
     });
     opsHarness.overlays.prompt = async () => "beta.txt";
-    await opsHarness.ops.renameEntry("left", doc);
+    await opsHarness.ops.renameEntry(doc);
     await opsHarness.ops.runUndo();
     await opsHarness.ops.runRedo();
     assert.deepEqual(renameCalls, [
@@ -2089,19 +1995,19 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
     // Unexpanded search result entry in a subfolder resolves matching siblings from paneState.entries.
     const searchHit = makeEntry({ name: "hit.txt", path: "/home/stefan/sub/hit.txt" });
     const searchPeer = makeEntry({ name: "peer.txt", path: "/home/stefan/sub/peer.txt" });
-    opsHarness.state.panes.left.entries = [searchHit, searchPeer];
-    await opsHarness.ops.duplicateEntries("left", [searchHit]);
+    opsHarness.state.pane.entries = [searchHit, searchPeer];
+    await opsHarness.ops.duplicateEntries([searchHit]);
     assert.deepEqual(dupCalls, [
         { entries: ["/home/stefan/sub/hit.txt"], parentDir: "/home/stefan/sub", siblingNames: ["hit.txt", "peer.txt"] },
     ]);
 
     // Copy paste preserves clipboard entries, while empty clipboard or Recents view is a no-op.
     opsHarness.state.clipboard = { entries: [doc], mode: "copy" };
-    await opsHarness.ops.paste("left", "/dest");
+    await opsHarness.ops.paste("/dest");
     assert.equal(opsHarness.state.clipboard.entries.length, 1);
-    navigateTab(opsHarness.state.workspace, "left", createExplorerLocation({ kind: "recents", title: "Recents" }));
+    navigateLocation(opsHarness.state.navigation, createExplorerLocation({ kind: "recents", title: "Recents" }));
     const refreshesBeforeRecentsPaste = opsHarness.getRefreshCount();
-    await opsHarness.ops.paste("left");
+    await opsHarness.ops.paste();
     assert.equal(opsHarness.getRefreshCount(), refreshesBeforeRecentsPaste);
 });
 
@@ -2185,8 +2091,8 @@ test("buildShortcutsCatalog includes newly added shortcuts and stays deeply froz
     assert.deepEqual(typeAhead.keys, []);
     assert.equal(typeAhead.note, "type characters");
 
-    const tabSwitch = findShortcutItem(catalog, "MOVING AROUND", "Next or previous tab");
-    assert.deepEqual(tabSwitch.keys, ["Ctrl", "Tab", "/", "Ctrl", "Shift", "Tab"]);
+    const crossWindowDrag = findShortcutItem(catalog, "FILES", "Move or copy across windows");
+    assert.deepEqual(crossWindowDrag.keys, ["Ctrl"]);
 
     const newFile = findShortcutItem(catalog, "FILES", "New file");
     assert.deepEqual(newFile.keys, ["Ctrl", "Alt", "N"]);
@@ -2194,8 +2100,14 @@ test("buildShortcutsCatalog includes newly added shortcuts and stays deeply froz
     const openTerminal = findShortcutItem(catalog, "FILES", "Open terminal here");
     assert.deepEqual(openTerminal.keys, ["Ctrl", "Shift", "↵"]);
 
-    const refreshPane = findShortcutItem(catalog, "VIEW", "Refresh current pane");
+    const refreshPane = findShortcutItem(catalog, "VIEW", "Refresh current window");
     assert.deepEqual(refreshPane.keys, ["Ctrl", "R"]);
+    for (const section of catalog) {
+        for (const item of section.items) {
+            assert.equal(item.description.toLowerCase().includes("tab"), false, "no tab shortcuts should remain");
+            assert.equal(item.description.toLowerCase().includes("split"), false, "no split shortcuts should remain");
+        }
+    }
 });
 
 test("buildEmptyPaneContextMenu exposes shortcut hints for New file, Open terminal here, and Refresh", () => {
@@ -2222,7 +2134,7 @@ test("buildEntryContextMenu gates Open containing folder on flag, callback, and 
     const revealCalls = [];
     const actionsWithReveal = {
         ...actions,
-        openContainingFolder: (paneId, entry) => revealCalls.push({ entry, paneId }),
+        openContainingFolder: (entry) => revealCalls.push({ entry }),
     };
     const fileEntry = makeEntry({ name: "report.md", path: "/home/stefan/docs/report.md" });
     const folderEntry = makeEntry({ isDir: true, name: "specs", path: "/home/stefan/docs/specs" });
@@ -2236,10 +2148,8 @@ test("buildEntryContextMenu gates Open containing folder on flag, callback, and 
         canPaste: false,
         capabilities: makeCapabilities(),
         isPinned: false,
-        isSplit: false,
         isTrashView: false,
         openWithApps: [],
-        paneId: "right",
     };
 
     // File with flag + callback renders and invokes openContainingFolder.
@@ -2252,7 +2162,7 @@ test("buildEntryContextMenu gates Open containing folder on flag, callback, and 
     const fileRevealItem = findMenuItem(fileWithReveal, "Open containing folder");
     assert.ok(fileRevealItem, "file menu must include Open containing folder when flag and callback are set");
     fileRevealItem.onSelect();
-    assert.deepEqual(revealCalls, [{ entry: fileEntry, paneId: "right" }]);
+    assert.deepEqual(revealCalls, [{ entry: fileEntry }]);
 
     // Folder with flag + callback renders and invokes openContainingFolder.
     revealCalls.length = 0;
@@ -2265,7 +2175,7 @@ test("buildEntryContextMenu gates Open containing folder on flag, callback, and 
     const folderRevealItem = findMenuItem(folderWithReveal, "Open containing folder");
     assert.ok(folderRevealItem, "folder menu must include Open containing folder when flag and callback are set");
     folderRevealItem.onSelect();
-    assert.deepEqual(revealCalls, [{ entry: folderEntry, paneId: "right" }]);
+    assert.deepEqual(revealCalls, [{ entry: folderEntry }]);
 
     // Flag false or omitted omits Open containing folder for files and folders.
     const fileFlagFalse = buildEntryContextMenu(fileEntry, {
@@ -2478,7 +2388,7 @@ test("buildSidebarPlaceContextMenu omits trailing separator for Home and Vault p
             isPinned: false,
         }
     );
-    assert.equal(homeMenu.length, 2);
+    assert.equal(homeMenu.length, 1);
     assert.notEqual(homeMenu[homeMenu.length - 1]?.type, "separator", "Home place menu must not end in separator");
 
     const vaultHomeMenu = buildSidebarPlaceContextMenu(
@@ -2492,7 +2402,7 @@ test("buildSidebarPlaceContextMenu omits trailing separator for Home and Vault p
             isPinned: false,
         }
     );
-    assert.equal(vaultHomeMenu.length, 2);
+    assert.equal(vaultHomeMenu.length, 1);
     assert.notEqual(
         vaultHomeMenu[vaultHomeMenu.length - 1]?.type,
         "separator",
@@ -2562,8 +2472,8 @@ test("buildEntryContextMenu guards Copy paths, empty selection batch items, Open
     assert.equal(findMenuItem(emptyBatchMenu, "Duplicate")?.disabled, true);
     assert.equal(findMenuItem(emptyBatchMenu, "Copy")?.disabled, true);
     assert.equal(findMenuItem(emptyBatchMenu, "Cut")?.disabled, true);
-    assert.equal(findMenuItem(emptyBatchMenu, "Copy to opposite pane")?.disabled, true);
-    assert.equal(findMenuItem(emptyBatchMenu, "Move to opposite pane")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Copy to opposite pane"), null);
+    assert.equal(findMenuItem(emptyBatchMenu, "Move to opposite pane"), null);
     assert.equal(findMenuItem(emptyBatchMenu, "Compress")?.disabled, true);
     assert.equal(findMenuItem(emptyBatchMenu, "Trash")?.disabled, true);
 
@@ -2806,14 +2716,14 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
         harness.state.historyEpoch += 1;
         return "renamed.txt";
     };
-    assert.equal(await harness.ops.renameEntry("left", fileA), null);
+    assert.equal(await harness.ops.renameEntry(fileA), null);
     assert.equal(renameCalls, 0);
 
     harness.overlays.prompt = async () => "renamed.txt";
-    assert.equal(await harness.ops.renameEntry("left", fileA), null);
+    assert.equal(await harness.ops.renameEntry(fileA), null);
     assert.equal(renameCalls, 1);
     assert.equal(harness.state.undoStack.length, 0);
-    assert.equal(harness.state.panes.left.pendingFocusPath, null);
+    assert.equal(harness.state.pane.pendingFocusPath, null);
     assert.equal(harness.getRefreshCount(), 0);
 
     // 3. createFile epoch change during prompt OR statPath probe skips adapter.createFile.
@@ -2821,7 +2731,7 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
         harness.state.historyEpoch += 1;
         return "fresh.txt";
     };
-    await harness.ops.createFile("left");
+    await harness.ops.createFile();
     assert.equal(createCalls, 0);
 
     let duplicateEpochCalls = 0;
@@ -2847,10 +2757,10 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
         initialPath: "docs",
     });
     statEpochHarness.overlays.prompt = async () => "after-stat.txt";
-    await statEpochHarness.ops.createFile("left");
+    await statEpochHarness.ops.createFile();
     assert.equal(createCalls, 0, "epoch change during statPath must abort before createFile");
 
-    await statEpochHarness.ops.duplicateEntries("left", [makeEntry({ name: "a.txt", path: "docs/a.txt" })]);
+    await statEpochHarness.ops.duplicateEntries([makeEntry({ name: "a.txt", path: "docs/a.txt" })]);
     assert.equal(duplicateEpochCalls, 0, "epoch change during Vault listDirectory must abort before duplicateEntries");
 
     // 4. deletePermanently epoch change during confirm skips adapter.deletePermanently.
@@ -2858,7 +2768,7 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
         harness.state.historyEpoch += 1;
         return true;
     };
-    await harness.ops.deletePermanently("left", [fileA]);
+    await harness.ops.deletePermanently([fileA]);
     assert.equal(deleteCalls, 0);
 
     // 5. compressEntries epoch change during prompt skips adapter.compressEntries.
@@ -2866,7 +2776,7 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
         harness.state.historyEpoch += 1;
         return "pack.zip";
     };
-    await harness.ops.compressEntries("left", [fileA]);
+    await harness.ops.compressEntries([fileA]);
     assert.equal(compressCalls, 0);
 
     // 6. createMoveUndoAction stops between parentDir groups when shouldContinue returns false.
@@ -2942,39 +2852,36 @@ test("Vault createFile rejects hidden .env via statPath probe, avoids search fal
 
     // 1. Hidden .env is absent from paneState.entries (showHidden: false), yet statPath probe blocks overwrite.
     harness.state.config.showHidden = false;
-    harness.state.panes.left.entries = [visibleNote];
+    harness.state.pane.entries = [visibleNote];
     harness.overlays.prompt = async () => ".env";
-    await harness.ops.createFile("left");
+    await harness.ops.createFile();
     assert.equal(createdFiles.length, 0, "createFile must not overwrite hidden sibling .env");
     assert.equal(harness.statuses[harness.statuses.length - 1].message, '".env" already exists in this folder.');
     assert.equal(harness.statuses[harness.statuses.length - 1].tone, "error");
 
     // 2. Active search showing sub/report.txt in root "" must NOT block creating root report.txt.
-    navigateTab(
-        harness.state.workspace,
-        "left",
+    navigateLocation(
+        harness.state.navigation,
         createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault")
     );
-    const rootTab = getActiveTab(harness.state.workspace, "left");
-    getExplorerTabState(rootTab).searchQuery = "report";
-    harness.state.panes.left.entries = [makeEntry({ name: "report.txt", path: "sub/report.txt" })];
+    getExplorerViewState(harness.state.navigation).searchQuery = "report";
+    harness.state.pane.entries = [makeEntry({ name: "report.txt", path: "sub/report.txt" })];
     let validateError = "not-called";
     harness.overlays.prompt = async (spec) => {
         validateError = spec.validate("report.txt");
         return "report.txt";
     };
-    await harness.ops.createFile("left");
+    await harness.ops.createFile();
     assert.equal(validateError, null, "search result in subfolder must not trigger false collision in root");
     assert.deepEqual(createdFiles, [{ name: "report.txt", parent: "" }]);
 
     // 3. Vault duplicateEntries merges hidden siblings from listDirectory({ includeHidden: true }).
-    navigateTab(
-        harness.state.workspace,
-        "left",
+    navigateLocation(
+        harness.state.navigation,
         createExplorerLocation({ kind: "directory", path: "docs", title: "docs" }, "Vault")
     );
-    harness.state.panes.left.entries = [visibleNote];
-    await harness.ops.duplicateEntries("left", [visibleNote]);
+    harness.state.pane.entries = [visibleNote];
+    await harness.ops.duplicateEntries([visibleNote]);
     assert.equal(duplicateCalls.length, 1);
     assert.ok(
         duplicateCalls[0].siblingNames.includes("note copy.txt"),
@@ -2984,28 +2891,28 @@ test("Vault createFile rejects hidden .env via statPath probe, avoids search fal
 
 test("state timers clear searchTimerId and trimPaneRuntimeCaches reports accurate cleared status and prunes mismatched apps", () => {
     const state = createInitialExplorerState(STRATOMICON_UI);
-    let leftSearchFired = false;
-    let rightFsFired = false;
-    const leftSearchTimer = setTimeout(() => {
-        leftSearchFired = true;
+    let searchFired = false;
+    let fsFired = false;
+    const searchTimer = setTimeout(() => {
+        searchFired = true;
     }, 60_000);
-    leftSearchTimer.unref?.();
-    const rightFsTimer = setTimeout(() => {
-        rightFsFired = true;
+    searchTimer.unref?.();
+    const fsTimer = setTimeout(() => {
+        fsFired = true;
     }, 60_000);
-    rightFsTimer.unref?.();
-    state.panes.left.searchTimerId = leftSearchTimer;
-    state.panes.right.fsRefreshTimerId = rightFsTimer;
+    fsTimer.unref?.();
+    state.pane.searchTimerId = searchTimer;
+    state.pane.fsRefreshTimerId = fsTimer;
 
     try {
         clearRefreshTimer(state);
-        assert.equal(state.panes.left.searchTimerId === null, true, "clearRefreshTimer must clear searchTimerId");
-        assert.equal(state.panes.right.fsRefreshTimerId === null, true);
-        assert.equal(leftSearchFired, false);
-        assert.equal(rightFsFired, false);
+        assert.equal(state.pane.searchTimerId === null, true, "clearRefreshTimer must clear searchTimerId");
+        assert.equal(state.pane.fsRefreshTimerId === null, true);
+        assert.equal(searchFired, false);
+        assert.equal(fsFired, false);
     } finally {
-        clearTimeout(leftSearchTimer);
-        clearTimeout(rightFsTimer);
+        clearTimeout(searchTimer);
+        clearTimeout(fsTimer);
     }
 
     // resetPaneRuntimeState clears both fsRefreshTimerId and searchTimerId.
@@ -3026,27 +2933,26 @@ test("state timers clear searchTimerId and trimPaneRuntimeCaches reports accurat
     }
 
     // trimPaneRuntimeCaches returns false when already empty on inactive pane, true when clearing cache.
-    const tab = getActiveTab(state.workspace, "left");
-    assert.equal(trimPaneRuntimeCaches(pane, tab, false), false, "empty inactive pane must return false");
+    assert.equal(trimPaneRuntimeCaches(pane, state.navigation, false), false, "empty inactive pane must return false");
 
     pane.expandedChildren.set("/dir", [makeEntry({ path: "/dir/a.txt" })]);
-    assert.equal(trimPaneRuntimeCaches(pane, tab, false), true, "populated inactive pane must return true");
+    assert.equal(trimPaneRuntimeCaches(pane, state.navigation, false), true, "populated inactive pane must return true");
     assert.equal(pane.expandedChildren.size, 0);
-    assert.equal(trimPaneRuntimeCaches(pane, tab, false), false, "second trim on empty inactive pane must return false");
+    assert.equal(trimPaneRuntimeCaches(pane, state.navigation, false), false, "second trim on empty inactive pane must return false");
 
     // Active pane prunes openWithApps* when openWithAppsPath does not match selectedIds, preserves when matching.
     pane.selection.selectedIds.add("/home/stefan/selected.txt");
     pane.openWithApps = [{ id: "nvim", isDefault: true, name: "Neovim" }];
     pane.openWithAppsPath = "/home/stefan/other.txt";
     pane.selectedOpenWithAppId = "nvim";
-    assert.equal(trimPaneRuntimeCaches(pane, tab, true), true, "mismatched openWithAppsPath must be pruned");
+    assert.equal(trimPaneRuntimeCaches(pane, state.navigation, true), true, "mismatched openWithAppsPath must be pruned");
     assert.equal(pane.openWithApps.length, 0);
     assert.equal(pane.openWithAppsPath, null);
     assert.equal(pane.selectedOpenWithAppId, null);
 
     pane.openWithApps = [{ id: "nvim", isDefault: true, name: "Neovim" }];
     pane.openWithAppsPath = "/home/stefan/selected.txt";
-    assert.equal(trimPaneRuntimeCaches(pane, tab, true), false, "matching single-selection apps cache must remain");
+    assert.equal(trimPaneRuntimeCaches(pane, state.navigation, true), false, "matching single-selection apps cache must remain");
     assert.equal(pane.openWithAppsPath, "/home/stefan/selected.txt");
 
     // Dead pendingRestoreSplit field is removed from initial explorer state.
@@ -3169,15 +3075,13 @@ test("createPaneLoader keeps pinned places overlapping host places, filters cros
     );
 
     // Windows drive case-folding in collectReachableExpandedDirs + isAncestryExpanded.
-    navigateTab(
-        sysState.workspace,
-        "left",
+    navigateLocation(
+        sysState.navigation,
         createExplorerLocation({ kind: "directory", path: "C:\\Users\\Stefan", title: "Stefan" }, "Stefan"),
         { replaceHistory: true }
     );
-    const sysTab = getActiveTab(sysState.workspace, "left");
-    getExplorerTabState(sysTab).expandedDirs.add("c:/users/stefan/docs");
-    await sysLoader.refreshPane("left");
+    getExplorerViewState(sysState.navigation).expandedDirs.add("c:/users/stefan/docs");
+    await sysLoader.refreshPane();
     assert.ok(
         sysListedDirs.includes("c:/users/stefan/docs"),
         "expanded Windows subtree with differing case must stay reachable"
@@ -3233,14 +3137,13 @@ test("createPaneLoader keeps pinned places overlapping host places, filters cros
         state: depthState,
         syncSelectionView: () => {},
     });
-    const depthTab = getActiveTab(depthState.workspace, "left");
     for (const path of depthPaths) {
-        getExplorerTabState(depthTab).expandedDirs.add(path);
+        getExplorerViewState(depthState.navigation).expandedDirs.add(path);
     }
-    await depthLoader.refreshPane("left");
+    await depthLoader.refreshPane();
     assert.equal(depthListed.includes(depthPaths[7]), true, "depth 7 folder should still expand");
     assert.equal(depthListed.includes(depthPaths[8]), false, "depth 8 folder must NOT fetch children beyond MAX_TREE_DEPTH");
-    const depth8Row = depthState.panes.left.visibleRows.find((row) => row.entry.path === depthPaths[8]);
+    const depth8Row = depthState.pane.visibleRows.find((row) => row.entry.path === depthPaths[8]);
     assert.ok(depth8Row, "depth 8 row should render");
     assert.equal(depth8Row.depth, 8);
     assert.equal(depth8Row.expanded, false, "depth 8 row must NOT be marked expanded: true");

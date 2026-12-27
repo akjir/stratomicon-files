@@ -6,17 +6,17 @@ import test from "node:test";
 
 import { MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
-import { createSplitWorkspace, getActiveTab } from "../ui/file_browser_workspace.js";
+import { createWindowNavigation } from "../ui/file_browser_workspace.js";
 import {
     buildBreadcrumbSegments,
     buildUniqueCopyName,
     classifyFileCategory,
-    cloneExplorerTabState,
+    cloneExplorerViewState,
     computeEntryDisplaySubpath,
     computeSearchRelativePath,
     computeSelectionByteSummary,
     createExplorerLocation,
-    createExplorerTabState,
+    createExplorerViewState,
     defaultSortDirectionForField,
     expandHomeShorthand,
     extractBasename,
@@ -28,10 +28,10 @@ import {
     formatFileSize,
     formatFolderItemCount,
     formatPluginError,
-    getExplorerTabState,
+    getExplorerViewState,
+    getFocusPath,
     getLocationPath,
     getParentPath,
-    getTabFocusPath,
     isSafeSingleSegment,
     isSafeSystemPath,
     isSafeVaultRelativePath,
@@ -45,14 +45,14 @@ import {
     normalizeSortDirection,
     normalizeSortField,
     OPTION_RESTORE_SESSION,
-    OPTION_SESSION_LEFT_PATH,
-    OPTION_SESSION_RIGHT_PATH,
-    OPTION_SESSION_SPLIT,
+    OPTION_SESSION_PATH,
     OPTION_SORT_DIRECTION,
     parseSearchQuery,
     resolveImmediateChildPath,
+    resolveSystemPathFromVaultRelativePath,
+    resolveVaultDirRelativePathFromSystemPath,
     resolveVaultRelativePathFromSystemPath,
-    setTabFocusPath,
+    setFocusPath,
     sortEntries,
     splitHighlightSegments,
     stripControlCharacters,
@@ -222,14 +222,14 @@ test("sortEntries supports Name, Kind, Newest, Oldest, Size, and Folders first t
 
 test("normalizeConfigOptions resists prototype pollution and validates all schema fields", () => {
     const malicious = JSON.parse(
-        '{"__proto__":{"polluted":true},"sort_by":"newest","folders_first":false,"view_mode":"grid","show_hidden":true,"start_split":true,"pinned_paths":["docs","../bad"],"hidden_places":["Trash"]}'
+        '{"__proto__":{"polluted":true},"sort_by":"newest","folders_first":false,"view_mode":"grid","show_hidden":true,"session_path":"docs","pinned_paths":["docs","../bad"],"hidden_places":["Trash"]}'
     );
     const normalized = normalizeConfigOptions(malicious);
     assert.equal(normalized.sortBy, "newest");
     assert.equal(normalized.foldersFirst, false);
     assert.equal(normalized.viewMode, "grid");
     assert.equal(normalized.showHidden, true);
-    assert.equal(normalized.startSplit, true);
+    assert.equal(normalized.sessionPath, "docs");
     assert.deepEqual(normalized.pinnedPaths, ["docs"]);
     assert.deepEqual(normalized.hiddenPlaces, ["Trash"]);
     assert.equal(({}).polluted, undefined);
@@ -592,7 +592,7 @@ test("model formatters, sorting, root-relative search filter, frozen sets, and i
     assert.ok(new TextEncoder().encode(twoThreeByteCopy).length <= 255);
 });
 
-test("STRAT-UIKIT location, tab-state, and history-focus helpers normalize and isolate explorer state", () => {
+test("STRAT-UIKIT location, view-state, and history-focus helpers normalize and isolate explorer state", () => {
     const dirLoc = createExplorerLocation({ kind: "directory", path: "/home/stefan/docs" }, "Home");
     assert.deepEqual(dirLoc, {
         data: { path: "/home/stefan/docs" },
@@ -611,34 +611,30 @@ test("STRAT-UIKIT location, tab-state, and history-focus helpers normalize and i
     assert.equal(recentsLoc.title, "Recents");
     assert.equal(getLocationPath(recentsLoc), "");
 
-    const initialState = createExplorerTabState();
+    const initialState = createExplorerViewState();
     initialState.expandedDirs.add("/home/stefan/docs");
     initialState.searchOpen = true;
     initialState.searchQuery = "ext:md";
     initialState.viewMode = "grid";
 
-    const clonedState = cloneExplorerTabState(initialState);
+    const clonedState = cloneExplorerViewState(initialState);
     assert.notEqual(clonedState.expandedDirs, initialState.expandedDirs);
     assert.equal(clonedState.expandedDirs.has("/home/stefan/docs"), true);
     assert.equal(clonedState.searchOpen, true);
     assert.equal(clonedState.searchQuery, "ext:md");
     assert.equal(clonedState.viewMode, "grid");
-    assert.equal(cloneExplorerTabState({ viewMode: "invalid" }).viewMode, null);
+    assert.equal(cloneExplorerViewState({ viewMode: "invalid" }).viewMode, null);
 
-    const workspace = createSplitWorkspace(dirLoc, {
-        cloneTabState: (tabState) => cloneExplorerTabState(tabState),
-        createTabState: () => createExplorerTabState(),
-        tabIdPrefix: "sf-tab",
+    const navigation = createWindowNavigation(dirLoc, {
+        createViewState: () => createExplorerViewState(),
     });
-    const tab = getActiveTab(workspace, "left");
-    assert.ok(tab);
-    assert.equal(getExplorerTabState(tab).expandedDirs instanceof Set, true);
-    assert.equal(getTabFocusPath(workspace, "left"), null);
+    assert.equal(getExplorerViewState(navigation).expandedDirs instanceof Set, true);
+    assert.equal(getFocusPath(navigation), null);
 
-    setTabFocusPath(workspace, "left", "/home/stefan/docs/a.md");
-    assert.equal(getTabFocusPath(workspace, "left"), "/home/stefan/docs/a.md");
-    setTabFocusPath(workspace, "left", "");
-    assert.equal(getTabFocusPath(workspace, "left"), null);
+    setFocusPath(navigation, "/home/stefan/docs/a.md");
+    assert.equal(getFocusPath(navigation), "/home/stefan/docs/a.md");
+    setFocusPath(navigation, "");
+    assert.equal(getFocusPath(navigation), null);
 });
 
 test("extractBasename and O(1) visible-row state index handle indexed lookups and synthetic fallbacks", () => {
@@ -651,7 +647,7 @@ test("extractBasename and O(1) visible-row state index handle indexed lookups an
     assert.equal(extractBasename("notes.nom"), "notes.nom");
 
     const state = createInitialExplorerState(STRATOMICON_UI);
-    const paneState = state.panes.left;
+    const paneState = state.pane;
     const entryA = { isDir: false, name: "a.txt", path: "/dir/a.txt" };
     const entryB = { isDir: true, name: "sub", path: "/dir/sub" };
     const rows = [
@@ -666,13 +662,13 @@ test("extractBasename and O(1) visible-row state index handle indexed lookups an
 
     // Single selection resolves in O(1) via findVisibleEntry.
     paneState.selection.selectedIds = new Set(["/dir/b-missing"]);
-    assert.deepEqual(getSelectedEntries(state, "left"), []);
+    assert.deepEqual(getSelectedEntries(state), []);
     paneState.selection.selectedIds = new Set(["/dir/sub"]);
-    assert.deepEqual(getSelectedEntries(state, "left"), [entryB]);
+    assert.deepEqual(getSelectedEntries(state), [entryB]);
 
     // Multi-selection preserves visible row order.
     paneState.selection.selectedIds = new Set(["/dir/sub", "/dir/a.txt"]);
-    assert.deepEqual(getSelectedEntries(state, "left"), [entryA, entryB]);
+    assert.deepEqual(getSelectedEntries(state), [entryA, entryB]);
 
     // Direct replacement of visibleRows (as in synthetic test mocks) falls back safely without stale cache hits.
     const entryC = { isDir: false, name: "c.txt", path: "/dir/c.txt" };
@@ -681,7 +677,7 @@ test("extractBasename and O(1) visible-row state index handle indexed lookups an
     assert.equal(findVisibleEntry(paneState, "/dir/c.txt"), entryC);
     assert.equal(findVisibleEntry(paneState, "/dir/a.txt"), null);
     paneState.selection.selectedIds = new Set(["/dir/c.txt"]);
-    assert.deepEqual(getSelectedEntries(state, "left"), [entryC]);
+    assert.deepEqual(getSelectedEntries(state), [entryC]);
 });
 
 test("natural numeric sorting and explicit asc/desc sortDirection work across all 5 sort fields", () => {
@@ -812,18 +808,14 @@ test("natural numeric sorting and explicit asc/desc sortDirection work across al
 test("normalizeConfigOptions validates sort_direction and session restoration fields safely", () => {
     assert.equal(OPTION_SORT_DIRECTION, "sort_direction");
     assert.equal(OPTION_RESTORE_SESSION, "restore_session");
-    assert.equal(OPTION_SESSION_SPLIT, "session_split");
-    assert.equal(OPTION_SESSION_LEFT_PATH, "session_left_path");
-    assert.equal(OPTION_SESSION_RIGHT_PATH, "session_right_path");
+    assert.equal(OPTION_SESSION_PATH, "session_path");
 
     // Non-object inputs return defaults.
     const emptyDefaults = normalizeConfigOptions(null);
     assert.equal(emptyDefaults.sortBy, "name");
     assert.equal(emptyDefaults.sortDirection, "asc");
     assert.equal(emptyDefaults.restoreSession, false);
-    assert.equal(emptyDefaults.sessionSplit, false);
-    assert.equal(emptyDefaults.sessionLeftPath, null);
-    assert.equal(emptyDefaults.sessionRightPath, null);
+    assert.equal(emptyDefaults.sessionPath, null);
     assert.deepEqual(normalizeConfigOptions(["invalid"]), emptyDefaults);
 
     // Missing sort_direction derives default from sort_by.
@@ -843,58 +835,47 @@ test("normalizeConfigOptions validates sort_direction and session restoration fi
     assert.equal(maxLenSystemPath.length, 512);
     const validSession = normalizeConfigOptions({
         restore_session: true,
-        session_left_path: "/home/stefan/Development",
-        session_right_path: "C:\\Users\\Stefan\\Documents",
-        session_split: true,
+        session_path: "/home/stefan/Development",
         sort_by: "name",
         sort_direction: "desc",
     });
     assert.equal(validSession.restoreSession, true);
-    assert.equal(validSession.sessionSplit, true);
-    assert.equal(validSession.sessionLeftPath, "/home/stefan/Development");
-    assert.equal(validSession.sessionRightPath, "C:\\Users\\Stefan\\Documents");
+    assert.equal(validSession.sessionPath, "/home/stefan/Development");
     assert.equal(validSession.sortDirection, "desc");
 
-    const vaultAndMaxSession = normalizeConfigOptions({
-        session_left_path: "docs/specs",
-        session_right_path: maxLenSystemPath,
-    });
-    assert.equal(vaultAndMaxSession.sessionLeftPath, "docs/specs");
-    assert.equal(vaultAndMaxSession.sessionRightPath, maxLenSystemPath);
+    assert.equal(normalizeConfigOptions({ session_path: "docs/specs" }).sessionPath, "docs/specs");
+    assert.equal(normalizeConfigOptions({ session_path: "C:\\Users\\Stefan\\Documents" }).sessionPath, "C:\\Users\\Stefan\\Documents");
+    assert.equal(normalizeConfigOptions({ session_path: maxLenSystemPath }).sessionPath, maxLenSystemPath);
 
     // Rejects traversal, >512-char, empty, control/BiDi, .stratomicon, non-string, and inherited prototype keys.
     const oversizedSystemPath = `/${"a".repeat(512)}`;
     assert.equal(oversizedSystemPath.length, 513);
-    assert.equal(normalizeConfigOptions({ session_left_path: "../escape" }).sessionLeftPath, null);
-    assert.equal(normalizeConfigOptions({ session_left_path: "/home/stefan/../etc" }).sessionLeftPath, null);
-    assert.equal(normalizeConfigOptions({ session_left_path: "C:\\Users\\..\\Windows" }).sessionLeftPath, null);
-    assert.equal(normalizeConfigOptions({ session_left_path: ".stratomicon/config.nom" }).sessionLeftPath, null);
-    assert.equal(normalizeConfigOptions({ session_left_path: "/home/stefan/\u202Eevil" }).sessionLeftPath, null);
-    assert.equal(normalizeConfigOptions({ session_left_path: "" }).sessionLeftPath, null);
-    assert.equal(normalizeConfigOptions({ session_left_path: oversizedSystemPath }).sessionLeftPath, null);
-    assert.equal(normalizeConfigOptions({ session_right_path: 12345 }).sessionRightPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: "../escape" }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: "/home/stefan/../etc" }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: "C:\\Users\\..\\Windows" }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: ".stratomicon/config.nom" }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: "/home/stefan/\u202Eevil" }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: "" }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: oversizedSystemPath }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: 12345 }).sessionPath, null);
 
     const inheritedProto = {
         restore_session: true,
-        session_left_path: "/home/stefan",
-        session_right_path: "docs",
-        session_split: true,
+        session_path: "/home/stefan",
         sort_direction: "desc",
     };
     const inheritedConfig = Object.create(inheritedProto);
     const normalizedInherited = normalizeConfigOptions(inheritedConfig);
     assert.equal(normalizedInherited.restoreSession, false);
-    assert.equal(normalizedInherited.sessionSplit, false);
-    assert.equal(normalizedInherited.sessionLeftPath, null);
-    assert.equal(normalizedInherited.sessionRightPath, null);
+    assert.equal(normalizedInherited.sessionPath, null);
     assert.equal(normalizedInherited.sortDirection, "asc");
 
     const pollutedPayload = JSON.parse(
-        '{"__proto__":{"pollutedSession":true},"constructor":{"prototype":{"pollutedCtor":true}},"restore_session":true,"session_left_path":"docs"}'
+        '{"__proto__":{"pollutedSession":true},"constructor":{"prototype":{"pollutedCtor":true}},"restore_session":true,"session_path":"docs"}'
     );
     const normalizedPolluted = normalizeConfigOptions(pollutedPayload);
     assert.equal(normalizedPolluted.restoreSession, true);
-    assert.equal(normalizedPolluted.sessionLeftPath, "docs");
+    assert.equal(normalizedPolluted.sessionPath, "docs");
     assert.equal(({}).pollutedSession, undefined);
     assert.equal(({}).pollutedCtor, undefined);
 });
@@ -1201,7 +1182,7 @@ test("sortEntries, splitHighlightSegments, Recents root labels, and stripCaseIns
     assert.equal(computeSearchRelativePath("/c:/foo/bar", "C:\\foo"), "/c:/foo/bar");
 });
 
-test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, and getExplorerTabState validates viewMode", () => {
+test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, and getExplorerViewState validates viewMode", () => {
     const exact512EmojiSystemPath = `/${"\u{1F600}".repeat(511)}`;
     const over512EmojiSystemPath = `/${"\u{1F600}".repeat(512)}`;
     assert.equal(exact512EmojiSystemPath.length, 1023);
@@ -1226,22 +1207,21 @@ test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, a
             "docs/\uDC00bad",
         ],
         restore_session: true,
-        session_left_path: exact512EmojiSystemPath,
-        session_right_path: over512EmojiSystemPath,
+        session_path: exact512EmojiSystemPath,
     });
     assert.deepEqual(normalized.hiddenPlaces, ["/home/a/", "/home/A", exact512EmojiSystemPath]);
     assert.deepEqual(normalized.pinnedPaths, ["C:\\Users\\Alice", "~/Work", exact512EmojiSystemPath]);
-    assert.equal(normalized.sessionLeftPath, exact512EmojiSystemPath);
-    assert.equal(normalized.sessionRightPath, null);
-    assert.equal(normalizeConfigOptions({ session_left_path: "/home/\uD800bad" }).sessionLeftPath, null);
+    assert.equal(normalized.sessionPath, exact512EmojiSystemPath);
+    assert.equal(normalizeConfigOptions({ session_path: over512EmojiSystemPath }).sessionPath, null);
+    assert.equal(normalizeConfigOptions({ session_path: "/home/\uD800bad" }).sessionPath, null);
 
-    // getExplorerTabState rejects invalid viewMode on the fast path while preserving valid state identity.
-    const validState = createExplorerTabState();
+    // getExplorerViewState rejects invalid viewMode on the fast path while preserving valid state identity.
+    const validState = createExplorerViewState();
     validState.viewMode = "columns";
-    const validTab = { state: validState };
-    assert.equal(getExplorerTabState(validTab), validState);
+    const validNav = { state: validState };
+    assert.equal(getExplorerViewState(validNav), validState);
 
-    const invalidModeTab = {
+    const invalidModeNav = {
         state: {
             expandedDirs: new Set(["docs"]),
             searchOpen: true,
@@ -1249,13 +1229,13 @@ test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, a
             viewMode: "bogus",
         },
     };
-    const repaired = getExplorerTabState(invalidModeTab);
+    const repaired = getExplorerViewState(invalidModeNav);
     assert.equal(repaired.viewMode, null);
-    assert.equal(invalidModeTab.state, repaired);
+    assert.equal(invalidModeNav.state, repaired);
     assert.equal(repaired.expandedDirs.has("docs"), true);
     assert.equal(repaired.searchQuery, "abc");
 
-    const undefinedModeTab = {
+    const undefinedModeNav = {
         state: {
             expandedDirs: new Set(),
             searchOpen: false,
@@ -1263,7 +1243,7 @@ test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, a
             viewMode: undefined,
         },
     };
-    assert.equal(getExplorerTabState(undefinedModeTab).viewMode, null);
+    assert.equal(getExplorerViewState(undefinedModeNav).viewMode, null);
 });
 
 test("normalizeConfigOptions accepts STRAT-CONFIG 0.8.0 single-string projections for pinned_paths and hidden_places", () => {
@@ -1335,6 +1315,16 @@ test("resolveVaultRelativePathFromSystemPath maps in-vault desktop paths safely 
         ".stratomicon internal directory must never resolve as a vault file"
     );
     assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/.env", "/home/stefan/Vault"),
+        null,
+        "hidden dotfiles inside vault must return null to match Stratomicon containment rules"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/.git/config", "/home/stefan/Vault"),
+        null,
+        "hidden dot-prefixed folders inside vault must return null"
+    );
+    assert.equal(
         resolveVaultRelativePathFromSystemPath("~/Vault/hero.webp", "/home/stefan/Vault"),
         null,
         "unexpanded tilde paths must be rejected"
@@ -1344,4 +1334,47 @@ test("resolveVaultRelativePathFromSystemPath maps in-vault desktop paths safely 
         null
     );
     assert.equal(resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/a.webp", ""), null);
+
+    // resolveVaultDirRelativePathFromSystemPath also accepts the Vault root itself as "".
+    assert.equal(
+        resolveVaultDirRelativePathFromSystemPath("/home/stefan/Vault", "/home/stefan/Vault"),
+        ""
+    );
+    assert.equal(
+        resolveVaultDirRelativePathFromSystemPath("/home/stefan/Vault/", "/home/stefan/Vault"),
+        ""
+    );
+    assert.equal(
+        resolveVaultDirRelativePathFromSystemPath("c:\\users\\stefan\\vault", "C:\\Users\\Stefan\\Vault"),
+        ""
+    );
+    assert.equal(
+        resolveVaultDirRelativePathFromSystemPath("/home/stefan/Vault/docs/specs", "/home/stefan/Vault"),
+        "docs/specs"
+    );
+    assert.equal(
+        resolveVaultDirRelativePathFromSystemPath("/home/stefan/Other", "/home/stefan/Vault"),
+        null
+    );
+    assert.equal(
+        resolveVaultDirRelativePathFromSystemPath("/home/stefan/Vault/.stratomicon", "/home/stefan/Vault"),
+        null
+    );
+
+    // resolveSystemPathFromVaultRelativePath joins safe vault-relative paths onto POSIX and Windows vault roots.
+    assert.equal(
+        resolveSystemPathFromVaultRelativePath("", "/home/stefan/Vault", "/"),
+        "/home/stefan/Vault"
+    );
+    assert.equal(
+        resolveSystemPathFromVaultRelativePath("docs/specs/note.md", "/home/stefan/Vault/", "/"),
+        "/home/stefan/Vault/docs/specs/note.md"
+    );
+    assert.equal(
+        resolveSystemPathFromVaultRelativePath("docs/note.md", "C:\\Users\\Stefan\\Vault\\", "\\"),
+        "C:\\Users\\Stefan\\Vault\\docs\\note.md"
+    );
+    assert.equal(resolveSystemPathFromVaultRelativePath("../escape.md", "/home/stefan/Vault", "/"), null);
+    assert.equal(resolveSystemPathFromVaultRelativePath(".stratomicon/config.nom", "/home/stefan/Vault", "/"), null);
+    assert.equal(resolveSystemPathFromVaultRelativePath("docs/note.md", "~/Vault", "/"), null);
 });

@@ -5,7 +5,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
     id stratomicon-files
     name "Stratomicon files"
     version 0.1.0
-    description "Desktop dual-pane file explorer plugin modeled on Folio, Omafile, and Norton Commander for Stratomicon's Tile App Shell."
+    description "Multi-window desktop file explorer plugin modeled on Folio and Omafile for Stratomicon's Tile App Shell with cross-window drag and drop."
     origin external
     permissions config:read config:write file:read file:write system_fs:read system_fs:write system_fs:trash os:launch
 
@@ -19,7 +19,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
         region window
         title "Stratomicon files"
         icon folder
-        window_mode single
+        window_mode multi
         placement top
         min_width 360
         min_height 260

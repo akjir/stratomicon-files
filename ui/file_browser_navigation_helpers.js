@@ -260,7 +260,7 @@ export function reorderPinnedPaths(pinnedPaths, draggedPath, targetPath, positio
 }
 
 /**
- * Resolves the validated initial pane paths and split flag for session restore under `capabilities.mode`.
+ * Resolves the validated initial directory path for legacy session restore under `capabilities.mode`.
  * @param {Record<string, unknown> | null | undefined} config Normalized plugin configuration.
  * @param {{ mode?: "system" | "vault" } | null | undefined} capabilities Active filesystem capabilities.
  * @returns {SessionRestorePlan}
@@ -268,15 +268,11 @@ export function reorderPinnedPaths(pinnedPaths, draggedPath, targetPath, positio
 export function resolveSessionRestorePlan(config, capabilities) {
     const mode = capabilities?.mode === "system" || capabilities?.mode === "vault" ? capabilities.mode : null;
     if (readOwnProperty(config, "restoreSession") !== true || mode === null) {
-        return { leftPath: null, rightPath: null, shouldSplit: false };
+        return { path: null };
     }
-    const rawLeftPath = readOwnProperty(config, "sessionLeftPath");
-    const rawRightPath = readOwnProperty(config, "sessionRightPath");
-    const shouldSplit = readOwnProperty(config, "sessionSplit") === true;
-    const leftPath = isPathCompatibleWithMode(rawLeftPath, mode) ? /** @type {string} */ (rawLeftPath) : null;
-    const rightPath =
-        shouldSplit && isPathCompatibleWithMode(rawRightPath, mode) ? /** @type {string} */ (rawRightPath) : null;
-    return { leftPath, rightPath, shouldSplit };
+    const rawPath = readOwnProperty(config, "sessionPath");
+    const path = isPathCompatibleWithMode(rawPath, mode) ? /** @type {string} */ (rawPath) : null;
+    return { path };
 }
 
 /**
@@ -706,7 +702,7 @@ function stripSystemTrailingSeparators(rawPath) {
  * @typedef {{ parentDir: string, prefix: string, separator: "/" | "\\", useTildePrefix: boolean }} AddressCompletionSeed
  * @typedef {{ candidates: Array<string>, completedValue: string | null, index: number }} AddressCompletionResult
  * @typedef {{ isDir?: boolean, name?: string, path?: string, trashId?: string | null }} CompletionDirectoryEntry
- * @typedef {{ leftPath: string | null, rightPath: string | null, shouldSplit: boolean }} SessionRestorePlan
+ * @typedef {{ path: string | null }} SessionRestorePlan
  * @typedef {{
  *   dispose: () => void,
  *   handleKey: (

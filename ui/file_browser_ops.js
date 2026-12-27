@@ -7,8 +7,8 @@
  */
 
 import {
-    createExplorerLocation, formatPluginError, getExplorerTabState, getLocationPath, getParentPath,
-    isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, normalizePathForCompare,
+    createExplorerLocation, formatPluginError, getExplorerViewState, getLocationPath, getParentPath,
+    isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, normalizePathForCompare, PLUGIN_ID,
 } from "./file_browser_model.js";
 import {
     appendSelfTargetWarning, buildDirectSiblingNameSet, buildEntriesByParentIndex, collectCopyPaths,
@@ -20,7 +20,6 @@ import { usesStratomiconFileHandling } from "./file_browser_state.js";
 import {
     buildUndoMoveRecords, formatTransferStatus, partitionTransferEntries, runTransferBatch,
 } from "./file_browser_transfer.js";
-import { getActiveTab, getOppositePaneId } from "./file_browser_workspace.js";
 
 const MAX_COPY_PATHS = 2000;
 const MAX_COPY_PATH_CHARS = 4096;
@@ -34,15 +33,42 @@ const MAX_COPY_TOAST_CHARS = 200;
  */
 export function createFileOperations(deps) {
     const {
-        adapter, documentObject, getSelected, globalObject, lifecycleSignal,
-        navigatePane, notifyStatus, overlays, refreshAllPanes, shell, state,
+        adapter, documentObject, globalObject, lifecycleSignal,
+        navigatePane, notifyStatus, overlays, pluginId = PLUGIN_ID, refreshAllPanes, shell, state,
     } = deps;
     const { clearSelection } = state.ui.selection;
-    const history = createUndoHistoryController({ lifecycleSignal, notifyStatus, refreshAllPanes, state });
+
+    const notifySiblingsMutated = (targetDir = null) => {
+        if (!lifecycleSignal.aborted && typeof shell?.emit === "function") {
+            try {
+                void Promise.resolve(
+                    shell.emit(`${pluginId}:fs-mutated`, {
+                        sourceWindowId: state.windowId ?? null,
+                        targetDir,
+                    })
+                ).catch(() => {});
+            } catch {
+                // Ignore cross-window broadcast errors in isolated test doubles.
+            }
+        }
+    };
+
+    const refreshAndBroadcast = async (targetDir = null) => {
+        notifySiblingsMutated(targetDir);
+        await refreshAllPanes();
+    };
+
+    const history = createUndoHistoryController({
+        lifecycleSignal,
+        notifyStatus,
+        refreshAllPanes: () => refreshAndBroadcast(),
+        state,
+    });
 
     /** @type {FileOperationsRuntime} */
     const runtime = {
-        adapter, clearSelection, getActiveTab, history, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state,
+        adapter, clearSelection, history, lifecycleSignal, notifyStatus, overlays,
+        refreshAllPanes: refreshAndBroadcast, state,
     };
 
     const executeTransfer = async (entries, targetDir, mode, options = {}) => {
@@ -83,38 +109,37 @@ export function createFileOperations(deps) {
             if (typeof options?.onBeforeRefresh === "function") {
                 options.onBeforeRefresh(aggregate);
             }
-            await refreshAllPanes();
+            await refreshAndBroadcast(targetDir);
             return aggregate;
         } catch (error) {
             if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 notifyStatus(formatPluginError(error), "error");
-                await refreshAllPanes();
+                await refreshAndBroadcast(targetDir);
             }
             return emptyTransferResult();
         }
     };
 
-    const previewEntry = (paneId, entry) => {
+    const previewEntry = (entry) => {
         if (!entry) {
             return;
         }
         openEntryPreviewModal({
-            adapter, documentObject, entry, lifecycleSignal, onOpenEntry: openEntry, overlays, paneId, state,
+            adapter, documentObject, entry, lifecycleSignal, onOpenEntry: openEntry, overlays, state,
             useFileHandling: usesStratomiconFileHandling(entry, state, shell ?? null),
         });
     };
 
-    const openEntry = async (paneId, entry, appId = null) => {
+    const openEntry = async (entry, appId = null) => {
         if (!entry) {
             return;
         }
         if (entry.trashId !== null) {
-            previewEntry(paneId, entry);
+            previewEntry(entry);
             return;
         }
         if (entry.isDir) {
             await navigatePane(
-                paneId,
                 createExplorerLocation(
                     { kind: "directory", path: entry.path, title: entry.name, tooltip: entry.path },
                     state.capabilities.homeLabel
@@ -155,7 +180,7 @@ export function createFileOperations(deps) {
     };
 
     return {
-        compressEntries: (paneId, entries) => runCompressEntries(runtime, paneId, entries),
+        compressEntries: (entries) => runCompressEntries(runtime, entries),
         async copyPath(entryOrEntries) {
             if (lifecycleSignal.aborted) {
                 return;
@@ -173,15 +198,15 @@ export function createFileOperations(deps) {
                 text: resolvedPaths.join("\n"),
             });
         },
-        createFile: (paneId) => runPromptAndCreateEntry(runtime, "file", paneId),
-        createFolder: (paneId) => runPromptAndCreateEntry(runtime, "folder", paneId),
-        deletePermanently: (paneId, entries) => runDeletePermanently(runtime, paneId, entries),
-        duplicateEntries: (paneId, entries) => runDuplicateEntries(runtime, paneId, entries),
+        createFile: () => runPromptAndCreateEntry(runtime, "file"),
+        createFolder: () => runPromptAndCreateEntry(runtime, "folder"),
+        deletePermanently: (entries) => runDeletePermanently(runtime, entries),
+        duplicateEntries: (entries) => runDuplicateEntries(runtime, entries),
         emptyTrash: () => runEmptyTrash(runtime),
         executeTransfer,
-        async importExternalDrop(paneId, rawPaths, explicitTargetDir = null) {
+        async importExternalDrop(rawPaths, explicitTargetDir = null) {
             const expectedEpoch = state.historyEpoch;
-            const targetDir = resolveDropTargetDir(runtime, paneId, explicitTargetDir);
+            const targetDir = resolveDropTargetDir(runtime, explicitTargetDir);
             if (targetDir === null || !Array.isArray(rawPaths) || rawPaths.length === 0) {
                 return;
             }
@@ -197,16 +222,16 @@ export function createFileOperations(deps) {
         },
         openEntry,
         openEntryExternally,
-        async paste(paneId, explicitTargetDir = null) {
+        async paste(explicitTargetDir = null) {
             if (state.clipboard.entries.length === 0) {
                 return;
             }
-            const tab = getActiveTab(state.workspace, paneId);
+            const location = state.navigation.location;
             const targetDir =
                 explicitTargetDir !== null
                     ? explicitTargetDir
-                    : tab?.location.kind === "directory"
-                      ? getLocationPath(tab.location)
+                    : location.kind === "directory"
+                      ? getLocationPath(location)
                       : null;
             if (targetDir === null) {
                 return;
@@ -220,25 +245,10 @@ export function createFileOperations(deps) {
             });
         },
         previewEntry,
-        renameEntry: (paneId, entry) => runRenameEntry(runtime, paneId, entry),
+        renameEntry: (entry) => runRenameEntry(runtime, entry),
         runRedo: history.runRedo,
         runUndo: history.runUndo,
-        async transferToOppositePane(paneId, mode) {
-            if (!state.workspace.split) {
-                notifyStatus("Open the vertical split (Ctrl+\\) to transfer between panes.", "info");
-                return;
-            }
-            const oppositeTab = getActiveTab(state.workspace, getOppositePaneId(paneId));
-            if (!oppositeTab || oppositeTab.location.kind !== "directory") {
-                notifyStatus("Opposite pane must show a folder to receive items.", "error");
-                return;
-            }
-            const selected = getSelected(paneId);
-            if (selected.length > 0) {
-                await executeTransfer(selected, getLocationPath(oppositeTab.location), mode);
-            }
-        },
-        trashEntries: (paneId, entries, options = {}) => runTrashEntries(runtime, paneId, entries, options),
+        trashEntries: (entries, options = {}) => runTrashEntries(runtime, entries, options),
     };
 }
 
@@ -310,12 +320,11 @@ function reportTransferOutcome(runtime, aggregate, entryByPath, mode, selfTarget
 /**
  * Validates desktop drop capabilities and resolves the safe destination directory path.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {string | null} explicitTargetDir Optional drop-target directory override.
  * @returns {string | null}
  */
-function resolveDropTargetDir(runtime, paneId, explicitTargetDir) {
-    const { getActiveTab, notifyStatus, state } = runtime;
+function resolveDropTargetDir(runtime, explicitTargetDir) {
+    const { notifyStatus, state } = runtime;
     if (state.capabilities.mode !== "system") {
         notifyStatus("External OS file drop requires approved Desktop System-FS permissions.", "info");
         return null;
@@ -324,12 +333,12 @@ function resolveDropTargetDir(runtime, paneId, explicitTargetDir) {
         notifyStatus("Copying dropped files requires Stratomicon system_fs:write approval.", "error");
         return null;
     }
-    const tab = getActiveTab(state.workspace, paneId);
+    const location = state.navigation.location;
     const targetDir =
         explicitTargetDir !== null
             ? explicitTargetDir
-            : tab?.location.kind === "directory"
-              ? getLocationPath(tab.location)
+            : location.kind === "directory"
+              ? getLocationPath(location)
               : null;
     return targetDir && isSafeSystemPath(targetDir) ? targetDir : null;
 }
@@ -339,7 +348,7 @@ function resolveDropTargetDir(runtime, paneId, explicitTargetDir) {
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
  * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Active pane state.
  * @param {string} parentDir Target parent directory.
- * @param {string} currentDirPath Active tab directory path.
+ * @param {string} currentDirPath Active directory path.
  * @param {boolean} isSearchActive Whether inline search is active.
  * @param {Map<string, Array<string>>} entriesByParent Pre-indexed parent-to-names map.
  * @param {number} expectedEpoch Captured `state.historyEpoch`.
@@ -369,21 +378,20 @@ async function resolveDuplicateSiblingNames(
 /**
  * Prompts for an archive filename and compresses the selected entries inside the active folder.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
  */
-async function runCompressEntries(runtime, paneId, entries) {
-    const { adapter, getActiveTab, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+async function runCompressEntries(runtime, entries) {
+    const { adapter, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
     const expectedEpoch = state.historyEpoch;
     if (!state.capabilities.canCompress) {
         return;
     }
-    const tab = getActiveTab(state.workspace, paneId);
+    const location = state.navigation.location;
     const compressible = entries.filter((entry) => entry && entry.trashId === null);
-    if (!tab || tab.location.kind !== "directory" || compressible.length === 0) {
+    if (location.kind !== "directory" || compressible.length === 0) {
         return;
     }
-    const targetDir = getLocationPath(tab.location);
+    const targetDir = getLocationPath(location);
     const rawArchiveName = await overlays.prompt({
         confirmLabel: "Compress",
         defaultValue: `${compressible[0].name}.zip`,
@@ -405,7 +413,7 @@ async function runCompressEntries(runtime, paneId, entries) {
             return;
         }
         notifyStatus(`Created ${archiveName}.`, "success");
-        await refreshAllPanes();
+        await refreshAllPanes(targetDir);
     } catch (error) {
         if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
@@ -416,10 +424,9 @@ async function runCompressEntries(runtime, paneId, entries) {
 /**
  * Confirms and permanently deletes the supplied entries while enforcing host delete capability guards.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
  */
-async function runDeletePermanently(runtime, paneId, entries) {
+async function runDeletePermanently(runtime, entries) {
     const { adapter, clearSelection, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
     const expectedEpoch = state.historyEpoch;
     const deletable = entries.filter((entry) => entry && entry.trashId === null);
@@ -456,7 +463,7 @@ async function runDeletePermanently(runtime, paneId, entries) {
         if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
-        clearSelection(state.panes[paneId].selection);
+        clearSelection(state.pane.selection);
         notifyStatus(`Deleted ${label}.`, "success");
         await refreshAllPanes();
     } catch (error) {
@@ -470,20 +477,19 @@ async function runDeletePermanently(runtime, paneId, entries) {
 /**
  * Duplicates entries grouped by actual parent directory (supporting expanded tree children).
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
  */
-async function runDuplicateEntries(runtime, paneId, entries) {
-    const { adapter, getActiveTab, lifecycleSignal, notifyStatus, refreshAllPanes, state } = runtime;
+async function runDuplicateEntries(runtime, entries) {
+    const { adapter, lifecycleSignal, notifyStatus, refreshAllPanes, state } = runtime;
     const expectedEpoch = state.historyEpoch;
-    const tab = getActiveTab(state.workspace, paneId);
+    const location = state.navigation.location;
     const duplicable = entries.filter((entry) => entry && entry.trashId === null);
-    if (!tab || tab.location.kind !== "directory" || duplicable.length === 0 || !state.capabilities.canCopy) {
+    if (location.kind !== "directory" || duplicable.length === 0 || !state.capabilities.canCopy) {
         return;
     }
-    const paneState = state.panes[paneId];
-    const currentDirPath = getLocationPath(tab.location);
-    const isSearchActive = getExplorerTabState(tab).searchQuery.trim().length > 0;
+    const paneState = state.pane;
+    const currentDirPath = getLocationPath(location);
+    const isSearchActive = getExplorerViewState(state.navigation).searchQuery.trim().length > 0;
     const entriesByParent = buildEntriesByParentIndex(paneState.entries, state.capabilities.mode);
     const groupsByParent = groupEntriesByParentDir(duplicable, currentDirPath, state.capabilities.mode);
     try {
@@ -505,7 +511,7 @@ async function runDuplicateEntries(runtime, paneId, entries) {
             return;
         }
         notifyStatus(`Duplicated ${totalCreated} item${totalCreated === 1 ? "" : "s"}.`, "success");
-        await refreshAllPanes();
+        await refreshAllPanes(currentDirPath);
     } catch (error) {
         if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
@@ -552,23 +558,22 @@ async function runEmptyTrash(runtime) {
  * Prompts for a new file or folder name, validates against sibling collisions, and creates the entry.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
  * @param {"file" | "folder"} kind Entry kind.
- * @param {ViewportPaneId} paneId Target pane.
  */
-async function runPromptAndCreateEntry(runtime, kind, paneId) {
-    const { adapter, getActiveTab, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+async function runPromptAndCreateEntry(runtime, kind) {
+    const { adapter, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
     const expectedEpoch = state.historyEpoch;
-    const tab = getActiveTab(state.workspace, paneId);
-    if (!tab || tab.location.kind !== "directory" || !state.capabilities.canWrite) {
+    const location = state.navigation.location;
+    if (location.kind !== "directory" || !state.capabilities.canWrite) {
         return;
     }
     const isFile = kind === "file";
-    const targetDir = getLocationPath(tab.location);
+    const targetDir = getLocationPath(location);
     const mode = state.capabilities.mode;
     const caseInsensitive = mode === "vault" || state.capabilities.pathSeparator === "\\";
-    const isSearchActive = getExplorerTabState(tab).searchQuery.trim().length > 0;
+    const isSearchActive = getExplorerViewState(state.navigation).searchQuery.trim().length > 0;
     const existingNames = isSearchActive
         ? new Set()
-        : buildDirectSiblingNameSet(state.panes[paneId].entries, targetDir, mode, caseInsensitive);
+        : buildDirectSiblingNameSet(state.pane.entries, targetDir, mode, caseInsensitive);
     const rawName = await overlays.prompt({
         confirmLabel: isFile ? "Create file" : "New folder",
         defaultValue: isFile ? "untitled.txt" : "Untitled folder",
@@ -581,14 +586,14 @@ async function runPromptAndCreateEntry(runtime, kind, paneId) {
         return;
     }
     const name = rawName.trim();
-    const activeTab = getActiveTab(state.workspace, paneId);
+    const activeLoc = state.navigation.location;
     const canReadLiveEntries =
         isFile &&
-        activeTab?.location.kind === "directory" &&
-        getLocationPath(activeTab.location) === targetDir &&
-        getExplorerTabState(activeTab).searchQuery.trim().length === 0;
+        activeLoc.kind === "directory" &&
+        getLocationPath(activeLoc) === targetDir &&
+        getExplorerViewState(state.navigation).searchQuery.trim().length === 0;
     const latestNames = canReadLiveEntries
-        ? buildDirectSiblingNameSet(state.panes[paneId].entries, targetDir, mode, caseInsensitive)
+        ? buildDirectSiblingNameSet(state.pane.entries, targetDir, mode, caseInsensitive)
         : existingNames;
     const validationError = validateCreateCandidate(name, isFile, latestNames, caseInsensitive);
     if (validationError !== null) {
@@ -611,9 +616,9 @@ async function runPromptAndCreateEntry(runtime, kind, paneId) {
         if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
-        state.panes[paneId].pendingFocusPath = candidatePath;
+        state.pane.pendingFocusPath = candidatePath;
         notifyStatus(isFile ? `Created file ${name}.` : `Created folder ${name}.`, "success");
-        await refreshAllPanes();
+        await refreshAllPanes(targetDir);
     } catch (error) {
         if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
@@ -624,11 +629,10 @@ async function runPromptAndCreateEntry(runtime, kind, paneId) {
 /**
  * Prompts for a new entry name, renames via the adapter, and pushes an undoable rename record.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {import("./fs_adapter.js").ExplorerEntry | null} entry Target entry.
  * @returns {Promise<string | null>}
  */
-async function runRenameEntry(runtime, paneId, entry) {
+async function runRenameEntry(runtime, entry) {
     const { adapter, history, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
     const expectedEpoch = state.historyEpoch;
     if (!entry || entry.trashId !== null || !state.capabilities.canWrite) {
@@ -669,9 +673,9 @@ async function runRenameEntry(runtime, paneId, entry) {
             undo: async () => { await adapter.renameEntry(renamedEntry, entry.name); },
         };
         history.pushUndoAction(renameAction);
-        state.panes[paneId].pendingFocusPath = renamedPath;
+        state.pane.pendingFocusPath = renamedPath;
         notifyStatus(`Renamed to ${newName}.`, "success", history.createToastUndoHandler(renameAction));
-        await refreshAllPanes();
+        await refreshAllPanes(parentDir);
         return renamedPath;
     } catch (error) {
         if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
@@ -684,12 +688,11 @@ async function runRenameEntry(runtime, paneId, entry) {
 /**
  * Moves non-trashed entries into OS Trash and refreshes panes.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
  * @param {{ preserveSelection?: boolean }} options Trash options.
  * @returns {Promise<boolean>}
  */
-async function runTrashEntries(runtime, paneId, entries, options) {
+async function runTrashEntries(runtime, entries, options) {
     const { adapter, clearSelection, lifecycleSignal, notifyStatus, refreshAllPanes, state } = runtime;
     const expectedEpoch = state.historyEpoch;
     const trashable = entries.filter((entry) => entry && entry.trashId === null);
@@ -706,7 +709,7 @@ async function runTrashEntries(runtime, paneId, entries, options) {
             return false;
         }
         if (!options.preserveSelection) {
-            clearSelection(state.panes[paneId].selection);
+            clearSelection(state.pane.selection);
         }
         notifyStatus(`Moved ${trashable.length} item${trashable.length === 1 ? "" : "s"} to Trash.`, "success");
         await refreshAllPanes();
@@ -740,12 +743,11 @@ function validateTransferCapability(capabilities, mode) {
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
- *   getActiveTab: typeof import("./file_browser_workspace.js").getActiveTab,
  *   history: ReturnType<typeof createUndoHistoryController>,
  *   lifecycleSignal: AbortSignal,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   overlays: UiOverlayService,
- *   refreshAllPanes: () => Promise<void>,
+ *   refreshAllPanes: (targetDir?: string | null) => Promise<void>,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  * }} FileOperationsRuntime
  */
@@ -754,12 +756,12 @@ function validateTransferCapability(capabilities, mode) {
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   documentObject: Document,
- *   getSelected: (paneId: ViewportPaneId) => Array<import("./fs_adapter.js").ExplorerEntry>,
  *   globalObject: Record<string, unknown> | undefined,
  *   lifecycleSignal: AbortSignal,
- *   navigatePane: (paneId: ViewportPaneId, location: UiWorkspaceLocation) => Promise<void>,
+ *   navigatePane: (location: UiWorkspaceLocation) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   overlays: UiOverlayService,
+ *   pluginId?: string,
  *   refreshAllPanes: () => Promise<void>,
  *   shell?: Partial<ShellPluginApi> | null,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
@@ -768,23 +770,22 @@ function validateTransferCapability(capabilities, mode) {
 
 /**
  * @typedef {{
- *   compressEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
+ *   compressEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   copyPath: (entryOrEntries: import("./fs_adapter.js").ExplorerEntry | ReadonlyArray<import("./fs_adapter.js").ExplorerEntry> | null | undefined) => Promise<void>,
- *   createFile: (paneId: ViewportPaneId) => Promise<void>,
- *   createFolder: (paneId: ViewportPaneId) => Promise<void>,
- *   deletePermanently: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
- *   duplicateEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
+ *   createFile: () => Promise<void>,
+ *   createFolder: () => Promise<void>,
+ *   deletePermanently: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
+ *   duplicateEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   emptyTrash: () => Promise<void>,
  *   executeTransfer: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, targetDir: string, mode: "copy" | "move", options?: { onBeforeRefresh?: (result: import("./file_browser_transfer.js").TransferExecutionSummary) => void }) => Promise<{ cancelled: boolean, failed: Array<SystemFsBatchOutcome>, outcomes: Array<SystemFsBatchOutcome>, skipped: Array<SystemFsBatchOutcome>, succeeded: Array<SystemFsBatchOutcome> }>,
- *   importExternalDrop: (paneId: ViewportPaneId, rawPaths: ReadonlyArray<string>, explicitTargetDir?: string | null) => Promise<void>,
- *   openEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry | null, appId?: string | null) => Promise<void>,
+ *   importExternalDrop: (rawPaths: ReadonlyArray<string>, explicitTargetDir?: string | null) => Promise<void>,
+ *   openEntry: (entry: import("./fs_adapter.js").ExplorerEntry | null, appId?: string | null) => Promise<void>,
  *   openEntryExternally: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<void>,
- *   paste: (paneId: ViewportPaneId, explicitTargetDir?: string | null) => Promise<void>,
- *   previewEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry | null) => void,
- *   renameEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<string | null>,
+ *   paste: (explicitTargetDir?: string | null) => Promise<void>,
+ *   previewEntry: (entry: import("./fs_adapter.js").ExplorerEntry | null) => void,
+ *   renameEntry: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<string | null>,
  *   runRedo: () => Promise<void>,
  *   runUndo: () => Promise<void>,
- *   transferToOppositePane: (paneId: ViewportPaneId, mode: "copy" | "move") => Promise<void>,
- *   trashEntries: (paneId: ViewportPaneId, entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, options?: { preserveSelection?: boolean }) => Promise<boolean>,
+ *   trashEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, options?: { preserveSelection?: boolean }) => Promise<boolean>,
  * }} FileOperationsApi
  */

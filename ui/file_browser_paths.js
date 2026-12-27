@@ -365,17 +365,52 @@ export function resolveImmediateChildPath(descendantPath, ancestorPath, mode = "
 }
 
 /**
- * Resolves a validated vault-relative path when desktop `systemPath` resides strictly inside `vaultPath`,
- * returning `null` for out-of-vault paths, the vault root itself, unexpanded tildes, or unsafe vault segments.
- * @param {unknown} systemPath Absolute desktop file path.
+ * Resolves a validated absolute desktop path from a vault-relative path (`""` for vault root)
+ * anchored strictly inside `vaultPath`, returning `null` if either path is unsafe or escapes `vaultPath`.
+ * @param {unknown} relativePath Vault-relative path (`""` for vault root).
+ * @param {unknown} vaultPath Active Stratomicon vault root path.
+ * @param {"/" | "\\"} [separator] Native platform path separator.
+ * @returns {string | null}
+ */
+export function resolveSystemPathFromVaultRelativePath(relativePath, vaultPath, separator = "/") {
+    if (typeof relativePath !== "string" || !isSafeSystemPath(vaultPath)) {
+        return null;
+    }
+    const rootPath = /** @type {string} */ (vaultPath);
+    if (rootPath === "~" || rootPath.startsWith("~/") || rootPath.startsWith("~\\")) {
+        return null;
+    }
+    const cleanRoot = stripTrailingSeparatorsPreservingRoot(rootPath);
+    if (relativePath.length === 0) {
+        return cleanRoot || null;
+    }
+    if (!isSafeVaultRelativePath(relativePath)) {
+        return null;
+    }
+    const effectiveSeparator = separator === "\\" || cleanRoot.includes("\\") ? "\\" : "/";
+    const segments = relativePath.split("/");
+    let resolved = cleanRoot;
+    for (const segment of segments) {
+        resolved = joinDirectoryPath(resolved, segment, "system", effectiveSeparator);
+    }
+    if (!isSafeSystemPath(resolved)) {
+        return null;
+    }
+    return resolveVaultRelativePathFromSystemPath(resolved, cleanRoot) === relativePath ? resolved : null;
+}
+
+/**
+ * Resolves a validated vault-relative directory path when desktop `systemDirPath` equals `vaultPath`
+ * (`""`) or resides strictly inside `vaultPath`, returning `null` for out-of-vault or hidden/unsafe paths.
+ * @param {unknown} systemDirPath Absolute desktop directory path.
  * @param {unknown} vaultPath Active Stratomicon vault root path.
  * @returns {string | null}
  */
-export function resolveVaultRelativePathFromSystemPath(systemPath, vaultPath) {
-    if (!isSafeSystemPath(systemPath) || !isSafeSystemPath(vaultPath)) {
+export function resolveVaultDirRelativePathFromSystemPath(systemDirPath, vaultPath) {
+    if (!isSafeSystemPath(systemDirPath) || !isSafeSystemPath(vaultPath)) {
         return null;
     }
-    const candidatePath = /** @type {string} */ (systemPath);
+    const candidatePath = /** @type {string} */ (systemDirPath);
     const rootPath = /** @type {string} */ (vaultPath);
     if (
         candidatePath === "~" ||
@@ -388,11 +423,29 @@ export function resolveVaultRelativePathFromSystemPath(systemPath, vaultPath) {
         return null;
     }
     const relativeSegments = resolveRelativeSystemSegments(candidatePath, rootPath);
-    if (!relativeSegments || relativeSegments.length === 0) {
+    if (!relativeSegments) {
+        return null;
+    }
+    if (relativeSegments.length === 0) {
+        return "";
+    }
+    if (relativeSegments.some((segment) => segment.startsWith("."))) {
         return null;
     }
     const relativePath = relativeSegments.join("/");
     return isSafeVaultRelativePath(relativePath) ? relativePath : null;
+}
+
+/**
+ * Resolves a validated vault-relative path when desktop `systemPath` resides strictly inside `vaultPath`,
+ * returning `null` for out-of-vault paths, the vault root itself, unexpanded tildes, or unsafe vault segments.
+ * @param {unknown} systemPath Absolute desktop file path.
+ * @param {unknown} vaultPath Active Stratomicon vault root path.
+ * @returns {string | null}
+ */
+export function resolveVaultRelativePathFromSystemPath(systemPath, vaultPath) {
+    const relative = resolveVaultDirRelativePathFromSystemPath(systemPath, vaultPath);
+    return relative !== null && relative.length > 0 ? relative : null;
 }
 
 /**

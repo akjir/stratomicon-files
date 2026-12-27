@@ -167,7 +167,6 @@ export function buildSettingsDom(documentObject, ui) {
     const viewRow = buildSelectRow(documentObject, ui, scope, "Default view mode", "data-sf-settings-view", VIEW_MODE_OPTIONS);
     const foldersFirstToggle = buildToggleRow(documentObject, ui, scope, "Folders first", "data-sf-settings-folders-first");
     const hiddenToggle = buildToggleRow(documentObject, ui, scope, "Show hidden files", "data-sf-settings-hidden");
-    const startSplitToggle = buildToggleRow(documentObject, ui, scope, "Start with vertical split", "data-sf-settings-split");
     const restoreSessionToggle = buildToggleRow(documentObject, ui, scope, "Restore last session", "data-sf-settings-restore-session");
     const sessionStateNote = uiDom.createElement(documentObject, "p", {
         attrs: { "data-sf-settings-session-state": "true" },
@@ -189,7 +188,7 @@ export function buildSettingsDom(documentObject, ui) {
     const root = ui.components.createCard(documentObject, {
         children: [
             heading, modeNote, sortRow.row, viewRow.row,
-            foldersFirstToggle.root, hiddenToggle.root, startSplitToggle.root,
+            foldersFirstToggle.root, hiddenToggle.root,
             restoreSessionToggle.root, sessionStateNote, resetRow,
         ],
         className: scope.className("settings-card"),
@@ -197,7 +196,7 @@ export function buildSettingsDom(documentObject, ui) {
 
     return {
         foldersFirstToggle, hiddenToggle, modeNote, resetHiddenButton, restoreSessionToggle,
-        root, sessionStateNote, sortSelect: sortRow.select, startSplitToggle, viewModeSelect: viewRow.select,
+        root, sessionStateNote, sortSelect: sortRow.select, viewModeSelect: viewRow.select,
     };
 }
 
@@ -304,7 +303,6 @@ export function renderSettingsState(refs, state) {
     refs.viewModeSelect.value = state.config.viewMode;
     refs.foldersFirstToggle.setChecked(state.config.foldersFirst);
     refs.hiddenToggle.setChecked(state.config.showHidden);
-    refs.startSplitToggle.setChecked(state.config.startSplit);
     if (state.hostSessionState) {
         refs.restoreSessionToggle.root.hidden = true;
         refs.sessionStateNote.hidden = false;
@@ -758,7 +756,6 @@ function resolveViewModeCycleMeta(rawMode) {
  *   root: HTMLElement,
  *   sessionStateNote: HTMLElement,
  *   sortSelect: HTMLSelectElement,
- *   startSplitToggle: UiToggleHandle,
  *   viewModeSelect: HTMLSelectElement,
  * }} SettingsRefs
  * @typedef {{ activeKind: string, activePath: string, mode: "system" | "vault" }} SidebarRenderContext

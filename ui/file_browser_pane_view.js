@@ -3,7 +3,7 @@
 
 /**
  * Safe-DOM chrome builders and top-level pane renderer for one `stratomicon-files`
- * Viewport pane (path breadcrumb/address bar, inline search strip, Trash and truncation
+ * Tile Window (path breadcrumb/address bar, inline search strip, Trash and truncation
  * banners, and scroll-container resolution). Delegates item-view rendering and incremental
  * selection sync to `file_browser_pane_content.js`.
  */
@@ -25,10 +25,11 @@ import {
 import { getExplorerStyleScope } from "./file_browser_ui_helpers.js";
 import { createUiIcon } from "./file_icons.js";
 
+const PANE_MARKER = "main";
 const PATHBAR_ACTION_BUTTONS = Object.freeze([
     Object.freeze({ activeTab: true, iconName: "search", markerAttribute: "data-sf-search-toggle", title: "Search folder (/)" }),
     Object.freeze({ activeTab: false, iconName: "folder-plus", markerAttribute: "data-sf-new-folder", title: "New folder (Ctrl+Shift+N)" }),
-    Object.freeze({ activeTab: true, iconName: "split", markerAttribute: "data-sf-toggle-split", title: "Split vertically (Ctrl+\\)" }),
+    Object.freeze({ activeTab: false, iconName: "plus", markerAttribute: "data-sf-new-window", title: "New Files window" }),
 ]);
 
 const PATHBAR_NAVIGATION_BUTTONS = Object.freeze([
@@ -47,98 +48,38 @@ export {
 };
 
 /**
- * Builds the DOM skeleton for one Viewport pane (`"left"` or `"right"`).
+ * Builds the DOM skeleton for one single-view `stratomicon-files` Tile Window pane.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {ViewportPaneId} paneId Owning pane identifier.
  * @returns {PaneDomRefs}
  */
-export function buildPaneDom(documentObject, ui, paneId) {
+export function buildPaneDom(documentObject, ui) {
     const scope = getExplorerStyleScope(ui);
     const root = ui.components.createSurface(documentObject, {
-        attrs: { "data-sf-pane": paneId },
+        attrs: { "data-sf-pane": PANE_MARKER },
         className: scope.className("pane"),
         plane: "workspace",
     });
-    const tabBar = buildPaneTabBar(documentObject, ui, scope, paneId);
-    const { bar: pathBarElement, ...pathBarRefs } = buildPathToolbar(documentObject, ui, scope, paneId);
-    const searchBar = buildSearchBar(documentObject, ui, scope, paneId);
-    const trashBanner = buildTrashBanner(documentObject, ui, scope, paneId);
-    const truncatedBanner = buildTruncatedBanner(documentObject, ui, scope, paneId);
-    const { body, contentHost, marqueeBox } = buildPaneBody(documentObject, ui.dom, scope, paneId);
-    root.append(tabBar.bar, pathBarElement, searchBar.bar, trashBanner.banner, truncatedBanner, body);
+    const { bar: pathBarElement, ...pathBarRefs } = buildPathToolbar(documentObject, ui, scope);
+    const searchBar = buildSearchBar(documentObject, ui, scope);
+    const trashBanner = buildTrashBanner(documentObject, ui, scope);
+    const truncatedBanner = buildTruncatedBanner(documentObject, ui, scope);
+    const { body, contentHost, marqueeBox } = buildPaneBody(documentObject, ui.dom, scope);
+    root.append(pathBarElement, searchBar.bar, trashBanner.banner, truncatedBanner, body);
     return {
         ...pathBarRefs,
         body,
         contentHost,
         emptyTrashButton: trashBanner.emptyButton,
         marqueeBox,
-        newTabButton: tabBar.newTabButton,
-        paneId,
         root,
         searchBar: searchBar.bar,
         searchClearButton: searchBar.clearButton,
         searchCount: searchBar.countNode,
         searchInput: searchBar.input,
-        tabBar: tabBar.bar,
-        tabList: tabBar.list,
         trashBanner: trashBanner.banner,
         truncatedBanner,
     };
-}
-
-/**
- * Renders the per-pane in-window tab strip for `paneId` using safe DOM nodes.
- * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {PaneDomRefs} refs Mounted pane DOM refs.
- * @param {{ activeTabId: string | null, isSplit: boolean, tabs: ReadonlyArray<UiWorkspaceTab> }} model Tab strip snapshot.
- */
-export function renderPaneTabs(documentObject, ui, refs, model) {
-    if (!refs.tabList) {
-        return;
-    }
-    const scope = getExplorerStyleScope(ui);
-    const fragment = documentObject.createDocumentFragment();
-    const canCloseSingle = model.isSplit || model.tabs.length > 1;
-    for (const tab of model.tabs) {
-        const isActive = tab.id === model.activeTabId;
-        const item = ui.dom.createElement(documentObject, "div", {
-            attrs: {
-                "aria-selected": String(isActive),
-                "data-sf-tab-id": tab.id,
-                "data-sf-tab-pane": refs.paneId,
-                role: "tab",
-            },
-            className: isActive
-                ? ui.dom.composeClasses(scope.className("tab"), scope.className("tab-active"))
-                : scope.className("tab"),
-            title: tab.location.tooltip || tab.location.title,
-        });
-        const label = ui.dom.createElement(documentObject, "button", {
-            attrs: { "data-sf-tab-select": tab.id },
-            className: scope.className("tab-label"),
-            textContent: tab.location.title || "Files",
-            title: tab.location.tooltip || tab.location.title,
-            type: "button",
-        });
-        item.appendChild(label);
-        if (canCloseSingle) {
-            const closeBtn = ui.dom.createElement(documentObject, "button", {
-                attrs: {
-                    "aria-label": `Close ${tab.location.title || "tab"}`,
-                    "data-sf-tab-close": tab.id,
-                },
-                className: scope.className("tab-close"),
-                title: "Close tab (Ctrl+W)",
-                type: "button",
-            });
-            closeBtn.appendChild(createUiIcon(documentObject, ui.dom, "close"));
-            item.appendChild(closeBtn);
-        }
-        fragment.appendChild(item);
-    }
-    refs.tabList.replaceChildren(fragment);
 }
 
 /**
@@ -187,21 +128,20 @@ export function renderPane(documentObject, ui, refs, model) {
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {{ addressInput: HTMLInputElement, addressRegion: HTMLElement, breadcrumbs: HTMLElement }}
  */
-function buildAddressRegion(documentObject, ui, scope, paneId) {
+function buildAddressRegion(documentObject, ui, scope) {
     const uiDom = ui.dom;
     const addressRegion = uiDom.createElement(documentObject, "div", {
         className: scope.className("address-region"),
     });
     const breadcrumbs = uiDom.createElement(documentObject, "div", {
-        attrs: { "aria-label": "Current path", "data-sf-breadcrumbs": paneId, role: "navigation" },
+        attrs: { "aria-label": "Current path", "data-sf-breadcrumbs": PANE_MARKER, role: "navigation" },
         className: scope.className("breadcrumbs"),
     });
     const addressInput = ui.components.createInput(documentObject, {
         ariaLabel: "Directory path",
-        attrs: { "data-sf-address-input": paneId },
+        attrs: { "data-sf-address-input": PANE_MARKER },
         className: scope.className("address-input"),
         mono: true,
         placeholder: "Enter folder path...",
@@ -218,15 +158,13 @@ function buildAddressRegion(documentObject, ui, scope, paneId) {
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {{ label: string, path: string }} segment Breadcrumb segment label and target path.
  * @param {boolean} isLast True when `segment` is the current terminal folder.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {HTMLElement}
  */
-function buildBreadcrumbButton(documentObject, uiDom, segment, isLast, paneId) {
+function buildBreadcrumbButton(documentObject, uiDom, segment, isLast) {
     return uiDom.createElement(documentObject, "button", {
         attrs: {
             "data-sf-crumb-path": segment.path,
             "data-sf-drop-dir": segment.path,
-            "data-sf-drop-pane": paneId,
         },
         className: isLast ? "sf-crumb sf-crumb-current" : "sf-crumb",
         textContent: segment.label,
@@ -235,49 +173,19 @@ function buildBreadcrumbButton(documentObject, uiDom, segment, isLast, paneId) {
 }
 
 /**
- * Builds the compact per-pane in-window tab strip above the path toolbar.
- * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {ViewportPaneId} paneId Owning pane ID.
- * @returns {{ bar: HTMLElement, list: HTMLElement, newTabButton: HTMLButtonElement }}
- */
-function buildPaneTabBar(documentObject, ui, scope, paneId) {
-    const bar = ui.dom.createElement(documentObject, "div", {
-        attrs: { "data-sf-tabbar": paneId },
-        className: scope.className("tabbar"),
-    });
-    const list = ui.dom.createElement(documentObject, "div", {
-        attrs: { "aria-label": `${paneId} pane tabs`, "data-sf-tab-list": paneId, role: "tablist" },
-        className: scope.className("tab-list"),
-    });
-    const newTabButton = ui.components.createIconButton(documentObject, {
-        ariaLabel: "New tab",
-        attrs: { "data-sf-new-tab": paneId },
-        className: scope.className("tab-new"),
-        icon: createUiIcon(documentObject, ui.dom, "plus"),
-        size: "sm",
-        title: "New tab (Ctrl+T)",
-    });
-    bar.append(list, newTabButton);
-    return { bar, list, newTabButton };
-}
-
-/**
  * Builds the scrollable pane body, content host, and marquee selection box.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {{ body: HTMLElement, contentHost: HTMLElement, marqueeBox: HTMLElement }}
  */
-function buildPaneBody(documentObject, uiDom, scope, paneId) {
+function buildPaneBody(documentObject, uiDom, scope) {
     const body = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-pane-body": paneId },
+        attrs: { "data-sf-pane-body": PANE_MARKER },
         className: scope.className("pane-body"),
     });
     const contentHost = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-content-host": paneId },
+        attrs: { "data-sf-content-host": PANE_MARKER },
         className: scope.className("content-host"),
     });
     const marqueeBox = uiDom.createElement(documentObject, "div", {
@@ -289,24 +197,23 @@ function buildPaneBody(documentObject, uiDom, scope, paneId) {
 }
 
 /**
- * Builds the top path breadcrumb and navigation toolbar inside one pane (below Shell tabs).
+ * Builds the top path breadcrumb and navigation toolbar inside the window.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {PathToolbarRefs}
  */
-function buildPathToolbar(documentObject, ui, scope, paneId) {
+function buildPathToolbar(documentObject, ui, scope) {
     const bar = ui.dom.createElement(documentObject, "div", { className: scope.className("pathbar") });
     const navigation = buildToolbarButtonGroup(
-        documentObject, ui, scope, "pathbar-nav", PATHBAR_NAVIGATION_BUTTONS, paneId
+        documentObject, ui, scope, "pathbar-nav", PATHBAR_NAVIGATION_BUTTONS
     );
     const [backButton, forwardButton, upButton] = navigation.buttons;
-    const { addressInput, addressRegion, breadcrumbs } = buildAddressRegion(documentObject, ui, scope, paneId);
+    const { addressInput, addressRegion, breadcrumbs } = buildAddressRegion(documentObject, ui, scope);
     const actions = buildToolbarButtonGroup(
-        documentObject, ui, scope, "pathbar-actions", PATHBAR_ACTION_BUTTONS, paneId
+        documentObject, ui, scope, "pathbar-actions", PATHBAR_ACTION_BUTTONS
     );
-    const [searchToggleButton, newFolderButton, splitButton] = actions.buttons;
+    const [searchToggleButton, newFolderButton, newWindowButton] = actions.buttons;
     bar.append(navigation.group, addressRegion, actions.group);
     return {
         addressInput,
@@ -315,8 +222,8 @@ function buildPathToolbar(documentObject, ui, scope, paneId) {
         breadcrumbs,
         forwardButton,
         newFolderButton,
+        newWindowButton,
         searchToggleButton,
-        splitButton,
         upButton,
     };
 }
@@ -326,20 +233,19 @@ function buildPathToolbar(documentObject, ui, scope, paneId) {
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {{ bar: HTMLElement, clearButton: HTMLButtonElement, countNode: HTMLElement, input: HTMLInputElement }}
  */
-function buildSearchBar(documentObject, ui, scope, paneId) {
+function buildSearchBar(documentObject, ui, scope) {
     const uiDom = ui.dom;
     const bar = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-search-bar": paneId },
+        attrs: { "data-sf-search-bar": PANE_MARKER },
         className: scope.className("search-bar"),
         hidden: true,
     });
     const icon = createUiIcon(documentObject, uiDom, "search", scope.className("search-icon"));
     const input = /** @type {HTMLInputElement} */ (
         uiDom.createElement(documentObject, "input", {
-            attrs: { "aria-label": "Search current folder", "data-sf-search-input": paneId },
+            attrs: { "aria-label": "Search current folder", "data-sf-search-input": PANE_MARKER },
             className: scope.className("search-input"),
             placeholder: "Search folder or ext:jpg,png...",
             type: "search",
@@ -354,8 +260,7 @@ function buildSearchBar(documentObject, ui, scope, paneId) {
         scope,
         "close",
         "Close search (Escape)",
-        "data-sf-search-clear",
-        paneId
+        "data-sf-search-clear"
     );
     bar.append(icon, input, countNode, clearButton);
     return { bar, clearButton, countNode, input };
@@ -368,10 +273,9 @@ function buildSearchBar(documentObject, ui, scope, paneId) {
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {string} groupClassSuffix Scoped CSS class suffix for the button group container.
  * @param {ReadonlyArray<ToolbarButtonSpec>} descriptors Static button descriptors.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {{ buttons: Array<HTMLButtonElement>, group: HTMLElement }}
  */
-function buildToolbarButtonGroup(documentObject, ui, scope, groupClassSuffix, descriptors, paneId) {
+function buildToolbarButtonGroup(documentObject, ui, scope, groupClassSuffix, descriptors) {
     const group = ui.dom.createElement(documentObject, "div", { className: scope.className(groupClassSuffix) });
     /** @type {Array<HTMLButtonElement>} */
     const buttons = [];
@@ -384,7 +288,6 @@ function buildToolbarButtonGroup(documentObject, ui, scope, groupClassSuffix, de
             descriptor.iconName,
             descriptor.title,
             descriptor.markerAttribute,
-            paneId,
             descriptor.activeTab
         );
         buttons.push(button);
@@ -398,16 +301,15 @@ function buildToolbarButtonGroup(documentObject, ui, scope, groupClassSuffix, de
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {{ banner: HTMLElement, emptyButton: HTMLButtonElement }}
  */
-function buildTrashBanner(documentObject, ui, scope, paneId) {
+function buildTrashBanner(documentObject, ui, scope) {
     const banner = ui.dom.createElement(documentObject, "div", {
         className: scope.className("trash-banner"),
         hidden: true,
     });
     const emptyButton = ui.components.createButton(documentObject, {
-        attrs: { "data-sf-empty-trash": paneId },
+        attrs: { "data-sf-empty-trash": PANE_MARKER },
         className: scope.className("trash-empty-btn"),
         label: "Empty Trash",
         variant: "danger",
@@ -421,12 +323,11 @@ function buildTrashBanner(documentObject, ui, scope, paneId) {
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @returns {HTMLElement}
  */
-function buildTruncatedBanner(documentObject, ui, scope, paneId) {
+function buildTruncatedBanner(documentObject, ui, scope) {
     const truncatedBanner = ui.components.createBanner(documentObject, {
-        attrs: { "data-sf-truncated-banner": paneId },
+        attrs: { "data-sf-truncated-banner": PANE_MARKER },
         className: scope.className("truncated-banner"),
         message: "Showing first 10,000 items (directory listing truncated).",
         tone: "warn",
@@ -443,7 +344,6 @@ function buildTruncatedBanner(documentObject, ui, scope, paneId) {
  * @param {string} iconName Icon token.
  * @param {string} title Accessible label and tooltip.
  * @param {string} markerAttribute Data marker attribute name.
- * @param {ViewportPaneId} paneId Owning pane ID.
  * @param {boolean} [activeTab] Whether pressed state uses accent tab styling.
  * @returns {HTMLButtonElement}
  */
@@ -454,13 +354,12 @@ function createToolbarIconButton(
     iconName,
     title,
     markerAttribute,
-    paneId,
     activeTab = false
 ) {
     return ui.components.createIconButton(documentObject, {
         activeTab,
         ariaLabel: title,
-        attrs: { [markerAttribute]: paneId },
+        attrs: { [markerAttribute]: PANE_MARKER },
         className: scope.className("icon-btn"),
         icon: createUiIcon(documentObject, ui.dom, iconName),
         size: "sm",
@@ -505,7 +404,7 @@ function renderBreadcrumbs(documentObject, uiDom, refs, model, locationPath) {
             );
         }
         const isLast = index === segments.length - 1;
-        fragment.appendChild(buildBreadcrumbButton(documentObject, uiDom, segments[index], isLast, model.paneId));
+        fragment.appendChild(buildBreadcrumbButton(documentObject, uiDom, segments[index], isLast));
     }
     refs.breadcrumbs.replaceChildren(fragment);
 }
@@ -540,19 +439,15 @@ function scrollBreadcrumbsToEnd(refs) {
 }
 
 /**
- * Updates pane focus, navigation buttons, split toggle, and Trash/truncation banners.
+ * Updates navigation buttons, new-folder gating, and Trash/truncation banners.
  * @param {PaneDomRefs} refs Mounted pane DOM refs.
  * @param {PaneRenderModel} model Pane state snapshot.
  */
 function syncPaneToolbarState(refs, model) {
-    refs.root.classList.toggle("sf-pane-focused", model.isFocused);
     refs.backButton.disabled = !model.canGoBack;
     refs.forwardButton.disabled = !model.canGoForward;
     refs.upButton.disabled = !model.canGoUp;
     refs.newFolderButton.disabled = !model.capabilities.canWrite || model.location.kind !== "directory";
-    refs.splitButton.classList.toggle("sf-icon-btn-active", model.isSplit);
-    refs.splitButton.setAttribute("aria-pressed", String(model.isSplit));
-    refs.splitButton.title = model.isSplit ? "Close split pane (Ctrl+\\)" : "Split vertically (Ctrl+\\)";
 
     const isTrash = model.location.kind === "trash";
     refs.trashBanner.hidden = !isTrash;
@@ -585,8 +480,8 @@ function syncPaneToolbarState(refs, model) {
  *   breadcrumbs: HTMLElement,
  *   forwardButton: HTMLButtonElement,
  *   newFolderButton: HTMLButtonElement,
+ *   newWindowButton: HTMLButtonElement,
  *   searchToggleButton: HTMLButtonElement,
- *   splitButton: HTMLButtonElement,
  *   upButton: HTMLButtonElement,
  * }} PathToolbarRefs
  */
@@ -602,17 +497,13 @@ function syncPaneToolbarState(refs, model) {
  *   forwardButton: HTMLButtonElement,
  *   marqueeBox: HTMLElement,
  *   newFolderButton: HTMLButtonElement,
- *   newTabButton: HTMLButtonElement,
- *   paneId: ViewportPaneId,
+ *   newWindowButton: HTMLButtonElement,
  *   root: HTMLElement,
  *   searchBar: HTMLElement,
  *   searchClearButton: HTMLButtonElement,
  *   searchCount: HTMLElement,
  *   searchInput: HTMLInputElement,
  *   searchToggleButton: HTMLButtonElement,
- *   splitButton: HTMLButtonElement,
- *   tabBar: HTMLElement,
- *   tabList: HTMLElement,
  *   trashBanner: HTMLElement,
  *   truncatedBanner: HTMLElement,
  *   upButton: HTMLButtonElement,
@@ -629,11 +520,8 @@ function syncPaneToolbarState(refs, model) {
  *   cutPaths: ReadonlySet<string>,
  *   editingAddress: boolean,
  *   globalObject?: Record<string, unknown>,
- *   isFocused: boolean,
- *   isSplit: boolean,
  *   location: UiWorkspaceLocation,
  *   openWithApps: ReadonlyArray<SystemAppInfo>,
- *   paneId: ViewportPaneId,
  *   searchOpen: boolean,
  *   searchQuery: string,
  *   selectedAppId?: string | null,

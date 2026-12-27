@@ -29,7 +29,7 @@ import {
     openEntryContextMenuAction,
     openPlaceContextMenuAction,
 } from "../ui/file_browser_menu_actions.js";
-import { createExplorerLocation, getExplorerTabState } from "../ui/file_browser_model.js";
+import { createExplorerLocation, getExplorerViewState } from "../ui/file_browser_model.js";
 import {
     buildPaneDom,
     disposePaneVirtualizer,
@@ -40,7 +40,6 @@ import {
 } from "../ui/file_browser_pane_view.js";
 import { createExplorerShortcutManager } from "../ui/file_browser_shortcuts.js";
 import { createInitialExplorerState, indexVisibleRows } from "../ui/file_browser_state.js";
-import { getActiveTab, openSplit } from "../ui/file_browser_workspace.js";
 import {
     EMPTY_STRING_SET,
     getExplorerStyleScope,
@@ -666,15 +665,13 @@ test("chrome view renders Settings card, Sort popover, and Right inspector shell
     assert.equal(settingsRefs.resetHiddenButton.classList.contains("skit-btn"), true);
     assert.equal(settingsRefs.foldersFirstToggle.button.getAttribute("role"), "switch");
     assert.equal(settingsRefs.hiddenToggle.button.getAttribute("role"), "switch");
-    assert.equal(settingsRefs.startSplitToggle.button.getAttribute("role"), "switch");
+    assert.equal("startSplitToggle" in settingsRefs, false);
     assert.equal(settingsRefs.sortSelect.value, "size");
     assert.equal(settingsRefs.viewModeSelect.value, "columns");
     assert.equal(settingsRefs.foldersFirstToggle.isChecked(), false);
     assert.equal(settingsRefs.foldersFirstToggle.button.getAttribute("aria-checked"), "false");
     assert.equal(settingsRefs.hiddenToggle.isChecked(), true);
     assert.equal(settingsRefs.hiddenToggle.button.getAttribute("aria-checked"), "true");
-    assert.equal(settingsRefs.startSplitToggle.isChecked(), true);
-    assert.equal(settingsRefs.startSplitToggle.button.getAttribute("aria-checked"), "true");
     assert.equal(settingsRefs.resetHiddenButton.disabled, false);
     assert.ok(settingsRefs.modeNote.textContent.includes("Read, Write, Trash, Launch"));
 
@@ -1239,7 +1236,6 @@ function assertListHeaderSortCase(documentObject, refs, sortCase) {
     const sizeHeader = header.querySelector('[data-sf-sort-column="size"]');
     const modifiedHeader = header.querySelector('[data-sf-sort-column="modified"]');
     assert.ok(nameHeader && sizeHeader && modifiedHeader, "all three sortable column headers must exist");
-    assert.equal(nameHeader.getAttribute("data-sf-pane-id"), "right");
 
     const activeButtons = header.querySelectorAll(".sf-list-header-btn-active");
     if (sortCase.activeColumn === null) {
@@ -2311,7 +2307,7 @@ test("menu actions guard post-await selection/popover/address races and deduplic
         platform: "windows",
     });
     const fileEntry = createEntry({ name: "report.txt", path: "C:\\Users\\Stefan\\report.txt" });
-    indexVisibleRows(state.panes.left, [{ depth: 0, entry: fileEntry, expanded: false }]);
+    indexVisibleRows(state.pane, [{ depth: 0, entry: fileEntry, expanded: false }]);
     state.config.pinnedPaths = ["C:\\Users\\Stefan\\Work", "C:\\Users\\Stefan\\Docs"];
     state.places = [{ icon: "pin", id: "p1", kind: "pinned", label: "Work", path: "c:\\users\\stefan\\work" }];
 
@@ -2346,20 +2342,15 @@ test("menu actions guard post-await selection/popover/address races and deduplic
             duplicateEntries: async () => {},
             emptyTrash: async () => {},
             openEntry: async () => {},
+            openEntryExternally: async () => {},
             paste: async () => {},
             previewEntry() {},
             renameEntry: async () => "c:\\users\\stefan\\docs",
-            transferToOppositePane: async () => {},
             trashEntries: async () => true,
         },
-        handleCloseOtherTabs: async () => {},
-        handleCloseSplitPane: async () => {},
-        handleCloseTab: async () => {},
         handleHidePlace: async () => {},
-        handleMoveTab: async () => {},
-        handleNewTab: async () => {},
+        handleOpenInNewWindow: async () => {},
         handleTogglePin: async () => {},
-        handleToggleSplit: async () => {},
         lifecycleSignal: new AbortController().signal,
         navigatePane: async () => {},
         notifyStatus() {},
@@ -2373,7 +2364,6 @@ test("menu actions guard post-await selection/popover/address races and deduplic
     });
 
     const menuDeps = {
-        focusPane() {},
         getSelected: () => [fileEntry],
         isActiveOwner: () => true,
         lifecycleSignal: new AbortController().signal,
@@ -2385,14 +2375,14 @@ test("menu actions guard post-await selection/popover/address races and deduplic
     };
 
     // 1. Selection removed before async apps resolve aborts menu.
-    openEntryContextMenuAction(menuDeps, menuActions, "left", fileEntry.path, { clientX: 10, clientY: 10, preventDefault() {} });
-    state.panes.left.selection.selectedIds.clear();
+    openEntryContextMenuAction(menuDeps, menuActions, fileEntry.path, { clientX: 10, clientY: 10, preventDefault() {} });
+    state.pane.selection.selectedIds.clear();
     appResolvers.shift()(false);
     await Promise.resolve();
     assert.equal(shownMenus.length, 0, "deselecting entry during async refreshInspectorApps must suppress menu");
 
     // 2. Popover opened before async apps resolve aborts menu.
-    openEntryContextMenuAction(menuDeps, menuActions, "left", fileEntry.path, { clientX: 10, clientY: 10, preventDefault() {} });
+    openEntryContextMenuAction(menuDeps, menuActions, fileEntry.path, { clientX: 10, clientY: 10, preventDefault() {} });
     popoverOpen = true;
     appResolvers.shift()(false);
     await Promise.resolve();
@@ -2400,12 +2390,12 @@ test("menu actions guard post-await selection/popover/address races and deduplic
     popoverOpen = false;
 
     // 3. Address bar editing opened before async apps resolve aborts menu.
-    openEntryContextMenuAction(menuDeps, menuActions, "left", fileEntry.path, { clientX: 10, clientY: 10, preventDefault() {} });
-    state.panes.left.editingAddress = true;
+    openEntryContextMenuAction(menuDeps, menuActions, fileEntry.path, { clientX: 10, clientY: 10, preventDefault() {} });
+    state.pane.editingAddress = true;
     appResolvers.shift()(false);
     await Promise.resolve();
     assert.equal(shownMenus.length, 0, "opening address editor during async refreshInspectorApps must suppress menu");
-    state.panes.left.editingAddress = false;
+    state.pane.editingAddress = false;
 
     // 4. Windows case-folded hasNormalizedPath marks place pinned in sidebar place menu.
     openPlaceContextMenuAction(menuDeps, menuActions, "c:\\users\\stefan\\work", { clientX: 5, clientY: 5, preventDefault() {} });
@@ -2426,13 +2416,11 @@ test("menu actions guard post-await selection/popover/address races and deduplic
     assert.equal(persisted.length, 1);
 });
 
-test("explorer actions normalize trailing slashes, serialize sort races, handle rapid collapse, guard address completion, and preserve split viewMode", async () => {
+test("explorer actions normalize trailing slashes, serialize sort races, handle rapid collapse, guard address completion, and support per-window viewMode", async () => {
     const documentObject = new MockDocument();
     const state = createInitialExplorerState(UI_KIT);
-    const leftRefs = buildPaneDom(documentObject, UI_KIT, "left");
-    const rightRefs = buildPaneDom(documentObject, UI_KIT, "right");
-    state.panes.left.refs = leftRefs;
-    state.panes.right.refs = rightRefs;
+    const paneRefs = buildPaneDom(documentObject, UI_KIT);
+    state.pane.refs = paneRefs;
 
     const navigated = [];
     const persisted = [];
@@ -2462,28 +2450,22 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
             duplicateEntries: async () => {},
             emptyTrash: async () => {},
             openEntry: async () => {},
+            openEntryExternally: async () => {},
             paste: async () => {},
             previewEntry() {},
             renameEntry: async () => null,
             runRedo: async () => {},
             runUndo: async () => {},
-            transferToOppositePane: async () => {},
             trashEntries: async () => true,
         },
-        focusPane() {},
         getSelected: () => [],
-        handleCloseOtherTabs: async () => {},
-        handleCloseSplitPane: async () => {},
-        handleCloseTab: async () => {},
         handleHidePlace: async () => {},
-        handleMoveTab: async () => {},
-        handleNewTab: async () => {},
+        handleOpenInNewWindow: async () => {},
         handleTogglePin: async () => {},
-        handleToggleSplit: async () => {},
         isActiveOwner: () => true,
         lifecycleSignal: new AbortController().signal,
         navigateHistory: async () => {},
-        navigatePane: async (paneId, loc) => { navigated.push({ loc, paneId }); },
+        navigatePane: async (loc) => { navigated.push({ loc }); },
         notifyStatus() {},
         overlays: { closePopover() {}, isModalOpen: () => false, isPopoverOpen: () => false, showPopover() {}, showShortcutsModal() {} },
         persistOption: (key, value) => {
@@ -2496,10 +2478,7 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
         refreshPane: async () => { refreshCalls += 1; return "error"; },
         refreshPlaces: async () => {},
         renderPaneOnly() {},
-        resolveViewMode: (paneId) => {
-            const tab = getActiveTab(state.workspace, paneId);
-            return (tab && getExplorerTabState(tab).viewMode) || state.config.viewMode;
-        },
+        resolveViewMode: () => getExplorerViewState(state.navigation).viewMode || state.config.viewMode,
         schedulePaneSearch() {},
         shell: { isModalOpen: () => false, showContextMenu() {} },
         state,
@@ -2510,30 +2489,30 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
 
     // 1. Vault mode strips single trailing slash from Tab-completed directory path, rejects "/" and "//".
     state.capabilities = createCapabilities({ homeLabel: "Vault", homePath: "", mode: "vault", pathSeparator: "/" });
-    state.panes.left.editingAddress = true;
-    actions.commitAddressBar("left", "notes/");
+    state.pane.editingAddress = true;
+    actions.commitAddressBar("notes/");
     assert.equal(navigated.at(-1)?.loc.data.path, "notes", "Vault address commit must strip single trailing slash");
 
     const navCountBeforeInvalid = navigated.length;
-    state.panes.left.editingAddress = true;
-    actions.commitAddressBar("left", "/");
-    state.panes.left.editingAddress = true;
-    actions.commitAddressBar("left", "notes//");
+    state.pane.editingAddress = true;
+    actions.commitAddressBar("/");
+    state.pane.editingAddress = true;
+    actions.commitAddressBar("notes//");
     assert.equal(navigated.length, navCountBeforeInvalid, "Vault address commit must reject '/' and 'notes//'");
 
     // 2. System mode strips trailing non-root separators while preserving '/' and 'C:\\'.
     state.capabilities = createCapabilities({ homeLabel: "~", homePath: "/home/stefan", mode: "system", pathSeparator: "/" });
-    state.panes.left.editingAddress = true;
-    actions.commitAddressBar("left", "/home/stefan/notes/");
+    state.pane.editingAddress = true;
+    actions.commitAddressBar("/home/stefan/notes/");
     assert.equal(navigated.at(-1)?.loc.data.path, "/home/stefan/notes");
-    state.panes.left.editingAddress = true;
-    actions.commitAddressBar("left", "/");
+    state.pane.editingAddress = true;
+    actions.commitAddressBar("/");
     assert.equal(navigated.at(-1)?.loc.data.path, "/");
-    state.panes.left.editingAddress = true;
-    actions.commitAddressBar("left", "C:\\");
+    state.pane.editingAddress = true;
+    actions.commitAddressBar("C:\\");
     assert.equal(navigated.at(-1)?.loc.data.path, "C:\\");
-    state.panes.left.editingAddress = true;
-    actions.commitAddressBar("left", "C:\\Users\\Stefan\\");
+    state.pane.editingAddress = true;
+    actions.commitAddressBar("C:\\Users\\Stefan\\");
     assert.equal(navigated.at(-1)?.loc.data.path, "C:\\Users\\Stefan");
 
     // 3. Concurrent sort persistence race drops stale epoch before second persistOption and rebuild.
@@ -2554,58 +2533,57 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
     assert.equal(persisted.length, 3, "stale sort persistence must bail before writing stale sort_direction");
     assert.equal(rebuildCount, 1, "stale sort persistence must not trigger extra rebuildAllRows");
 
-    // 4. Rapid Shift+ArrowLeft collapses parent on second call using live tabState.expandedDirs.
-    const leftTab = getActiveTab(state.workspace, "left");
-    const leftTabState = getExplorerTabState(leftTab);
-    leftTabState.expandedDirs.add("/home/stefan/parent");
-    leftTabState.expandedDirs.add("/home/stefan/parent/child");
+    // 4. Rapid Shift+ArrowLeft collapses parent on second call using live viewState.expandedDirs.
+    const viewState = getExplorerViewState(state.navigation);
+    viewState.expandedDirs.add("/home/stefan/parent");
+    viewState.expandedDirs.add("/home/stefan/parent/child");
     const childDir = createEntry({ isDir: true, name: "child", path: "/home/stefan/parent/child" });
-    indexVisibleRows(state.panes.left, [{ depth: 1, entry: childDir, expanded: true }]);
-    state.panes.left.selection.cursorId = childDir.path;
-    actions.collapseTreeFolderOrParent("left");
-    assert.equal(leftTabState.expandedDirs.has(childDir.path), false);
-    actions.collapseTreeFolderOrParent("left");
-    assert.equal(leftTabState.expandedDirs.has("/home/stefan/parent"), false, "second rapid Shift+ArrowLeft must collapse parent");
-    assert.equal(leftTabState.expandedDirs.has(childDir.path), false, "second rapid Shift+ArrowLeft must not re-expand child");
+    indexVisibleRows(state.pane, [{ depth: 1, entry: childDir, expanded: true }]);
+    state.pane.selection.cursorId = childDir.path;
+    actions.collapseTreeFolderOrParent();
+    assert.equal(viewState.expandedDirs.has(childDir.path), false);
+    actions.collapseTreeFolderOrParent();
+    assert.equal(viewState.expandedDirs.has("/home/stefan/parent"), false, "second rapid Shift+ArrowLeft must collapse parent");
+    assert.equal(viewState.expandedDirs.has(childDir.path), false, "second rapid Shift+ArrowLeft must not re-expand child");
 
     // 5. completeAddressBar aborts if addressInput.value drifted during await.
     const epochBeforeOpen = state.entryMenuEpoch;
-    actions.openAddressEditor("left");
+    actions.openAddressEditor();
     assert.equal(state.entryMenuEpoch, epochBeforeOpen + 1, "openAddressEditor must increment entryMenuEpoch");
-    leftRefs.addressInput.value = "/home/stefan/pr";
-    const completionPromise = actions.completeAddressBar("left", "/home/stefan/pr");
-    leftRefs.addressInput.value = "/home/stefan/other";
+    paneRefs.addressInput.value = "/home/stefan/pr";
+    const completionPromise = actions.completeAddressBar("/home/stefan/pr");
+    paneRefs.addressInput.value = "/home/stefan/other";
     listDirResolvers.shift()({ entries: [createEntry({ isDir: true, name: "projects", path: "/home/stefan/projects" })] });
     await completionPromise;
-    assert.equal(leftRefs.addressInput.value, "/home/stefan/other", "drifted input value must not be overwritten after await");
+    assert.equal(paneRefs.addressInput.value, "/home/stefan/other", "drifted input value must not be overwritten after await");
 
-    // 6. setViewMode in split mode snapshots opposite pane's inherited viewMode before mutating config.viewMode.
+    // 6. setViewMode updates per-window override and global config.viewMode cleanly.
     state.config.viewMode = "list";
-    openSplit(state.workspace, createExplorerLocation({ kind: "directory", path: "/home/stefan" }, "~"));
-    const rightTab = getActiveTab(state.workspace, "right");
-    assert.equal(getExplorerTabState(rightTab).viewMode, null);
-    const viewModePromise = actions.setViewMode("grid", "left");
+    const viewModePromise = actions.setViewMode("grid", false);
     persistResolvers.pop()();
     await viewModePromise;
-    assert.equal(getExplorerTabState(rightTab).viewMode, "list", "opposite split tab must preserve prior viewMode");
     assert.equal(state.config.viewMode, "grid");
+    const overridePromise = actions.setViewMode("columns", true);
+    await overridePromise;
+    assert.equal(state.config.viewMode, "grid", "per-window viewMode override must not mutate global default");
+    assert.equal(getExplorerViewState(state.navigation).viewMode, "columns");
 
     // 7. toggleSearch closing with non-empty query updates DOM before refreshPane (even if refresh errors).
-    leftTabState.searchOpen = true;
-    leftTabState.searchQuery = "notes";
-    leftRefs.searchBar.hidden = false;
-    leftRefs.searchInput.value = "notes";
-    leftRefs.searchToggleButton.classList.add("sf-icon-btn-active");
+    viewState.searchOpen = true;
+    viewState.searchQuery = "notes";
+    paneRefs.searchBar.hidden = false;
+    paneRefs.searchInput.value = "notes";
+    paneRefs.searchToggleButton.classList.add("sf-icon-btn-active");
     const refreshBefore = refreshCalls;
-    actions.toggleSearch("left", false);
-    assert.equal(leftRefs.searchBar.hidden, true, "closing search must hide searchBar before refreshPane");
-    assert.equal(leftRefs.searchInput.value, "", "closing search must clear searchInput before refreshPane");
-    assert.equal(leftRefs.searchToggleButton.getAttribute("aria-pressed"), "false");
+    actions.toggleSearch(false);
+    assert.equal(paneRefs.searchBar.hidden, true, "closing search must hide searchBar before refreshPane");
+    assert.equal(paneRefs.searchInput.value, "", "closing search must clear searchInput before refreshPane");
+    assert.equal(paneRefs.searchToggleButton.getAttribute("aria-pressed"), "false");
     assert.equal(refreshCalls, refreshBefore + 1);
 
     // 8. commitPaneSelection increments state.entryMenuEpoch.
     const epochBeforeSelect = state.entryMenuEpoch;
-    actions.selectAllInPane("left");
+    actions.selectAllInPane();
     assert.equal(state.entryMenuEpoch, epochBeforeSelect + 1);
 });
 
@@ -2617,7 +2595,7 @@ test("shortcuts reset type-ahead on shortcuts, clicks, and refreshEpoch changes 
     const betaDir = createEntry({ isDir: true, name: "beta", path: "/home/stefan/beta" });
     const notebookFile = createEntry({ name: "notebook.md", path: "/home/stefan/notebook.md" });
     const omegaFile = createEntry({ name: "omega.txt", path: "/home/stefan/omega.txt" });
-    indexVisibleRows(state.panes.left, [
+    indexVisibleRows(state.pane, [
         { depth: 0, entry: alphaFile, expanded: false },
         { depth: 0, entry: betaDir, expanded: false },
         { depth: 0, entry: notebookFile, expanded: false },
@@ -2630,14 +2608,14 @@ test("shortcuts reset type-ahead on shortcuts, clicks, and refreshEpoch changes 
         controller: /** @type {any} */ ({
             actions: {
                 collapseTreeFolderOrParent() {},
-                expandTreeFolder(_paneId, entry) { expandedTargets.push(entry?.path ?? null); },
+                expandTreeFolder(entry) { expandedTargets.push(entry?.path ?? null); },
                 menuActions: {},
-                moveSelection(paneId, delta) {
-                    UI_KIT.selection.moveCursor(state.panes[paneId].selection, state.panes[paneId].visibleRowIds, delta, { extend: false });
+                moveSelection(delta) {
+                    UI_KIT.selection.moveCursor(state.pane.selection, state.pane.visibleRowIds, delta, { extend: false });
                 },
-                selectByTypeahead(paneId, matchedPath) {
+                selectByTypeahead(matchedPath) {
                     typeaheadSelected.push(matchedPath);
-                    UI_KIT.selection.selectSingle(state.panes[paneId].selection, matchedPath);
+                    UI_KIT.selection.selectSingle(state.pane.selection, matchedPath);
                 },
             },
             isActiveOwner: () => true,
@@ -2658,25 +2636,41 @@ test("shortcuts reset type-ahead on shortcuts, clicks, and refreshEpoch changes 
     // 2. External click changing cursorId resets type-ahead buffer.
     manager.resetTypeahead();
     assert.equal(manager.handleKeyDown(/** @type {any} */ ({ key: "n", preventDefault() {}, stopPropagation() {} })), true);
-    UI_KIT.selection.selectSingle(state.panes.left.selection, alphaFile.path);
+    UI_KIT.selection.selectSingle(state.pane.selection, alphaFile.path);
     assert.equal(manager.handleKeyDown(/** @type {any} */ ({ key: "o", preventDefault() {}, stopPropagation() {} })), true);
     assert.equal(typeaheadSelected.at(-1), omegaFile.path, "external cursor change must reset type-ahead buffer");
 
     // 3. refreshEpoch bump resets type-ahead scope even if cursorId is unchanged.
     manager.resetTypeahead();
     assert.equal(manager.handleKeyDown(/** @type {any} */ ({ key: "n", preventDefault() {}, stopPropagation() {} })), true);
-    state.panes.left.refreshEpoch += 1;
+    state.pane.refreshEpoch += 1;
     assert.equal(manager.handleKeyDown(/** @type {any} */ ({ key: "o", preventDefault() {}, stopPropagation() {} })), true);
     assert.equal(typeaheadSelected.at(-1), omegaFile.path, "refreshEpoch change must reset type-ahead scope");
 
     // 4. Shift+ArrowRight expands cursor-focused folder even when selection is on a different item (Ctrl+ArrowDown).
-    UI_KIT.selection.selectSingle(state.panes.left.selection, alphaFile.path);
-    state.panes.left.selection.cursorId = betaDir.path;
+    UI_KIT.selection.selectSingle(state.pane.selection, alphaFile.path);
+    state.pane.selection.cursorId = betaDir.path;
     assert.equal(
         manager.handleKeyDown(/** @type {any} */ ({ key: "ArrowRight", preventDefault() {}, shiftKey: true, stopPropagation() {} })),
         true
     );
     assert.deepEqual(expandedTargets, [betaDir.path], "Shift+ArrowRight must expand cursor-focused folder");
+
+    // 5. Removed split/tab shortcuts (Tab, F5, F6, Ctrl+\, Ctrl+T, Ctrl+W) are no longer handled.
+    for (const removed of [
+        { key: "Tab" },
+        { key: "F5" },
+        { key: "F6" },
+        { ctrlKey: true, key: "\\" },
+        { ctrlKey: true, key: "t" },
+        { ctrlKey: true, key: "w" },
+    ]) {
+        assert.equal(
+            manager.handleKeyDown(/** @type {any} */ ({ preventDefault() {}, stopPropagation() {}, ...removed })),
+            false,
+            `removed shortcut ${JSON.stringify(removed)} must not be handled`
+        );
+    }
     manager.resetTypeahead();
 });
 
@@ -2743,43 +2737,43 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
     const alphaDir = createEntry({ isDir: true, name: "Alpha", path: "c:\\users\\stefan\\alpha" });
     const gammaDir = createEntry({ isDir: true, name: "Gamma", path: "C:\\Users\\Stefan\\Gamma" });
     const subFile = createEntry({ name: "doc.txt", path: "C:\\Users\\Stefan\\Alpha\\doc.txt" });
-    indexVisibleRows(state.panes.left, [
+    indexVisibleRows(state.pane, [
         { depth: 0, entry: alphaDir, expanded: false },
         { depth: 0, entry: gammaDir, expanded: false },
         { depth: 0, entry: subFile, expanded: false },
     ]);
     assert.equal(
-        resolveExplorerDropTarget(state, 50, 30, { items: [alphaDir.path], mode: "move", sourceZone: "left" })?.target ?? null,
+        resolveExplorerDropTarget(state, 50, 30, { items: [alphaDir.path], mode: "move", sourceZone: "main" })?.target ?? null,
         null,
         "already-pinned Windows case-folded folder must not offer Pin folder"
     );
     // Moving subFile onto its own parent Alpha (different case) must be rejected as no-op move.
     assert.equal(
-        resolveExplorerDropTarget(state, 50, 50, { items: [subFile.path], mode: "move", sourceZone: "left" })?.target ?? null,
+        resolveExplorerDropTarget(state, 50, 50, { items: [subFile.path], mode: "move", sourceZone: "main" })?.target ?? null,
         null,
         "case-folded move into own parent must be rejected"
     );
     // Dragging unpinned Gamma onto Alpha when canWrite=false must NOT fall through to pinnedList Pin folder.
     state.capabilities.canWrite = false;
     assert.equal(
-        resolveExplorerDropTarget(state, 50, 50, { items: [gammaDir.path], mode: "move", sourceZone: "left" })?.target ?? null,
+        resolveExplorerDropTarget(state, 50, 50, { items: [gammaDir.path], mode: "move", sourceZone: "main" })?.target ?? null,
         null,
         "rejected drop onto existing pinned button must not fall through to outer pinnedList pin zone"
     );
     assert.equal(
-        resolveExplorerDropTarget(state, 50, 140, { items: [gammaDir.path], mode: "move", sourceZone: "left" })?.target.kind,
+        resolveExplorerDropTarget(state, 50, 140, { items: [gammaDir.path], mode: "move", sourceZone: "main" })?.target.kind,
         "pin",
         "empty space in pinnedList still allows pinning an unpinned folder"
     );
     state.config.pinnedPaths = Array.from({ length: 64 }, (_unused, index) => `C:\\Pins\\Dir${index}`);
     assert.equal(
-        resolveExplorerDropTarget(state, 50, 140, { items: [gammaDir.path], mode: "move", sourceZone: "left" })?.target ?? null,
+        resolveExplorerDropTarget(state, 50, 140, { items: [gammaDir.path], mode: "move", sourceZone: "main" })?.target ?? null,
         null,
         "64 pinnedPaths cap must disable Pin folder drop zone"
     );
 
     // 4. Breadcrumb Text node click navigates instead of opening address editor; marquee tracks columns scroll, blocks cleanly, and bumps menu epoch.
-    const paneRefs = buildPaneDom(documentObject, UI_KIT, "left");
+    const paneRefs = buildPaneDom(documentObject, UI_KIT);
     documentObject.body.appendChild(paneRefs.root);
     const crumbButton = documentObject.createElement("button");
     crumbButton.setAttribute("data-sf-crumb-path", "C:\\Users\\Stefan");
@@ -2789,6 +2783,7 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
 
     const navPaths = [];
     let openedEditor = 0;
+    let openedNewWindow = 0;
     let blocked = false;
     const abortController = new AbortController();
     bindPaneInteractions({
@@ -2797,15 +2792,15 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
                 cancelAddressEditor() {},
                 clearSelection() {},
                 commitAddressBar() {},
-                focusPane() {},
                 goBack() {},
                 goForward() {},
                 goUp() {},
-                menuActions: { createFolder() {}, emptyTrash() {}, openEntry() {}, toggleSplit() {} },
-                navigatePanePath(_paneId, targetPath) { navPaths.push(targetPath); },
+                menuActions: { createFolder() {}, emptyTrash() {}, openEntry() {} },
+                navigatePath(targetPath) { navPaths.push(targetPath); },
                 openAddressEditor() { openedEditor += 1; },
                 openEmptyContextMenu() {},
                 openEntryContextMenu() {},
+                openNewWindow() { openedNewWindow += 1; },
                 setInspectorSelectedApp() {},
                 setSearchQuery() {},
                 toggleExpandFolder() {},
@@ -2818,11 +2813,15 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
         documentObject,
         dragController: /** @type {any} */ ({ beginDrag() {}, shouldSuppressClick: () => false }),
         globalObject: {},
-        paneId: "left",
         refs: paneRefs,
         signal: abortController.signal,
         state,
     });
+
+    paneRefs.newWindowButton.click();
+    assert.equal(openedNewWindow, 1, "New Files window toolbar button must invoke actions.openNewWindow");
+    assert.equal(paneRefs.root.querySelector(".sf-tabbar"), null, "pane DOM must not render a tab bar");
+    assert.equal(paneRefs.root.querySelector("[data-sf-toggle-split]"), null, "pane DOM must not render a split button");
 
     paneRefs.breadcrumbs.dispatchEvent({ target: crumbText, type: "click" });
     assert.deepEqual(navPaths, ["C:\\Users\\Stefan"], "clicking breadcrumb Text node must navigate");
@@ -2843,14 +2842,14 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
     paneRefs.contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 10, pointerId: 7, target: columnsList, type: "pointerdown" });
     documentObject.dispatchEvent({ clientX: 50, clientY: 80, pointerId: 7, type: "pointermove" });
     assert.equal(state.entryMenuEpoch, epochBeforeMarquee + 1, "marquee activation must increment entryMenuEpoch once");
-    assert.equal(state.panes.left.selection.selectedIds.has(alphaDir.path), true);
+    assert.equal(state.pane.selection.selectedIds.has(alphaDir.path), true);
 
     // Scrolling .sf-columns-list invalidates cachedItemRects and reflects moved row rect.
     columnsList.scrollTop = 100;
     rowNode.setBoundingRect({ bottom: 260, height: 30, left: 10, right: 190, top: 230, width: 180 });
     documentObject.dispatchEvent({ clientX: 55, clientY: 85, pointerId: 7, type: "pointermove" });
     assert.equal(state.entryMenuEpoch, epochBeforeMarquee + 1, "subsequent marquee pointermove must not re-bump epoch");
-    assert.equal(state.panes.left.selection.selectedIds.has(alphaDir.path), false, "columns scroll must invalidate cachedItemRects");
+    assert.equal(state.pane.selection.selectedIds.has(alphaDir.path), false, "columns scroll must invalidate cachedItemRects");
 
     // Blocking interaction during active marquee aborts and hides marqueeBox.
     blocked = true;

@@ -1118,6 +1118,7 @@ test("fs_adapter System-FS honors Stratomicon File handling for in-vault files a
     const openedVaultFiles = [];
     const openedSystemFiles = [];
     const launchedApps = [];
+    let vaultSnapshotCalls = 0;
     let systemFileResult = true;
 
     const createContext = ({ includeLaunch = true, includeOpenSystemFile = false } = {}) => {
@@ -1155,6 +1156,7 @@ test("fs_adapter System-FS honors Stratomicon File handling for in-vault files a
                 return { externalOpenSupported: true, os: "linux" };
             },
             async getVaultSnapshot() {
+                vaultSnapshotCalls += 1;
                 return { fileCount: 2, vaultName: "Vault", vaultPath: "/home/stefan/Vault" };
             },
             async openVaultFile(relativePath, openOptions) {
@@ -1171,7 +1173,7 @@ test("fs_adapter System-FS honors Stratomicon File handling for in-vault files a
         return { shell, systemFs, transport: { kind: "plugin-bridge/1" } };
     };
 
-    // 1. In-vault .webp in System-FS routes through shell.openVaultFile when appId is null.
+    // 1. Legacy host without shell.openSystemFile routes in-vault .webp through shell.openVaultFile when appId is null.
     const adapter = createFsAdapter(createContext());
     const caps = await adapter.getCapabilities();
     assert.equal(caps.canOpenSystemFile, false);
@@ -1198,16 +1200,20 @@ test("fs_adapter System-FS honors Stratomicon File handling for in-vault files a
     ]);
     assert.equal(openedVaultFiles.length, 1);
 
-    // 3. Symlinks and .stratomicon entries inside vault do not route to shell.openVaultFile.
+    // 3. Symlinks, dotfiles, and .stratomicon entries inside vault do not route to shell.openVaultFile.
     await adapter.openEntry({ ...inVaultWebp, isSymlink: true }, null);
     await adapter.openEntry(
         { extension: "nom", isDir: false, isSymlink: false, mimeType: "", name: "config.nom", path: "/home/stefan/Vault/.stratomicon/config.nom" },
         null
     );
+    await adapter.openEntry(
+        { extension: "", isDir: false, isSymlink: false, mimeType: "text/plain", name: ".env", path: "/home/stefan/Vault/.env" },
+        null
+    );
     assert.equal(openedVaultFiles.length, 1);
-    assert.equal(launchedApps.length, 4);
+    assert.equal(launchedApps.length, 5);
 
-    // 4. Out-of-vault file routes to shell.openSystemFile when available, falling back when it returns false.
+    // 4. Host with shell.openSystemFile prefers it directly for both in-vault and out-of-vault files without extra getVaultSnapshot RPC.
     const hostFileHandlingAdapter = createFsAdapter(createContext({ includeOpenSystemFile: true }));
     const hostCaps = await hostFileHandlingAdapter.getCapabilities();
     assert.equal(hostCaps.canOpenSystemFile, true);
@@ -1219,23 +1225,192 @@ test("fs_adapter System-FS honors Stratomicon File handling for in-vault files a
         name: "photo.webp",
         path: "/home/stefan/Pictures/photo.webp",
     };
+    const snapshotsBeforeOpenSystem = vaultSnapshotCalls;
+    await hostFileHandlingAdapter.openEntry(inVaultWebp, null);
     await hostFileHandlingAdapter.openEntry(externalWebp, null);
+    assert.equal(
+        vaultSnapshotCalls,
+        snapshotsBeforeOpenSystem,
+        "shell.openSystemFile-first path must not await an extra shell.getVaultSnapshot() RPC"
+    );
+    assert.equal(openedVaultFiles.length, 1, "host with shell.openSystemFile handles vault containment authoritatively");
     assert.deepEqual(openedSystemFiles, [
+        { absolutePath: "/home/stefan/Vault/images/hero.webp", openOptions: { mimeType: "image/webp" } },
         { absolutePath: "/home/stefan/Pictures/photo.webp", openOptions: { mimeType: "image/webp" } },
     ]);
-    assert.equal(launchedApps.length, 4);
+    assert.equal(launchedApps.length, 5);
 
+    // 5. Symlinks skip shell.openSystemFile so Stratomicon Core does not emit a SystemFsInvalidPath error toast.
+    await hostFileHandlingAdapter.openEntry({ ...externalWebp, isSymlink: true }, null);
+    assert.equal(openedSystemFiles.length, 2, "symlinks must bypass shell.openSystemFile");
+    assert.equal(launchedApps.length, 6);
+    assert.deepEqual(launchedApps[5], { appId: null, entryPath: "/home/stefan/Pictures/photo.webp" });
+
+    // 6. Unhandled openSystemFile (returns false) falls back cleanly to systemFs.openWithApp.
     systemFileResult = false;
     await hostFileHandlingAdapter.openEntry(externalWebp, null);
-    assert.equal(openedSystemFiles.length, 2);
-    assert.equal(launchedApps.length, 5);
-    assert.deepEqual(launchedApps[4], { appId: null, entryPath: "/home/stefan/Pictures/photo.webp" });
+    assert.equal(openedSystemFiles.length, 3);
+    assert.equal(launchedApps.length, 7);
+    assert.deepEqual(launchedApps[6], { appId: null, entryPath: "/home/stefan/Pictures/photo.webp" });
 
-    // 5. Read-only System-FS (no os:launch) still opens in-vault files via shell.openVaultFile and out-of-vault via openSystemFile.
+    // 7. Read-only System-FS (no os:launch) still opens regular in-vault and out-of-vault files via shell.openSystemFile.
     systemFileResult = true;
     const noLaunchAdapter = createFsAdapter(createContext({ includeLaunch: false, includeOpenSystemFile: true }));
     await noLaunchAdapter.openEntry(inVaultWebp, null);
     await noLaunchAdapter.openEntry(externalWebp, null);
-    assert.equal(openedVaultFiles.length, 2);
-    assert.equal(openedSystemFiles.length, 3);
+    assert.equal(openedSystemFiles.length, 5);
+});
+
+test("fs_adapter System-FS bridges in-vault and vault-to-external transfers through context.files to keep the Vault index synchronized", async () => {
+    const systemCalls = [];
+    const existingDiskPaths = new Set([
+        "/home/stefan/Vault/docs/note.md",
+        "/home/stefan/Vault/archive/existing.md",
+        "/home/stefan/Vault/notes",
+        "/home/stefan/Vault/docs/out.txt",
+        "/home/stefan/External/other.txt",
+    ]);
+
+    const systemFs = {
+        async copyEntries(sourcePaths, targetDir, options) {
+            systemCalls.push({ op: "copy", options, sourcePaths, targetDir });
+            return sourcePaths.map((sourcePath) => {
+                const name = sourcePath.split("/").pop();
+                const dest = `${targetDir}/${name}`;
+                existingDiskPaths.add(dest);
+                return { destinationPath: dest, errorCode: null, sourcePath, status: "ok" };
+            });
+        },
+        async getCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: false,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            const entries = [];
+            for (const candidate of existingDiskPaths) {
+                const slash = candidate.lastIndexOf("/");
+                if (candidate.slice(0, slash) === dirPath) {
+                    const name = candidate.slice(slash + 1);
+                    entries.push({ isDir: !name.includes("."), name, path: candidate, sizeBytes: 10 });
+                }
+            }
+            return { entries, parentPath: "/", path: dirPath, truncated: false };
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+        },
+        async moveEntries(sourcePaths, targetDir, options) {
+            systemCalls.push({ op: "move", options, sourcePaths, targetDir });
+            return sourcePaths.map((sourcePath) => {
+                const name = sourcePath.split("/").pop();
+                return { destinationPath: `${targetDir}/${name}`, errorCode: null, sourcePath, status: "ok" };
+            });
+        },
+        async statPath(entryPath) {
+            if (!existingDiskPaths.has(entryPath)) {
+                return null;
+            }
+            const name = entryPath.split("/").pop();
+            return { isDir: !name.includes("."), name, path: entryPath, sizeBytes: 10 };
+        },
+    };
+
+    const harness = createMockPluginContext({
+        enableVaultFilesV3: true,
+        fileContents: {
+            "archive/existing.md": "old",
+            "docs/note.md": "hello",
+            "docs/out.txt": "export",
+        },
+        files: [
+            { documentId: "doc-1", fileName: "note.md", isNom: false, relativePath: "docs/note.md", sizeBytes: 5 },
+            { documentId: "doc-2", fileName: "existing.md", isNom: false, relativePath: "archive/existing.md", sizeBytes: 3 },
+            { documentId: "doc-3", fileName: "out.txt", isNom: false, relativePath: "docs/out.txt", sizeBytes: 6 },
+        ],
+        folders: ["archive", "docs", "notes"],
+        systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+
+    const adapter = createFsAdapter(harness.context);
+    await adapter.getCapabilities();
+
+    // 1. In-vault file move routes through context.files.moveVaultFile (not raw systemFs.moveEntries).
+    const moveRes = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "note.md", path: "/home/stefan/Vault/docs/note.md" }],
+        "/home/stefan/Vault/archive"
+    );
+    assert.equal(moveRes.succeeded.length, 1);
+    assert.equal(moveRes.succeeded[0].destinationPath, "/home/stefan/Vault/archive/note.md");
+    assert.deepEqual(harness.movedFiles, [{ newPath: "archive/note.md", oldPath: "docs/note.md" }]);
+    assert.equal(systemCalls.length, 0, "in-vault file move must not bypass context.files");
+
+    // 2. In-vault conflict policy: fail reports already_exists, skip skips, rename allocates unique copy name.
+    const failConflict = await adapter.copyEntries(
+        [{ isDir: false, isSymlink: false, name: "existing.md", path: "/home/stefan/Vault/archive/existing.md" }],
+        "/home/stefan/Vault/archive",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(failConflict.failed.length, 1);
+    assert.equal(failConflict.failed[0].errorCode, "already_exists");
+
+    const skipConflict = await adapter.copyEntries(
+        [{ isDir: false, isSymlink: false, name: "existing.md", path: "/home/stefan/Vault/archive/existing.md" }],
+        "/home/stefan/Vault/archive",
+        { conflictPolicy: "skip" }
+    );
+    assert.equal(skipConflict.skipped.length, 1);
+
+    const renameConflict = await adapter.copyEntries(
+        [{ isDir: false, isSymlink: false, name: "existing.md", path: "/home/stefan/Vault/archive/existing.md" }],
+        "/home/stefan/Vault/archive",
+        { conflictPolicy: "rename" }
+    );
+    assert.equal(renameConflict.succeeded.length, 1);
+    assert.equal(renameConflict.succeeded[0].destinationPath, "/home/stefan/Vault/archive/existing copy.md");
+    assert.deepEqual(harness.copiedVaultFiles, [
+        { destinationPath: "archive/existing copy.md", sourcePath: "archive/existing.md" },
+    ]);
+
+    // 3. In-vault folder move routes through context.files.moveFolder.
+    const folderMove = await adapter.moveEntries(
+        [{ isDir: true, isSymlink: false, name: "notes", path: "/home/stefan/Vault/notes" }],
+        "/home/stefan/Vault/archive"
+    );
+    assert.equal(folderMove.succeeded.length, 1);
+    assert.equal(folderMove.succeeded[0].destinationPath, "/home/stefan/Vault/archive/notes");
+    assert.deepEqual(harness.movedFolders, [
+        { newRelativePath: "archive/notes", oldRelativePath: "notes" },
+    ]);
+
+    // 4. Vault-to-external move copies via systemFs.copyEntries then removes vault record via context.files.deleteVaultFile.
+    const vaultOutMove = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "out.txt", path: "/home/stefan/Vault/docs/out.txt" }],
+        "/home/stefan/External"
+    );
+    assert.equal(vaultOutMove.succeeded.length, 1);
+    assert.equal(vaultOutMove.succeeded[0].destinationPath, "/home/stefan/External/out.txt");
+    assert.equal(systemCalls.length, 1);
+    assert.equal(systemCalls[0].op, "copy");
+    assert.deepEqual(harness.deletedVaultFiles, ["docs/out.txt"]);
+
+    // 5. Out-of-vault move stays on raw systemFs.moveEntries without touching context.files.
+    const externalMove = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "other.txt", path: "/home/stefan/External/other.txt" }],
+        "/home/stefan/Downloads"
+    );
+    assert.equal(externalMove.succeeded.length, 1);
+    assert.equal(systemCalls.length, 2);
+    assert.equal(systemCalls[1].op, "move");
 });

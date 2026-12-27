@@ -524,7 +524,7 @@ function assertTransferBatchSucceeded(result, actionLabel) {
  * @param {() => void} closeModal Callback closing the active modal.
  */
 function bindPreviewModalControls(options, container, apps, previewSignal, closeModal) {
-    const { entry, onOpenEntry, paneId } = options;
+    const { entry, onOpenEntry } = options;
     const selectElement = /** @type {HTMLSelectElement | null} */ (
         container.querySelector("[data-sf-opens-with]")
     );
@@ -541,7 +541,7 @@ function bindPreviewModalControls(options, container, apps, previewSignal, close
     );
     openButton?.addEventListener(
         "click",
-        () => handlePreviewOpenClick(entry, paneId, selectElement, closeModal, onOpenEntry),
+        () => handlePreviewOpenClick(entry, selectElement, closeModal, onOpenEntry),
         { signal: previewSignal }
     );
 }
@@ -568,12 +568,11 @@ function groupMovedRecordsByParent(movedRecords) {
 /**
  * Handles clicking the primary Open button inside Quick Preview for non-trashed entries.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Previewed entry.
- * @param {ViewportPaneId} paneId Owning pane identifier.
  * @param {HTMLSelectElement | null} selectElement Optional Open With app selector.
  * @param {() => void} closeModal Callback closing the active modal.
  * @param {PreviewModalOptions["onOpenEntry"]} onOpenEntry Open handler.
  */
-function handlePreviewOpenClick(entry, paneId, selectElement, closeModal, onOpenEntry) {
+function handlePreviewOpenClick(entry, selectElement, closeModal, onOpenEntry) {
     if (entry.trashId !== null) {
         return;
     }
@@ -582,7 +581,7 @@ function handlePreviewOpenClick(entry, paneId, selectElement, closeModal, onOpen
             ? selectElement.value
             : null;
     closeModal();
-    void onOpenEntry(paneId, entry, chosenAppId);
+    void onOpenEntry(entry, chosenAppId);
 }
 
 /**
@@ -608,10 +607,10 @@ async function loadPreviewOpenWithApps(adapter, entryPath, previewSignal, lifecy
  * @returns {() => void}
  */
 function mountPreviewModalBody(options, container, closeModal) {
-    const { adapter, documentObject, entry, lifecycleSignal, paneId, state } = options;
+    const { adapter, documentObject, entry, lifecycleSignal, state } = options;
     const previewAbort = new AbortController();
     const initialApps =
-        state.panes[paneId].openWithAppsPath === entry.path ? state.panes[paneId].openWithApps : [];
+        state.pane.openWithAppsPath === entry.path ? state.pane.openWithApps : [];
     const renderBody = (apps) => {
         renderDetailsInspector(documentObject, state.ui, container, {
             capabilities: state.capabilities,
@@ -759,9 +758,8 @@ function syncPreviewOpenButtonLabel(openButton, apps, selectedAppId, useFileHand
  *   documentObject: Document,
  *   entry: import("./fs_adapter.js").ExplorerEntry,
  *   lifecycleSignal: AbortSignal,
- *   onOpenEntry: (paneId: ViewportPaneId, entry: import("./fs_adapter.js").ExplorerEntry, appId: string | null) => Promise<void>,
+ *   onOpenEntry: (entry: import("./fs_adapter.js").ExplorerEntry, appId: string | null) => Promise<void>,
  *   overlays: UiOverlayService,
- *   paneId: ViewportPaneId,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  *   useFileHandling?: boolean,
  * }} PreviewModalOptions

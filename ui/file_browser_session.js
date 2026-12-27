@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Config loading/persistence, sidebar place/pin array mutations, and debounced session
+ * Config loading/persistence, sidebar place/pin array mutations, and debounced legacy session
  * persistence and restoration helpers for `stratomicon-files`.
  */
 
@@ -17,16 +17,14 @@ import {
     OPTION_HIDDEN_PLACES,
     OPTION_PINNED_PATHS,
     OPTION_RESTORE_SESSION,
-    OPTION_SESSION_LEFT_PATH,
-    OPTION_SESSION_RIGHT_PATH,
-    OPTION_SESSION_SPLIT,
+    OPTION_SESSION_PATH,
 } from "./file_browser_model.js";
 import {
     isPathCompatibleWithMode,
     reorderPinnedPaths,
     resolveSessionRestorePlan,
 } from "./file_browser_navigation_helpers.js";
-import { closeSplit, getActiveTab, navigateTab, openSplit } from "./file_browser_workspace.js";
+import { navigateLocation } from "./file_browser_workspace.js";
 
 const MAX_PINNED = 64;
 const MAX_SESSION_PATH_SCALARS = 512;
@@ -37,35 +35,26 @@ export const SESSION_SAVE_DEBOUNCE_MS = 250;
 
 /**
  * Applies validated legacy `config.nom` session restoration when host `context.state` is unavailable.
- * @param {SessionRuntime & { isActiveOwner: () => boolean }} runtime Controller session runtime context.
+ * @param {SessionRuntime} runtime Controller session runtime context.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
  * @param {UiWorkspaceLocation} homeLocation Default home location fallback.
- * @param {(desiredSplit: boolean, focusTarget: ViewportPaneId) => boolean} syncSplit Shell split synchronizer.
  * @returns {Promise<boolean>}
  */
-export async function applyLegacySessionRestore(runtime, adapter, homeLocation, syncSplit) {
-    const { isActiveOwner, lifecycleSignal, state } = runtime;
+export async function applyLegacySessionRestore(runtime, adapter, homeLocation) {
+    const { lifecycleSignal, state } = runtime;
     const restoredSession = await resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal);
     if (lifecycleSignal.aborted) {
         return false;
     }
-    navigateTab(state.workspace, "left", restoredSession.leftLocation, { replaceHistory: true });
-    if (restoredSession.shouldSplit) {
-        openSplit(state.workspace, restoredSession.rightLocation ?? homeLocation);
-        state.workspace.focusedPaneId = "left";
-        state.startSplitApplied = true;
-        state.sessionRestoreApplied = true;
-        if (isActiveOwner() && !syncSplit(true, "left")) {
-            closeSplit(state.workspace, "left");
-        }
-    } else if (restoredSession.restored) {
+    navigateLocation(state.navigation, restoredSession.location, { replaceHistory: true });
+    if (restoredSession.restored) {
         state.sessionRestoreApplied = true;
     }
     return true;
 }
 
 /**
- * Clears pending session save timers, resets in-memory session fields, and clears persisted session keys.
+ * Clears pending session save timers, resets in-memory session path, and clears persisted `session_path`.
  * @param {SessionRuntime} runtime Controller session runtime context.
  */
 export async function clearPersistedSession(runtime) {
@@ -76,25 +65,15 @@ export async function clearPersistedSession(runtime) {
         clearTimeout(state.sessionSaveTimerId);
         state.sessionSaveTimerId = null;
     }
-    state.config.sessionLeftPath = null;
-    state.config.sessionRightPath = null;
-    state.config.sessionSplit = false;
-    const isStale = () =>
+    state.config.sessionPath = null;
+    if (
         lifecycleSignal.aborted ||
         getSessionPersistEpoch(state) !== writeEpoch ||
-        state.historyEpoch !== historyEpoch;
-    if (isStale()) {
+        state.historyEpoch !== historyEpoch
+    ) {
         return;
     }
-    await persistOption(OPTION_SESSION_LEFT_PATH, null);
-    if (isStale()) {
-        return;
-    }
-    await persistOption(OPTION_SESSION_RIGHT_PATH, null);
-    if (isStale()) {
-        return;
-    }
-    await persistOption(OPTION_SESSION_SPLIT, false);
+    await persistOption(OPTION_SESSION_PATH, null);
 }
 
 /**
@@ -278,7 +257,7 @@ export async function persistPlacesOptionAndRefresh(runtime, key, values) {
     if (!lifecycleSignal.aborted) {
         await loader.refreshPlaces();
         if (!lifecycleSignal.aborted) {
-            syncSelectionView(null);
+            syncSelectionView();
         }
     }
 }
@@ -322,7 +301,7 @@ export async function reorderSidebarPinnedPath(runtime, draggedPath, targetPath,
 }
 
 /**
- * Validates any persisted session directories against `adapter` and resolves initial pane locations.
+ * Validates any persisted legacy session directory against `adapter` and resolves the initial location.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
  * @param {ExplorerRuntimeState} state Explorer state.
  * @param {UiWorkspaceLocation} homeLocation Default home location fallback.
@@ -331,34 +310,16 @@ export async function reorderSidebarPinnedPath(runtime, draggedPath, targetPath,
  */
 export async function resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal) {
     const plan = resolveSessionRestorePlan(state.config, state.capabilities);
-    if (!plan.leftPath && !plan.rightPath && !plan.shouldSplit) {
-        return { leftLocation: homeLocation, restored: false, rightLocation: null, shouldSplit: false };
+    if (!plan.path) {
+        return { location: homeLocation, restored: false };
     }
-    const mode = state.capabilities.mode;
-    const [leftValid, rightValid] = await Promise.all([
-        plan.leftPath
-            ? verifyDirectoryExists(adapter, plan.leftPath, mode, lifecycleSignal)
-            : Promise.resolve(false),
-        plan.shouldSplit && plan.rightPath
-            ? verifyDirectoryExists(adapter, plan.rightPath, mode, lifecycleSignal)
-            : Promise.resolve(false),
-    ]);
+    const valid = await verifyDirectoryExists(adapter, plan.path, state.capabilities.mode, lifecycleSignal);
     if (lifecycleSignal.aborted) {
-        return { leftLocation: homeLocation, restored: false, rightLocation: null, shouldSplit: false };
+        return { location: homeLocation, restored: false };
     }
-    const leftLocation = resolveRestoredLocation(
-        leftValid ? plan.leftPath : null,
-        homeLocation,
-        state.capabilities
-    );
-    const rightLocation = plan.shouldSplit
-        ? resolveRestoredLocation(rightValid ? plan.rightPath : null, homeLocation, state.capabilities)
-        : null;
     return {
-        leftLocation,
-        restored: true,
-        rightLocation,
-        shouldSplit: plan.shouldSplit,
+        location: resolveRestoredLocation(valid ? plan.path : null, homeLocation, state.capabilities),
+        restored: valid,
     };
 }
 
@@ -389,7 +350,7 @@ export function scheduleSessionPersist(runtime) {
 }
 
 /**
- * Persists `restore_session`, clearing saved session keys when disabled or scheduling save when enabled.
+ * Persists `restore_session`, clearing saved session path when disabled or scheduling save when enabled.
  * @param {SessionRuntime} runtime Controller session runtime context.
  * @param {boolean} nextValue Desired restore-session flag.
  */
@@ -488,7 +449,7 @@ function bumpSessionPersistEpoch(state) {
 }
 
 /**
- * Persists only changed session keys (`session_split`, `session_left_path`, `session_right_path`) in sync with `state.config`.
+ * Persists `session_path` when changed in sync with `state.config`.
  * @param {SessionRuntime} runtime Controller session runtime context.
  */
 async function flushPersistedSession(runtime) {
@@ -498,35 +459,19 @@ async function flushPersistedSession(runtime) {
     }
     const writeEpoch = bumpSessionPersistEpoch(state);
     const historyEpoch = state.historyEpoch;
-    const isStale = () =>
+    const nextPath = readPersistablePath(state);
+    const changed = state.config.sessionPath !== nextPath;
+    state.config.sessionPath = nextPath;
+    if (
+        !changed ||
         lifecycleSignal.aborted ||
         !state.config.restoreSession ||
         getSessionPersistEpoch(state) !== writeEpoch ||
-        state.historyEpoch !== historyEpoch;
-    const nextSplit = Boolean(state.workspace.split);
-    const nextLeftPath = readPersistablePanePath(state, "left");
-    const nextRightPath = nextSplit ? readPersistablePanePath(state, "right") : null;
-    const splitChanged = state.config.sessionSplit !== nextSplit;
-    const leftChanged = state.config.sessionLeftPath !== nextLeftPath;
-    const rightChanged = state.config.sessionRightPath !== nextRightPath;
-    state.config.sessionSplit = nextSplit;
-    state.config.sessionLeftPath = nextLeftPath;
-    state.config.sessionRightPath = nextRightPath;
-    if (splitChanged) {
-        await persistOption(OPTION_SESSION_SPLIT, nextSplit);
-        if (isStale()) {
-            return;
-        }
+        state.historyEpoch !== historyEpoch
+    ) {
+        return;
     }
-    if (leftChanged) {
-        await persistOption(OPTION_SESSION_LEFT_PATH, nextLeftPath);
-        if (isStale()) {
-            return;
-        }
-    }
-    if (rightChanged) {
-        await persistOption(OPTION_SESSION_RIGHT_PATH, nextRightPath);
-    }
+    await persistOption(OPTION_SESSION_PATH, nextPath);
 }
 
 /**
@@ -559,22 +504,18 @@ function isSafePinnedPath(candidatePath, mode) {
 
 /**
  * Reads a persistable directory path (`1..512` Unicode scalars, compatible with `capabilities.mode`)
- * from `paneId`'s active tab, preserving any saved directory path while viewing `Trash` or `Recents`.
+ * from `state.navigation`, preserving any saved directory path while viewing `Trash` or `Recents`.
  * @param {ExplorerRuntimeState} state Explorer state.
- * @param {ViewportPaneId} paneId Target pane identifier.
  * @returns {string | null}
  */
-function readPersistablePanePath(state, paneId) {
-    const tab = getActiveTab(state.workspace, paneId);
-    if (!tab) {
-        return null;
-    }
+function readPersistablePath(state) {
+    const loc = state.navigation.location;
     const mode = state.capabilities.mode;
-    if (tab.location.kind !== "directory") {
-        const existing = paneId === "right" ? state.config.sessionRightPath : state.config.sessionLeftPath;
+    if (loc.kind !== "directory") {
+        const existing = state.config.sessionPath;
         return typeof existing === "string" && isPathCompatibleWithMode(existing, mode) ? existing : null;
     }
-    const locationPath = getLocationPath(tab.location);
+    const locationPath = getLocationPath(loc);
     return isPathCompatibleWithMode(locationPath, mode) ? locationPath : null;
 }
 
@@ -604,10 +545,8 @@ function resolveRestoredLocation(validatedPath, homeLocation, capabilities) {
 
 /**
  * @typedef {{
- *   leftLocation: UiWorkspaceLocation,
+ *   location: UiWorkspaceLocation,
  *   restored: boolean,
- *   rightLocation: UiWorkspaceLocation | null,
- *   shouldSplit: boolean,
  * }} SessionRestoreResolution
  */
 
@@ -620,6 +559,6 @@ function resolveRestoredLocation(validatedPath, homeLocation, capabilities) {
  *   persistOption: (key: string, value: ConfigValue | null) => Promise<void>,
  *   renderChromeOnly: () => void,
  *   state: ExplorerRuntimeState,
- *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,
+ *   syncSelectionView: () => void,
  * }} SessionRuntime
  */

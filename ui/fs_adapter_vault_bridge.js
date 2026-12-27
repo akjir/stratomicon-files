@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Desktop System-FS to Stratomicon Vault integrity bridge.
+ * Routes in-vault moves/copies and vault-to-external moves through `context.files` when available
+ * so Stratomicon's SQLite index and Vault Workspace (`app-docs`) stay synchronized immediately.
+ */
+
+import {
+    buildUniqueCopyName,
+    extractBasename,
+    isSafeSystemPath,
+    isSafeVaultRelativePath,
+    joinDirectoryPath,
+    resolveSystemPathFromVaultRelativePath,
+    resolveVaultDirRelativePathFromSystemPath,
+    resolveVaultRelativePathFromSystemPath,
+} from "./file_browser_model.js";
+import { normalizeTransferOutcomes, sanitizeTransferOptions } from "./fs_adapter_system_codec.js";
+
+/**
+ * Attempts to execute a desktop `copy` or `move` transfer with Stratomicon Vault index integrity.
+ * Returns `null` when the transfer does not touch the active vault or `context.files` is unavailable.
+ * @param {VaultBridgeParams} params Transfer bridge inputs.
+ * @returns {Promise<import("./fs_adapter.js").TransferBatchResult | null>}
+ */
+export async function tryRunSystemVaultBridgedTransfer(params) {
+    const { entries, filesApi, mode, options, separator, shell, systemFs, targetDir } = params;
+    if (!filesApi || entries.length === 0) {
+        return null;
+    }
+    const vaultPath = await resolveActiveVaultPath(shell);
+    if (!vaultPath) {
+        return null;
+    }
+    const targetVaultDir = resolveVaultDirRelativePathFromSystemPath(targetDir, vaultPath);
+    if (targetVaultDir !== null) {
+        return runInVaultTargetTransfer({
+            entries, filesApi, mode, options, separator, systemFs, targetDir, targetVaultDir, vaultPath,
+        });
+    }
+    if (mode !== "move") {
+        return null;
+    }
+    return runVaultToExternalMove({
+        entries, filesApi, options, separator, systemFs, targetDir, vaultPath,
+    });
+}
+
+/**
+ * Classifies one batch outcome into `succeeded`, `skipped`, or `failed`.
+ * @param {SystemFsBatchOutcome} outcome Batch outcome item.
+ * @param {Array<SystemFsBatchOutcome>} succeeded Succeeded bucket.
+ * @param {Array<SystemFsBatchOutcome>} skipped Skipped bucket.
+ * @param {Array<SystemFsBatchOutcome>} failed Failed bucket.
+ */
+function appendOutcome(outcome, succeeded, skipped, failed) {
+    if (outcome.status === "ok") {
+        succeeded.push(outcome);
+    } else if (outcome.status === "skipped") {
+        skipped.push(outcome);
+    } else {
+        failed.push(outcome);
+    }
+}
+
+/**
+ * Builds a lowercased lookup map of existing direct entries in `targetDir` via `systemFs.listDirectory`.
+ * @param {Readonly<SystemFsHostApi>} systemFs Desktop System-FS host API.
+ * @param {string} targetDir Validated absolute destination directory.
+ * @returns {Promise<{ existingByLower: Map<string, { isDir: boolean, name: string, path: string }>, siblingNames: Set<string> }>}
+ */
+async function loadTargetSiblingIndex(systemFs, targetDir) {
+    const existingByLower = new Map();
+    const siblingNames = new Set();
+    if (typeof systemFs.listDirectory !== "function") {
+        return { existingByLower, siblingNames };
+    }
+    const listing = await systemFs.listDirectory(targetDir, { includeHidden: true }).catch(() => null);
+    for (const rawEntry of Array.isArray(listing?.entries) ? listing.entries : []) {
+        if (typeof rawEntry?.name === "string" && rawEntry.name.length > 0) {
+            const lower = rawEntry.name.toLowerCase();
+            siblingNames.add(lower);
+            existingByLower.set(lower, {
+                isDir: Boolean(rawEntry.isDir),
+                name: rawEntry.name,
+                path: typeof rawEntry.path === "string" ? rawEntry.path : "",
+            });
+        }
+    }
+    return { existingByLower, siblingNames };
+}
+
+/**
+ * Deletes an existing in-vault destination entry via `context.files` before an `"overwrite"` transfer.
+ * @param {{ isDir: boolean, path: string }} existing Existing destination metadata.
+ * @param {string} vaultPath Active vault root path.
+ * @param {Readonly<PluginFilesApi>} filesApi Plugin files API.
+ */
+async function deleteVaultDestination(existing, vaultPath, filesApi) {
+    const existingRel = resolveVaultRelativePathFromSystemPath(existing.path, vaultPath);
+    if (!existingRel) {
+        throw createCodedError("Cannot overwrite target outside vault.", "operation_failed");
+    }
+    if (existing.isDir) {
+        if (typeof filesApi.deleteFolder !== "function") {
+            throw createCodedError("Folder overwrite is unavailable.", "capability_unavailable");
+        }
+        await filesApi.deleteFolder(existingRel, { recursive: true });
+        return;
+    }
+    if (typeof filesApi.deleteVaultFile !== "function") {
+        throw createCodedError("File overwrite is unavailable.", "capability_unavailable");
+    }
+    await filesApi.deleteVaultFile(existingRel);
+}
+
+/**
+ * Creates a standard `Error` annotated with a structured `code` string.
+ * @param {string} message Human-readable error message.
+ * @param {string} code Structured error code.
+ * @returns {Error & { code: string }}
+ */
+function createCodedError(message, code) {
+    return Object.assign(new Error(message), { code });
+}
+
+/**
+ * Extracts a structured string error code from an unknown thrown value.
+ * @param {unknown} error Caught exception.
+ * @returns {string}
+ */
+function extractErrorCode(error) {
+    if (error && typeof error === "object") {
+        const rawCode = /** @type {{ code?: unknown }} */ (error).code;
+        if (typeof rawCode === "string" && rawCode.length > 0) {
+            return rawCode;
+        }
+    }
+    return "operation_failed";
+}
+
+/**
+ * Checks whether `entry` is a non-symlink in-vault path whose `mode` is supported by `filesApi`.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Candidate entry.
+ * @param {"copy" | "move"} mode Transfer mode.
+ * @param {string} vaultPath Active vault root path.
+ * @param {Readonly<PluginFilesApi>} filesApi Plugin files API.
+ * @returns {string | null}
+ */
+function resolveBridgeableInVaultSource(entry, mode, vaultPath, filesApi) {
+    if (!entry || entry.isSymlink) {
+        return null;
+    }
+    const sourceRel = resolveVaultRelativePathFromSystemPath(entry.path, vaultPath);
+    if (!sourceRel) {
+        return null;
+    }
+    if (mode === "copy") {
+        return !entry.isDir && typeof filesApi.copyVaultFile === "function" ? sourceRel : null;
+    }
+    if (entry.isDir) {
+        return typeof filesApi.moveFolder === "function" ? sourceRel : null;
+    }
+    return typeof filesApi.moveVaultFile === "function" ? sourceRel : null;
+}
+
+/**
+ * Resolves the active vault root directory path asynchronously from `shell.getVaultSnapshot`.
+ * @param {ShellPluginApi} shell Host Shell API.
+ * @returns {Promise<string | null>}
+ */
+async function resolveActiveVaultPath(shell) {
+    const snapshot = await Promise.resolve(shell?.getVaultSnapshot?.()).catch(() => null);
+    const vaultPath = typeof snapshot?.vaultPath === "string" ? snapshot.vaultPath.trim() : "";
+    return vaultPath.length > 0 && isSafeSystemPath(vaultPath) ? vaultPath : null;
+}
+
+/**
+ * Executes a single in-vault file/folder move or file copy via `context.files` with conflict policy handling.
+ * @param {{
+ *   conflictPolicy: string,
+ *   entry: import("./fs_adapter.js").ExplorerEntry,
+ *   existingByLower: Map<string, { isDir: boolean, name: string, path: string }>,
+ *   filesApi: Readonly<PluginFilesApi>,
+ *   mode: "copy" | "move",
+ *   separator: "/" | "\\",
+ *   siblingNames: Set<string>,
+ *   sourceRel: string,
+ *   targetDir: string,
+ *   targetVaultDir: string,
+ *   vaultPath: string,
+ * }} args Operation inputs.
+ * @returns {Promise<SystemFsBatchOutcome>}
+ */
+async function executeInVaultSingleEntry(args) {
+    const {
+        conflictPolicy, entry, existingByLower, filesApi, mode,
+        separator, siblingNames, sourceRel, targetDir, targetVaultDir, vaultPath,
+    } = args;
+    const baseName = entry.name || extractBasename(entry.path);
+    const existing = existingByLower.get(baseName.toLowerCase()) ?? null;
+    let targetName = baseName;
+
+    const isSamePath = existing !== null && existing.path === entry.path;
+    if (existing !== null && (mode === "copy" || !isSamePath)) {
+        if (conflictPolicy === "skip") {
+            return { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
+        }
+        if (conflictPolicy === "fail") {
+            return { destinationPath: null, errorCode: "already_exists", sourcePath: entry.path, status: "error" };
+        }
+        if (conflictPolicy === "rename") {
+            targetName = buildUniqueCopyName(baseName, siblingNames, { alreadyLowercaseSet: true });
+        } else if (conflictPolicy === "overwrite") {
+            if (isSamePath) {
+                return { destinationPath: entry.path, errorCode: null, sourcePath: entry.path, status: "ok" };
+            }
+            await deleteVaultDestination(existing, vaultPath, filesApi);
+        }
+    }
+
+    const destRel = joinDirectoryPath(targetVaultDir, targetName, "vault");
+    if (!isSafeVaultRelativePath(destRel)) {
+        return { destinationPath: null, errorCode: "invalid_path", sourcePath: entry.path, status: "error" };
+    }
+    const destSystemPath =
+        resolveSystemPathFromVaultRelativePath(destRel, vaultPath, separator) ??
+        joinDirectoryPath(targetDir, targetName, "system", separator);
+    if (mode === "move" && destRel === sourceRel) {
+        return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+    }
+    if (mode === "copy") {
+        await filesApi.copyVaultFile?.(sourceRel, destRel);
+    } else if (entry.isDir) {
+        await filesApi.moveFolder?.(sourceRel, destRel);
+    } else {
+        await filesApi.moveVaultFile(sourceRel, destRel);
+    }
+    siblingNames.add(targetName.toLowerCase());
+    existingByLower.set(targetName.toLowerCase(), {
+        isDir: entry.isDir,
+        name: targetName,
+        path: destSystemPath,
+    });
+    return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+}
+
+/**
+ * Executes a transfer whose destination sits inside `vaultPath`, routing in-vault sources through
+ * `context.files` and any non-bridgeable sources through `systemFs`.
+ * @param {{
+ *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *   filesApi: Readonly<PluginFilesApi>,
+ *   mode: "copy" | "move",
+ *   options: { conflictPolicy?: string, jobId?: string },
+ *   separator: "/" | "\\",
+ *   systemFs: Readonly<SystemFsHostApi>,
+ *   targetDir: string,
+ *   targetVaultDir: string,
+ *   vaultPath: string,
+ * }} args Transfer inputs.
+ * @returns {Promise<import("./fs_adapter.js").TransferBatchResult | null>}
+ */
+async function runInVaultTargetTransfer(args) {
+    const { entries, filesApi, mode, options, separator, systemFs, targetDir, targetVaultDir, vaultPath } = args;
+    /** @type {Array<{ entry: import("./fs_adapter.js").ExplorerEntry, sourceRel: string }>} */
+    const bridged = [];
+    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
+    const fallbackEntries = [];
+
+    for (const entry of entries) {
+        const sourceRel = resolveBridgeableInVaultSource(entry, mode, vaultPath, filesApi);
+        if (sourceRel !== null) {
+            bridged.push({ entry, sourceRel });
+        } else {
+            fallbackEntries.push(entry);
+        }
+    }
+    if (bridged.length === 0) {
+        return null;
+    }
+
+    const sanitizedOptions = sanitizeTransferOptions(options);
+    const conflictPolicy = sanitizedOptions.conflictPolicy ?? "fail";
+    const { existingByLower, siblingNames } = await loadTargetSiblingIndex(systemFs, targetDir);
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const outcomes = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const succeeded = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const skipped = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const failed = [];
+
+    for (const item of bridged) {
+        try {
+            const outcome = await executeInVaultSingleEntry({
+                conflictPolicy, entry: item.entry, existingByLower, filesApi, mode,
+                separator, siblingNames, sourceRel: item.sourceRel, targetDir, targetVaultDir, vaultPath,
+            });
+            outcomes.push(outcome);
+            appendOutcome(outcome, succeeded, skipped, failed);
+        } catch (error) {
+            const failedOutcome = {
+                destinationPath: null,
+                errorCode: extractErrorCode(error),
+                sourcePath: item.entry.path,
+                status: "error",
+            };
+            outcomes.push(failedOutcome);
+            failed.push(failedOutcome);
+        }
+    }
+
+    if (fallbackEntries.length > 0) {
+        const fallbackFn = mode === "copy" ? systemFs.copyEntries : systemFs.moveEntries;
+        if (typeof fallbackFn === "function") {
+            const rawFallback = await fallbackFn(
+                fallbackEntries.map((item) => item.path),
+                targetDir,
+                sanitizedOptions
+            );
+            const normalized = normalizeTransferOutcomes(rawFallback, fallbackEntries, targetDir, separator);
+            outcomes.push(...normalized.outcomes);
+            succeeded.push(...normalized.succeeded);
+            skipped.push(...normalized.skipped);
+            failed.push(...normalized.failed);
+        }
+    }
+    return { failed, outcomes, skipped, succeeded };
+}
+
+/**
+ * Executes a move from inside `vaultPath` to an external desktop folder by copying via `systemFs`
+ * first and then deleting the vault source via `context.files` so Stratomicon's index updates live.
+ * @param {{
+ *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *   filesApi: Readonly<PluginFilesApi>,
+ *   options: { conflictPolicy?: string, jobId?: string },
+ *   separator: "/" | "\\",
+ *   systemFs: Readonly<SystemFsHostApi>,
+ *   targetDir: string,
+ *   vaultPath: string,
+ * }} args Transfer inputs.
+ * @returns {Promise<import("./fs_adapter.js").TransferBatchResult | null>}
+ */
+async function runVaultToExternalMove(args) {
+    const { entries, filesApi, options, separator, systemFs, targetDir, vaultPath } = args;
+    if (typeof systemFs.copyEntries !== "function") {
+        return null;
+    }
+    /** @type {Array<{ entry: import("./fs_adapter.js").ExplorerEntry, sourceRel: string }>} */
+    const vaultSources = [];
+    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
+    const otherSources = [];
+
+    for (const entry of entries) {
+        const sourceRel = !entry.isSymlink ? resolveVaultRelativePathFromSystemPath(entry.path, vaultPath) : null;
+        const canDeleteSource =
+            sourceRel !== null &&
+            (entry.isDir ? typeof filesApi.deleteFolder === "function" : typeof filesApi.deleteVaultFile === "function");
+        if (canDeleteSource && sourceRel !== null) {
+            vaultSources.push({ entry, sourceRel });
+        } else {
+            otherSources.push(entry);
+        }
+    }
+    if (vaultSources.length === 0) {
+        return null;
+    }
+
+    const sanitizedOptions = sanitizeTransferOptions(options);
+    const rawCopy = await systemFs.copyEntries(
+        vaultSources.map((item) => item.entry.path),
+        targetDir,
+        sanitizedOptions
+    );
+    const copyResult = normalizeTransferOutcomes(
+        rawCopy,
+        vaultSources.map((item) => item.entry),
+        targetDir,
+        separator
+    );
+    const sourceMetaByPath = new Map(vaultSources.map((item) => [item.entry.path, item]));
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const outcomes = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const succeeded = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const skipped = [];
+    /** @type {Array<SystemFsBatchOutcome>} */
+    const failed = [];
+
+    for (const outcome of copyResult.outcomes) {
+        if (outcome.status !== "ok") {
+            outcomes.push(outcome);
+            appendOutcome(outcome, succeeded, skipped, failed);
+            continue;
+        }
+        const sourceMeta = sourceMetaByPath.get(outcome.sourcePath);
+        if (!sourceMeta) {
+            outcomes.push(outcome);
+            succeeded.push(outcome);
+            continue;
+        }
+        try {
+            if (sourceMeta.entry.isDir) {
+                await filesApi.deleteFolder?.(sourceMeta.sourceRel, { recursive: true });
+            } else {
+                await filesApi.deleteVaultFile?.(sourceMeta.sourceRel);
+            }
+            outcomes.push(outcome);
+            succeeded.push(outcome);
+        } catch (error) {
+            const failedOutcome = {
+                destinationPath: outcome.destinationPath,
+                errorCode: extractErrorCode(error),
+                sourcePath: outcome.sourcePath,
+                status: "error",
+            };
+            outcomes.push(failedOutcome);
+            failed.push(failedOutcome);
+        }
+    }
+
+    if (otherSources.length > 0 && typeof systemFs.moveEntries === "function") {
+        const rawOther = await systemFs.moveEntries(
+            otherSources.map((item) => item.path),
+            targetDir,
+            sanitizedOptions
+        );
+        const normalizedOther = normalizeTransferOutcomes(rawOther, otherSources, targetDir, separator);
+        outcomes.push(...normalizedOther.outcomes);
+        succeeded.push(...normalizedOther.succeeded);
+        skipped.push(...normalizedOther.skipped);
+        failed.push(...normalizedOther.failed);
+    }
+    return { failed, outcomes, skipped, succeeded };
+}
+
+/**
+ * @typedef {{
+ *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *   filesApi: Readonly<PluginFilesApi> | undefined,
+ *   mode: "copy" | "move",
+ *   options: { conflictPolicy?: string, jobId?: string },
+ *   separator: "/" | "\\",
+ *   shell: ShellPluginApi,
+ *   systemFs: Readonly<SystemFsHostApi>,
+ *   targetDir: string,
+ * }} VaultBridgeParams
+ */

@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Tile App Shell UI entrypoint for `stratomicon-files`.
+ * Tile App Shell UI entrypoint for `stratomicon-files` (`window_mode multi`).
  * Validates host-provided 7-namespace `context.ui` (`stratomicon-ui`) and lazily activates either
- * the full explorer runtime inside `files-browser` window mounts or the lightweight Settings card
- * inside `files-settings` iframe mounts so sibling sandbox iframes never race on `context.state`.
+ * a single-view explorer runtime per `files-browser` window mount (with host-brokered cross-window
+ * drag and drop) or the lightweight Settings card inside `files-settings` iframe mounts so sibling
+ * sandbox iframes never race on `context.state`.
  */
 
 import { createContextMenuController } from "./file_browser_context_menu.js";
@@ -23,9 +24,10 @@ import {
     renderChromeViews,
     renderMountedPane,
     syncMountedPaneSelection,
-    syncWindowTabsAndHeader,
+    syncWindowShellHeader,
 } from "./file_browser_shell_surfaces.js";
 import { clearRefreshTimer, createInitialExplorerState } from "./file_browser_state.js";
+import { createExplorerTransferDragController } from "./file_browser_transfer_drag.js";
 
 /** @type {Set<() => void>} */
 const ACTIVE_TRIM_HANDLERS = new Set();
@@ -118,7 +120,7 @@ export async function activate(context) {
                     order: 35,
                     placement: "top",
                     title: "Stratomicon files",
-                    windowMode: "single",
+                    windowMode: "multi",
                 })
             );
         }
@@ -192,7 +194,7 @@ function bindVisibilityMemoryTrim(documentObject, state, trimMemory, onVisibleRe
 }
 
 /**
- * Boots one complete explorer runtime bound strictly to a mounted `files-browser` Tile Window.
+ * Boots one complete single-view explorer runtime bound strictly to a mounted `files-browser` Tile Window.
  * @param {{
  *   activeWindowCleanups: Set<() => void>,
  *   context: ShellPluginContext,
@@ -214,7 +216,10 @@ function bootExplorerWindowRuntime(deps) {
     const shell = context.shell;
     const windowAbort = new AbortController();
     const disposers = [];
-    const state = createInitialExplorerState(ui);
+    const windowId = typeof windowContext.windowId === "string" && windowContext.windowId.length > 0
+        ? windowContext.windowId
+        : null;
+    const state = createInitialExplorerState(ui, windowId);
     const overlays = ui.overlays.createOverlayService({ documentObject, globalObject, shell });
     const contextMenu = createContextMenuController({ documentObject, globalObject, ui });
 
@@ -222,6 +227,8 @@ function bootExplorerWindowRuntime(deps) {
     let controller = null;
     /** @type {import("./file_browser_shortcuts.js").ExplorerShortcutManager | null} */
     let shortcutManager = null;
+    /** @type {import("./file_browser_transfer_drag.js").ExplorerTransferDragController | null} */
+    let transferDrag = null;
     let disposed = false;
 
     const dragController = ui.pointerDrag.createPointerDragController({
@@ -245,33 +252,26 @@ function bootExplorerWindowRuntime(deps) {
         }
     };
 
-    const syncTabsAndHeader = () => {
+    const syncHeader = () => {
         if (!windowAbort.signal.aborted && controller) {
-            syncWindowTabsAndHeader(documentObject, state, controller);
+            syncWindowShellHeader(state, controller);
         }
     };
 
-    const renderPaneOnly = (paneId) => {
+    const renderPaneOnly = () => {
         if (windowAbort.signal.aborted || !controller) {
             return;
         }
-        renderMountedPane(documentObject, state, controller, paneId, globalObject);
-        syncTabsAndHeader();
+        renderMountedPane(documentObject, state, controller, globalObject);
+        syncHeader();
         renderChromeOnly();
     };
 
-    const renderSelectionOnly = (paneId = null) => {
+    const renderSelectionOnly = () => {
         if (windowAbort.signal.aborted || !controller) {
             return;
         }
-        if (paneId === "left" || paneId === "right") {
-            syncMountedPaneSelection(documentObject, state, paneId);
-        } else {
-            syncMountedPaneSelection(documentObject, state, "left");
-            if (state.workspace.split) {
-                syncMountedPaneSelection(documentObject, state, "right");
-            }
-        }
+        syncMountedPaneSelection(documentObject, state);
         renderChromeOnly();
     };
 
@@ -279,11 +279,8 @@ function bootExplorerWindowRuntime(deps) {
         if (windowAbort.signal.aborted || !controller) {
             return;
         }
-        renderMountedPane(documentObject, state, controller, "left", globalObject);
-        if (state.workspace.split) {
-            renderMountedPane(documentObject, state, controller, "right", globalObject);
-        }
-        syncTabsAndHeader();
+        renderMountedPane(documentObject, state, controller, globalObject);
+        syncHeader();
         renderChromeOnly();
     };
 
@@ -306,14 +303,14 @@ function bootExplorerWindowRuntime(deps) {
         clearPinnedReorderIndicator(state.leftRefs);
         contextMenu.dispose();
         dragController.dispose();
+        transferDrag?.dispose();
         overlays.dispose();
         void controller?.disposeWatches();
         for (const cleanup of [...state.mountCleanups]) {
             cleanup();
         }
         state.mountCleanups.clear();
-        state.panes.left.refs = null;
-        state.panes.right.refs = null;
+        state.pane.refs = null;
         state.leftRefs = null;
         state.leftFooterRefs = null;
         state.rightInspectorRefs = null;
@@ -325,6 +322,13 @@ function bootExplorerWindowRuntime(deps) {
             disposeEntry();
         }
         disposers.length = 0;
+        if (!parentSignal.aborted && windowId && typeof shell?.emit === "function") {
+            try {
+                void Promise.resolve(shell.emit(`${pluginId}:window-closed`, { windowId })).catch(() => {});
+            } catch {
+                // Ignore sibling notification errors during host shutdown.
+            }
+        }
     };
 
     if (parentSignal.aborted || windowContext.signal?.aborted) {
@@ -340,7 +344,6 @@ function bootExplorerWindowRuntime(deps) {
     }
 
     controller = createFileExplorerController({
-        applySplitLayout: () => state.windowSurfaceRefs?.syncSplitLayout?.(),
         context,
         contextMenu,
         documentObject,
@@ -353,7 +356,14 @@ function bootExplorerWindowRuntime(deps) {
         renderPaneOnly,
         renderSelectionOnly,
         state,
-        syncTabsAndHeader,
+        syncHeader,
+    });
+
+    transferDrag = createExplorerTransferDragController({
+        adapter: controller.adapter,
+        controller,
+        lifecycleSignal: windowAbort.signal,
+        state,
     });
 
     shortcutManager = createExplorerShortcutManager({
@@ -379,36 +389,51 @@ function bootExplorerWindowRuntime(deps) {
             windowAbort.signal
         );
 
-        disposers.push(
-            mountExplorerWindowSurface({
-                controller,
-                documentObject,
-                dragController,
-                globalObject,
-                renderChromeOnly,
-                renderPaneOnly,
-                shell,
-                state,
-                windowContext,
-            })
-        );
+        const mountedSurface = mountExplorerWindowSurface({
+            controller,
+            documentObject,
+            dragController,
+            globalObject,
+            pluginId,
+            renderChromeOnly,
+            renderPaneOnly,
+            shell,
+            state,
+            transferDrag,
+            windowContext,
+        });
+        disposers.push(mountedSurface.cleanup);
 
         subscribeToShellEvents({
             controller,
             disposers,
             lifecycleSignal: windowAbort.signal,
+            onRunForwardedCommand: mountedSurface.runExplorerCommand,
+            onSiblingWindowClosed: mountedSurface.reregisterCommands,
             pluginId,
             renderChromeOnly,
             shell,
             state,
         });
+        if (windowId && typeof shell?.emit === "function") {
+            try {
+                void Promise.resolve(
+                    shell.emit(`${pluginId}:window-state-request`, { requesterWindowId: windowId })
+                ).catch(() => {});
+            } catch {
+                // Ignore sibling sync request errors in isolated test doubles.
+            }
+        }
     } catch (error) {
         cleanupWindow();
         throw error;
     }
 
     void controller
-        .initialize({ restoredState: windowContext.restoredState ?? null })
+        .initialize({
+            launchParams: windowContext.launchParams ?? null,
+            restoredState: windowContext.restoredState ?? null,
+        })
         .then(async () => {
             if (windowAbort.signal.aborted || disposed) {
                 return;

@@ -113,8 +113,8 @@ interface SystemFsCapabilities {
 | `createDirectory(parentPath, name)` | `system_fs:write` | Creates a single child directory; rejects separators, traversal, and collisions. |
 | `createFile(parentPath, name)` | `system_fs:write` | Creates a new empty file without overwriting existing entries. |
 | `renameEntry(path, newName)` | `system_fs:write` | Renames a file or folder in place. |
-| `moveEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Moves files and folders across directories (`F6`, drag-and-drop). Returns per-item outcome list for Undo. |
-| `copyEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Recursively copies files and folders (`F5`, `Ctrl+C`/`Ctrl+V`, `Ctrl`-drag, `Duplicate`). `conflictPolicy`: `"fail" \| "rename" \| "overwrite" \| "skip"`. |
+| `moveEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Moves files and folders across directories (drag-and-drop, cut/paste). Returns per-item outcome list for Undo. |
+| `copyEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Recursively copies files and folders (`Ctrl+C`/`Ctrl+V`, `Ctrl`-drag, `Duplicate`). `conflictPolicy`: `"fail" \| "rename" \| "overwrite" \| "skip"`. |
 | `deletePermanently(paths, { jobId? })` | `system_fs:write` | Permanently removes files or folders after explicit user confirmation (`Shift+Delete`). |
 | `compressEntries(paths, targetArchivePath, { format?, jobId? })` | `system_fs:write` | Creates a `.zip` (or `.tar.gz` on Linux) archive from selected entries. |
 | `setExecutable(path, executable)` | `system_fs:write` | Toggles POSIX `+x` mode bits on Linux. |
@@ -132,8 +132,8 @@ interface SystemFsCapabilities {
 
 - `VaultFileEntry` exposes `createdAtMs`, `modifiedAtMs`, `isHidden`, `mimeType`, `entityId`, and `entityDirective`.
 - `context.files` (`file:write`) exposes `createRawTextFile(relativePath, content)`, `saveRawTextFile(relativePath, content)`, `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, and `moveFolder(oldRelativePath, newRelativePath)`. `ui/fs_adapter_vault_ops.js` prefers `createRawTextFile` before `saveRawTextFile`.
-- `context.shell.openVaultFile(relativePath, options)` opens Vault files inside Stratomicon honoring `Settings -> File handling` (used in Vault mode and automatically for non-symlink in-vault desktop paths in System-FS mode); `context.transport.openFileExternally(relativePath)` supports the secondary Vault `Open externally` context menu item.
-- Optional `context.shell.openSystemFile(absolutePath, options)` (when provided by Stratomicon Core) routes out-of-vault desktop files through `Settings -> File handling` before falling back to `context.systemFs.openWithApp(path, null)`.
+- `context.shell.openVaultFile(relativePath, options)` opens Vault files inside Stratomicon honoring `Settings -> File handling` (used in Vault mode and as fallback for non-symlink, non-dotfile in-vault desktop paths on older hosts without `openSystemFile`); `context.transport.openFileExternally(relativePath)` supports the secondary Vault `Open externally` context menu item.
+- `context.shell.openSystemFile(absolutePath, options)` routes non-symlink desktop files through Stratomicon's authoritative `Settings -> File handling` classifier (delegating in-vault files to `openVaultFile`, minting single-file capability grants for out-of-vault plugin handlers such as `Images`, or returning `false` for unhandled/excluded paths so `ui/fs_adapter.js` falls back cleanly to `context.systemFs.openWithApp(path, null)`). Symlinks bypass `shell.openSystemFile` and launch directly via `context.systemFs.openWithApp`.
 - `context.transport.kind === "plugin-bridge/1"` delivers Core reactive events over the bridge (`canWatch: true`), while `revealFileInExplorer` is omitted in the external bridge (`canReveal` is gated strictly on `typeof transport?.revealFileInExplorer === "function"`).
 - Reactive Core events include `core:file:*`, `core:folder:*`, `core:entity:*`, `core:document:*`, `core:fs:changed`, `core:index:rebuilt`, `core:vault:opened`, `core:vault:closed`, `core:config:changed`, `core:plugins:changed`, and `core:resync`.
 
@@ -141,27 +141,32 @@ interface SystemFsCapabilities {
 
 ### 4.1 Window, Settings, and Command Registrations (`context.shell`)
 
-- `shell.registerWindowType(spec)` registers `files-browser` (`windowMode: "single"`, `placement: "top"`, `minWidth: 360`, `minHeight: 260`, `default: false`).
+- `shell.registerWindowType(spec)` registers `files-browser` (`windowMode: "multi"`, `placement: "top"`, `minWidth: 360`, `minHeight: 260`, `default: false`).
 - `shell.registerSettingsSection(spec)` registers `files-settings` mounted in its own isolated Settings iframe.
-- `shell.registerCommand(spec)` exposes Command Palette actions (`files:new-tab`, `files:new-folder`, `files:toggle-split`, `files:search`, `files:refresh`).
+- `shell.registerCommand(spec)` exposes Command Palette actions (`new-window`, `new-folder`, `new-file`, `cycle-view-mode`, `toggle-hidden`, `open-shortcuts`), routing commands to the focused sibling Files window via `shell.getFocusedWindowId()` + `${pluginId}:run-command`.
 - `shell.notify(message, tone)` emits Shell notifications paired with the plugin's in-window `.sf-status-bar`.
-- `shell.getPlatformCapabilities()` and `shell.getVaultSnapshot()` are awaited asynchronously (`os` field checked alongside `platform`).
-- `shell.spawnWindow(typeId, options)` and `shell.closeSettings()` power the Settings card launcher button.
-- `shell.emit("${pluginId}:config-updated", { key, source })` synchronizes config changes across isolated Window and Settings iframes alongside Core `core:config:changed`.
+- `shell.getPlatformCapabilities()`, `shell.getVaultSnapshot()`, `shell.getOpenWindows()`, and `shell.getFocusedWindowId()` are awaited asynchronously (`os` field checked alongside `platform`).
+- `shell.spawnWindow(typeId, options)` supports `launchParams.initialPath` for `Open in new window` and pairs with `shell.closeSettings()` for the Settings card launcher button (`spawnWindow` runs first while `files-settings` is still authorized, then `closeSettings`).
+- `shell.emit("${pluginId}:...", payload)` synchronizes config changes, filesystem mutations, multi-window state snapshots, and forwarded commands across isolated Window and Settings iframes (always awaited/guarded with `.catch(() => {})` because external `plugin-bridge/1` `shell.emit` returns a Promise).
 
 ### 4.2 Per-Window Host Handle (`windowContext.windowShell`)
 
 Mounted Tile Windows receive `{ container, launchParams, restoredState, signal, windowId, windowShell, workspaceId }`:
 - `windowShell.registerDrawerView("left" | "right" | "bottom", spec)` mounts opt-in window drawers (`files-places` Left drawer with sticky footer, `files-inspector` Right drawer).
 - `windowShell.setTitle`, `setSubtitle`, `setHeaderBadge`, and `setHeaderActions` update Tile Window chrome (deduplicated to stay well below `plugin-bridge/1`'s 120 req/s rate limit).
+- `windowShell.startDrag(pointerEvent, spec)` and `windowShell.registerDropTarget(spec)` implement host-brokered `STRAT-PLUGIN-024` cross-window drag and drop across isolated plugin iframes and Core windows (`app-docs`):
+  - `stratomicon/vault-files`: Vault-relative `{ entries: [{ displayName, entityId, kind, relativePath }] }` payloads exchanged bidirectionally between `stratomicon-files` and `app-docs`.
+  - `stratomicon/system-fs-entries`: Desktop absolute `{ entries: [{ isDir, name, path }] }` payloads exchanged across Desktop System-FS `stratomicon-files` windows.
+  - Non-symlink Desktop entries residing inside the active vault emit both `stratomicon/system-fs-entries` and `stratomicon/vault-files` so drops into `app-docs` work seamlessly.
+  - `onDragOver(offer, point)` receives `{ localX, localY }` in the iframe's CSS viewport coordinate space (shared by the pane and its mounted Left/Right drawers) and returns `{ accepted, effect, label }`; `onDrop(transfer, point)` receives `{ ...offer, effect, payload }` and returns `{ accepted, effect }`.
 - `windowShell.onExternalFileDrop(handler)` receives desktop Tauri file drop events (`{ clientX, clientY, paths }`).
-- `windowShell.onCaptureCloseState(handler)` captures serializable close state returned back as `windowContext.restoredState` on Tile Shell window Undo.
+- `windowShell.onCaptureCloseState(handler)` captures serializable per-window close state returned back as `windowContext.restoredState` on Tile Shell window Undo.
 
 ### 4.3 Per-Vault Workspace Session State (`context.state`)
 
 Stratomicon injects a frozen per-vault `context.state` API (`registerProvider`, `markDirty`, `load`, `save`, `clear`, `isEnabled`, `runRestore`) governed by **Settings -> Appearance -> Restore workspace state** (`app.restore_workspace_state`) and **Reset saved state**:
 - External plugin entries persist in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`, bounded to `64 KiB` UTF-8 JSON and max depth `16` per plugin.
-- Only the mounted `files-browser` window registers a `context.state` provider; the isolated `files-settings` iframe never calls `registerProvider`, `save`, or `markDirty`.
+- Mounted `files-browser` windows register a `version: 2` provider persisting all open sibling window snapshots (`{ mode, defaultWindow, windows }`); the isolated `files-settings` iframe never calls `registerProvider`, `save`, or `markDirty`.
 
 ## 5. Shared UI Kit Integration (`stratomicon-ui` / `context.ui`, 7 Namespaces)
 
@@ -177,4 +182,4 @@ Stratomicon serves `frontend/stratomicon-ui/stratomicon-ui.css` and injects a de
 | `overlay_service.js` | `context.ui.overlays` | Safe-DOM Dialog / Prompt / Confirm / Choice (`{ actionId, applyToAll }`) / Popover / Shortcuts Modal service. |
 | `shortcut_manager.js` | `context.ui.shortcuts` | Guarded keyboard dispatcher, section catalog builder (`buildShortcutSections`, `getSections`), and keycap formatter. |
 
-`splitWorkspace` was removed from Stratomicon's `context.ui` in `0.4.0`; `stratomicon-files` owns its internal dual-pane tab and serialization engine in `ui/file_browser_workspace.js` and its in-iframe floating context menu in `ui/file_browser_context_menu.js`.
+`splitWorkspace` was removed from Stratomicon's `context.ui` in `0.4.0`; `stratomicon-files` uses single-view multi-window navigation in `ui/file_browser_workspace.js`, `STRAT-PLUGIN-024` cross-window drag and drop in `ui/file_browser_transfer_drag.js`, and an in-iframe floating context menu in `ui/file_browser_context_menu.js`.

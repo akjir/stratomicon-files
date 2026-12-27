@@ -24,6 +24,8 @@ import {
     normalizePathCompareKey,
     normalizePathForCompare,
     resolveImmediateChildPath,
+    resolveSystemPathFromVaultRelativePath,
+    resolveVaultDirRelativePathFromSystemPath,
     resolveVaultRelativePathFromSystemPath,
     stripControlCharacters,
 } from "./file_browser_paths.js";
@@ -58,13 +60,10 @@ export const OPTION_FOLDERS_FIRST = "folders_first";
 export const OPTION_HIDDEN_PLACES = "hidden_places";
 export const OPTION_PINNED_PATHS = "pinned_paths";
 export const OPTION_RESTORE_SESSION = "restore_session";
-export const OPTION_SESSION_LEFT_PATH = "session_left_path";
-export const OPTION_SESSION_RIGHT_PATH = "session_right_path";
-export const OPTION_SESSION_SPLIT = "session_split";
+export const OPTION_SESSION_PATH = "session_path";
 export const OPTION_SHOW_HIDDEN = "show_hidden";
 export const OPTION_SORT_BY = "sort_by";
 export const OPTION_SORT_DIRECTION = "sort_direction";
-export const OPTION_START_SPLIT = "start_split";
 export const OPTION_VIEW_MODE = "view_mode";
 export const PLUGIN_ID = "stratomicon-files";
 export const VALID_VIEW_MODES = createReadonlyStringSet(INTERNAL_VIEW_MODES);
@@ -97,6 +96,8 @@ export {
     normalizeSortField,
     parseSearchQuery,
     resolveImmediateChildPath,
+    resolveSystemPathFromVaultRelativePath,
+    resolveVaultDirRelativePathFromSystemPath,
     resolveVaultRelativePathFromSystemPath,
     sortEntries,
     splitHighlightSegments,
@@ -107,11 +108,11 @@ export {
 };
 
 /**
- * Creates a deep defensive copy of `ExplorerTabState` for split-tab cloning and rollback snapshots.
- * @param {Record<string, unknown> | null | undefined} rawState Source tab state.
- * @returns {ExplorerTabState}
+ * Creates a deep defensive copy of `ExplorerViewState` for rollback snapshots.
+ * @param {Record<string, unknown> | null | undefined} rawState Source view state.
+ * @returns {ExplorerViewState}
  */
-export function cloneExplorerTabState(rawState) {
+export function cloneExplorerViewState(rawState) {
     const source = rawState && typeof rawState === "object" ? rawState : null;
     const expandedDirs =
         source?.expandedDirs instanceof Set ? new Set(source.expandedDirs) : new Set();
@@ -192,10 +193,10 @@ export function createExplorerLocation(rawLocation, homeLabel = "Vault") {
 }
 
 /**
- * Creates initial plugin-owned tab state stored inside `UiWorkspaceTab.state`.
- * @returns {ExplorerTabState}
+ * Creates initial plugin-owned view state stored inside `UiWindowNavigationState.state`.
+ * @returns {ExplorerViewState}
  */
-export function createExplorerTabState() {
+export function createExplorerViewState() {
     return {
         expandedDirs: new Set(),
         searchOpen: false,
@@ -342,15 +343,15 @@ export function formatPluginError(error) {
 }
 
 /**
- * Returns the typed plugin-owned `ExplorerTabState` on `tab.state`, initializing if missing.
- * @param {UiWorkspaceTab | null | undefined} tab Workspace tab record.
- * @returns {ExplorerTabState}
+ * Returns the typed plugin-owned `ExplorerViewState` on `navigation.state`, initializing if missing.
+ * @param {UiWindowNavigationState | null | undefined} navigation Window navigation state.
+ * @returns {ExplorerViewState}
  */
-export function getExplorerTabState(tab) {
-    if (!tab || typeof tab !== "object") {
-        return createExplorerTabState();
+export function getExplorerViewState(navigation) {
+    if (!navigation || typeof navigation !== "object") {
+        return createExplorerViewState();
     }
-    const existing = tab.state;
+    const existing = navigation.state;
     if (
         existing &&
         typeof existing === "object" &&
@@ -360,21 +361,20 @@ export function getExplorerTabState(tab) {
         (existing.viewMode === null ||
             (typeof existing.viewMode === "string" && INTERNAL_VIEW_MODES.has(existing.viewMode)))
     ) {
-        return /** @type {ExplorerTabState} */ (existing);
+        return /** @type {ExplorerViewState} */ (existing);
     }
-    const normalized = cloneExplorerTabState(existing);
-    tab.state = normalized;
+    const normalized = cloneExplorerViewState(existing);
+    navigation.state = normalized;
     return normalized;
 }
 
 /**
- * Reads the remembered focused entry path from the active tab history state.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
+ * Reads the remembered focused entry path from the active window history state.
+ * @param {UiWindowNavigationState} navigation Window navigation state.
  * @returns {string | null}
  */
-export function getTabFocusPath(workspace, paneId) {
-    const stored = getHistoryState(workspace, paneId);
+export function getFocusPath(navigation) {
+    const stored = getHistoryState(navigation);
     return typeof stored === "string" && stored.length > 0 ? stored : null;
 }
 
@@ -390,13 +390,10 @@ export function normalizeConfigOptions(rawConfig) {
         hiddenPlaces: [],
         pinnedPaths: [],
         restoreSession: false,
-        sessionLeftPath: null,
-        sessionRightPath: null,
-        sessionSplit: false,
+        sessionPath: null,
         showHidden: false,
         sortBy: "name",
         sortDirection: "asc",
-        startSplit: false,
         viewMode: "list",
     };
     if (typeof rawConfig !== "object" || rawConfig === null || Array.isArray(rawConfig)) {
@@ -409,19 +406,16 @@ export function normalizeConfigOptions(rawConfig) {
         hiddenPlaces: readOwnSafePathList(record, OPTION_HIDDEN_PLACES),
         pinnedPaths: readOwnSafePathList(record, OPTION_PINNED_PATHS),
         restoreSession: readOwnBool(record, OPTION_RESTORE_SESSION, false),
-        sessionLeftPath: readOwnSafeSessionPath(record, OPTION_SESSION_LEFT_PATH),
-        sessionRightPath: readOwnSafeSessionPath(record, OPTION_SESSION_RIGHT_PATH),
-        sessionSplit: readOwnBool(record, OPTION_SESSION_SPLIT, false),
+        sessionPath: readOwnSafeSessionPath(record, OPTION_SESSION_PATH),
         showHidden: readOwnBool(record, OPTION_SHOW_HIDDEN, false),
         sortBy,
         sortDirection: normalizeSortDirection(readOwnValue(record, OPTION_SORT_DIRECTION), sortBy),
-        startSplit: readOwnBool(record, OPTION_START_SPLIT, false),
         viewMode: normalizeViewMode(readOwnValue(record, OPTION_VIEW_MODE)),
     };
 }
 
 /**
- * Normalizes a pane view mode into `"list"`, `"grid"`, or `"columns"`.
+ * Normalizes a window view mode into `"list"`, `"grid"`, or `"columns"`.
  * @param {unknown} rawMode Raw view mode.
  * @returns {"columns" | "grid" | "list"}
  */
@@ -433,15 +427,13 @@ export function normalizeViewMode(rawMode) {
 }
 
 /**
- * Stores the focused entry path in the active tab history state.
- * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
- * @param {ViewportPaneId} paneId Target pane identifier.
+ * Stores the focused entry path in the active window history state.
+ * @param {UiWindowNavigationState} navigation Mutable window navigation state.
  * @param {string | null} focusPath Focused item path to remember, or `null` to clear.
  */
-export function setTabFocusPath(workspace, paneId, focusPath) {
+export function setFocusPath(navigation, focusPath) {
     setHistoryState(
-        workspace,
-        paneId,
+        navigation,
         typeof focusPath === "string" && focusPath.length > 0 ? focusPath : null
     );
 }
@@ -550,7 +542,7 @@ function readOwnValue(record, key) {
  *   searchOpen: boolean,
  *   searchQuery: string,
  *   viewMode: "columns" | "grid" | "list" | null,
- * }} ExplorerTabState
+ * }} ExplorerViewState
  */
 
 /**
@@ -559,13 +551,10 @@ function readOwnValue(record, key) {
  *   hiddenPlaces: Array<string>,
  *   pinnedPaths: Array<string>,
  *   restoreSession: boolean,
- *   sessionLeftPath: string | null,
- *   sessionRightPath: string | null,
- *   sessionSplit: boolean,
+ *   sessionPath: string | null,
  *   showHidden: boolean,
  *   sortBy: "kind" | "name" | "newest" | "oldest" | "size",
  *   sortDirection: "asc" | "desc",
- *   startSplit: boolean,
  *   viewMode: "columns" | "grid" | "list",
  * }} NormalizedPluginConfig
  */

@@ -348,31 +348,82 @@ type ContextMenuItem =
           type?: "item";
       };
 
-type ViewportPaneId = "left" | "right";
 type TileWindowMode = "multi" | "single";
 type WindowDrawerSide = "bottom" | "left" | "right";
+type WindowTransferEffect = "copy" | "move" | "none";
 
-interface ShellTabEntry {
-    closable?: boolean;
-    dirty?: boolean;
+interface WindowTransferPreview {
+    count?: number;
     icon?: string;
-    id: string;
-    kind?: string;
-    title: string;
-    tooltip?: string;
+    label: string;
 }
 
-interface ShellTabMoveRequest {
-    sourcePaneId: ViewportPaneId;
-    tabId: string;
-    targetIndex: number;
-    targetPaneId: ViewportPaneId;
+interface WindowTransferDragSpec {
+    allowedEffects?: ReadonlyArray<"copy" | "move">;
+    hints?: Record<string, unknown>;
+    itemCount?: number;
+    payload: unknown;
+    preview?: WindowTransferPreview;
+    samePluginMeta?: Record<string, unknown>;
+    thresholdPx?: number;
+    types: ReadonlyArray<string>;
+}
+
+interface WindowTransferOffer {
+    readonly allowedEffects: ReadonlyArray<"copy" | "move">;
+    readonly clientX: number;
+    readonly clientY: number;
+    readonly hints: Readonly<Record<string, unknown>>;
+    readonly isSamePlugin: boolean;
+    readonly isSameWindow: boolean;
+    readonly itemCount: number;
+    readonly localX: number;
+    readonly localY: number;
+    readonly requestedEffect: "copy" | "move";
+    readonly samePluginMeta?: Readonly<Record<string, unknown>>;
+    readonly sessionId: string;
+    readonly sourcePluginId: string;
+    readonly sourceWindowId: string;
+    readonly types: ReadonlyArray<string>;
+}
+
+interface WindowTransferDropPayload extends WindowTransferOffer {
+    readonly effect: "copy" | "move";
+    readonly payload: unknown;
+}
+
+interface WindowDropEvaluation {
+    accepted: boolean;
+    effect?: "copy" | "move";
+    label?: string;
+}
+
+interface WindowDropCommitResult {
+    accepted: boolean;
+    effect?: "copy" | "move";
+}
+
+interface WindowDropTargetSpec {
+    accepts: ReadonlyArray<string>;
+    onDragLeave?: () => void;
+    onDragOver: (
+        offer: Readonly<WindowTransferOffer>
+    ) => Promise<boolean | WindowDropEvaluation> | boolean | WindowDropEvaluation;
+    onDrop: (
+        transfer: Readonly<WindowTransferDropPayload>
+    ) => Promise<boolean | WindowDropCommitResult> | boolean | WindowDropCommitResult;
+}
+
+interface WindowTransferResult {
+    readonly accepted: boolean;
+    readonly cancelled: boolean;
+    readonly effect: WindowTransferEffect;
+    readonly targetWindowId: string | null;
 }
 
 interface ExternalFileDropEvent {
     clientX?: number;
     clientY?: number;
-    paneId?: ViewportPaneId;
     paths: string[];
 }
 
@@ -414,6 +465,7 @@ interface WindowShellApi {
     onCaptureCloseState: (handler: () => unknown) => () => void;
     onExternalFileDrop: (handler: (event: ExternalFileDropEvent) => void) => () => void;
     registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
+    registerDropTarget?: (spec: WindowDropTargetSpec) => () => void;
     setDirty: (dirty: boolean) => Promise<unknown> | void;
     setDrawerOpen: (side: WindowDrawerSide, open: boolean) => void;
     setHeaderActions: (actions: Array<WindowHeaderActionDescriptor>) => Promise<unknown> | void;
@@ -424,6 +476,10 @@ interface WindowShellApi {
     setIcon: (iconName: string) => Promise<unknown> | void;
     setSubtitle: (subtitle: string | null) => Promise<unknown> | void;
     setTitle: (nextTitle: string) => Promise<unknown> | void;
+    startDrag?: (
+        pointerEvent: PointerEvent,
+        spec: WindowTransferDragSpec
+    ) => Promise<Readonly<WindowTransferResult>>;
 }
 
 interface WindowMountContext {
@@ -511,18 +567,30 @@ interface ShellPluginApi {
         openOptions?: { newWindow?: boolean; placement?: string }
     ) => Promise<boolean> | boolean;
     openExternalLink?: (
-        kind: "external_url" | "local_path",
+        kind: "local_path" | "url",
         target: string,
-        openOptions?: { label?: string | null; newWindow?: boolean; placement?: string }
+        openOptions?: { label?: string | null; newWindow?: boolean; placement?: string; targetWindowId?: string }
     ) => Promise<boolean>;
     openSettings?: (tabId?: string) => Promise<boolean> | void;
     openSystemFile?: (
         absolutePath: string,
-        openOptions?: { mimeType?: string | null; newWindow?: boolean; placement?: string; siblings?: string[] }
+        openOptions?: {
+            mimeType?: string | null;
+            newWindow?: boolean;
+            placement?: string;
+            siblings?: string[] | null;
+            targetWindowId?: string;
+        }
     ) => Promise<boolean> | boolean;
     openVaultFile?: (
         relativePath: string,
-        openOptions?: { mimeType?: string | null; newWindow?: boolean; placement?: string; siblings?: string[] }
+        openOptions?: {
+            mimeType?: string | null;
+            newWindow?: boolean;
+            placement?: string;
+            siblings?: string[] | null;
+            targetWindowId?: string;
+        }
     ) => Promise<boolean> | boolean;
     registerCommand?: (spec: ShellCommandSpec) => () => void;
     registerRibbonAction?: (spec: {
@@ -1139,66 +1207,38 @@ interface UiWorkspaceLocation {
     tooltip: string;
 }
 
-interface UiWorkspaceTab {
-    history: UiWorkspaceLocation[];
-    historyIndex: number;
-    historyStates: Array<unknown>;
-    id: string;
-    location: UiWorkspaceLocation;
-    state: Record<string, unknown>;
-}
-
-interface UiWorkspacePaneTabState {
-    activeTabId: string | null;
-    tabs: UiWorkspaceTab[];
-}
-
-interface UiSplitWorkspaceOptions {
+interface UiWindowNavigationOptions {
     cloneLocationData?: (data: Record<string, unknown>) => Record<string, unknown>;
-    cloneTabState?: (
+    cloneViewState?: (
         state: Record<string, unknown>,
         location: UiWorkspaceLocation
     ) => Record<string, unknown>;
-    createTabState?: (location: UiWorkspaceLocation) => Record<string, unknown>;
+    createViewState?: (location: UiWorkspaceLocation) => Record<string, unknown>;
     defaultTitle?: string;
     isSameLocation?: (first: UiWorkspaceLocation, second: UiWorkspaceLocation) => boolean;
     maxHistoryEntries?: number;
-    maxTabsPerPane?: number;
-    onNavigateTab?: (
-        tab: UiWorkspaceTab,
+    onNavigate?: (
+        navigation: UiWindowNavigationState,
         location: UiWorkspaceLocation,
-        reason: "back" | "forward" | "navigate" | "reuse"
+        reason: "back" | "forward" | "navigate" | "reset"
     ) => void;
-    tabIdPrefix?: string;
 }
 
-interface UiSerializedWorkspaceTab {
+interface UiSerializedWindowNavigation {
     history: UiWorkspaceLocation[];
     historyIndex: number;
     location: UiWorkspaceLocation;
     state: Record<string, unknown>;
-}
-
-interface UiSerializedSplitWorkspace {
-    focusedPaneId: ViewportPaneId;
-    panes: {
-        left: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
-        right: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
-    };
-    split: boolean;
     version: 1;
 }
 
-interface UiSplitWorkspaceState {
+interface UiWindowNavigationState {
     defaultLocation: UiWorkspaceLocation;
-    focusedPaneId: ViewportPaneId;
-    nextTabNumber: number;
-    panes: {
-        left: UiWorkspacePaneTabState;
-        right: UiWorkspacePaneTabState;
-    };
-    split: boolean;
-    tabIdPrefix: string;
+    history: UiWorkspaceLocation[];
+    historyIndex: number;
+    historyStates: Array<unknown>;
+    location: UiWorkspaceLocation;
+    state: Record<string, unknown>;
 }
 
 interface StratomiconUiComponentsApi {

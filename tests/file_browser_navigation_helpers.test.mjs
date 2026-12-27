@@ -724,100 +724,62 @@ test("isPathCompatibleWithMode and resolveSessionRestorePlan enforce mode compat
     // Disabled / missing config or capabilities.
     assert.deepEqual(
         resolveSessionRestorePlan(
-            { restoreSession: false, sessionLeftPath: "/home/stefan", sessionRightPath: "/tmp", sessionSplit: true },
+            { restoreSession: false, sessionPath: "/home/stefan" },
             { mode: "system" }
         ),
-        { leftPath: null, rightPath: null, shouldSplit: false }
+        { path: null }
     );
-    assert.deepEqual(resolveSessionRestorePlan(null, { mode: "system" }), {
-        leftPath: null,
-        rightPath: null,
-        shouldSplit: false,
-    });
+    assert.deepEqual(resolveSessionRestorePlan(null, { mode: "system" }), { path: null });
     assert.deepEqual(
-        resolveSessionRestorePlan({ restoreSession: true, sessionLeftPath: "/home/stefan", sessionSplit: true }, null),
-        { leftPath: null, rightPath: null, shouldSplit: false }
+        resolveSessionRestorePlan({ restoreSession: true, sessionPath: "/home/stefan" }, null),
+        { path: null }
     );
 
-    // System mode restore with split true and false.
+    // System mode restore returns validated single path.
     assert.deepEqual(
         resolveSessionRestorePlan(
-            {
-                restoreSession: true,
-                sessionLeftPath: "/home/stefan/Work",
-                sessionRightPath: "/home/stefan/Docs",
-                sessionSplit: true,
-            },
+            { restoreSession: true, sessionPath: "/home/stefan/Work" },
             { mode: "system" }
         ),
-        {
-            leftPath: "/home/stefan/Work",
-            rightPath: "/home/stefan/Docs",
-            shouldSplit: true,
-        }
-    );
-    assert.deepEqual(
-        resolveSessionRestorePlan(
-            {
-                restoreSession: true,
-                sessionLeftPath: "/home/stefan/Work",
-                sessionRightPath: "/home/stefan/Docs",
-                sessionSplit: false,
-            },
-            { mode: "system" }
-        ),
-        {
-            leftPath: "/home/stefan/Work",
-            rightPath: null,
-            shouldSplit: false,
-        }
+        { path: "/home/stefan/Work" }
     );
 
-    // Mode mismatch drops incompatible paths cleanly while keeping split boolean.
+    // Vault mode restore accepts vault-relative path and rejects system path.
     assert.deepEqual(
         resolveSessionRestorePlan(
-            {
-                restoreSession: true,
-                sessionLeftPath: "/home/stefan/Work",
-                sessionRightPath: "docs/specs",
-                sessionSplit: true,
-            },
+            { restoreSession: true, sessionPath: "docs/specs" },
             { mode: "vault" }
         ),
-        {
-            leftPath: null,
-            rightPath: "docs/specs",
-            shouldSplit: true,
-        }
+        { path: "docs/specs" }
     );
     assert.deepEqual(
         resolveSessionRestorePlan(
-            {
-                restoreSession: true,
-                sessionLeftPath: "docs/specs",
-                sessionRightPath: "~/Work",
-                sessionSplit: true,
-            },
+            { restoreSession: true, sessionPath: "/home/stefan/Work" },
+            { mode: "vault" }
+        ),
+        { path: null }
+    );
+    assert.deepEqual(
+        resolveSessionRestorePlan(
+            { restoreSession: true, sessionPath: "docs/specs" },
             { mode: "system" }
         ),
-        {
-            leftPath: null,
-            rightPath: null,
-            shouldSplit: true,
-        }
+        { path: null }
+    );
+    assert.deepEqual(
+        resolveSessionRestorePlan(
+            { restoreSession: true, sessionPath: "~/Work" },
+            { mode: "system" }
+        ),
+        { path: null }
     );
 
     // Inherited prototype properties are ignored.
     const inheritedConfig = Object.create({
         restoreSession: true,
-        sessionLeftPath: "/home/stefan/Work",
-        sessionSplit: true,
+        sessionPath: "/home/stefan/Work",
     });
-    assert.deepEqual(resolveSessionRestorePlan(inheritedConfig, { mode: "system" }), {
-        leftPath: null,
-        rightPath: null,
-        shouldSplit: false,
-    });
+    assert.deepEqual(resolveSessionRestorePlan(inheritedConfig, { mode: "system" }), { path: null });
 });
 
 test("navigation helpers harden UNC seeds, safe LCP, astral LCP, control/BiDi type-ahead, Unicode keys, scalar limits, and strict booleans", (testContext) => {
@@ -985,24 +947,20 @@ test("navigation helpers harden UNC seeds, safe LCP, astral LCP, control/BiDi ty
         resolveSessionRestorePlan(
             {
                 restoreSession: "false",
-                sessionLeftPath: "/home/alice",
-                sessionRightPath: "/home/bob",
-                sessionSplit: "true",
+                sessionPath: "/home/alice",
             },
             { mode: "system" }
         ),
-        { leftPath: null, rightPath: null, shouldSplit: false }
+        { path: null }
     );
     assert.deepEqual(
         resolveSessionRestorePlan(
             {
                 restoreSession: true,
-                sessionLeftPath: "/home/alice",
-                sessionRightPath: "/home/bob",
-                sessionSplit: "false",
+                sessionPath: "/home/alice",
             },
             { mode: "system" }
         ),
-        { leftPath: "/home/alice", rightPath: null, shouldSplit: false }
+        { path: "/home/alice" }
     );
 });

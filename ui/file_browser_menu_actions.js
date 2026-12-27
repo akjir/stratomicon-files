@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context-menu command handler builder and entry/empty-pane/sidebar-place/tab/sort-popover
+ * Context-menu command handler builder and entry/empty-pane/sidebar-place/sort-popover
  * openers delegated by `file_browser_actions.js`.
  */
 
@@ -11,25 +11,23 @@ import {
     buildEmptyPaneContextMenu,
     buildEntryContextMenu,
     buildSidebarPlaceContextMenu,
-    buildTabContextMenu,
 } from "./file_browser_menus.js";
 import {
     createExplorerLocation,
     extractLocationTitle,
     formatPluginError,
-    getExplorerTabState,
+    getExplorerViewState,
     getLocationPath,
     getParentPath,
     normalizePathCompareKey,
     OPTION_PINNED_PATHS,
-    setTabFocusPath,
+    setFocusPath,
 } from "./file_browser_model.js";
 import { findVisibleEntry, usesStratomiconFileHandling } from "./file_browser_state.js";
-import { getActiveTab, getOppositePaneId, getPane } from "./file_browser_workspace.js";
 
 /**
- * Builds the `MenuActionHandlers` dispatch table shared across entry, empty-pane, sidebar-place,
- * and tab context menus as well as keyboard shortcuts.
+ * Builds the `MenuActionHandlers` dispatch table shared across entry, empty-pane, and sidebar-place
+ * context menus as well as keyboard shortcuts.
  * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
  * @returns {import("./file_browser_menus.js").MenuActionHandlers}
  */
@@ -39,27 +37,27 @@ export function buildMenuActionHandlers(deps) {
         ...buildClipboardMenuHandlers(deps),
         ...buildNavigationMenuHandlers(deps),
         ...buildPlaceMenuHandlers(deps),
-        compressEntries: (paneId, entries) => void fileOps.compressEntries(paneId, entries),
-        createFile: (paneId) => void fileOps.createFile(paneId),
-        createFolder: (paneId) => void fileOps.createFolder(paneId),
-        deleteEntriesPermanently: (paneId, entries) => {
+        compressEntries: (entries) => void fileOps.compressEntries(entries),
+        createFile: () => void fileOps.createFile(),
+        createFolder: () => void fileOps.createFolder(),
+        deleteEntriesPermanently: (entries) => {
             const deletable = entries.filter((item) => Boolean(item) && item.trashId === null);
             if (deletable.length > 0) {
-                void fileOps.deletePermanently(paneId, deletable);
+                void fileOps.deletePermanently(deletable);
             }
         },
         emptyTrash: () => void fileOps.emptyTrash(),
-        renameEntry: (paneId, entry) => void fileOps.renameEntry(paneId, entry),
-        restoreTrashEntries: (_paneId, entries) => {
+        renameEntry: (entry) => void fileOps.renameEntry(entry),
+        restoreTrashEntries: (entries) => {
             restoreSelectedTrashEntries({ adapter, entries, lifecycleSignal, notifyStatus, refreshAllPanes, state });
         },
-        toggleExecutable: (_paneId, entry) => {
+        toggleExecutable: (entry) => {
             toggleEntryExecutableFlag({ adapter, entry, lifecycleSignal, notifyStatus, refreshAllPanes, state });
         },
-        trashEntries: (paneId, entries) => {
+        trashEntries: (entries) => {
             const trashable = entries.filter((item) => Boolean(item) && item.trashId === null);
             if (trashable.length > 0) {
-                void fileOps.trashEntries(paneId, trashable);
+                void fileOps.trashEntries(trashable);
             }
         },
     };
@@ -69,18 +67,16 @@ export function buildMenuActionHandlers(deps) {
  * Opens the empty-pane background context menu after checking owner and modal guards.
  * @param {import("./file_browser_actions.js").ControllerActionsDeps} deps Controller action dependencies.
  * @param {import("./file_browser_menus.js").MenuActionHandlers} menuActions Bound menu handlers.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {MouseEvent} event Triggering contextmenu event.
  */
-export function openEmptyContextMenuAction(deps, menuActions, paneId, event) {
-    const { contextMenu = null, focusPane, isActiveOwner, overlays, shell, state } = deps;
+export function openEmptyContextMenuAction(deps, menuActions, event) {
+    const { contextMenu = null, isActiveOwner, overlays, shell, state } = deps;
     if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
         return;
     }
     state.entryMenuEpoch += 1;
     event.preventDefault();
-    focusPane(paneId);
-    const tab = getActiveTab(state.workspace, paneId);
+    const location = state.navigation.location;
     showContextMenuItems(
         contextMenu,
         shell,
@@ -93,9 +89,7 @@ export function openEmptyContextMenuAction(deps, menuActions, paneId, event) {
             canWrite: state.capabilities.canWrite,
             capabilities: state.capabilities,
             clipboard: state.clipboard,
-            currentDirPath: tab?.location.kind === "directory" ? getLocationPath(tab.location) : null,
-            isSplit: state.workspace.split,
-            paneId,
+            currentDirPath: location.kind === "directory" ? getLocationPath(location) : null,
             showHidden: state.config.showHidden,
         })
     );
@@ -105,13 +99,12 @@ export function openEmptyContextMenuAction(deps, menuActions, paneId, event) {
  * Opens the entry context menu, preloading Open With apps asynchronously when required and epoch-guarded.
  * @param {import("./file_browser_actions.js").ControllerActionsDeps} deps Controller action dependencies.
  * @param {import("./file_browser_menus.js").MenuActionHandlers} menuActions Bound menu handlers.
- * @param {ViewportPaneId} paneId Target pane.
  * @param {string | null} entryPath Clicked entry path.
  * @param {MouseEvent} event Triggering contextmenu event.
  */
-export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath, event) {
+export function openEntryContextMenuAction(deps, menuActions, entryPath, event) {
     const {
-        contextMenu = null, focusPane, getSelected, isActiveOwner, lifecycleSignal, overlays,
+        contextMenu = null, getSelected, isActiveOwner, lifecycleSignal, overlays,
         refreshInspectorApps, shell, state, syncSelectionView,
     } = deps;
     if (
@@ -124,8 +117,7 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
         return;
     }
     event.preventDefault();
-    focusPane(paneId);
-    const paneState = state.panes[paneId];
+    const paneState = state.pane;
     const entry = findVisibleEntry(paneState, entryPath);
     if (!entry) {
         return;
@@ -135,10 +127,9 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
     if (!paneState.selection.selectedIds.has(entryPath)) {
         paneState.pendingFocusPath = null;
         state.ui.selection.selectSingle(paneState.selection, entryPath);
-        setTabFocusPath(state.workspace, paneId, entryPath);
-        syncSelectionView(paneId);
+        setFocusPath(state.navigation, entryPath);
+        syncSelectionView();
     }
-    const tab = getActiveTab(state.workspace, paneId);
     const clientX = event.clientX ?? 0;
     const clientY = event.clientY ?? 0;
     const openMenuNow = () => {
@@ -150,16 +141,16 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
             return;
         }
         const currentEntry = findVisibleEntry(paneState, entryPath);
-        const selectedEntries = getSelected(paneId);
+        const selectedEntries = getSelected();
         if (!currentEntry || selectedEntries.length === 0) {
             return;
         }
-        const currentTab = getActiveTab(state.workspace, paneId);
-        const tabSearchQuery = currentTab ? getExplorerTabState(currentTab).searchQuery.trim() : "";
+        const currentLoc = state.navigation.location;
+        const viewSearchQuery = getExplorerViewState(state.navigation).searchQuery.trim();
         const showRevealContainingFolder = Boolean(
             currentEntry.trashId === null &&
-                (currentTab?.location.kind === "recents" ||
-                    (currentTab?.location.kind === "directory" && tabSearchQuery.length > 0)) &&
+                (currentLoc.kind === "recents" ||
+                    (currentLoc.kind === "directory" && viewSearchQuery.length > 0)) &&
                 getParentPath(currentEntry.path, state.capabilities.mode) !== null
         );
         showContextMenuItems(
@@ -173,10 +164,8 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
                 capabilities: state.capabilities,
                 clipboard: state.clipboard,
                 isPinned: hasNormalizedPath(state.config.pinnedPaths, currentEntry.path, state.capabilities.mode),
-                isSplit: state.workspace.split,
-                isTrashView: currentTab?.location.kind === "trash",
+                isTrashView: currentLoc.kind === "trash",
                 openWithApps: paneState.openWithAppsPath === currentEntry.path ? paneState.openWithApps : [],
-                paneId,
                 selectedEntries,
                 showRevealContainingFolder,
                 useFileHandling: usesStratomiconFileHandling(currentEntry, state, shell),
@@ -186,14 +175,14 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
 
     const needsAppsRefresh =
         !entry.isDir &&
-        tab?.location.kind !== "trash" &&
+        state.navigation.location.kind !== "trash" &&
         state.capabilities.canOpenWith &&
         paneState.openWithAppsPath !== entryPath;
     if (!needsAppsRefresh) {
         openMenuNow();
         return;
     }
-    void refreshInspectorApps(paneId).then((changed) => {
+    void refreshInspectorApps().then((changed) => {
         if (
             lifecycleSignal.aborted ||
             state.entryMenuEpoch !== requestEpoch ||
@@ -207,7 +196,7 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
             return;
         }
         if (changed) {
-            syncSelectionView(paneId);
+            syncSelectionView();
         }
         openMenuNow();
     });
@@ -277,67 +266,31 @@ export function openSortPopoverAction(deps, actions, anchorElement) {
 }
 
 /**
- * Opens the context menu for a workspace tab after checking active-owner and modal guards.
- * @param {{
- *   contextMenu?: import("./file_browser_context_menu.js").ExplorerContextMenuController | null,
- *   event: MouseEvent,
- *   isActiveOwner: () => boolean,
- *   menuActions: import("./file_browser_menus.js").MenuActionHandlers,
- *   overlays: UiOverlayService,
- *   paneId: ViewportPaneId,
- *   shell: ShellPluginApi,
- *   state: import("./file_browser_state.js").ExplorerRuntimeState,
- *   tabId: string,
- * }} options Tab menu trigger options.
- */
-export function openTabContextMenuAction(options) {
-    const { contextMenu = null, event, isActiveOwner, menuActions, overlays, paneId, shell, state, tabId } = options;
-    if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
-        return;
-    }
-    event?.preventDefault?.();
-    state.entryMenuEpoch += 1;
-    const pane = getPane(state.workspace, paneId);
-    showContextMenuItems(
-        contextMenu,
-        shell,
-        event?.clientX ?? 0,
-        event?.clientY ?? 0,
-        buildTabContextMenu(paneId, tabId, {
-            actions: menuActions,
-            isSplit: state.workspace.split,
-            tabCount: pane?.tabs.length ?? 0,
-        })
-    );
-}
-
-/**
- * Opens a system terminal in the sole selected folder or the active directory of `paneId`.
+ * Opens a system terminal in the sole selected folder or the active directory of this window.
  * @param {import("./file_browser_actions.js").ControllerActionsDeps} deps Controller action dependencies.
  * @param {import("./file_browser_menus.js").MenuActionHandlers} menuActions Bound menu handlers.
- * @param {ViewportPaneId} paneId Target pane identifier.
  */
-export function openTerminalForPaneAction(deps, menuActions, paneId) {
+export function openTerminalForPaneAction(deps, menuActions) {
     const { getSelected, state } = deps;
     if (!state.capabilities.canOpenTerminal) {
         return;
     }
-    const selected = getSelected(paneId);
+    const selected = getSelected();
     if (selected.length === 1 && selected[0].isDir && selected[0].trashId === null && selected[0].path.length > 0) {
         menuActions.openTerminal(selected[0].path);
         return;
     }
-    const tab = getActiveTab(state.workspace, paneId);
-    const directoryPath = tab?.location.kind === "directory" ? getLocationPath(tab.location) : "";
+    const loc = state.navigation.location;
+    const directoryPath = loc.kind === "directory" ? getLocationPath(loc) : "";
     if (directoryPath.length > 0) {
         menuActions.openTerminal(directoryPath);
     }
 }
 
 /**
- * Builds clipboard, duplicate, and cross-pane transfer handlers for context menus and shortcuts.
+ * Builds clipboard and duplicate handlers for context menus and shortcuts.
  * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
- * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "copyPath" | "copyToClipboard" | "copyToOppositePane" | "cutToClipboard" | "duplicateEntries" | "moveToOppositePane" | "paste" | "pasteIntoFolder">}
+ * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "copyPath" | "copyToClipboard" | "cutToClipboard" | "duplicateEntries" | "paste" | "pasteIntoFolder">}
  */
 function buildClipboardMenuHandlers(deps) {
     const { fileOps, notifyStatus, state, syncSelectionView } = deps;
@@ -355,9 +308,8 @@ function buildClipboardMenuHandlers(deps) {
             }
             state.clipboard = { entries: [...copyable], mode: "copy" };
             notifyStatus(`Copied ${copyable.length} item${copyable.length === 1 ? "" : "s"} to clipboard.`, "info");
-            syncSelectionView(null);
+            syncSelectionView();
         },
-        copyToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "copy"),
         cutToClipboard: (entries) => {
             if (!state.capabilities.canWrite) {
                 return;
@@ -370,60 +322,35 @@ function buildClipboardMenuHandlers(deps) {
             }
             state.clipboard = { entries: [...cuttable], mode: "cut" };
             notifyStatus(`Cut ${cuttable.length} item${cuttable.length === 1 ? "" : "s"}.`, "info");
-            syncSelectionView(null);
+            syncSelectionView();
         },
-        duplicateEntries: (paneId, entries) => void fileOps.duplicateEntries(paneId, entries),
-        moveToOppositePane: (paneId) => void fileOps.transferToOppositePane(paneId, "move"),
-        paste: (paneId) => void fileOps.paste(paneId),
-        pasteIntoFolder: (paneId, targetDirectory) => void fileOps.paste(paneId, targetDirectory),
+        duplicateEntries: (entries) => void fileOps.duplicateEntries(entries),
+        paste: () => void fileOps.paste(),
+        pasteIntoFolder: (targetDirectory) => void fileOps.paste(targetDirectory),
     };
 }
 
 /**
- * Builds tab, split-pane, launch, reveal, and view-refresh handlers for context menus and shortcuts.
+ * Builds launch, new-window, reveal, and view-refresh handlers for context menus and shortcuts.
  * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
- * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "closeOtherTabs" | "closeSplitPane" | "closeTab" | "moveTabToPane" | "newTab" | "openContainingFolder" | "openEntry" | "openEntryExternally" | "openInNewTab" | "openInOppositePane" | "openTerminal" | "previewEntry" | "refreshPane" | "revealInExplorer" | "splitFromTab" | "toggleShowHidden" | "toggleSplit">}
+ * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "openContainingFolder" | "openEntry" | "openEntryExternally" | "openInNewWindow" | "openTerminal" | "previewEntry" | "refreshPane" | "revealInExplorer" | "toggleShowHidden">}
  */
 function buildNavigationMenuHandlers(deps) {
     const {
-        adapter, fileOps, handleCloseOtherTabs, handleCloseSplitPane, handleCloseTab, handleMoveTab,
-        handleNewTab, handleToggleSplit, navigatePane, notifyStatus, refreshPane, setShowHidden, state,
+        adapter, fileOps, handleOpenNewWindow, notifyStatus, refreshPane, setShowHidden, state,
     } = deps;
     return {
-        closeOtherTabs: (paneId, tabId) => void handleCloseOtherTabs(paneId, tabId),
-        closeSplitPane: (paneId) => void handleCloseSplitPane(paneId),
-        closeTab: (paneId, tabId) => void handleCloseTab(paneId, tabId),
-        moveTabToPane: (sourcePaneId, tabId, targetPaneId) =>
-            void handleMoveTab({ sourcePaneId, tabId, targetIndex: 99, targetPaneId }),
-        newTab: (paneId) => void handleNewTab(paneId),
-        openContainingFolder: (paneId, entry) => openContainingFolderAction(deps, paneId, entry),
-        openEntry: (paneId, entry, appId) => void fileOps.openEntry(paneId, entry, appId),
+        openContainingFolder: (entry) => openContainingFolderAction(deps, entry),
+        openEntry: (entry, appId) => void fileOps.openEntry(entry, appId),
         openEntryExternally: (entry) => void fileOps.openEntryExternally(entry),
-        openInNewTab: (path) =>
-            void handleNewTab(
-                state.workspace.focusedPaneId,
-                createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel)
-            ),
-        openInOppositePane: (path) => {
-            const location = createExplorerLocation({ kind: "directory", path }, state.capabilities.homeLabel);
-            if (!state.workspace.split) {
-                void handleToggleSplit(location);
-            } else {
-                void navigatePane(getOppositePaneId(state.workspace.focusedPaneId), location);
-            }
-        },
+        openInNewWindow: (path = null) => void handleOpenNewWindow(path),
         openTerminal: (directoryPath) =>
             void adapter.openTerminal(directoryPath).catch((error) => notifyStatus(formatPluginError(error), "error")),
-        previewEntry: (paneId, entry) => fileOps.previewEntry(paneId, entry),
-        refreshPane: (paneId) => void refreshPane(paneId),
+        previewEntry: (entry) => fileOps.previewEntry(entry),
+        refreshPane: () => void refreshPane(),
         revealInExplorer: (entry) =>
             void adapter.revealInExplorer(entry).catch((error) => notifyStatus(formatPluginError(error), "error")),
-        splitFromTab: (paneId, tabId) => {
-            const tab = getPane(state.workspace, paneId)?.tabs.find((item) => item.id === tabId);
-            void handleToggleSplit(tab?.location ?? null);
-        },
         toggleShowHidden: () => void setShowHidden(!state.config.showHidden),
-        toggleSplit: () => void handleToggleSplit(),
     };
 }
 
@@ -445,7 +372,7 @@ function buildPlaceMenuHandlers(deps) {
         hidePlace: (path) => void handleHidePlace(path),
         renamePlace: (place) => {
             void fileOps
-                .renameEntry(state.workspace.focusedPaneId, toPlaceFolderEntry(place))
+                .renameEntry(toPlaceFolderEntry(place))
                 .then((renamedPath) =>
                     renamedPath && !lifecycleSignal.aborted ? syncPinAfterMutation(place.path, renamedPath) : undefined
                 );
@@ -453,7 +380,7 @@ function buildPlaceMenuHandlers(deps) {
         togglePin: (path) => void handleTogglePin(path),
         trashPlace: (place) => {
             void fileOps
-                .trashEntries(state.workspace.focusedPaneId, [toPlaceFolderEntry(place)], { preserveSelection: true })
+                .trashEntries([toPlaceFolderEntry(place)], { preserveSelection: true })
                 .then((trashed) =>
                     trashed && !lifecycleSignal.aborted ? syncPinAfterMutation(place.path, null) : undefined
                 );
@@ -479,12 +406,11 @@ function hasNormalizedPath(paths, targetPath, mode) {
 }
 
 /**
- * Navigates `paneId` to the parent folder containing `entry` and focuses `entry.path`.
+ * Navigates the window to the parent folder containing `entry` and focuses `entry.path`.
  * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
- * @param {ViewportPaneId} paneId Target pane identifier.
  * @param {import("./fs_adapter.js").ExplorerEntry | null | undefined} entry Target entry.
  */
-function openContainingFolderAction(deps, paneId, entry) {
+function openContainingFolderAction(deps, entry) {
     const { navigatePane, state } = deps;
     if (!entry || entry.trashId !== null) {
         return;
@@ -494,14 +420,13 @@ function openContainingFolderAction(deps, paneId, entry) {
         return;
     }
     void navigatePane(
-        paneId,
         createExplorerLocation({ kind: "directory", path: parentPath }, state.capabilities.homeLabel),
         { focusPath: entry.path }
     );
 }
 
 /**
- * Restores one or more selected Trash items via the adapter and refreshes panes.
+ * Restores one or more selected Trash items via the adapter and refreshes the window.
  * @param {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
@@ -546,7 +471,7 @@ function restoreSelectedTrashEntries(options) {
  *   previousPath: string,
  *   refreshPlaces: () => Promise<void>,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
- *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,
+ *   syncSelectionView: () => void,
  * }} options Pin sync options.
  */
 async function syncPinnedPathMutation(options) {
@@ -586,7 +511,7 @@ async function syncPinnedPathMutation(options) {
     }
     await refreshPlaces();
     if (!lifecycleSignal.aborted) {
-        syncSelectionView(null);
+        syncSelectionView();
     }
 }
 
@@ -665,23 +590,18 @@ function toPlaceFolderEntry(place) {
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   fileOps: import("./file_browser_ops.js").FileOperationsApi,
- *   handleCloseOtherTabs: (paneId: ViewportPaneId, keepTabId: string) => Promise<void>,
- *   handleCloseSplitPane: (paneId: ViewportPaneId) => Promise<void>,
- *   handleCloseTab: (paneId: ViewportPaneId, tabId: string) => Promise<void>,
  *   handleHidePlace: (placePath: string) => Promise<void>,
- *   handleMoveTab: (moveRequest: ShellTabMoveRequest) => Promise<void>,
- *   handleNewTab: (paneId: ViewportPaneId, location?: UiWorkspaceLocationInput | null) => Promise<void>,
+ *   handleOpenNewWindow: (path?: string | null) => Promise<string | null>,
  *   handleTogglePin: (dirPath: string) => Promise<void>,
- *   handleToggleSplit: (optionalRightLocation?: UiWorkspaceLocationInput | null) => Promise<void>,
  *   lifecycleSignal: AbortSignal,
- *   navigatePane: (paneId: ViewportPaneId, location: UiWorkspaceLocationInput, options?: { focusPath?: string | null }) => Promise<void>,
+ *   navigatePane: (location: UiWorkspaceLocationInput, options?: { focusPath?: string | null }) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   persistOption: (key: string, value: ConfigValue) => Promise<void>,
  *   refreshAllPanes: () => Promise<void>,
- *   refreshPane: (paneId: ViewportPaneId) => Promise<"aborted" | "error" | "ok">,
+ *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
  *   refreshPlaces: () => Promise<void>,
  *   setShowHidden: (nextValue: boolean) => Promise<void>,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
- *   syncSelectionView: (paneId?: ViewportPaneId | null) => void,
+ *   syncSelectionView: () => void,
  * }} MenuActionBuilderDeps
  */

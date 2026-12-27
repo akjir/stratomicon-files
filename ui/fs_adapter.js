@@ -33,6 +33,7 @@ import {
     sanitizeTransferOptions,
 } from "./fs_adapter_system_codec.js";
 import { createVaultFallbackAdapter } from "./fs_adapter_vault.js";
+import { tryRunSystemVaultBridgedTransfer } from "./fs_adapter_vault_bridge.js";
 
 const MAX_RECENTS = 40;
 
@@ -142,7 +143,7 @@ async function buildSystemCapabilities(systemFs, shell, currentHomePath) {
             ),
             canMoveFolder: Boolean(rawCapabilities?.canWrite && typeof systemFs.moveEntries === "function"),
             canOpenExternally: Boolean(rawCapabilities?.canOpenWith && typeof systemFs.openWithApp === "function"),
-            canOpenSystemFile: typeof shell?.openSystemFile === "function",
+            canOpenSystemFile: Boolean(rawCapabilities?.canRead !== false && typeof shell?.openSystemFile === "function"),
             canOpenTerminal: Boolean(
                 rawCapabilities?.canOpenTerminal && typeof systemFs.openTerminal === "function"
             ),
@@ -203,6 +204,19 @@ function createSystemFsAdapter(context, systemFs) {
             }
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
+            const bridged = await tryRunSystemVaultBridgedTransfer({
+                entries,
+                filesApi: context.files,
+                mode: "copy",
+                options,
+                separator: cachedSeparator,
+                shell,
+                systemFs,
+                targetDir: validTargetDir,
+            });
+            if (bridged !== null) {
+                return bridged;
+            }
             const rawOutcomes = await systemFs.copyEntries(
                 sourcePaths,
                 validTargetDir,
@@ -315,6 +329,19 @@ function createSystemFsAdapter(context, systemFs) {
             }
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
+            const bridged = await tryRunSystemVaultBridgedTransfer({
+                entries,
+                filesApi: context.files,
+                mode: "move",
+                options,
+                separator: cachedSeparator,
+                shell,
+                systemFs,
+                targetDir: validTargetDir,
+            });
+            if (bridged !== null) {
+                return bridged;
+            }
             const rawOutcomes = await systemFs.moveEntries(
                 sourcePaths,
                 validTargetDir,
@@ -454,17 +481,27 @@ function resolveListingPaths(rawListing, validDirPath) {
 }
 
 /**
- * Attempts to open desktop `validPath` through Stratomicon File handling (`shell.openVaultFile`
- * for non-symlink files inside the active vault, or `shell.openSystemFile` when supported by host).
+ * Attempts to open desktop `validPath` through Stratomicon File handling (`shell.openSystemFile`
+ * first when provided by host so Stratomicon runs authoritative in-vault/out-of-vault routing in
+ * one RPC, falling back to `shell.openVaultFile` on older hosts). Skips symlinks cleanly.
  * @param {ShellPluginContext["shell"]} shell Host Shell API.
  * @param {string} validPath Validated absolute desktop file path.
  * @param {ExplorerEntry | null | undefined} entry Target entry metadata.
  * @returns {Promise<boolean>}
  */
 async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
+    if (entry?.isSymlink) {
+        return false;
+    }
     const mimeType = typeof entry?.mimeType === "string" ? entry.mimeType.trim() : "";
     const openOptions = mimeType.length > 0 ? { mimeType } : undefined;
-    if (!entry?.isSymlink && typeof shell?.openVaultFile === "function") {
+    if (typeof shell?.openSystemFile === "function") {
+        const opened = await Promise.resolve(
+            openOptions ? shell.openSystemFile(validPath, openOptions) : shell.openSystemFile(validPath)
+        );
+        return opened === true;
+    }
+    if (typeof shell?.openVaultFile === "function") {
         const snapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
         const vaultPath = typeof snapshot?.vaultPath === "string" ? snapshot.vaultPath : "";
         const vaultRelativePath =
@@ -473,17 +510,7 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
             const opened = await Promise.resolve(
                 openOptions ? shell.openVaultFile(vaultRelativePath, openOptions) : shell.openVaultFile(vaultRelativePath)
             );
-            if (opened !== false) {
-                return true;
-            }
-        }
-    }
-    if (typeof shell?.openSystemFile === "function") {
-        const opened = await Promise.resolve(
-            openOptions ? shell.openSystemFile(validPath, openOptions) : shell.openSystemFile(validPath)
-        );
-        if (opened === true) {
-            return true;
+            return opened !== false;
         }
     }
     return false;

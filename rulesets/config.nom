@@ -9,7 +9,7 @@ ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {
     block_rule cfg-stratomicon-files 2026-12-06T00:00:00Z {
         directive stratomicon-files::config
         applies_to config
-        description "File explorer display, sorting, split, and sidebar place options for stratomicon-files."
+        description "File explorer display, sorting, session, and sidebar place options for stratomicon-files."
         unknown_fields reject
         field sort-by {
             name sort_by
@@ -43,7 +43,7 @@ ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {
         field view-mode {
             name view_mode
             cardinality 0 1
-            description "Default per-pane file display mode."
+            description "Default window file display mode."
             arg 1 {
                 type enum
                 values list grid columns
@@ -59,46 +59,19 @@ ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {
                 default false
             }
         }
-        field start-split {
-            name start_split
-            cardinality 0 1
-            description "Open the vertical dual-pane split automatically when entering Files."
-            arg 1 {
-                type bool
-                default false
-            }
-        }
         field restore-session {
             name restore_session
             cardinality 0 1
-            description "Restore last open pane folders and split state on startup."
+            description "Restore last open folder on startup when host workspace state is unavailable."
             arg 1 {
                 type bool
                 default false
             }
         }
-        field session-split {
-            name session_split
+        field session-path {
+            name session_path
             cardinality 0 1
-            description "Persisted vertical split state for session restoration."
-            arg 1 {
-                type bool
-                default false
-            }
-        }
-        field session-left-path {
-            name session_left_path
-            cardinality 0 1
-            description "Last active directory path in the left pane for session restoration."
-            arg 1 {
-                type string
-                length 1 512
-            }
-        }
-        field session-right-path {
-            name session_right_path
-            cardinality 0 1
-            description "Last active directory path in the right pane for session restoration."
+            description "Last active directory path for legacy session restoration."
             arg 1 {
                 type string
                 length 1 512

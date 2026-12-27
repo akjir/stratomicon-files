@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Tile App Shell window surfaces, opt-in Left/Right drawers, in-window dual-pane split gutter,
- * per-pane tab strips, bottom status strip, Command Palette registrations, and standalone
- * Settings section mount for `stratomicon-files`.
+ * Tile App Shell single-view window surface, opt-in Left/Right drawers, bottom status strip,
+ * cross-window drop-target registration, multi-window Command Palette coordination, and
+ * standalone Settings section mount for `stratomicon-files`.
  */
 
 import {
@@ -14,42 +14,42 @@ import {
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { bindPaneInteractions } from "./file_browser_interactions.js";
 import {
-    computeSelectionByteSummary, formatFileSize, getExplorerTabState, getLocationPath,
+    computeSelectionByteSummary, formatFileSize, getExplorerViewState, getLocationPath,
     normalizeConfigOptions, normalizeSortField, normalizeViewMode, OPTION_FOLDERS_FIRST,
-    OPTION_HIDDEN_PLACES, OPTION_RESTORE_SESSION, OPTION_SESSION_LEFT_PATH,
-    OPTION_SESSION_RIGHT_PATH, OPTION_SESSION_SPLIT, OPTION_SHOW_HIDDEN, OPTION_SORT_BY,
-    OPTION_START_SPLIT, OPTION_VIEW_MODE, PLUGIN_ID, WINDOW_TYPE_ID,
+    OPTION_HIDDEN_PLACES, OPTION_RESTORE_SESSION, OPTION_SESSION_PATH, OPTION_SHOW_HIDDEN,
+    OPTION_SORT_BY, OPTION_VIEW_MODE, PLUGIN_ID, WINDOW_TYPE_ID,
 } from "./file_browser_model.js";
 import {
-    buildPaneDom, disposePaneVirtualizer, renderPane, renderPaneTabs, syncPaneSelectionDom,
+    buildPaneDom, disposePaneVirtualizer, renderPane, syncPaneSelectionDom,
 } from "./file_browser_pane_view.js";
 import { loadNormalizedConfigOptions, persistConfigOption } from "./file_browser_session.js";
 import { isRelevantConfigChange } from "./file_browser_shell_events.js";
 import { findVisibleEntry, getSelectedEntries, resolvePaneViewMode, usesStratomiconFileHandling } from "./file_browser_state.js";
 import { EMPTY_STRING_SET, getExplorerStyleScope, resolveEventElement } from "./file_browser_ui_helpers.js";
-import { getActiveTab, getPane } from "./file_browser_workspace.js";
-import { clampSplitRatio, hasHostWorkspaceStateApi } from "./file_browser_workspace_state.js";
+import { hasHostWorkspaceStateApi } from "./file_browser_workspace_state.js";
 import { createFsAdapter } from "./fs_adapter.js";
 
 const LEFT_DRAWER_VIEW_ID = "files-places";
 const RIGHT_DRAWER_VIEW_ID = "files-inspector";
-const SPLIT_KEYBOARD_STEP = 0.05;
 
 /**
- * Mounts the main `files-browser` Tile Window surface (in-window split shell, gutter, bottom status bar,
- * Left Places + footer drawer, Right Details Inspector drawer, external file drop hook, and commands).
+ * Mounts one `files-browser` Tile Window surface (single pane host, bottom status bar, Left Places
+ * + footer drawer, Right Details Inspector drawer, cross-window drop target, external OS drop hook,
+ * and Command Palette registrations).
  * @param {WindowSurfaceMountDeps} deps Window mount dependencies.
- * @returns {() => void}
+ * @returns {{ cleanup: () => void, reregisterCommands: () => void, runExplorerCommand: (commandId: string) => void }}
  */
 export function mountExplorerWindowSurface(deps) {
     const {
-        controller, documentObject, dragController, globalObject, renderChromeOnly,
-        renderPaneOnly, shell, state, windowContext,
+        controller, documentObject, dragController, globalObject, pluginId = PLUGIN_ID,
+        renderChromeOnly, renderPaneOnly, shell, state, transferDrag = null, windowContext,
     } = deps;
     const { container, windowShell } = windowContext;
     const scope = getExplorerStyleScope(state.ui);
     const windowController = new AbortController();
     const disposers = [];
+    /** @type {Array<() => void>} */
+    let commandDisposers = [];
 
     const surfaceRefs = buildWindowShellDom(documentObject, state.ui, scope);
     container.replaceChildren(surfaceRefs.root);
@@ -58,15 +58,6 @@ export function mountExplorerWindowSurface(deps) {
     state.windowMounted = true;
     state.statusNode = surfaceRefs.statusSummary;
 
-    bindSplitGutterResize({
-        controller,
-        documentObject,
-        globalObject,
-        gutter: surfaceRefs.splitGutter,
-        signal: windowController.signal,
-        splitShell: surfaceRefs.splitShell,
-        state,
-    });
     surfaceRefs.statusUndoButton.addEventListener(
         "click",
         () => {
@@ -80,62 +71,39 @@ export function mountExplorerWindowSurface(deps) {
         { signal: windowController.signal }
     );
 
-    const paneCleanups = { left: null, right: null };
-    const ensurePaneMounted = (paneId) => {
-        if (state.panes[paneId].refs) {
-            return;
-        }
-        const hostSlot = paneId === "right" ? surfaceRefs.rightSlot : surfaceRefs.leftSlot;
-        paneCleanups[paneId] = mountSinglePane({
-            container: hostSlot,
-            controller,
-            documentObject,
-            dragController,
-            globalObject,
-            paneId,
-            renderPaneOnly,
-            state,
-        });
-    };
-    const unmountPane = (paneId) => {
-        if (typeof paneCleanups[paneId] === "function") {
-            paneCleanups[paneId]();
-            paneCleanups[paneId] = null;
-        }
-    };
+    const paneCleanup = mountWindowPane({
+        container: surfaceRefs.paneHost,
+        controller,
+        documentObject,
+        dragController,
+        globalObject,
+        renderPaneOnly,
+        state,
+        transferDrag,
+    });
 
-    const syncSplitLayout = () => {
+    const runExplorerCommand = (commandId) => executeExplorerCommand(commandId, controller, state);
+    const dispatchCommand = (commandId) =>
+        dispatchMultiWindowCommand({ commandId, documentObject, pluginId, runExplorerCommand, shell, state });
+    const disposeCommands = () => {
+        for (const disposeCommand of commandDisposers) {
+            disposeCommand();
+        }
+        commandDisposers = [];
+    };
+    const reregisterCommands = () => {
         if (windowController.signal.aborted) {
             return;
         }
-        ensurePaneMounted("left");
-        const isSplit = Boolean(state.workspace.split);
-        surfaceRefs.splitShell.classList.toggle("sf-split-active", isSplit);
-        surfaceRefs.splitGutter.hidden = !isSplit;
-        surfaceRefs.rightSlot.hidden = !isSplit;
-        const clampedRatio = clampSplitRatio(state.splitRatio);
-        surfaceRefs.splitGutter.setAttribute("aria-valuenow", String(Math.round(clampedRatio * 100)));
-        if (isSplit) {
-            const leftPct = `${(clampedRatio * 100).toFixed(2)}%`;
-            const rightPct = `${((1 - clampedRatio) * 100).toFixed(2)}%`;
-            surfaceRefs.leftSlot.style.flexBasis = leftPct;
-            surfaceRefs.rightSlot.style.flexBasis = rightPct;
-            ensurePaneMounted("right");
-        } else {
-            surfaceRefs.leftSlot.style.flexBasis = "100%";
-            surfaceRefs.rightSlot.style.flexBasis = "";
-            unmountPane("right");
-        }
-        syncWindowTabsAndHeader(documentObject, state, controller);
-        renderChromeOnly();
+        disposeCommands();
+        registerExplorerCommands(shell, dispatchCommand, commandDisposers);
     };
-    surfaceRefs.syncSplitLayout = syncSplitLayout;
 
     const cleanupWindowSurface = () => {
         windowController.abort();
         state.windowMounted = false;
-        unmountPane("right");
-        unmountPane("left");
+        disposeCommands();
+        paneCleanup();
         for (const disposeEntry of disposers) {
             disposeEntry();
         }
@@ -177,6 +145,9 @@ export function mountExplorerWindowSurface(deps) {
                 })
             );
         }
+        if (transferDrag && typeof windowShell?.registerDropTarget === "function") {
+            disposers.push(transferDrag.registerDropTarget(windowShell));
+        }
         if (typeof windowShell?.onExternalFileDrop === "function") {
             disposers.push(
                 windowShell.onExternalFileDrop((payload) => controller.actions.handleExternalFileDrop(payload))
@@ -185,14 +156,19 @@ export function mountExplorerWindowSurface(deps) {
         if (typeof windowShell?.onCaptureCloseState === "function") {
             disposers.push(windowShell.onCaptureCloseState(() => controller.captureCloseState()));
         }
-        registerExplorerCommands(shell, controller, state, disposers);
-        syncSplitLayout();
+        reregisterCommands();
+        syncWindowShellHeader(state, controller);
+        renderChromeOnly();
     } catch (error) {
         cleanupWindowSurface();
         throw error;
     }
 
-    return trackMountCleanup(state, cleanupWindowSurface);
+    return {
+        cleanup: trackMountCleanup(state, cleanupWindowSurface),
+        reregisterCommands,
+        runExplorerCommand,
+    };
 }
 
 /**
@@ -232,8 +208,13 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
                 className: "sf-btn",
                 label: "Open Stratomicon files",
                 onClick: () => {
-                    void Promise.resolve(context.shell.closeSettings?.()).catch(() => {});
-                    void Promise.resolve(context.shell.spawnWindow?.(WINDOW_TYPE_ID)).catch(() => {});
+                    void Promise.resolve(context.shell.spawnWindow?.(WINDOW_TYPE_ID))
+                        .catch(() => null)
+                        .finally(() => {
+                            if (!signal.aborted) {
+                                void Promise.resolve(context.shell.closeSettings?.()).catch(() => {});
+                            }
+                        });
                 },
                 signal,
             })
@@ -275,7 +256,9 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
         await persistConfigOption(context.config, key, value, logWarning);
         if (!signal.aborted && typeof context.shell?.emit === "function") {
             try {
-                context.shell.emit(`${pluginId}:config-updated`, { key, source: "settings" });
+                void Promise.resolve(
+                    context.shell.emit(`${pluginId}:config-updated`, { key, source: "settings" })
+                ).catch(() => {});
             } catch {
                 // Ignore host event broadcast errors when running in isolated test doubles.
             }
@@ -293,19 +276,13 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
             return;
         }
         if (!enabled && !hasHostState) {
-            await persistConfigOption(context.config, OPTION_SESSION_LEFT_PATH, null, logWarning);
-            if (signal.aborted || localState.configEpoch !== writeEpoch || localState.config.restoreSession) {
-                return;
-            }
-            await persistConfigOption(context.config, OPTION_SESSION_RIGHT_PATH, null, logWarning);
-            if (signal.aborted || localState.configEpoch !== writeEpoch || localState.config.restoreSession) {
-                return;
-            }
-            await persistConfigOption(context.config, OPTION_SESSION_SPLIT, false, logWarning);
+            await persistConfigOption(context.config, OPTION_SESSION_PATH, null, logWarning);
         }
         if (!signal.aborted && localState.configEpoch === writeEpoch && typeof context.shell?.emit === "function") {
             try {
-                context.shell.emit(`${pluginId}:config-updated`, { key: OPTION_RESTORE_SESSION, source: "settings" });
+                void Promise.resolve(
+                    context.shell.emit(`${pluginId}:config-updated`, { key: OPTION_RESTORE_SESSION, source: "settings" })
+                ).catch(() => {});
             } catch {
                 // Ignore host event broadcast errors when running in isolated test doubles.
             }
@@ -328,10 +305,6 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
     refs.hiddenToggle.button.addEventListener("click", () => {
         const next = refs.hiddenToggle.isChecked();
         void updateOption(OPTION_SHOW_HIDDEN, next, () => { localState.config.showHidden = next; });
-    }, listenerOptions);
-    refs.startSplitToggle.button.addEventListener("click", () => {
-        const next = refs.startSplitToggle.isChecked();
-        void updateOption(OPTION_START_SPLIT, next, () => { localState.config.startSplit = next; });
     }, listenerOptions);
     refs.restoreSessionToggle.button.addEventListener("click", () => {
         const next = refs.restoreSessionToggle.isChecked();
@@ -378,72 +351,63 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
 }
 
 /**
- * Re-renders status bar, pane focus ring, Left drawer sidebar + footer, and Right drawer Details Inspector.
+ * Re-renders status bar, Left drawer sidebar + footer, and Right drawer Details Inspector.
  * @param {Document} documentObject DOM document factory.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  */
 export function renderChromeViews(documentObject, state) {
     const ui = state.ui;
     renderStatusBar(state);
-    state.panes.left.refs?.root.classList.toggle("sf-pane-focused", state.workspace.focusedPaneId === "left");
-    state.panes.right.refs?.root.classList.toggle("sf-pane-focused", state.workspace.focusedPaneId === "right");
-    const focusedPaneId = state.workspace.focusedPaneId;
-    const activeTab = getActiveTab(state.workspace, focusedPaneId);
-    if (state.leftRefs && activeTab) {
+    if (state.leftRefs) {
         renderLeftSidebar(documentObject, ui, state.leftRefs, {
-            activeLocation: activeTab.location,
+            activeLocation: state.navigation.location,
             capabilities: state.capabilities,
             places: state.places,
         });
     }
     if (state.leftFooterRefs) {
-        renderLeftFooterState(documentObject, ui, state.leftFooterRefs, resolvePaneViewMode(state, focusedPaneId));
+        renderLeftFooterState(documentObject, ui, state.leftFooterRefs, resolvePaneViewMode(state));
     }
     if (state.rightInspectorRefs) {
-        const focusedSelected = getSelectedEntries(state, focusedPaneId);
-        const focusedPaneState = state.panes[focusedPaneId];
+        const selected = getSelectedEntries(state);
+        const paneState = state.pane;
         renderDetailsInspector(documentObject, ui, state.rightInspectorRefs.body, {
             capabilities: state.capabilities,
-            openWithApps: resolveMatchedOpenWithApps(focusedPaneState, focusedSelected),
-            selectedAppId: focusedPaneState.selectedOpenWithAppId,
-            selectedEntries: focusedSelected,
-            useFileHandling: focusedSelected.length === 1 && usesStratomiconFileHandling(focusedSelected[0], state),
+            openWithApps: resolveMatchedOpenWithApps(paneState, selected),
+            selectedAppId: paneState.selectedOpenWithAppId,
+            selectedEntries: selected,
+            useFileHandling: selected.length === 1 && usesStratomiconFileHandling(selected[0], state),
         });
     }
 }
 
 /**
- * Renders one mounted explorer pane when its DOM refs and active tab exist.
+ * Renders the mounted explorer pane when its DOM refs exist.
  * @param {Document} documentObject DOM document factory.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
- * @param {ViewportPaneId} paneId Pane identifier.
  * @param {Record<string, unknown>} [globalObject] Optional host global object for virtualizer observers.
  */
-export function renderMountedPane(documentObject, state, controller, paneId, globalObject = undefined) {
-    const paneState = state.panes[paneId];
-    const tab = getActiveTab(state.workspace, paneId);
-    if (!paneState.refs || !tab) {
+export function renderMountedPane(documentObject, state, controller, globalObject = undefined) {
+    const paneState = state.pane;
+    if (!paneState.refs) {
         return;
     }
-    const tabState = getExplorerTabState(tab);
-    const selectedEntries = getSelectedEntries(state, paneId);
+    const viewState = getExplorerViewState(state.navigation);
+    const selectedEntries = getSelectedEntries(state);
     renderPane(documentObject, state.ui, paneState.refs, {
-        canGoBack: controller.canGoBack(paneId),
-        canGoForward: controller.canGoForward(paneId),
-        canGoUp: controller.canGoUp(paneId),
+        canGoBack: controller.canGoBack(),
+        canGoForward: controller.canGoForward(),
+        canGoUp: controller.canGoUp(),
         capabilities: state.capabilities,
         cursorId: paneState.selection.cursorId,
         cutPaths: buildCutPathsSet(state),
         editingAddress: paneState.editingAddress,
         globalObject,
-        isFocused: state.workspace.focusedPaneId === paneId,
-        isSplit: state.workspace.split,
-        location: tab.location,
+        location: state.navigation.location,
         openWithApps: resolveMatchedOpenWithApps(paneState, selectedEntries),
-        paneId,
-        searchOpen: tabState.searchOpen,
-        searchQuery: tabState.searchQuery,
+        searchOpen: viewState.searchOpen,
+        searchQuery: viewState.searchQuery,
         selectedAppId: paneState.selectedOpenWithAppId,
         selectedEntries,
         selectedIds: paneState.selection.selectedIds,
@@ -451,23 +415,22 @@ export function renderMountedPane(documentObject, state, controller, paneId, glo
         sortDirection: state.config.sortDirection,
         truncated: paneState.truncated,
         useFileHandling: selectedEntries.length === 1 && usesStratomiconFileHandling(selectedEntries[0], state),
-        viewMode: resolvePaneViewMode(state, paneId),
+        viewMode: resolvePaneViewMode(state),
         visibleRows: paneState.visibleRows,
     });
 }
 
 /**
- * Synchronizes selection classes and the inline Columns Inspector for one mounted pane in place.
+ * Synchronizes selection classes and the inline Columns Inspector in place.
  * @param {Document} documentObject DOM document factory.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {ViewportPaneId} paneId Pane identifier.
  */
-export function syncMountedPaneSelection(documentObject, state, paneId) {
-    const paneState = state.panes[paneId];
+export function syncMountedPaneSelection(documentObject, state) {
+    const paneState = state.pane;
     if (!paneState.refs) {
         return;
     }
-    const selectedEntries = getSelectedEntries(state, paneId);
+    const selectedEntries = getSelectedEntries(state);
     syncPaneSelectionDom(documentObject, state.ui, paneState.refs, {
         capabilities: state.capabilities,
         cursorId: paneState.selection.cursorId,
@@ -477,34 +440,51 @@ export function syncMountedPaneSelection(documentObject, state, paneId) {
         selectedEntries,
         selectedIds: paneState.selection.selectedIds,
         useFileHandling: selectedEntries.length === 1 && usesStratomiconFileHandling(selectedEntries[0], state),
-        viewMode: resolvePaneViewMode(state, paneId),
+        viewMode: resolvePaneViewMode(state),
     });
 }
 
 /**
- * Re-renders in-window tab strips for mounted panes and deduplicated `windowShell` header metadata.
- * @param {Document} documentObject DOM document factory.
+ * Synchronizes `windowShell` title, subtitle, badge, and structured header actions with deduplication.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
  */
-export function syncWindowTabsAndHeader(documentObject, state, controller) {
-    const leftPane = getPane(state.workspace, "left");
-    if (state.panes.left.refs && leftPane) {
-        renderPaneTabs(documentObject, state.ui, state.panes.left.refs, {
-            activeTabId: leftPane.activeTabId,
-            isSplit: state.workspace.split,
-            tabs: leftPane.tabs,
-        });
+export function syncWindowShellHeader(state, controller) {
+    const windowShell = state.windowShell;
+    const refs = state.windowSurfaceRefs;
+    if (!windowShell || !refs) {
+        return;
     }
-    const rightPane = state.workspace.split ? getPane(state.workspace, "right") : null;
-    if (state.panes.right.refs && rightPane) {
-        renderPaneTabs(documentObject, state.ui, state.panes.right.refs, {
-            activeTabId: rightPane.activeTabId,
-            isSplit: state.workspace.split,
-            tabs: rightPane.tabs,
-        });
+    const loc = state.navigation.location;
+    const subtitle =
+        loc.kind === "directory"
+            ? getLocationPath(loc) || state.capabilities.homeLabel
+            : loc.title;
+    const badgeText = state.capabilities.mode === "vault" ? "Vault" : null;
+    const signature = `${subtitle}|${badgeText ?? ""}|${state.config.showHidden}`;
+    if (refs.lastHeaderSignature === signature) {
+        return;
     }
-    syncWindowShellHeader(state, controller);
+    refs.lastHeaderSignature = signature;
+    void Promise.resolve(windowShell.setTitle?.("Stratomicon files")).catch(() => {});
+    void Promise.resolve(windowShell.setSubtitle?.(subtitle)).catch(() => {});
+    void Promise.resolve(windowShell.setHeaderBadge?.(badgeText, "info")).catch(() => {});
+    void Promise.resolve(
+        windowShell.setHeaderActions?.([
+            {
+                icon: "plus",
+                id: `${PLUGIN_ID}-new-window`,
+                onClick: () => controller.actions.openNewWindow(),
+                title: "New Files window",
+            },
+            {
+                icon: "help",
+                id: `${PLUGIN_ID}-shortcuts`,
+                onClick: () => controller.actions.openShortcutsModal(),
+                title: "Keyboard shortcuts (?)",
+            },
+        ])
+    ).catch(() => {});
 }
 
 /**
@@ -544,79 +524,6 @@ function bindSidebarPlaceList(listElement, controller, signal, dragController = 
 }
 
 /**
- * Wires pointer drag and keyboard resize on the in-window vertical split gutter (`0.2..0.8`).
- * @param {{
- *   controller: import("./file_browser_controller.js").FileExplorerController,
- *   documentObject: Document,
- *   globalObject: Record<string, any>,
- *   gutter: HTMLElement,
- *   signal: AbortSignal,
- *   splitShell: HTMLElement,
- *   state: import("./file_browser_state.js").ExplorerRuntimeState,
- * }} deps Gutter resize dependencies.
- */
-function bindSplitGutterResize(deps) {
-    const { controller, documentObject, gutter, signal, splitShell, state } = deps;
-    gutter.addEventListener(
-        "keydown",
-        (event) => {
-            if (!state.workspace.split || controller.isInteractionBlocked()) {
-                return;
-            }
-            const key = /** @type {KeyboardEvent} */ (event).key;
-            if (key === "ArrowLeft") {
-                event.preventDefault?.();
-                event.stopPropagation?.();
-                controller.setSplitRatio(state.splitRatio - SPLIT_KEYBOARD_STEP);
-            } else if (key === "ArrowRight") {
-                event.preventDefault?.();
-                event.stopPropagation?.();
-                controller.setSplitRatio(state.splitRatio + SPLIT_KEYBOARD_STEP);
-            } else if (key === "Home") {
-                event.preventDefault?.();
-                event.stopPropagation?.();
-                controller.setSplitRatio(0.2);
-            } else if (key === "End") {
-                event.preventDefault?.();
-                event.stopPropagation?.();
-                controller.setSplitRatio(0.8);
-            }
-        },
-        { signal }
-    );
-    gutter.addEventListener(
-        "pointerdown",
-        (event) => {
-            const pointerEvent = /** @type {PointerEvent} */ (event);
-            if (!state.workspace.split || pointerEvent.button !== 0 || controller.isInteractionBlocked()) {
-                return;
-            }
-            pointerEvent.preventDefault?.();
-            const rect = state.ui.dom.readBoundingRect(splitShell);
-            if (!rect || rect.width <= 0) {
-                return;
-            }
-            const dragAbort = new AbortController();
-            const cleanup = () => dragAbort.abort();
-            signal.addEventListener("abort", cleanup, { once: true, signal: dragAbort.signal });
-            documentObject.addEventListener(
-                "pointermove",
-                (moveEvent) => {
-                    const clientX = /** @type {PointerEvent} */ (moveEvent).clientX;
-                    if (Number.isFinite(clientX)) {
-                        controller.setSplitRatio((clientX - rect.left) / rect.width);
-                    }
-                },
-                { signal: dragAbort.signal }
-            );
-            documentObject.addEventListener("pointerup", cleanup, { once: true, signal: dragAbort.signal });
-            documentObject.addEventListener("pointercancel", cleanup, { once: true, signal: dragAbort.signal });
-        },
-        { signal }
-    );
-}
-
-/**
  * Returns the set of entry paths currently queued for Cut, reusing frozen `EMPTY_STRING_SET` otherwise.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @returns {ReadonlySet<string>}
@@ -629,7 +536,7 @@ function buildCutPathsSet(state) {
 }
 
 /**
- * Builds the root window DOM skeleton containing the split pane host, resize gutter, and bottom status bar.
+ * Builds the root window DOM skeleton containing the single pane host and bottom status bar.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided UI namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
@@ -641,34 +548,10 @@ function buildWindowShellDom(documentObject, ui, scope) {
         attrs: { "data-sf-window-root": "true" },
         className: scope.className("window-shell"),
     });
-    const splitShell = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-split-shell": "true" },
-        className: scope.className("split-shell"),
+    const paneHost = uiDom.createElement(documentObject, "div", {
+        attrs: { "data-sf-pane-host": "true" },
+        className: scope.className("pane-host"),
     });
-    const leftSlot = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-pane-slot": "left" },
-        className: scope.className("pane-slot"),
-    });
-    const splitGutter = uiDom.createElement(documentObject, "div", {
-        attrs: {
-            "aria-label": "Resize split panes",
-            "aria-orientation": "vertical",
-            "aria-valuemax": "80",
-            "aria-valuemin": "20",
-            "aria-valuenow": "50",
-            "data-sf-split-gutter": "true",
-            role: "separator",
-            tabindex: "0",
-        },
-        className: scope.className("split-gutter"),
-        hidden: true,
-    });
-    const rightSlot = uiDom.createElement(documentObject, "div", {
-        attrs: { "data-sf-pane-slot": "right" },
-        className: scope.className("pane-slot"),
-        hidden: true,
-    });
-    splitShell.append(leftSlot, splitGutter, rightSlot);
 
     const statusBar = uiDom.createElement(documentObject, "footer", {
         attrs: { "data-sf-status-bar": "true" },
@@ -692,20 +575,76 @@ function buildWindowShellDom(documentObject, ui, scope) {
     });
     statusUndoButton.hidden = true;
     statusBar.append(statusSummary, statusFeedback, statusUndoButton);
-    root.append(splitShell, statusBar);
+    root.append(paneHost, statusBar);
     return {
         lastHeaderSignature: "",
-        leftSlot,
-        rightSlot,
+        paneHost,
         root,
-        splitGutter,
-        splitShell,
         statusBar,
         statusFeedback,
         statusSummary,
         statusUndoButton,
-        syncSplitLayout: () => {},
     };
+}
+
+/**
+ * Routes a Command Palette command to the currently focused sibling `stratomicon-files` window when applicable.
+ * @param {{
+ *   commandId: string,
+ *   documentObject: Document,
+ *   pluginId: string,
+ *   runExplorerCommand: (commandId: string) => void,
+ *   shell: ShellPluginApi,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ * }} args Dispatch inputs.
+ */
+function dispatchMultiWindowCommand(args) {
+    const { commandId, documentObject, pluginId, runExplorerCommand, shell, state } = args;
+    if (
+        commandId === "new-window" ||
+        state.siblingWindowStates.size === 0 ||
+        (typeof documentObject?.hasFocus === "function" && documentObject.hasFocus())
+    ) {
+        runExplorerCommand(commandId);
+        return;
+    }
+    if (typeof shell?.getFocusedWindowId === "function" && typeof shell?.emit === "function") {
+        void Promise.resolve(shell.getFocusedWindowId())
+            .then((focusedId) => {
+                if (typeof focusedId === "string" && focusedId !== state.windowId && state.siblingWindowStates.has(focusedId)) {
+                    void Promise.resolve(
+                        shell.emit(`${pluginId}:run-command`, { commandId, targetWindowId: focusedId })
+                    ).catch(() => {});
+                    return;
+                }
+                runExplorerCommand(commandId);
+            })
+            .catch(() => runExplorerCommand(commandId));
+        return;
+    }
+    runExplorerCommand(commandId);
+}
+
+/**
+ * Executes one named Command Palette command against this window's controller.
+ * @param {string} commandId Short command identifier.
+ * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ */
+function executeExplorerCommand(commandId, controller, state) {
+    if (commandId === "new-window") {
+        controller.actions.openNewWindow();
+    } else if (commandId === "new-folder") {
+        void controller.actions.menuActions.createFolder();
+    } else if (commandId === "new-file") {
+        void controller.actions.menuActions.createFile();
+    } else if (commandId === "cycle-view-mode") {
+        controller.actions.cycleViewMode();
+    } else if (commandId === "toggle-hidden") {
+        void controller.actions.setShowHidden(!state.config.showHidden);
+    } else if (commandId === "open-shortcuts") {
+        controller.actions.openShortcutsModal();
+    }
 }
 
 /**
@@ -828,7 +767,7 @@ function mountRightInspectorSurface(container, documentObject, state, controller
                 resolveEventElement(event.target)?.closest?.("[data-sf-opens-with]")
             );
             if (selectElement) {
-                controller.actions.setInspectorSelectedApp(state.workspace.focusedPaneId, selectElement.value);
+                controller.actions.setInspectorSelectedApp(selectElement.value);
             }
         },
         { signal: viewController.signal }
@@ -843,8 +782,7 @@ function mountRightInspectorSurface(container, documentObject, state, controller
             if (!openButton) {
                 return;
             }
-            const paneId = state.workspace.focusedPaneId;
-            const entry = findVisibleEntry(state.panes[paneId], openButton.getAttribute("data-sf-inspector-open"));
+            const entry = findVisibleEntry(state.pane, openButton.getAttribute("data-sf-inspector-open"));
             if (entry) {
                 const selectElement = /** @type {HTMLSelectElement | null} */ (
                     refs.body.querySelector("[data-sf-opens-with]")
@@ -853,7 +791,7 @@ function mountRightInspectorSurface(container, documentObject, state, controller
                     selectElement && typeof selectElement.value === "string" && selectElement.value.length > 0
                         ? selectElement.value
                         : null;
-                controller.actions.menuActions.openEntry(paneId, entry, chosenAppId);
+                controller.actions.menuActions.openEntry(entry, chosenAppId);
             }
         },
         { signal: viewController.signal }
@@ -872,37 +810,37 @@ function mountRightInspectorSurface(container, documentObject, state, controller
 }
 
 /**
- * Mounts one explorer pane (`"left"` or `"right"`) into its in-window slot container.
+ * Mounts the single explorer pane into `.sf-pane-host`.
  * @param {{
  *   container: HTMLElement,
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
  *   dragController: UiPointerDragController,
  *   globalObject: Record<string, unknown>,
- *   paneId: ViewportPaneId,
- *   renderPaneOnly: (paneId: ViewportPaneId) => void,
+ *   renderPaneOnly: () => void,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ *   transferDrag: import("./file_browser_transfer_drag.js").ExplorerTransferDragController | null,
  * }} deps Pane mount dependencies.
  * @returns {() => void}
  */
-function mountSinglePane(deps) {
-    const { container, controller, documentObject, dragController, globalObject, paneId, renderPaneOnly, state } = deps;
+function mountWindowPane(deps) {
+    const { container, controller, documentObject, dragController, globalObject, renderPaneOnly, state, transferDrag } = deps;
     const viewController = new AbortController();
-    const refs = buildPaneDom(documentObject, state.ui, paneId);
+    const refs = buildPaneDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
-    state.panes[paneId].refs = refs;
+    state.pane.refs = refs;
 
     bindPaneInteractions({
         controller, documentObject, dragController, globalObject,
-        paneId, refs, signal: viewController.signal, state,
+        refs, signal: viewController.signal, state, transferDrag,
     });
-    renderPaneOnly(paneId);
+    renderPaneOnly();
 
     return trackMountCleanup(state, () => {
         viewController.abort();
         disposePaneVirtualizer(refs.contentHost);
-        if (state.panes[paneId].refs === refs) {
-            state.panes[paneId].refs = null;
+        if (state.pane.refs === refs) {
+            state.pane.refs = null;
         }
         if (refs.root.parentNode === container) {
             container.replaceChildren();
@@ -911,38 +849,28 @@ function mountSinglePane(deps) {
 }
 
 /**
- * Registers Unified Command Palette commands exposed while the Files window is active.
+ * Registers Unified Command Palette commands exposed while at least one Files window is active.
  * @param {ShellPluginApi} shell Host Shell API.
- * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ * @param {(commandId: string) => void} dispatchCommand Command dispatcher.
  * @param {Array<() => void>} disposers Disposer bucket.
  */
-function registerExplorerCommands(shell, controller, state, disposers) {
+function registerExplorerCommands(shell, dispatchCommand, disposers) {
     if (typeof shell?.registerCommand !== "function") {
         return;
     }
     const commands = [
         {
             category: "Files",
-            icon: "split-vertical",
-            id: "toggle-split",
-            run: () => void controller.actions.menuActions.toggleSplit(),
-            shortcut: "Ctrl+\\",
-            title: "Toggle dual-pane split",
-        },
-        {
-            category: "Files",
             icon: "plus",
-            id: "new-tab",
-            run: () => void controller.actions.menuActions.newTab(state.workspace.focusedPaneId),
-            shortcut: "Ctrl+T",
-            title: "New file browser tab",
+            id: "new-window",
+            run: () => dispatchCommand("new-window"),
+            title: "New Files window",
         },
         {
             category: "Files",
             icon: "folder-plus",
             id: "new-folder",
-            run: () => void controller.actions.menuActions.createFolder(state.workspace.focusedPaneId),
+            run: () => dispatchCommand("new-folder"),
             shortcut: "Ctrl+Shift+N",
             title: "New folder",
         },
@@ -950,7 +878,7 @@ function registerExplorerCommands(shell, controller, state, disposers) {
             category: "Files",
             icon: "file-plus",
             id: "new-file",
-            run: () => void controller.actions.menuActions.createFile(state.workspace.focusedPaneId),
+            run: () => dispatchCommand("new-file"),
             shortcut: "Ctrl+Alt+N",
             title: "New file",
         },
@@ -958,14 +886,14 @@ function registerExplorerCommands(shell, controller, state, disposers) {
             category: "Files",
             icon: "list",
             id: "cycle-view-mode",
-            run: () => controller.actions.cycleViewMode(),
+            run: () => dispatchCommand("cycle-view-mode"),
             title: "Cycle view mode",
         },
         {
             category: "Files",
             icon: "eye",
             id: "toggle-hidden",
-            run: () => void controller.actions.setShowHidden(!state.config.showHidden),
+            run: () => dispatchCommand("toggle-hidden"),
             shortcut: "Ctrl+H",
             title: "Toggle hidden files",
         },
@@ -973,13 +901,17 @@ function registerExplorerCommands(shell, controller, state, disposers) {
             category: "Files",
             icon: "help",
             id: "open-shortcuts",
-            run: () => controller.actions.openShortcutsModal(),
+            run: () => dispatchCommand("open-shortcuts"),
             shortcut: "?",
             title: "Show file browser shortcuts",
         },
     ];
     for (const command of commands) {
-        disposers.push(shell.registerCommand(command));
+        try {
+            disposers.push(shell.registerCommand(command));
+        } catch {
+            // Sibling window already owns this command ID; re-claim occurs if that sibling closes.
+        }
     }
 }
 
@@ -991,15 +923,14 @@ function renderStatusBar(state) {
     const refs = state.windowSurfaceRefs;
     const summaryNode = refs?.statusSummary ?? state.statusNode;
     if (summaryNode) {
-        const focusedPaneId = state.workspace.focusedPaneId;
-        const paneState = state.panes[focusedPaneId];
+        const paneState = state.pane;
         const itemCount = paneState.visibleRows.length;
         const selectedCount = paneState.selection.selectedIds.size;
         const modeTag = state.capabilities.mode === "system" ? "System" : "Vault";
         if (selectedCount === 0) {
             summaryNode.textContent = `Files (${modeTag}): ${itemCount} items`;
         } else {
-            const selectedEntries = getSelectedEntries(state, focusedPaneId);
+            const selectedEntries = getSelectedEntries(state);
             const summary = computeSelectionByteSummary(selectedEntries);
             summaryNode.textContent =
                 summary.fileCount > 0
@@ -1036,57 +967,6 @@ function resolveMatchedOpenWithApps(paneState, selectedEntries) {
 }
 
 /**
- * Synchronizes `windowShell` title, subtitle, badge, and structured header actions with deduplication.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
- */
-function syncWindowShellHeader(state, controller) {
-    const windowShell = state.windowShell;
-    const refs = state.windowSurfaceRefs;
-    if (!windowShell || !refs) {
-        return;
-    }
-    const activeTab = getActiveTab(state.workspace, state.workspace.focusedPaneId);
-    const subtitle = activeTab
-        ? activeTab.location.kind === "directory"
-            ? getLocationPath(activeTab.location) || state.capabilities.homeLabel
-            : activeTab.location.title
-        : state.capabilities.homeLabel;
-    const badgeText = state.capabilities.mode === "vault" ? "Vault" : null;
-    const signature = `${subtitle}|${badgeText ?? ""}|${state.workspace.split}|${state.config.showHidden}`;
-    if (refs.lastHeaderSignature === signature) {
-        return;
-    }
-    refs.lastHeaderSignature = signature;
-    void Promise.resolve(windowShell.setTitle?.("Stratomicon files")).catch(() => {});
-    void Promise.resolve(windowShell.setSubtitle?.(subtitle)).catch(() => {});
-    void Promise.resolve(windowShell.setHeaderBadge?.(badgeText, "info")).catch(() => {});
-    void Promise.resolve(
-        windowShell.setHeaderActions?.([
-            {
-                icon: "split-vertical",
-                id: `${PLUGIN_ID}-split`,
-                onClick: () => void controller.actions.menuActions.toggleSplit(),
-                pressed: state.workspace.split,
-                title: state.workspace.split ? "Close split pane (Ctrl+\\)" : "Split vertically (Ctrl+\\)",
-            },
-            {
-                icon: "plus",
-                id: `${PLUGIN_ID}-new-tab`,
-                onClick: () => void controller.actions.menuActions.newTab(state.workspace.focusedPaneId),
-                title: "New tab (Ctrl+T)",
-            },
-            {
-                icon: "help",
-                id: `${PLUGIN_ID}-shortcuts`,
-                onClick: () => controller.actions.openShortcutsModal(),
-                title: "Keyboard shortcuts (?)",
-            },
-        ])
-    ).catch(() => {});
-}
-
-/**
  * Wraps a surface unmount callback so it runs at most once and cleans up automatically on `dispose()`.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {() => void} cleanup Surface cleanup callback.
@@ -1112,10 +992,12 @@ function trackMountCleanup(state, cleanup) {
  *   documentObject: Document,
  *   dragController: UiPointerDragController,
  *   globalObject: Record<string, any>,
+ *   pluginId?: string,
  *   renderChromeOnly: () => void,
- *   renderPaneOnly: (paneId: ViewportPaneId) => void,
+ *   renderPaneOnly: () => void,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ *   transferDrag?: import("./file_browser_transfer_drag.js").ExplorerTransferDragController | null,
  *   windowContext: Readonly<WindowMountContext>,
  * }} WindowSurfaceMountDeps
  */
@@ -1123,15 +1005,11 @@ function trackMountCleanup(state, cleanup) {
 /**
  * @typedef {{
  *   lastHeaderSignature: string,
- *   leftSlot: HTMLElement,
- *   rightSlot: HTMLElement,
+ *   paneHost: HTMLElement,
  *   root: HTMLElement,
- *   splitGutter: HTMLElement,
- *   splitShell: HTMLElement,
  *   statusBar: HTMLElement,
  *   statusFeedback: HTMLElement,
  *   statusSummary: HTMLElement,
  *   statusUndoButton: HTMLButtonElement,
- *   syncSplitLayout: () => void,
  * }} WindowSurfaceRefs
  */

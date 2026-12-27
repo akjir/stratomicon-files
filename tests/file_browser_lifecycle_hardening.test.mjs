@@ -19,42 +19,22 @@ async function flushImmediate() {
     }
 }
 
-function getPane(harness, paneId) {
-    return harness.getPaneRoot(paneId);
+function getPane(harness, windowId = null) {
+    return harness.getPaneRoot(windowId === "left" ? null : windowId);
 }
 
-function isSplitActive(harness) {
-    const splitShell = harness.getWindowContainer()?.querySelector('[data-sf-split-shell="true"]');
-    return Boolean(splitShell?.classList.contains("sf-split-active")) && harness.getPaneRoot("right") !== null;
-}
-
-function getStatusSummaryText(harness) {
-    return harness.getWindowContainer()?.querySelector('[data-sf-status-summary="true"]')?.textContent ?? "";
-}
-
-function getPaneTabs(harness, paneId) {
-    const pane = harness.getPaneRoot(paneId);
-    if (!pane) {
-        return { activeTabId: null, tabs: [] };
+function getCurrentTitle(harness, windowId = null) {
+    const resolvedId = windowId === "left" ? null : windowId;
+    const crumbs = getPane(harness, resolvedId)?.querySelectorAll(".sf-crumb") ?? [];
+    if (crumbs.length > 0) {
+        return crumbs[crumbs.length - 1].textContent;
     }
-    const items = pane.querySelectorAll("[data-sf-tab-id]");
-    let activeTabId = null;
-    const tabs = items.map((el) => {
-        const id = el.getAttribute("data-sf-tab-id");
-        const selectBtn = el.querySelector("[data-sf-tab-select]");
-        const closeBtn = el.querySelector("[data-sf-tab-close]");
-        if (el.classList.contains("sf-tab-active") || el.getAttribute("aria-selected") === "true") {
-            activeTabId = id;
-        }
-        return {
-            closeBtn,
-            el,
-            id,
-            selectBtn,
-            title: selectBtn?.textContent ?? "",
-        };
-    });
-    return { activeTabId, tabs };
+    return harness.getHeaderState(resolvedId)?.subtitle ?? "";
+}
+
+function getStatusSummaryText(harness, windowId = null) {
+    const resolvedId = windowId === "left" ? null : windowId;
+    return harness.getWindowContainer(resolvedId)?.querySelector('[data-sf-status-summary="true"]')?.textContent ?? "";
 }
 
 function getContextMenuButtons(harness) {
@@ -487,7 +467,7 @@ test("core:vault:closed preserves System-FS views and cleanly resets Vault state
     handle.dispose();
 });
 
-test("failed navigation rolls back tab location, breadcrumbs, and rows; watch and split races stay clean", async () => {
+test("failed navigation rolls back location, breadcrumbs, and rows; watch and multi-window races stay clean", async () => {
     const unwatchGate = makeDeferred();
     let holdUnwatch = false;
     const sys = createSystemHarness({
@@ -504,7 +484,7 @@ test("failed navigation rolls back tab location, breadcrumbs, and rows; watch an
 
     // 1. Navigate to missing folder via Ctrl+L -> must roll back to /home/stefan and keep UI consistent.
     sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const addressInput = getPane(sys.harness, "left").querySelector('[data-sf-address-input="left"]');
+    const addressInput = getPane(sys.harness, "left").querySelector('[data-sf-address-input="main"]');
     addressInput.value = "/home/stefan/does-not-exist";
     addressInput.dispatchEvent({ key: "Enter", type: "keydown" });
     await flushMicrotasks();
@@ -522,7 +502,7 @@ test("failed navigation rolls back tab location, breadcrumbs, and rows; watch an
     assert.equal(
         addressInput.value,
         "/home/stefan",
-        "rolled-back tab.location must remain /home/stefan after failed navigation"
+        "rolled-back location must remain /home/stefan after failed navigation"
     );
     addressInput.dispatchEvent({ key: "Escape", type: "keydown" });
 
@@ -547,32 +527,29 @@ test("failed navigation rolls back tab location, breadcrumbs, and rows; watch an
         "superseded epoch must not call watchDirectory after unwatchDirectory resolves"
     );
 
-    // 3. Opening split via Ctrl+\ mounts right pane, and dispose() cancels both panes' watches concurrently.
-    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
+    // 3. Mounting a second sibling window watches both windows, and dispose() cancels both watches concurrently.
+    sys.harness.mountWindow();
     await flushMicrotasks();
-    assert.equal(isSplitActive(sys.harness), true);
+    assert.equal(sys.harness.getMountedWindows().length, 2);
 
     const unwatchesBeforeDispose = sys.unwatchCalls.length;
     handle.dispose();
     await flushMicrotasks();
     assert.ok(
         sys.unwatchCalls.length >= unwatchesBeforeDispose + 2,
-        "dispose must unwatch both left and right panes"
+        "dispose must unwatch all mounted sibling windows"
     );
 });
 
-test("startSplit opens once without re-opening after manual close, and background core events defer while hidden", async () => {
+test("legacy start_split config stays ignored and background core events defer while hidden", async () => {
     const sys = createSystemHarness({
         initialConfig: { start_split: true },
     });
     const handle = await activate(sys.harness.context);
     sys.harness.mountWindow();
     await flushMicrotasks();
-    assert.equal(isSplitActive(sys.harness), true, "start_split opens dual-pane on first mount");
-
-    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
-    await flushMicrotasks();
-    assert.equal(isSplitActive(sys.harness), false);
+    assert.equal(sys.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]'), null);
+    assert.equal(sys.harness.getWindowContainer().querySelector(".sf-tabbar"), null);
 
     // Hide document (workspace switch / background) -> core events defer without RPCs.
     sys.harness.context.documentObject.visibilityState = "hidden";
@@ -588,15 +565,11 @@ test("startSplit opens once without re-opening after manual close, and backgroun
         "background core:* events must not run directory RPCs while window document is hidden"
     );
 
-    // Returning to visible refreshes deferred dirty state while keeping manual split close respected.
+    // Returning to visible refreshes deferred dirty state cleanly without split chrome.
     sys.harness.context.documentObject.visibilityState = "visible";
     sys.harness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
     await flushMicrotasks();
-    assert.equal(
-        isSplitActive(sys.harness),
-        false,
-        "manual split close must stay respected across visibility transitions"
-    );
+    assert.equal(sys.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]'), null);
     assert.ok(
         sys.listDirCalls.length > listCallsWhileHiddenBefore,
         "deferred dirty state must refresh when window returns to visible"
@@ -652,7 +625,7 @@ test("expanded inline tree children re-sort on Settings sort change and do not l
     sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "1", type: "keydown" });
     await flushMicrotasks();
     sys.harness.context.documentObject.dispatchEvent({ key: "/", type: "keydown" });
-    const searchInput = getPane(sys.harness, "left").querySelector('[data-sf-search-input="left"]');
+    const searchInput = getPane(sys.harness, "left").querySelector('[data-sf-search-input="main"]');
     searchInput.value = "   ";
     searchInput.dispatchEvent({ type: "input" });
     await new Promise((resolve) => setTimeout(resolve, 110));
@@ -712,7 +685,7 @@ test("shortcut guards protect focused buttons, selects, and Trash pinning; addre
     );
 
     sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const addressInput = getPane(sys.harness, "left").querySelector('[data-sf-address-input="left"]');
+    const addressInput = getPane(sys.harness, "left").querySelector('[data-sf-address-input="main"]');
     const rowNodeBeforeBlur = getPane(sys.harness, "left").querySelector(
         '[data-sf-entry-path="/home/stefan/alpha.txt"]'
     );
@@ -920,40 +893,25 @@ test("resolveExplorerDropTarget ignores 0x0 hidden rects, omits body scrollConta
             pathSeparator: "/",
         },
         leftRefs: null,
-        panes: {
-            left: {
-                refs: { body, contentHost: body, root },
-                visibleRows: [
-                    { entry: { isDir: true, path: "/home/stefan/docs" } },
-                ],
+        navigation: {
+            location: {
+                data: { path: "/home/stefan" },
+                icon: null,
+                key: "/home/stefan",
+                kind: "directory",
+                title: "Home",
+                tooltip: "/home/stefan",
             },
-            right: { refs: null, visibleRows: [] },
+        },
+        pane: {
+            refs: { body, contentHost: body, root },
+            visibleRows: [
+                { entry: { isDir: true, path: "/home/stefan/docs" } },
+            ],
         },
         ui: STRATOMICON_UI,
-        workspace: {
-            panes: {
-                left: {
-                    activeTabId: "t1",
-                    tabs: [
-                        {
-                            id: "t1",
-                            location: {
-                                data: { path: "/home/stefan" },
-                                icon: null,
-                                key: "/home/stefan",
-                                kind: "directory",
-                                title: "Home",
-                                tooltip: "/home/stefan",
-                            },
-                        },
-                    ],
-                },
-                right: { activeTabId: null, tabs: [] },
-            },
-            split: false,
-        },
     };
-    const session = { items: ["/home/stefan/docs"], mode: "move", sourceZone: "left" };
+    const session = { items: ["/home/stefan/docs"], mode: "move", sourceZone: "main" };
 
     assert.equal(resolveExplorerDropTarget(state, 0, 0, session), null);
 
@@ -964,24 +922,24 @@ test("resolveExplorerDropTarget ignores 0x0 hidden rects, omits body scrollConta
 
     state.capabilities.mode = "vault";
     state.capabilities.canMoveFolder = false;
-    state.panes.left.visibleRows = [{ entry: { isDir: true, path: "docs" } }];
+    state.pane.visibleRows = [{ entry: { isDir: true, path: "docs" } }];
     visibleCrumb.setAttribute("data-sf-drop-dir", "");
     assert.equal(
-        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "copy", sourceZone: "left" }),
+        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "copy", sourceZone: "main" }),
         null,
         "Vault copy drag containing a folder must not advertise directory drop target"
     );
     assert.equal(
-        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "move", sourceZone: "left" }),
+        resolveExplorerDropTarget(state, 30, 12, { items: ["docs"], mode: "move", sourceZone: "main" }),
         null,
         "Vault move drag containing a folder without canMoveFolder must not advertise directory drop target"
     );
 });
 
-test("in-window tab context menus, split/tab handlers, split gutter keyboard resize, and out-of-order drawer remount cleanup work cleanly", async () => {
+test("out-of-order drawer remount cleanup, toolbar New window, and folder Open in new window work cleanly", async () => {
     const sys = createSystemHarness();
     const handle = await activate(sys.harness.context);
-    sys.harness.mountWindow();
+    const { windowId: win1 } = sys.harness.mountWindow();
     await flushMicrotasks();
 
     // 1. Out-of-order drawer remount: mounting replacement Left drawer then invoking old cleanup must NOT wipe new mount.
@@ -992,83 +950,32 @@ test("in-window tab context menus, split/tab handlers, split gutter keyboard res
     firstLeftCleanup();
     assert.ok(secondLeftHost.textContent.includes("Home"), "stale unmount callback must not clobber active drawer mount");
 
-    // 2. Open a second tab via Ctrl+T, activate first tab, open tab context menu, test Split right, Move, Close other tabs, Close pane.
-    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
+    // 2. Single-view window omits tabbar and split gutter; toolbar New window spawns an independent sibling window.
+    assert.equal(sys.harness.getWindowContainer(win1).querySelector(".sf-tabbar"), null);
+    assert.equal(sys.harness.getWindowContainer(win1).querySelector('[data-sf-split-gutter="true"]'), null);
+    const newWinBtn = getPane(sys.harness, win1).querySelector('[data-sf-new-window="main"]');
+    assert.ok(newWinBtn);
+    newWinBtn.click();
     await flushMicrotasks();
-    let leftTabs = getPaneTabs(sys.harness, "left");
-    assert.equal(leftTabs.tabs.length, 2);
-    const firstTabId = leftTabs.tabs[0].id;
-    const secondTabId = leftTabs.tabs[1].id;
+    assert.equal(sys.harness.getMountedWindows().length, 2);
 
-    leftTabs.tabs[0].selectBtn.click();
+    // 3. Folder context menu Open in new window spawns a window directly at that folder, and closing one preserves siblings.
+    const projectsRow = getPane(sys.harness, win1).querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    assert.ok(projectsRow);
+    projectsRow.dispatchEvent({ clientX: 40, clientY: 40, type: "contextmenu" });
+    const openNewWinItem = findContextMenuButton(sys.harness, "Open in new window");
+    assert.ok(openNewWinItem, "folder context menu must expose Open in new window");
+    openNewWinItem.click();
     await flushMicrotasks();
-    assert.equal(getPaneTabs(sys.harness, "left").activeTabId, firstTabId);
+    assert.equal(sys.harness.getMountedWindows().length, 3);
+    const win3Id = sys.harness.getMountedWindows()[2].windowId;
+    assert.equal(getCurrentTitle(sys.harness, win3Id), "projects");
 
-    // Tab context menu calls preventDefault() and exposes Split right + Close other tabs.
-    let prevented = false;
-    getPane(sys.harness, "left")
-        .querySelector(`[data-sf-tab-id="${secondTabId}"]`)
-        .dispatchEvent({
-            clientX: 40,
-            clientY: 10,
-            preventDefault() {
-                prevented = true;
-            },
-            type: "contextmenu",
-        });
-    assert.equal(prevented, true, "openTabContextMenu must call event.preventDefault()");
-    const splitRightItem = findContextMenuButton(sys.harness, "Split right");
-    assert.ok(splitRightItem);
-    splitRightItem.click();
+    const win2Id = sys.harness.getMountedWindows()[1].windowId;
+    sys.harness.unmountWindow(win2Id);
     await flushMicrotasks();
-    assert.equal(isSplitActive(sys.harness), true);
-
-    // Keyboard resize on in-window split gutter adjusts ratio cleanly without bubbling ArrowLeft to pane goUp.
-    const gutter = sys.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]');
-    assert.ok(gutter);
-    gutter.dispatchEvent({ key: "ArrowLeft", type: "keydown" });
-    assert.equal(gutter.getAttribute("aria-valuenow"), "45");
-    gutter.dispatchEvent({ key: "Home", type: "keydown" });
-    assert.equal(gutter.getAttribute("aria-valuenow"), "20");
-    gutter.dispatchEvent({ key: "End", type: "keydown" });
-    assert.equal(gutter.getAttribute("aria-valuenow"), "80");
-
-    // Move firstTabId from left to right pane via tab menu, then close other tabs and close right pane.
-    getPane(sys.harness, "left")
-        .querySelector(`[data-sf-tab-id="${firstTabId}"]`)
-        .dispatchEvent({ clientX: 40, clientY: 10, type: "contextmenu" });
-    const moveRightItem = findContextMenuButton(sys.harness, "Move to right pane");
-    assert.ok(moveRightItem);
-    moveRightItem.click();
-    await flushMicrotasks();
-    assert.equal(getPaneTabs(sys.harness, "right").tabs.length, 2);
-
-    const keptRightId = getPaneTabs(sys.harness, "right").tabs[0].id;
-    getPane(sys.harness, "right")
-        .querySelector(`[data-sf-tab-id="${keptRightId}"]`)
-        .dispatchEvent({ clientX: 50, clientY: 10, type: "contextmenu" });
-    const closeOthersItem = findContextMenuButton(sys.harness, "Close other tabs");
-    assert.ok(closeOthersItem);
-    closeOthersItem.click();
-    await flushMicrotasks();
-    assert.equal(getPaneTabs(sys.harness, "right").tabs.length, 1);
-
-    getPane(sys.harness, "right")
-        .querySelector(`[data-sf-tab-id="${keptRightId}"]`)
-        .dispatchEvent({ clientX: 50, clientY: 10, type: "contextmenu" });
-    const closePaneItem = findContextMenuButton(sys.harness, "Close pane");
-    assert.ok(closePaneItem);
-    closePaneItem.click();
-    await flushMicrotasks();
-    assert.equal(isSplitActive(sys.harness), false);
-
-    // 3. Close tab via Ctrl+W when 2 tabs exist.
-    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
-    await flushMicrotasks();
-    assert.equal(getPaneTabs(sys.harness, "left").tabs.length, 2);
-    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "w", type: "keydown" });
-    await flushMicrotasks();
-    assert.equal(getPaneTabs(sys.harness, "left").tabs.length, 1);
+    assert.equal(sys.harness.getMountedWindows().length, 2);
+    assert.equal(getCurrentTitle(sys.harness, win3Id), "projects");
 
     secondLeftCleanup();
     handle.dispose();
@@ -1122,7 +1029,7 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
         assert.equal(sys.harness.configStore.has("hidden_places"), false);
     }
 
-    // Exercise Settings controls: viewMode, foldersFirst, hidden, startSplit, and Open Stratomicon files button.
+    // Exercise Settings controls: viewMode, foldersFirst, hidden (no startSplit), and Open Stratomicon files button.
     const viewSelect = settingsHost.querySelector("[data-sf-settings-view]");
     assert.equal(viewSelect.classList.contains("skit-select"), true);
     viewSelect.value = "grid";
@@ -1137,16 +1044,11 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     assert.equal(hiddenToggle.getAttribute("aria-checked"), "false");
     hiddenToggle.click();
     assert.equal(hiddenToggle.getAttribute("aria-checked"), "true");
-    const startSplitToggle = settingsHost.querySelector("[data-sf-settings-split]");
-    assert.equal(startSplitToggle.getAttribute("role"), "switch");
-    assert.equal(startSplitToggle.getAttribute("aria-checked"), "false");
-    startSplitToggle.click();
-    assert.equal(startSplitToggle.getAttribute("aria-checked"), "true");
+    assert.equal(settingsHost.querySelector("[data-sf-settings-split]"), null, "removed split toggle must not render");
     await flushMicrotasks();
     assert.equal(sys.harness.configStore.get("view_mode"), "grid");
     assert.equal(sys.harness.configStore.get("folders_first"), false);
     assert.equal(sys.harness.configStore.get("show_hidden"), true);
-    assert.equal(sys.harness.configStore.get("start_split"), true);
 
     const openFilesBtn = settingsHost.querySelector('[data-sf-settings-open-files="true"]');
     assert.ok(openFilesBtn, "Settings card must render Open Stratomicon files launch button");
@@ -1154,6 +1056,11 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     await flushMicrotasks();
     assert.equal(sys.harness.getSettingsClosedCount(), 1);
     assert.deepEqual(sys.harness.spawnedWindows, [{ spawnOptions: {}, typeId: "stratomicon-files:files-browser" }]);
+    const spawnedExtraWindow = sys.harness.getMountedWindows()[1];
+    if (spawnedExtraWindow) {
+        sys.harness.unmountWindow(spawnedExtraWindow.windowId);
+        await flushMicrotasks();
+    }
 
     // Toggle executable via file context menu on Linux.
     const alphaTile = getPane(sys.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
@@ -1168,7 +1075,7 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     // Trailing-slash address bar submit matches normalized current path without reloading.
     const listCountBeforeAddress = sys.listDirCalls.length;
     sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const addressInput = getPane(sys.harness, "left").querySelector('[data-sf-address-input="left"]');
+    const addressInput = getPane(sys.harness, "left").querySelector('[data-sf-address-input="main"]');
     addressInput.value = "/home/stefan/";
     addressInput.dispatchEvent({ key: "Enter", type: "keydown" });
     await flushMicrotasks();
@@ -1179,7 +1086,7 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     );
 
     // Targeted core:fs:changed watch event refreshes the matching watched pane.
-    const activeWatchId = sys.watchCalls[sys.watchCalls.length - 1].watchId;
+    const activeWatchId = sys.watchCalls[0].watchId;
     const listCountBeforeFsEvent = sys.listDirCalls.length;
     sys.harness.emitEvent("core:fs:changed", { event: { watchId: activeWatchId } });
     await new Promise((resolve) => setTimeout(resolve, 90));
@@ -1217,7 +1124,7 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     assert.equal(sys.listDirCalls.length, listCountAtDispose);
 });
 
-test("resolveExplorerDropTarget matches Sidebar Trash, Sidebar Places, opposite pane body, and clips scrolled-off external drops", async () => {
+test("resolveExplorerDropTarget matches Sidebar Trash, Sidebar Places, cross-window pane body, and clips scrolled-off external drops", async () => {
     const sys = createSystemHarness();
     const handle = await activate(sys.harness.context);
     sys.harness.mountWindow();
@@ -1255,7 +1162,10 @@ test("resolveExplorerDropTarget matches Sidebar Trash, Sidebar Places, opposite 
     await flushMicrotasks();
     assert.equal(sys.copyCalls[1].targetDir, "/home/stefan/projects");
 
-    // Verify Sidebar Trash & Opposite pane body resolution directly via resolveExplorerDropTarget.
+    // Verify Sidebar Trash, Sidebar Places, and pane folder row resolution directly via resolveExplorerDropTarget.
+    const currentProjRow = getPane(sys.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    assert.ok(currentProjRow);
+    currentProjRow._rect = { bottom: 130, height: 30, left: 10, right: 380, top: 100, width: 370 };
     const trashEl = leftDrawer.querySelector("[data-sf-drop-trash]");
     trashEl._rect = { bottom: 260, height: 28, left: 0, right: 180, top: 232, width: 180 };
     const placeEl = leftDrawer.querySelector('[data-sf-place-path="/home/stefan/Documents"]');
@@ -1273,56 +1183,26 @@ test("resolveExplorerDropTarget matches Sidebar Trash, Sidebar Places, opposite 
             placesList: placeEl.parentNode,
             viewsList: trashEl.parentNode,
         },
-        panes: {
-            left: { refs: null, visibleRows: [{ entry: { isDir: false, path: "/home/stefan/alpha.txt" } }] },
-            right: {
-                refs: { body, contentHost: body, root: getPane(sys.harness, "left") },
-                visibleRows: [],
+        navigation: {
+            location: {
+                data: { path: "/home/stefan/projects" },
+                icon: null,
+                key: "/home/stefan/projects",
+                kind: "directory",
+                title: "projects",
+                tooltip: "/home/stefan/projects",
             },
+        },
+        pane: {
+            refs: { body, contentHost: body, root: getPane(sys.harness, "left") },
+            visibleRows: [{ entry: { isDir: false, path: "/home/stefan/alpha.txt" } }],
         },
         ui: STRATOMICON_UI,
-        workspace: {
-            panes: {
-                left: {
-                    activeTabId: "l1",
-                    tabs: [
-                        {
-                            id: "l1",
-                            location: {
-                                data: { path: "/home/stefan" },
-                                icon: null,
-                                key: "/home/stefan",
-                                kind: "directory",
-                                title: "~",
-                                tooltip: "/home/stefan",
-                            },
-                        },
-                    ],
-                },
-                right: {
-                    activeTabId: "r1",
-                    tabs: [
-                        {
-                            id: "r1",
-                            location: {
-                                data: { path: "/home/stefan/projects" },
-                                icon: null,
-                                key: "/home/stefan/projects",
-                                kind: "directory",
-                                title: "projects",
-                                tooltip: "/home/stefan/projects",
-                            },
-                        },
-                    ],
-                },
-            },
-            split: true,
-        },
     };
-    const fileSession = { items: ["/home/stefan/alpha.txt"], mode: "move", sourceZone: "left" };
+    const fileSession = { items: ["/home/stefan/alpha.txt"], mode: "move", sourceZone: "main" };
     assert.equal(resolveExplorerDropTarget(mockState, 50, 245, fileSession)?.target.kind, "trash");
     assert.equal(resolveExplorerDropTarget(mockState, 50, 85, fileSession)?.target.path, "/home/stefan/Documents");
-    assert.equal(resolveExplorerDropTarget(mockState, 200, 200, fileSession)?.target.path, "/home/stefan/projects");
+    assert.equal(resolveExplorerDropTarget(mockState, 50, 115, fileSession)?.target.path, "/home/stefan/projects");
 
     handle.dispose();
 });
@@ -1499,7 +1379,7 @@ test("address bar Tab and Shift+Tab complete LCP, cycle directories, append sing
 
     // Open address editor and complete longest common prefix across multiple directories.
     documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const addressInput = getPane(system.harness, "left").querySelector('[data-sf-address-input="left"]');
+    const addressInput = getPane(system.harness, "left").querySelector('[data-sf-address-input="main"]');
     assert.ok(addressInput);
     addressInput.value = "/home/stefan/pro";
     addressInput.dispatchEvent({ type: "input" });
@@ -1597,14 +1477,16 @@ test("dragging folders onto PINNED pins them, files do not pin, and sidebar pin 
     const system = createSystemHarness({ entriesByDir });
     const handle = await activate(system.harness.context);
     const documentObject = system.harness.context.documentObject;
-    system.harness.mountWindow();
+    const { windowId: winId } = system.harness.mountWindow();
     await flushMicrotasks();
 
-    const leftDrawer = system.harness.getDrawerHost("left");
+    const leftDrawer = system.harness.getDrawerHost("left", winId);
+    const leftPanel = leftDrawer.querySelector(".sf-left-panel");
     const pinnedHeading = leftDrawer.querySelector("[data-sf-pinned-heading]");
     const pinnedList = leftDrawer.querySelector("[data-sf-pinned-list]");
     const trashButton = leftDrawer.querySelector("[data-sf-drop-trash]");
     assert.ok(pinnedHeading && pinnedList && trashButton);
+    leftPanel?.setBoundingRect({ bottom: 400, height: 400, left: 0, right: 180, top: 0, width: 180 });
     pinnedHeading.setBoundingRect({ bottom: 124, height: 24, left: 0, right: 180, top: 100, width: 180 });
     pinnedList.setBoundingRect({ bottom: 220, height: 96, left: 0, right: 180, top: 124, width: 180 });
     trashButton.setBoundingRect({ bottom: 288, height: 28, left: 0, right: 180, top: 260, width: 180 });
@@ -1621,10 +1503,21 @@ test("dragging folders onto PINNED pins them, files do not pin, and sidebar pin 
         documentObject.dispatchEvent({ clientX: endX, clientY: endY, pointerId, type: "pointerup" });
     };
 
+    const dragEntryTransfer = async (sourceElement, startX, startY, endX, endY, pointerId) => {
+        sourceElement.dispatchEvent({
+            button: 0,
+            clientX: startX,
+            clientY: startY,
+            pointerId,
+            type: "pointerdown",
+        });
+        return await system.harness.dropTransfer(winId, { localX: endX, localY: endY });
+    };
+
     // 1. Dragging a regular file onto empty PINNED list does NOT pin it.
-    const alphaRow = getPane(system.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    const alphaRow = getPane(system.harness, winId).querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
     assert.ok(alphaRow);
-    dragPointer(alphaRow, 360, 190, 50, 160, 9);
+    await dragEntryTransfer(alphaRow, 360, 190, 50, 160, 9);
     await flushMicrotasks();
     assert.equal(
         system.harness.configStore.has("pinned_paths"),
@@ -1633,9 +1526,9 @@ test("dragging folders onto PINNED pins them, files do not pin, and sidebar pin 
     );
 
     // 2. Dragging a folder onto PINNED pins it and persists pinned_paths.
-    const projectsRow = getPane(system.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    const projectsRow = getPane(system.harness, winId).querySelector('[data-sf-entry-path="/home/stefan/projects"]');
     assert.ok(projectsRow);
-    dragPointer(projectsRow, 360, 150, 50, 112, 10);
+    await dragEntryTransfer(projectsRow, 360, 150, 50, 112, 10);
     await flushMicrotasks();
     assert.deepEqual(
         system.harness.configStore.get("pinned_paths"),
@@ -1645,7 +1538,7 @@ test("dragging folders onto PINNED pins them, files do not pin, and sidebar pin 
     assert.ok(leftDrawer.querySelector('[data-sf-pinned-path="/home/stefan/projects"]'));
 
     // 3. Dragging a regular file onto PINNED heading also does NOT pin it.
-    dragPointer(alphaRow, 360, 190, 50, 112, 11);
+    await dragEntryTransfer(alphaRow, 360, 190, 50, 112, 11);
     await flushMicrotasks();
     assert.deepEqual(
         system.harness.configStore.get("pinned_paths"),
@@ -1654,12 +1547,12 @@ test("dragging folders onto PINNED pins them, files do not pin, and sidebar pin 
     );
 
     // 4. Pin two more folders so we can test drag-reorder within pinnedList.
-    const musicRow = getPane(system.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/music"]');
-    const videosRow = getPane(system.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/videos"]');
+    const musicRow = getPane(system.harness, winId).querySelector('[data-sf-entry-path="/home/stefan/music"]');
+    const videosRow = getPane(system.harness, winId).querySelector('[data-sf-entry-path="/home/stefan/videos"]');
     assert.ok(musicRow && videosRow);
-    dragPointer(musicRow, 360, 170, 50, 112, 12);
+    await dragEntryTransfer(musicRow, 360, 170, 50, 112, 12);
     await flushMicrotasks();
-    dragPointer(videosRow, 360, 210, 50, 112, 13);
+    await dragEntryTransfer(videosRow, 360, 210, 50, 112, 13);
     await flushMicrotasks();
     assert.deepEqual(system.harness.configStore.get("pinned_paths"), [
         "/home/stefan/projects",
@@ -1727,7 +1620,7 @@ test("dragging folders onto PINNED pins them, files do not pin, and sidebar pin 
     handle.dispose();
 });
 
-test("optional legacy session persistence saves debounced paths/split, restores valid sessions with safe fallbacks, and clears keys when disabled", async (testContext) => {
+test("optional legacy session persistence saves debounced path, restores valid sessions with safe fallbacks, and clears keys when disabled", async (testContext) => {
     testContext.mock.timers.enable({ apis: ["setTimeout"] });
 
     const buildEntries = () =>
@@ -1750,7 +1643,7 @@ test("optional legacy session persistence saves debounced paths/split, restores 
             ],
         ]);
 
-    // 1. Enable Restore last session in Settings -> debounced save on navigation and split toggle -> OFF clears keys.
+    // 1. Enable Restore last session in Settings -> debounced save on navigation -> OFF clears session_path.
     const first = createSystemHarness({ entriesByDir: buildEntries() });
     const firstHandle = await activate(first.harness.context);
     const documentObject = first.harness.context.documentObject;
@@ -1766,7 +1659,7 @@ test("optional legacy session persistence saves debounced paths/split, restores 
     assert.equal(first.harness.configStore.get("restore_session"), true);
     assert.equal(restoreToggle.getAttribute("aria-checked"), "true");
 
-    // Navigate left pane into projects and confirm debounce waits 250ms before persisting.
+    // Navigate into projects and confirm debounce waits 250ms before persisting.
     const projectsRow = getPane(first.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects"]');
     assert.ok(projectsRow);
     projectsRow.dispatchEvent({ type: "dblclick" });
@@ -1774,78 +1667,54 @@ test("optional legacy session persistence saves debounced paths/split, restores 
     testContext.mock.timers.tick(200);
     await flushImmediate();
     assert.notEqual(
-        first.harness.configStore.get("session_left_path"),
+        first.harness.configStore.get("session_path"),
         "/home/stefan/projects",
-        "session_left_path persistence must be debounced"
+        "session_path persistence must be debounced"
     );
     testContext.mock.timers.tick(60);
     await flushImmediate();
-    assert.equal(first.harness.configStore.get("session_left_path"), "/home/stefan/projects");
+    assert.equal(first.harness.configStore.get("session_path"), "/home/stefan/projects");
 
-    // Toggle vertical split and navigate right pane to /home/stefan/Documents.
-    documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
-    await flushImmediate();
-    documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const rightAddress = getPane(first.harness, "right").querySelector('[data-sf-address-input="right"]');
-    assert.ok(rightAddress);
-    rightAddress.value = "/home/stefan/Documents";
-    rightAddress.dispatchEvent({ key: "Enter", type: "keydown" });
-    await flushImmediate();
-    testContext.mock.timers.tick(260);
-    await flushImmediate();
-    assert.equal(first.harness.configStore.get("session_split"), true);
-    assert.equal(first.harness.configStore.get("session_left_path"), "/home/stefan/projects");
-    assert.equal(first.harness.configStore.get("session_right_path"), "/home/stefan/Documents");
-
-    // Turning Restore last session OFF clears session_left_path, session_right_path, and sets session_split to false.
+    // Turning Restore last session OFF clears session_path.
     restoreToggle.click();
     await flushImmediate();
     assert.equal(first.harness.configStore.get("restore_session"), false);
-    assert.equal(first.harness.configStore.has("session_left_path"), false);
-    assert.equal(first.harness.configStore.has("session_right_path"), false);
-    assert.equal(first.harness.configStore.get("session_split"), false);
+    assert.equal(first.harness.configStore.has("session_path"), false);
 
     // Subsequent navigation must not re-persist session paths while disabled.
     documentObject.dispatchEvent({ altKey: true, key: "Home", type: "keydown" });
     await flushImmediate();
     testContext.mock.timers.tick(300);
     await flushImmediate();
-    assert.equal(first.harness.configStore.has("session_left_path"), false);
+    assert.equal(first.harness.configStore.has("session_path"), false);
     firstHandle.dispose();
 
-    // 2. Re-activating with restore_session: true restores valid left and split right folders.
+    // 2. Re-activating with restore_session: true restores valid saved folder.
     const restored = createSystemHarness({
         entriesByDir: buildEntries(),
         initialConfig: {
             restore_session: true,
-            session_left_path: "/home/stefan/projects",
-            session_right_path: "/home/stefan/Documents",
-            session_split: true,
+            session_path: "/home/stefan/projects",
         },
     });
     const restoredHandle = await activate(restored.harness.context);
     restored.harness.mountWindow();
     await flushImmediate();
-    assert.equal(isSplitActive(restored.harness), true, "saved session_split must restore split pane");
     assert.ok(getPane(restored.harness, "left").textContent.includes("zebra.txt"));
-    assert.ok(getPane(restored.harness, "right").textContent.includes("report.txt"));
     restoredHandle.dispose();
 
-    // 3. Missing/deleted saved paths fall back safely to home.
+    // 3. Missing/deleted saved path falls back safely to home.
     const missing = createSystemHarness({
         entriesByDir: buildEntries(),
         initialConfig: {
             restore_session: true,
-            session_left_path: "/home/stefan/deleted-folder",
-            session_right_path: "/home/stefan/also-deleted",
-            session_split: true,
+            session_path: "/home/stefan/deleted-folder",
         },
     });
     const missingHandle = await activate(missing.harness.context);
     missing.harness.mountWindow();
     await flushImmediate();
-    assert.ok(getPane(missing.harness, "left").textContent.includes("alpha.txt"), "missing saved left path must fall back to home");
-    assert.ok(getPane(missing.harness, "right").textContent.includes("alpha.txt"), "missing saved right path must fall back to home");
+    assert.ok(getPane(missing.harness, "left").textContent.includes("alpha.txt"), "missing saved path must fall back to home");
     missingHandle.dispose();
 
     // 4. Mode-mismatched saved paths safely fall back to home in both System and Vault modes.
@@ -1853,8 +1722,7 @@ test("optional legacy session persistence saves debounced paths/split, restores 
         entriesByDir: buildEntries(),
         initialConfig: {
             restore_session: true,
-            session_left_path: "vault-only/subfolder",
-            session_split: false,
+            session_path: "vault-only/subfolder",
         },
     });
     const systemMismatchHandle = await activate(systemMismatch.harness.context);
@@ -1868,14 +1736,13 @@ test("optional legacy session persistence saves debounced paths/split, restores 
         folders: ["sub"],
         initialConfig: {
             restore_session: true,
-            session_left_path: "/home/stefan/projects",
-            session_split: false,
+            session_path: "/home/stefan/projects",
         },
     });
     const vaultMismatchHandle = await activate(vaultMismatch.context);
     vaultMismatch.mountWindow();
     await flushImmediate();
-    assert.equal(getPaneTabs(vaultMismatch, "left").tabs[0].title, "Vault", "System absolute saved path in Vault mode must fall back to Vault root");
+    assert.equal(getCurrentTitle(vaultMismatch), "Vault", "System absolute saved path in Vault mode must fall back to Vault root");
     assert.ok(getPane(vaultMismatch, "left").textContent.includes("root.nom"));
     vaultMismatchHandle.dispose();
 });
@@ -2029,7 +1896,7 @@ test("trimPluginMemory and visibilitychange trim hidden subtree and Open With ca
     siblingHandle.dispose();
 });
 
-test("session persistence preserves directory across Trash/Recents, guards toggle/vault races, and prevents start_split override", async (testContext) => {
+test("session persistence preserves directory across Trash/Recents, guards toggle/vault races, and ignores stale start_split", async (testContext) => {
     testContext.mock.timers.enable({ apis: ["setTimeout"] });
 
     // 1. Visiting Trash/Recents preserves saved directory path, and OFF->ON toggle race does not wipe session.
@@ -2052,7 +1919,7 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
     await flushImmediate();
     testContext.mock.timers.tick(260);
     await flushImmediate();
-    assert.equal(system.harness.configStore.get("session_left_path"), "/home/stefan/projects");
+    assert.equal(system.harness.configStore.get("session_path"), "/home/stefan/projects");
 
     // Visit Trash and Recents for >250ms; saved directory path must remain preserved.
     leftDrawer.querySelector('[data-sf-view-kind="trash"]').click();
@@ -2060,7 +1927,7 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
     testContext.mock.timers.tick(300);
     await flushImmediate();
     assert.equal(
-        system.harness.configStore.get("session_left_path"),
+        system.harness.configStore.get("session_path"),
         "/home/stefan/projects",
         "visiting Trash must preserve the persisted last directory path"
     );
@@ -2069,7 +1936,7 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
     testContext.mock.timers.tick(300);
     await flushImmediate();
     assert.equal(
-        system.harness.configStore.get("session_left_path"),
+        system.harness.configStore.get("session_path"),
         "/home/stefan/projects",
         "visiting Recents must preserve the persisted last directory path"
     );
@@ -2094,18 +1961,17 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
     await flushImmediate();
     system.harness.context.config.setOption = originalSetOption;
     assert.equal(
-        system.harness.configStore.get("session_left_path"),
+        system.harness.configStore.get("session_path"),
         "/home/stefan/projects",
-        "stale OFF restore_session toggle must not clear re-enabled session_left_path"
+        "stale OFF restore_session toggle must not clear re-enabled session_path"
     );
     handle.dispose();
 
-    // 2. Restored single-pane session must NOT be clobbered when start_split is also true.
+    // 2. Restored session ignores legacy start_split flag and opens single-view directory cleanly.
     const singleRestored = createSystemHarness({
         initialConfig: {
             restore_session: true,
-            session_left_path: "/home/stefan/projects",
-            session_split: false,
+            session_path: "/home/stefan/projects",
             start_split: true,
         },
     });
@@ -2114,47 +1980,34 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
     singleRestored.harness.mountWindow();
     await flushImmediate();
     assert.equal(
-        isSplitActive(singleRestored.harness),
-        false,
-        "start_split must not override a restored single-pane session"
+        singleRestored.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]'),
+        null,
+        "legacy start_split must never render an internal split"
     );
     assert.ok(getPane(singleRestored.harness, "left").textContent.includes("zebra.txt"));
     singleHandle.dispose();
 
-    // 3. Vault switch invalidates an in-flight session flush paused mid-write.
+    // 3. Vault switch cancels a pending debounced session flush before it writes the old vault's path.
     const vaultHarness = createMockPluginContext({
         files: [{ documentId: "doc-1", fileName: "one.md", relativePath: "sub/one.md", sizeBytes: 10 }],
         folders: ["sub"],
         initialConfig: { restore_session: true },
     });
-    const pauseSplitWrite = makeDeferred();
-    const vaultOriginalSetOption = vaultHarness.context.config.setOption;
-    let interceptSplitOnce = true;
-    vaultHarness.context.config.setOption = async (key, value) => {
-        if (key === "session_left_path" && value === "sub" && interceptSplitOnce) {
-            interceptSplitOnce = false;
-            await pauseSplitWrite.promise;
-        }
-        return await vaultOriginalSetOption(key, value);
-    };
     const vaultHandle = await activate(vaultHarness.context);
     testContext.after(() => vaultHandle.dispose());
     vaultHarness.mountWindow();
     await flushImmediate();
     getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="sub"]').dispatchEvent({ type: "dblclick" });
     await flushImmediate();
-    vaultHarness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
-    await flushImmediate();
-    testContext.mock.timers.tick(260);
-    await flushImmediate();
+    testContext.mock.timers.tick(100);
     vaultHarness.emitEvent("core:vault:opened", { vaultPath: "/vault-two" });
     await flushImmediate();
-    pauseSplitWrite.resolve();
+    testContext.mock.timers.tick(300);
     await flushImmediate();
     assert.notEqual(
-        vaultHarness.configStore.get("session_right_path"),
+        vaultHarness.configStore.get("session_path"),
         "sub",
-        "stale session flush paused before vault switch must not write old vault paths"
+        "vault switch must cancel stale pending session flush for previous vault"
     );
     vaultHandle.dispose();
 });
@@ -2222,7 +2075,7 @@ test("pinning visible HOME folder renders in PINNED and pin-reorder toggles and 
     handle.dispose();
 });
 
-test("Vault Tab-completion commits cleanly, type-ahead resets after navigation, and split viewMode preserves sibling pane", async (testContext) => {
+test("Vault Tab-completion commits cleanly, type-ahead resets after navigation, and per-window viewMode isolates sibling windows", async (testContext) => {
     // 1. Vault single-match Tab completion ("docs/") commits cleanly on Enter.
     const vault = createMockPluginContext({
         files: [{ documentId: "doc-1", fileName: "guide.md", relativePath: "docs/guide.md", sizeBytes: 32 }],
@@ -2234,7 +2087,7 @@ test("Vault Tab-completion commits cleanly, type-ahead resets after navigation, 
     await flushMicrotasks();
 
     vault.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
-    const vaultAddress = getPane(vault, "left").querySelector('[data-sf-address-input="left"]');
+    const vaultAddress = getPane(vault, "left").querySelector('[data-sf-address-input="main"]');
     assert.ok(vaultAddress);
     vaultAddress.value = "do";
     vaultAddress.dispatchEvent({ key: "Tab", type: "keydown" });
@@ -2248,46 +2101,48 @@ test("Vault Tab-completion commits cleanly, type-ahead resets after navigation, 
     );
     vaultHandle.dispose();
 
-    // 2. Type-ahead resets on Enter navigation, and split viewMode change preserves sibling pane mode.
+    // 2. Type-ahead resets on Enter navigation, and sibling window viewMode stays independent.
     const system = createSystemHarness();
     const handle = await activate(system.harness.context);
     testContext.after(() => handle.dispose());
     const documentObject = system.harness.context.documentObject;
-    system.harness.mountWindow();
+    const { windowId: win1 } = system.harness.mountWindow();
     await flushMicrotasks();
 
     documentObject.dispatchEvent({ key: "p", type: "keydown" });
     documentObject.dispatchEvent({ key: "Enter", type: "keydown" });
     await flushMicrotasks();
-    assert.ok(getPane(system.harness, "left").textContent.includes("zebra.txt"));
+    assert.ok(getPane(system.harness, win1).textContent.includes("zebra.txt"));
 
     documentObject.dispatchEvent({ key: "z", type: "keydown" });
-    const selectedAfterJump = getPane(system.harness, "left").querySelector(".sf-item-selected");
+    const selectedAfterJump = getPane(system.harness, win1).querySelector(".sf-item-selected");
     assert.equal(
         selectedAfterJump?.getAttribute("data-sf-entry-path"),
         "/home/stefan/projects/zebra.txt",
         "type-ahead buffer must reset after Enter navigation so typing 'z' selects zebra.txt"
     );
 
-    // Open vertical split (both List), switch right pane to Grid -> left pane stays List.
-    documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
+    // Mount a sibling window (List), switch Window 2 to Grid via its Left drawer footer -> Window 1 stays List.
+    const { windowId: win2 } = system.harness.mountWindow();
     await flushMicrotasks();
-    documentObject.dispatchEvent({ ctrlKey: true, key: "2", type: "keydown" });
+    const win2ViewCycle = system.harness.getDrawerHost("left", win2).querySelector("[data-sf-footer-view-mode]");
+    assert.ok(win2ViewCycle);
+    win2ViewCycle.click();
     await flushMicrotasks();
-    assert.ok(getPane(system.harness, "right").querySelector(".sf-grid-view"), "right pane switches to Grid");
+    assert.ok(getPane(system.harness, win2).querySelector(".sf-grid-view"), "Window 2 switches to Grid");
     assert.ok(
-        getPane(system.harness, "left").querySelector(".sf-list-view"),
-        "left pane must keep List view when right pane switches to Grid"
+        getPane(system.harness, win1).querySelector(".sf-list-view"),
+        "Window 1 must keep List view when sibling Window 2 switches to Grid"
     );
     handle.dispose();
 });
 
-test("split/tab close, out-of-order drawer unmount safety, modal sidebar guards, core:vault:closed tab sync, and registration/log fault isolation", async (testContext) => {
+test("multi-window close isolation, out-of-order drawer unmount safety, modal sidebar guards, core:vault:closed sync, and registration/log fault isolation", async (testContext) => {
     const system = createSystemHarness();
     const documentObject = system.harness.context.documentObject;
     const handle = await activate(system.harness.context);
     testContext.after(() => handle.dispose());
-    system.harness.mountWindow();
+    const { windowId: win1 } = system.harness.mountWindow();
     await flushMicrotasks();
 
     const leftDrawer = system.harness.getDrawerHost("left");
@@ -2303,7 +2158,7 @@ test("split/tab close, out-of-order drawer unmount safety, modal sidebar guards,
     );
 
     // Modal guard on sidebar viewsList and footer.
-    const alphaRow = getPane(system.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    const alphaRow = getPane(system.harness, win1).querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
     assert.ok(alphaRow);
     alphaRow.click();
     await flushMicrotasks();
@@ -2312,31 +2167,29 @@ test("split/tab close, out-of-order drawer unmount safety, modal sidebar guards,
     remountHost.querySelector("[data-sf-footer-view-mode]").click();
     await flushMicrotasks();
     assert.ok(
-        getPane(system.harness, "left").querySelector(".sf-list-view") &&
-            getPane(system.harness, "left").textContent.includes("alpha.txt"),
+        getPane(system.harness, win1).querySelector(".sf-list-view") &&
+            getPane(system.harness, win1).textContent.includes("alpha.txt"),
         "sidebar and footer clicks must be ignored while a modal is open"
     );
     system.harness.setModalOpen(false);
 
-    // Closing right pane's only tab collapses split while preserving left pane's selected alpha.txt.
-    documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
+    // Opening and closing a sibling window preserves Window 1's selected alpha.txt.
+    const { windowId: win2 } = system.harness.mountWindow();
     await flushMicrotasks();
-    assert.equal(isSplitActive(system.harness), true);
-    const rightTabClose = getPaneTabs(system.harness, "right").tabs[0].closeBtn;
-    assert.ok(rightTabClose);
-    rightTabClose.click();
+    assert.equal(system.harness.getMountedWindows().length, 2);
+    system.harness.unmountWindow(win2);
     await flushMicrotasks();
-    assert.equal(isSplitActive(system.harness), false);
+    assert.equal(system.harness.getMountedWindows().length, 1);
     assert.equal(
-        getPane(system.harness, "left").querySelector(".sf-item-selected")?.getAttribute("data-sf-entry-path"),
+        getPane(system.harness, win1).querySelector(".sf-item-selected")?.getAttribute("data-sf-entry-path"),
         "/home/stefan/alpha.txt",
-        "closing right pane's last tab must preserve left pane selection"
+        "closing a sibling window must preserve Window 1 selection"
     );
     secondLeftCleanup();
     assert.ok(leftDrawer);
     handle.dispose();
 
-    // 2. core:vault:closed syncs in-window tab strip back to Vault root.
+    // 2. core:vault:closed syncs window location back to Vault root.
     const vault = createMockPluginContext({
         files: [{ documentId: "doc-1", fileName: "one.md", relativePath: "sub/one.md", sizeBytes: 10 }],
         folders: ["sub"],
@@ -2347,13 +2200,13 @@ test("split/tab close, out-of-order drawer unmount safety, modal sidebar guards,
     await flushMicrotasks();
     getPane(vault, "left").querySelector('[data-sf-entry-path="sub"]').dispatchEvent({ type: "dblclick" });
     await flushMicrotasks();
-    assert.equal(getPaneTabs(vault, "left").tabs[0].title, "sub");
+    assert.equal(getCurrentTitle(vault), "sub");
     vault.emitEvent("core:vault:closed", {});
     await flushMicrotasks();
     assert.equal(
-        getPaneTabs(vault, "left").tabs[0].title,
+        getCurrentTitle(vault),
         "Vault",
-        "core:vault:closed must sync in-window tabs back to Vault root"
+        "core:vault:closed must sync window location back to Vault root"
     );
     vaultHandle.dispose();
 
@@ -2371,16 +2224,27 @@ test("split/tab close, out-of-order drawer unmount safety, modal sidebar guards,
     assert.equal(throwingLogSystem.harness.registered.windowTypes.length, 0);
     assert.equal(throwingLogSystem.harness.registered.drawers.left.length, 0);
 
-    // 4. Mid-registration throw in registerCommand during window mount rolls back left and right drawers.
-    const failingCmdSystem = createSystemHarness();
-    failingCmdSystem.harness.context.shell.registerCommand = () => {
-        throw new Error("Simulated mid-mount command failure");
+    // 4. Mid-registration throw in shell.on during window mount rolls back left and right drawers cleanly,
+    // while duplicate registerCommand throws from sibling windows are isolated without crashing mount.
+    const dupCmdSystem = createSystemHarness();
+    dupCmdSystem.harness.context.shell.registerCommand = () => {
+        throw new Error("Duplicate command id");
     };
-    const failingCmdHandle = await activate(failingCmdSystem.harness.context);
-    assert.throws(() => failingCmdSystem.harness.mountWindow(), /Simulated mid-mount command failure/);
-    assert.equal(failingCmdSystem.harness.registered.drawers.left.length, 0, "left drawer must roll back on mount throw");
-    assert.equal(failingCmdSystem.harness.registered.drawers.right.length, 0, "right drawer must roll back on mount throw");
-    failingCmdHandle.dispose();
+    const dupCmdHandle = await activate(dupCmdSystem.harness.context);
+    assert.doesNotThrow(() => dupCmdSystem.harness.mountWindow());
+    await flushMicrotasks();
+    assert.equal(dupCmdSystem.harness.registered.drawers.left.length, 1);
+    dupCmdHandle.dispose();
+
+    const failingSubSystem = createSystemHarness();
+    failingSubSystem.harness.context.shell.on = () => {
+        throw new Error("Simulated mid-mount subscription failure");
+    };
+    const failingSubHandle = await activate(failingSubSystem.harness.context);
+    assert.throws(() => failingSubSystem.harness.mountWindow(), /Simulated mid-mount subscription failure/);
+    assert.equal(failingSubSystem.harness.registered.drawers.left.length, 0, "left drawer must roll back on mount throw");
+    assert.equal(failingSubSystem.harness.registered.drawers.right.length, 0, "right drawer must roll back on mount throw");
+    failingSubHandle.dispose();
 });
 
 test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-CONFIG single-string projection, core:config:changed, read-only mode, and stale config reads", async (testContext) => {
@@ -2423,13 +2287,15 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
     const handle = await activate(context);
     testContext.after(() => handle.dispose());
     const documentObject = context.documentObject;
-    system.harness.mountWindow();
+    const { windowId: winId } = system.harness.mountWindow();
     await flushImmediate();
 
-    const leftDrawer = system.harness.getDrawerHost("left");
+    const leftDrawer = system.harness.getDrawerHost("left", winId);
+    const leftPanel = leftDrawer.querySelector(".sf-left-panel");
     const pinnedHeading = leftDrawer.querySelector("[data-sf-pinned-heading]");
     const pinnedList = leftDrawer.querySelector("[data-sf-pinned-list]");
     assert.ok(pinnedHeading && pinnedList);
+    leftPanel?.setBoundingRect({ bottom: 400, height: 400, left: 0, right: 180, top: 0, width: 180 });
     pinnedHeading.setBoundingRect({ bottom: 124, height: 24, left: 0, right: 180, top: 100, width: 180 });
     pinnedList.setBoundingRect({ bottom: 220, height: 96, left: 0, right: 180, top: 124, width: 180 });
 
@@ -2437,11 +2303,12 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
         pinnedList.querySelectorAll("[data-sf-pinned-path]").map((node) => node.getAttribute("data-sf-pinned-path"));
 
     // 1. Dragging first folder onto empty PINNED survives STRAT-CONFIG scalar projection + core:config:changed.
-    const projectsRow = getPane(system.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    const projectsRow = getPane(system.harness, winId).querySelector('[data-sf-entry-path="/home/stefan/projects"]');
     assert.ok(projectsRow);
     projectsRow.dispatchEvent({ button: 0, clientX: 360, clientY: 150, pointerId: 41, type: "pointerdown" });
-    documentObject.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 41, type: "pointermove" });
-    documentObject.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 41, type: "pointerup" });
+    assert.ok(system.harness.getActiveTransferDrag());
+    const pinDrop = await system.harness.dropTransfer(winId, { localX: 50, localY: 160 });
+    assert.equal(pinDrop.accepted, true);
     testContext.mock.timers.tick(300);
     await flushImmediate();
     assert.equal(configStore.get("pinned_paths"), "/home/stefan/projects");
@@ -2622,27 +2489,27 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
     const roHandle = await activate(roHarness.context);
     testContext.after(() => roHandle.dispose());
     const roDoc = roHarness.context.documentObject;
-    roHarness.mountWindow();
+    const { windowId: roWinId } = roHarness.mountWindow();
     await flushImmediate();
 
-    const roLeftDrawer = roHarness.getDrawerHost("left");
+    const roLeftDrawer = roHarness.getDrawerHost("left", roWinId);
+    const roLeftPanel = roLeftDrawer.querySelector(".sf-left-panel");
     const roPinnedList = roLeftDrawer.querySelector("[data-sf-pinned-list]");
     assert.ok(roPinnedList);
+    roLeftPanel?.setBoundingRect({ bottom: 400, height: 400, left: 0, right: 180, top: 0, width: 180 });
     roPinnedList.setBoundingRect({ bottom: 220, height: 96, left: 0, right: 180, top: 124, width: 180 });
 
-    const roFileRow = getPane(roHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/readme.txt"]');
-    const roFolderRow = getPane(roHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    const roFileRow = getPane(roHarness, roWinId).querySelector('[data-sf-entry-path="/home/stefan/readme.txt"]');
+    const roFolderRow = getPane(roHarness, roWinId).querySelector('[data-sf-entry-path="/home/stefan/projects"]');
     assert.ok(roFileRow && roFolderRow);
 
     roFileRow.dispatchEvent({ button: 0, clientX: 360, clientY: 180, pointerId: 51, type: "pointerdown" });
-    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 51, type: "pointermove" });
-    assert.equal(roDoc.body.classList.contains("skit-is-dragging"), false, "read-only file must not start drag");
-    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 51, type: "pointerup" });
+    assert.equal(roHarness.getActiveTransferDrag(), null, "read-only file must not start drag");
 
     roFolderRow.dispatchEvent({ button: 0, clientX: 360, clientY: 150, pointerId: 52, type: "pointerdown" });
-    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 52, type: "pointermove" });
-    assert.equal(roDoc.body.classList.contains("skit-is-dragging"), true, "read-only unpinned folder must allow drag-to-pin");
-    roDoc.dispatchEvent({ clientX: 50, clientY: 160, pointerId: 52, type: "pointerup" });
+    assert.ok(roHarness.getActiveTransferDrag(), "read-only unpinned folder must allow drag-to-pin");
+    const roPinDrop = await roHarness.dropTransfer(roWinId, { localX: 50, localY: 160 });
+    assert.equal(roPinDrop.accepted, true);
     testContext.mock.timers.tick(300);
     await flushImmediate();
     assert.deepEqual(

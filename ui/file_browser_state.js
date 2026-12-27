@@ -2,25 +2,25 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Monomorphic runtime state constructors, `O(1)` visible-row indexing and selection lookups,
- * tab navigation snapshots/rollback, cache trimming, and focus-path resolution for `stratomicon-files`.
+ * Monomorphic single-window runtime state constructors, `O(1)` visible-row indexing and selection
+ * lookups, navigation rollback snapshots, cache trimming, and focus-path resolution for `stratomicon-files`.
  */
 
 import {
-    cloneExplorerTabState,
+    cloneExplorerViewState,
     createExplorerLocation,
-    createExplorerTabState,
-    getExplorerTabState,
+    createExplorerViewState,
+    getExplorerViewState,
     getLocationPath,
     normalizeConfigOptions,
     normalizeViewMode,
     resolveImmediateChildPath,
     resolveVaultRelativePathFromSystemPath,
 } from "./file_browser_model.js";
-import { createSplitWorkspace, getActiveTab } from "./file_browser_workspace.js";
+import { createWindowNavigation } from "./file_browser_workspace.js";
 
 /**
- * Clears pending per-pane filesystem-watch and search debounce timers on `paneState`.
+ * Clears pending per-window filesystem-watch and search debounce timers on `paneState`.
  * @param {PaneRuntimeState} paneState Mutable pane runtime state.
  */
 export function clearPaneTimers(paneState) {
@@ -35,7 +35,7 @@ export function clearPaneTimers(paneState) {
 }
 
 /**
- * Clears queued refresh, session-save, memory-trim, and per-pane watcher/search timers stored on `state`.
+ * Clears queued refresh, session-save, memory-trim, status, and watcher/search timers stored on `state`.
  * @param {ExplorerRuntimeState} state Mutable explorer state.
  */
 export function clearRefreshTimer(state) {
@@ -55,8 +55,7 @@ export function clearRefreshTimer(state) {
         clearTimeout(state.statusMessageTimerId);
         state.statusMessageTimerId = null;
     }
-    clearPaneTimers(state.panes.left);
-    clearPaneTimers(state.panes.right);
+    clearPaneTimers(state.pane);
 }
 
 /**
@@ -81,26 +80,26 @@ export function cloneLocationSnapshot(location) {
 }
 
 /**
- * Returns the canonical `UiSplitWorkspaceOptions` shared by workspace creation, hydration, and reset.
- * @returns {UiSplitWorkspaceOptions}
+ * Returns the canonical `UiWindowNavigationOptions` shared by navigation creation, hydration, and reset.
+ * @returns {UiWindowNavigationOptions}
  */
-export function createExplorerWorkspaceOptions() {
+export function createExplorerNavigationOptions() {
     return {
         cloneLocationData: cloneExplorerLocationData,
-        cloneTabState: (tabState) => cloneExplorerTabState(tabState),
-        createTabState: () => createExplorerTabState(),
+        cloneViewState: (viewState) => cloneExplorerViewState(viewState),
+        createViewState: () => createExplorerViewState(),
         defaultTitle: "Files",
-        onNavigateTab: resetExplorerTabOnNavigate,
-        tabIdPrefix: "sf-tab",
+        onNavigate: resetExplorerViewOnNavigate,
     };
 }
 
 /**
- * Creates the monomorphic root state object for one plugin activation lifecycle.
+ * Creates the monomorphic root state object for one mounted `files-browser` window instance.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
+ * @param {string | null} [windowId] Mounted Tile Window identifier.
  * @returns {ExplorerRuntimeState}
  */
-export function createInitialExplorerState(ui) {
+export function createInitialExplorerState(ui, windowId = null) {
     return {
         activeVaultEpoch: null,
         activeVaultPath: null,
@@ -134,13 +133,15 @@ export function createInitialExplorerState(ui) {
         hasHostSessionState: false,
         historyEpoch: 0,
         isHostSessionStateEnabled: () => false,
+        launchLocationApplied: false,
         leftFooterRefs: null,
         leftRefs: null,
         mountCleanups: new Set(),
-        panes: {
-            left: createPaneRuntimeState(ui),
-            right: createPaneRuntimeState(ui),
-        },
+        navigation: createWindowNavigation(
+            createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault"),
+            createExplorerNavigationOptions()
+        ),
+        pane: createPaneRuntimeState(ui),
         places: [],
         placesEpoch: 0,
         redoStack: [],
@@ -150,9 +151,7 @@ export function createInitialExplorerState(ui) {
         sessionRestoreApplied: false,
         sessionRestoreEpoch: 0,
         sessionSaveTimerId: null,
-        settingsRefs: null,
-        splitRatio: 0.5,
-        startSplitApplied: false,
+        siblingWindowStates: new Map(),
         statusMessage: null,
         statusMessageTimerId: null,
         statusNode: null,
@@ -160,18 +159,15 @@ export function createInitialExplorerState(ui) {
         trimMemoryTimerId: null,
         ui,
         undoStack: [],
+        windowId,
         windowMounted: false,
         windowShell: null,
         windowSurfaceRefs: null,
-        workspace: createSplitWorkspace(
-            createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault"),
-            createExplorerWorkspaceOptions()
-        ),
     };
 }
 
 /**
- * Creates the monomorphic per-pane runtime state.
+ * Creates the monomorphic single-window pane runtime state.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {PaneRuntimeState}
  */
@@ -224,13 +220,12 @@ export function findVisibleEntry(paneState, entryPath) {
 }
 
 /**
- * Returns the currently selected entries for `paneId` in visible row order (`O(1)` for single selection).
+ * Returns the currently selected entries in visible row order (`O(1)` for single selection).
  * @param {ExplorerRuntimeState} state Explorer state.
- * @param {ViewportPaneId} paneId Target pane identifier.
  * @returns {Array<import("./fs_adapter.js").ExplorerEntry>}
  */
-export function getSelectedEntries(state, paneId) {
-    const paneState = state.panes[paneId];
+export function getSelectedEntries(state) {
+    const paneState = state.pane;
     if (!paneState || paneState.selection.selectedIds.size === 0) {
         return [];
     }
@@ -296,23 +291,23 @@ export function resetAddressCompletionState(paneState) {
 }
 
 /**
- * Resets transient explorer tab state when `file_browser_workspace` navigates, steps history, or reuses a tab.
- * @param {UiWorkspaceTab} tab Mutated workspace tab.
+ * Resets transient explorer view state when `file_browser_workspace` navigates, steps history, or resets.
+ * @param {UiWindowNavigationState} navigation Mutated navigation state.
  * @param {UiWorkspaceLocation} _location Target location.
- * @param {"back" | "forward" | "navigate" | "reuse"} reason Navigation reason.
+ * @param {"back" | "forward" | "navigate" | "reset"} reason Navigation reason.
  */
-export function resetExplorerTabOnNavigate(tab, _location, reason) {
-    const tabState = getExplorerTabState(tab);
-    tabState.searchQuery = "";
-    tabState.searchOpen = false;
-    tabState.expandedDirs.clear();
-    if (reason === "reuse") {
-        tabState.viewMode = null;
+export function resetExplorerViewOnNavigate(navigation, _location, reason) {
+    const viewState = getExplorerViewState(navigation);
+    viewState.searchQuery = "";
+    viewState.searchOpen = false;
+    viewState.expandedDirs.clear();
+    if (reason === "reset") {
+        viewState.viewMode = null;
     }
 }
 
 /**
- * Clears mutable directory/selection/app caches on one pane while bumping async epochs.
+ * Clears mutable directory/selection/app caches on `paneState` while bumping async epochs.
  * @param {PaneRuntimeState} paneState Mutable pane runtime state.
  * @param {StratomiconUiSelectionApi["clearSelection"]} clearSelection Host selection helper.
  */
@@ -352,15 +347,13 @@ export function resolveCurrentFocusPath(selection) {
 }
 
 /**
- * Resolves the effective view mode for `paneId` (per-tab override or persisted default).
+ * Resolves the effective view mode for this window (per-window override or persisted default).
  * @param {ExplorerRuntimeState} state Explorer state.
- * @param {ViewportPaneId} paneId Target pane identifier.
  * @returns {"columns" | "grid" | "list"}
  */
-export function resolvePaneViewMode(state, paneId) {
-    const tab = getActiveTab(state.workspace, paneId);
-    const tabViewMode = tab ? getExplorerTabState(tab).viewMode : null;
-    return tabViewMode ? normalizeViewMode(tabViewMode) : normalizeViewMode(state.config?.viewMode);
+export function resolvePaneViewMode(state) {
+    const viewModeOverride = getExplorerViewState(state.navigation).viewMode;
+    return viewModeOverride ? normalizeViewMode(viewModeOverride) : normalizeViewMode(state.config?.viewMode);
 }
 
 /**
@@ -387,20 +380,20 @@ export function resolveReturnFocusPath(previousLocation, targetLocation, capabil
 }
 
 /**
- * Restores a previously captured tab and selection snapshot after a failed directory fetch.
- * @param {UiWorkspaceTab | null} tab Target tab.
+ * Restores a previously captured navigation and selection snapshot after a failed directory fetch.
+ * @param {UiWindowNavigationState | null} navigation Target navigation state.
  * @param {PaneRuntimeState} paneState Target pane state.
  * @param {NavigationSnapshot | null} snapshot Captured pre-navigation snapshot.
  */
-export function restoreTabAndSelection(tab, paneState, snapshot) {
-    if (!tab || !snapshot) {
+export function restoreNavigationAndSelection(navigation, paneState, snapshot) {
+    if (!navigation || !snapshot) {
         return;
     }
-    tab.location = cloneLocationSnapshot(snapshot.location);
-    tab.history = snapshot.history.map(cloneLocationSnapshot);
-    tab.historyIndex = snapshot.historyIndex;
-    tab.historyStates = [...snapshot.historyStates];
-    tab.state = cloneExplorerTabState(snapshot.tabState);
+    navigation.location = cloneLocationSnapshot(snapshot.location);
+    navigation.history = snapshot.history.map(cloneLocationSnapshot);
+    navigation.historyIndex = snapshot.historyIndex;
+    navigation.historyStates = [...snapshot.historyStates];
+    navigation.state = cloneExplorerViewState(snapshot.viewState);
     paneState.pendingFocusPath = null;
     paneState.selection.selectedIds = new Set(snapshot.selectedIds);
     paneState.selection.anchorId = snapshot.anchorId;
@@ -408,63 +401,47 @@ export function restoreTabAndSelection(tab, paneState, snapshot) {
 }
 
 /**
- * Captures a lightweight snapshot of tab history and pane selection for navigation rollback.
- * @param {UiWorkspaceTab | null} tab Active tab.
+ * Captures a lightweight snapshot of navigation history and selection for rollback.
+ * @param {UiWindowNavigationState | null} navigation Active navigation state.
  * @param {PaneRuntimeState} paneState Active pane state.
  * @returns {NavigationSnapshot | null}
  */
-export function snapshotTabAndSelection(tab, paneState) {
-    if (!tab) {
+export function snapshotNavigationAndSelection(navigation, paneState) {
+    if (!navigation) {
         return null;
     }
     return {
         anchorId: paneState.selection.anchorId,
         cursorId: paneState.selection.cursorId,
-        history: tab.history.map(cloneLocationSnapshot),
-        historyIndex: tab.historyIndex,
-        historyStates: [...tab.historyStates],
-        location: cloneLocationSnapshot(tab.location),
+        history: navigation.history.map(cloneLocationSnapshot),
+        historyIndex: navigation.historyIndex,
+        historyStates: [...navigation.historyStates],
+        location: cloneLocationSnapshot(navigation.location),
         selectedIds: new Set(paneState.selection.selectedIds),
-        tabState: cloneExplorerTabState(getExplorerTabState(tab)),
+        viewState: cloneExplorerViewState(getExplorerViewState(navigation)),
     };
 }
 
 /**
- * Snapshots workspace split flags and pane tab lists before attempting a tab move.
- * @param {UiSplitWorkspaceState} workspace Workspace state.
- * @returns {WorkspaceMoveSnapshot}
- */
-export function snapshotWorkspaceForMove(workspace) {
-    return {
-        focusedPaneId: workspace.focusedPaneId,
-        leftActiveTabId: workspace.panes.left.activeTabId,
-        leftTabs: [...workspace.panes.left.tabs],
-        rightActiveTabId: workspace.panes.right.activeTabId,
-        rightTabs: [...workspace.panes.right.tabs],
-        split: workspace.split,
-    };
-}
-
-/**
- * Trims transient pane caches on idle or viewport hide while keeping visible active-pane state intact.
+ * Trims transient pane caches on idle or window hide while keeping visible active-window state intact.
  * @param {PaneRuntimeState} paneState Mutable pane runtime state.
- * @param {UiWorkspaceTab | null | undefined} tab Active tab for `paneState`, if any.
- * @param {boolean} isActivePane Whether the plugin currently owns the visible pane.
+ * @param {UiWindowNavigationState | null | undefined} navigation Active navigation state.
+ * @param {boolean} isActiveWindow Whether this window is currently visible and mounted.
  * @returns {boolean}
  */
-export function trimPaneRuntimeCaches(paneState, tab, isActivePane) {
+export function trimPaneRuntimeCaches(paneState, navigation, isActiveWindow) {
     let cleared =
         paneState.addressCompletion.candidates.length > 0 ||
         paneState.addressCompletion.seedInput !== null ||
         paneState.addressCompletion.index !== -1;
     resetAddressCompletionState(paneState);
-    if (!isActivePane) {
+    if (!isActiveWindow) {
         const hadAppsCache = clearOpenWithAppsCache(paneState);
         const hadExpandedCache = paneState.expandedChildren.size > 0;
         paneState.expandedChildren.clear();
         return cleared || hadAppsCache || hadExpandedCache;
     }
-    const expandedDirs = getExplorerTabState(tab).expandedDirs;
+    const expandedDirs = getExplorerViewState(navigation).expandedDirs;
     for (const dirPath of paneState.expandedChildren.keys()) {
         if (!expandedDirs.has(dirPath)) {
             paneState.expandedChildren.delete(dirPath);
@@ -496,11 +473,13 @@ export function usesStratomiconFileHandling(entry, state, shell = null) {
     if (state.capabilities.mode === "vault") {
         return true;
     }
+    if (entry.isSymlink) {
+        return false;
+    }
     if (state.capabilities.canOpenSystemFile || typeof shell?.openSystemFile === "function") {
         return true;
     }
     if (
-        entry.isSymlink ||
         state.capabilities.canOpenVaultFile === false ||
         typeof state.activeVaultPath !== "string" ||
         state.activeVaultPath.length === 0 ||
@@ -529,7 +508,7 @@ function clearOpenWithAppsCache(paneState) {
 }
 
 /**
- * Creates the monomorphic address-bar tab-completion state for one pane.
+ * Creates the monomorphic address-bar tab-completion state for the window.
  * @returns {AddressCompletionState}
  */
 function createAddressCompletionState() {
@@ -573,7 +552,7 @@ function isVisibleRowIndexCurrent(paneState) {
  *   historyStates: Array<unknown>,
  *   location: UiWorkspaceLocation,
  *   selectedIds: Set<string>,
- *   tabState: import("./file_browser_model.js").ExplorerTabState,
+ *   viewState: import("./file_browser_model.js").ExplorerViewState,
  * }} NavigationSnapshot
  */
 
@@ -606,17 +585,6 @@ function isVisibleRowIndexCurrent(paneState) {
 
 /**
  * @typedef {{
- *   focusedPaneId: ViewportPaneId,
- *   leftActiveTabId: string | null,
- *   leftTabs: Array<UiWorkspaceTab>,
- *   rightActiveTabId: string | null,
- *   rightTabs: Array<UiWorkspaceTab>,
- *   split: boolean,
- * }} WorkspaceMoveSnapshot
- */
-
-/**
- * @typedef {{
  *   activeVaultEpoch: number | null,
  *   activeVaultPath: string | null,
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
@@ -628,10 +596,12 @@ function isVisibleRowIndexCurrent(paneState) {
  *   hasHostSessionState: boolean,
  *   historyEpoch: number,
  *   isHostSessionStateEnabled: () => boolean,
+ *   launchLocationApplied: boolean,
  *   leftFooterRefs: import("./file_browser_chrome_view.js").LeftFooterRefs | null,
  *   leftRefs: import("./file_browser_chrome_view.js").LeftPanelRefs | null,
  *   mountCleanups: Set<() => void>,
- *   panes: { left: PaneRuntimeState, right: PaneRuntimeState },
+ *   navigation: UiWindowNavigationState,
+ *   pane: PaneRuntimeState,
  *   places: Array<SystemPlaceEntry>,
  *   placesEpoch: number,
  *   redoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
@@ -641,9 +611,7 @@ function isVisibleRowIndexCurrent(paneState) {
  *   sessionRestoreApplied: boolean,
  *   sessionRestoreEpoch: number,
  *   sessionSaveTimerId: ReturnType<typeof setTimeout> | null,
- *   settingsRefs: import("./file_browser_chrome_view.js").SettingsRefs | null,
- *   splitRatio: number,
- *   startSplitApplied: boolean,
+ *   siblingWindowStates: Map<string, UiSerializedWindowNavigation>,
  *   statusMessage: { text: string, tone: string } | null,
  *   statusMessageTimerId: ReturnType<typeof setTimeout> | null,
  *   statusNode: HTMLElement | null,
@@ -651,9 +619,9 @@ function isVisibleRowIndexCurrent(paneState) {
  *   trimMemoryTimerId: ReturnType<typeof setTimeout> | null,
  *   ui: Readonly<StratomiconUiApi>,
  *   undoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
+ *   windowId: string | null,
  *   windowMounted: boolean,
  *   windowShell: Readonly<WindowShellApi> | null,
  *   windowSurfaceRefs: import("./file_browser_shell_surfaces.js").WindowSurfaceRefs | null,
- *   workspace: UiSplitWorkspaceState,
  * }} ExplorerRuntimeState
  */
