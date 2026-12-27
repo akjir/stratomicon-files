@@ -21,6 +21,7 @@ const CORE_REFRESH_TOPICS = Object.freeze([
     "core:folder:deleted",
     "core:folder:renamed",
     "core:fs:changed",
+    "core:index:rebuilt",
     "core:plugins:changed",
     "core:resync",
     "core:vault:closed",

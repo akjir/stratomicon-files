@@ -134,7 +134,7 @@ interface SystemFsCapabilities {
 - `context.files` (`file:write`) exposes `createRawTextFile(relativePath, content)`, `saveRawTextFile(relativePath, content)`, `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, and `moveFolder(oldRelativePath, newRelativePath)`. `ui/fs_adapter_vault_ops.js` prefers `createRawTextFile` before `saveRawTextFile`.
 - `context.shell.openVaultFile(relativePath)` opens Vault files inside Stratomicon; `context.transport.openFileExternally(relativePath)` supports the secondary Vault `Open externally` context menu item.
 - `context.transport.kind === "plugin-bridge/1"` delivers Core reactive events over the bridge (`canWatch: true`), while `revealFileInExplorer` is omitted in the external bridge (`canReveal` is gated strictly on `typeof transport?.revealFileInExplorer === "function"`).
-- Reactive Core events include `core:file:*`, `core:folder:*`, `core:entity:*`, `core:document:*`, `core:fs:changed`, `core:vault:opened`, `core:vault:closed`, `core:config:changed`, `core:plugins:changed`, and `core:resync`.
+- Reactive Core events include `core:file:*`, `core:folder:*`, `core:entity:*`, `core:document:*`, `core:fs:changed`, `core:index:rebuilt`, `core:vault:opened`, `core:vault:closed`, `core:config:changed`, `core:plugins:changed`, and `core:resync`.
 
 ## 4. Tile App Shell APIs (`STRAT-PLUGIN 0.4.0`)
 

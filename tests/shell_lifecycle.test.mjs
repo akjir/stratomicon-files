@@ -832,6 +832,21 @@ test("Vault reactive entity/folder events refresh panes and partial host permiss
     await new Promise((resolve) => setTimeout(resolve, 90));
     assert.ok(getPane(harness, "left").textContent.includes("beta.nom"));
     assert.ok(!getPane(harness, "left").textContent.includes("drafts"));
+
+    // core:index:rebuilt (e.g. Vault Path Exclusions update or Settings -> Rebuild Index) must refresh Vault panes.
+    harness.setFiles([
+        { entityId: "ent-3", fileName: "kept.nom", isNom: true, relativePath: "kept.nom", sizeBytes: 42 },
+    ]);
+    harness.emitEvent("core:index:rebuilt", { event: { type: "index_rebuilt" } });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.ok(
+        getPane(harness, "left").textContent.includes("kept.nom"),
+        "core:index:rebuilt must refresh mounted Vault panes with updated entries"
+    );
+    assert.ok(
+        !getPane(harness, "left").textContent.includes("beta.nom"),
+        "core:index:rebuilt must drop removed or newly excluded Vault entries"
+    );
     handle.dispose();
 
     // Partial desktop approval: system_fs:read approved without system_fs:write or os:launch.
