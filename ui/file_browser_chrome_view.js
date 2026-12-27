@@ -310,7 +310,7 @@ export function renderSettingsState(refs, state) {
         refs.sessionStateNote.hidden = false;
         const statusWord = state.hostSessionState.enabled ? "enabled" : "disabled";
         refs.sessionStateNote.textContent =
-            `Session restore is managed by Stratomicon (${statusWord} for this vault) under Settings -> General -> Restore workspace state.`;
+            `Session restore is managed by Stratomicon (${statusWord} for this vault) under Settings -> Appearance -> Restore workspace state.`;
     } else {
         refs.restoreSessionToggle.root.hidden = false;
         refs.sessionStateNote.hidden = true;

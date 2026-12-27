@@ -24,6 +24,7 @@ import {
     normalizePathCompareKey,
     normalizePathForCompare,
     resolveImmediateChildPath,
+    resolveVaultRelativePathFromSystemPath,
     stripControlCharacters,
 } from "./file_browser_paths.js";
 import {
@@ -96,6 +97,7 @@ export {
     normalizeSortField,
     parseSearchQuery,
     resolveImmediateChildPath,
+    resolveVaultRelativePathFromSystemPath,
     sortEntries,
     splitHighlightSegments,
     stripControlCharacters,

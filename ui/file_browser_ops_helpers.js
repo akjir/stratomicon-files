@@ -536,7 +536,7 @@ function bindPreviewModalControls(options, container, apps, previewSignal, close
     }
     selectElement?.addEventListener(
         "change",
-        () => syncPreviewOpenButtonLabel(openButton, apps, selectElement.value),
+        () => syncPreviewOpenButtonLabel(openButton, apps, selectElement.value, Boolean(options.useFileHandling)),
         { signal: previewSignal }
     );
     openButton?.addEventListener(
@@ -617,6 +617,7 @@ function mountPreviewModalBody(options, container, closeModal) {
             capabilities: state.capabilities,
             openWithApps: apps,
             selectedEntries: [entry],
+            useFileHandling: Boolean(options.useFileHandling),
         });
         bindPreviewModalControls(options, container, apps, previewAbort.signal, closeModal);
     };
@@ -737,12 +738,18 @@ async function statSingleDropPath(adapter, sourcePath) {
  * @param {HTMLButtonElement | null} openButton Primary open button.
  * @param {ReadonlyArray<SystemAppInfo>} apps Available Open With apps.
  * @param {string} selectedAppId Currently selected app identifier.
+ * @param {boolean} [useFileHandling] True when default empty option uses Stratomicon File handling.
  */
-function syncPreviewOpenButtonLabel(openButton, apps, selectedAppId) {
+function syncPreviewOpenButtonLabel(openButton, apps, selectedAppId, useFileHandling = false) {
     const selectedApp = apps.find((app) => app.id === selectedAppId) ?? null;
     const labelNode = openButton ? getFirstElementChild(openButton) : null;
-    if (labelNode && selectedApp) {
+    if (!labelNode) {
+        return;
+    }
+    if (selectedApp) {
         labelNode.textContent = `Open with ${selectedApp.name}`;
+    } else if (useFileHandling) {
+        labelNode.textContent = "Open";
     }
 }
 
@@ -756,6 +763,7 @@ function syncPreviewOpenButtonLabel(openButton, apps, selectedAppId) {
  *   overlays: UiOverlayService,
  *   paneId: ViewportPaneId,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ *   useFileHandling?: boolean,
  * }} PreviewModalOptions
  */
 

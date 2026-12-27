@@ -1978,6 +1978,8 @@ function createDesktopFsMock(options = {}) {
     const recents = options.recents ?? [];
     const searchResults = options.searchResults ?? [];
     const homePath = options.homePath ?? "/home/stefan";
+    const places = options.places ?? [{ icon: "home", id: "home", kind: "home", label: "Home", path: homePath }];
+    const appsByPath = options.appsByPath ?? null;
 
     return {
         createdFiles,
@@ -2016,11 +2018,14 @@ function createDesktopFsMock(options = {}) {
                     truncated: false,
                 };
             },
-            async listOpenWithApps() {
+            async listOpenWithApps(entryPath) {
+                if (appsByPath instanceof Map) {
+                    return [...(appsByPath.get(entryPath) ?? [])];
+                }
                 return [{ id: "nvim.desktop", isDefault: true, name: "Neovim" }];
             },
             async listPlaces() {
-                return [{ icon: "home", id: "home", kind: "home", label: "Home", path: homePath }];
+                return [...places];
             },
             async listRecents() {
                 return [...recents];
@@ -2525,4 +2530,136 @@ test("virtualized pane mounts a bounded subset for 320 items, End scrolls to ite
     );
     assert.equal(activeResizeObservers, 0, "dispose() must disconnect all virtualizer ResizeObservers");
     assert.doesNotThrow(() => paneBody.dispatchEvent({ type: "scroll" }));
+});
+
+test("System-FS honors Stratomicon File handling across double-click, Enter, context menu, and Inspector", async () => {
+    const launched = [];
+    const openedSystemFiles = [];
+    const vaultImage = createShellEntry("/home/stefan/Vault", "hero.webp", {
+        extension: "webp",
+        mimeType: "image/webp",
+        sizeBytes: 4096,
+    });
+    const externalImage = createShellEntry("/home/stefan/Pictures", "sunset.webp", {
+        extension: "webp",
+        mimeType: "image/webp",
+        sizeBytes: 8192,
+    });
+    const mock = createDesktopFsMock({
+        appsByPath: new Map([
+            [
+                vaultImage.path,
+                [
+                    { id: "loupe.desktop", isDefault: true, name: "Image Viewer" },
+                    { id: "gimp.desktop", isDefault: false, name: "GIMP" },
+                ],
+            ],
+            [
+                externalImage.path,
+                [{ id: "loupe.desktop", isDefault: true, name: "Image Viewer" }],
+            ],
+        ]),
+        directories: new Map([
+            ["/home/stefan", [createShellEntry("/home/stefan", "Vault", { isDir: true }), createShellEntry("/home/stefan", "Pictures", { isDir: true })]],
+            ["/home/stefan/Vault", [vaultImage]],
+            ["/home/stefan/Pictures", [externalImage]],
+        ]),
+        places: [
+            { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+            { icon: "folder", id: "vault", kind: "user_dir", label: "Vault", path: "/home/stefan/Vault" },
+            { icon: "image", id: "pictures", kind: "user_dir", label: "Pictures", path: "/home/stefan/Pictures" },
+        ],
+    });
+    mock.systemFs.openWithApp = async (filePath, appId) => {
+        launched.push({ appId, filePath });
+    };
+
+    const harness = createMockPluginContext({
+        systemFs: mock.systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+    const handle = await activate(harness.context);
+    const documentObject = harness.context.documentObject;
+    harness.mountWindow();
+    await flushMicrotasks();
+
+    // Navigate into /home/stefan/Vault in System-FS mode.
+    const leftDrawer = harness.getDrawerHost("left");
+    const rightDrawer = harness.getDrawerHost("right");
+    leftDrawer.querySelector('[data-sf-place-path="/home/stefan/Vault"]').click();
+    await flushMicrotasks();
+
+    // 1. Double-clicking hero.webp inside Vault routes to shell.openVaultFile (Stratomicon File handling -> Images).
+    const webpRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/Vault/hero.webp"]');
+    assert.ok(webpRow);
+    await simulateRealisticDoubleClick(webpRow, documentObject);
+    assert.deepEqual(harness.openedVaultFiles, ["hero.webp"]);
+    assert.deepEqual(launched, []);
+
+    // 2. Pressing Enter on hero.webp also routes through shell.openVaultFile.
+    documentObject.dispatchEvent({ key: "Enter", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(harness.openedVaultFiles, ["hero.webp", "hero.webp"]);
+    assert.deepEqual(launched, []);
+
+    // 3. Context menu shows "Open" (Stratomicon File handling), "Open externally", and "Open with >".
+    webpRow.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
+    await flushMicrotasks();
+    const labels = getContextMenuLabels(harness);
+    assert.equal(labels[0], "Open");
+    assert.ok(labels.includes("Open externally"));
+    assert.ok(labels.includes("Open with"));
+    findContextMenuButton(harness, "Open").click();
+    await flushMicrotasks();
+    assert.equal(harness.openedVaultFiles.length, 3);
+    assert.equal(launched.length, 0);
+
+    // 4. Context menu "Open externally" launches OS default app directly without shell.openVaultFile.
+    webpRow.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
+    await flushMicrotasks();
+    findContextMenuButton(harness, "Open externally").click();
+    await flushMicrotasks();
+    assert.deepEqual(launched, [{ appId: null, filePath: "/home/stefan/Vault/hero.webp" }]);
+
+    // 5. Right Inspector defaults Opens with to Stratomicon File handling ("Open") and allows overriding to GIMP.
+    const opensWithSelect = rightDrawer.querySelector("[data-sf-opens-with]");
+    const openCtaBtn = rightDrawer.querySelector("[data-sf-inspector-open]");
+    assert.ok(opensWithSelect && openCtaBtn);
+    assert.equal(opensWithSelect.value, "");
+    assert.ok(openCtaBtn.textContent.startsWith("Open"));
+    assert.equal(openCtaBtn.textContent.includes("Open with"), false);
+    openCtaBtn.click();
+    await flushMicrotasks();
+    assert.equal(harness.openedVaultFiles.length, 4);
+
+    opensWithSelect.value = "gimp.desktop";
+    opensWithSelect.dispatchEvent({ type: "change" });
+    assert.ok(rightDrawer.querySelector("[data-sf-inspector-open]")?.textContent.includes("Open with GIMP"));
+    rightDrawer.querySelector("[data-sf-inspector-open]").click();
+    await flushMicrotasks();
+    assert.deepEqual(launched[1], { appId: "gimp.desktop", filePath: "/home/stefan/Vault/hero.webp" });
+
+    handle.dispose();
+
+    // 6. When host exposes shell.openSystemFile, out-of-vault .webp routes through shell.openSystemFile.
+    const hostHarness = createMockPluginContext({
+        systemFs: mock.systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+    hostHarness.context.shell.openSystemFile = async (absolutePath, openOptions) => {
+        openedSystemFiles.push({ absolutePath, openOptions });
+        return true;
+    };
+    const hostHandle = await activate(hostHarness.context);
+    hostHarness.mountWindow();
+    await flushMicrotasks();
+    hostHarness.getDrawerHost("left").querySelector('[data-sf-place-path="/home/stefan/Pictures"]').click();
+    await flushMicrotasks();
+    const externalRow = getPane(hostHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/Pictures/sunset.webp"]');
+    assert.ok(externalRow);
+    await simulateRealisticDoubleClick(externalRow, hostHarness.context.documentObject);
+    assert.deepEqual(openedSystemFiles, [
+        { absolutePath: "/home/stefan/Pictures/sunset.webp", openOptions: { mimeType: "image/webp" } },
+    ]);
+    hostHandle.dispose();
 });

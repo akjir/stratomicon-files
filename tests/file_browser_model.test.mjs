@@ -51,6 +51,7 @@ import {
     OPTION_SORT_DIRECTION,
     parseSearchQuery,
     resolveImmediateChildPath,
+    resolveVaultRelativePathFromSystemPath,
     setTabFocusPath,
     sortEntries,
     splitHighlightSegments,
@@ -1299,4 +1300,48 @@ test("normalizeConfigOptions accepts STRAT-CONFIG 0.8.0 single-string projection
     assert.deepEqual(normalizeConfigOptions({ pinned_paths: 42 }).pinnedPaths, []);
     assert.deepEqual(normalizeConfigOptions({ hidden_places: true }).hiddenPlaces, []);
     assert.deepEqual(normalizeConfigOptions({ hidden_places: { path: "/home/a" } }).hiddenPlaces, []);
+});
+
+test("resolveVaultRelativePathFromSystemPath maps in-vault desktop paths safely and rejects escapes", () => {
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/images/hero.webp", "/home/stefan/Vault"),
+        "images/hero.webp"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/hero.webp", "/home/stefan/Vault/"),
+        "hero.webp"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("c:\\users\\stefan\\vault\\Media\\Hero.webp", "C:\\Users\\Stefan\\Vault"),
+        "Media/Hero.webp"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/VaultOther/hero.webp", "/home/stefan/Vault"),
+        null,
+        "sibling prefix directory must not match vault root"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault", "/home/stefan/Vault"),
+        null,
+        "vault root itself is not a vault-relative file"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Pictures/hero.webp", "/home/stefan/Vault"),
+        null
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/.stratomicon/config.nom", "/home/stefan/Vault"),
+        null,
+        ".stratomicon internal directory must never resolve as a vault file"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("~/Vault/hero.webp", "/home/stefan/Vault"),
+        null,
+        "unexpanded tilde paths must be rejected"
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/../etc/passwd", "/home/stefan/Vault"),
+        null
+    );
+    assert.equal(resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/a.webp", ""), null);
 });

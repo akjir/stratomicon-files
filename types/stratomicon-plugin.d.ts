@@ -516,9 +516,13 @@ interface ShellPluginApi {
         openOptions?: { label?: string | null; newWindow?: boolean; placement?: string }
     ) => Promise<boolean>;
     openSettings?: (tabId?: string) => Promise<boolean> | void;
+    openSystemFile?: (
+        absolutePath: string,
+        openOptions?: { mimeType?: string | null; newWindow?: boolean; placement?: string; siblings?: string[] }
+    ) => Promise<boolean> | boolean;
     openVaultFile?: (
         relativePath: string,
-        openOptions?: { mimeType?: string | null; newWindow?: boolean; placement?: string }
+        openOptions?: { mimeType?: string | null; newWindow?: boolean; placement?: string; siblings?: string[] }
     ) => Promise<boolean> | boolean;
     registerCommand?: (spec: ShellCommandSpec) => () => void;
     registerRibbonAction?: (spec: {

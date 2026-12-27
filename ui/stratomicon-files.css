@@ -894,6 +894,7 @@
 
 /* Settings card and status bar */
 .sf-settings-card {
+    flex: 0 0 auto;
     padding: 14px;
     border-color: var(--border);
 }

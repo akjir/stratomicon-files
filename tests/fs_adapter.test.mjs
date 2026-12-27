@@ -1113,3 +1113,129 @@ test("fs_adapter handles async external plugin-bridge/1 RPCs, createRawTextFile,
     assert.equal(recents.length, 1);
     assert.equal(recents[0].path, "notes/plan.nom");
 });
+
+test("fs_adapter System-FS honors Stratomicon File handling for in-vault files and shell.openSystemFile", async () => {
+    const openedVaultFiles = [];
+    const openedSystemFiles = [];
+    const launchedApps = [];
+    let systemFileResult = true;
+
+    const createContext = ({ includeLaunch = true, includeOpenSystemFile = false } = {}) => {
+        const systemFs = {
+            async getCapabilities() {
+                return {
+                    canChmod: false,
+                    canCompress: false,
+                    canOpenTerminal: false,
+                    canOpenWith: includeLaunch,
+                    canRead: true,
+                    canRecents: false,
+                    canTrash: false,
+                    canWatch: false,
+                    canWrite: false,
+                    pathSeparator: "/",
+                    platform: "linux",
+                };
+            },
+            async listDirectory() {
+                return { entries: [], parentPath: "/", path: "/home/stefan", truncated: false };
+            },
+            async listPlaces() {
+                return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+            },
+        };
+        if (includeLaunch) {
+            systemFs.listOpenWithApps = async () => [];
+            systemFs.openWithApp = async (entryPath, appId) => {
+                launchedApps.push({ appId, entryPath });
+            };
+        }
+        const shell = {
+            async getPlatformCapabilities() {
+                return { externalOpenSupported: true, os: "linux" };
+            },
+            async getVaultSnapshot() {
+                return { fileCount: 2, vaultName: "Vault", vaultPath: "/home/stefan/Vault" };
+            },
+            async openVaultFile(relativePath, openOptions) {
+                openedVaultFiles.push({ openOptions, relativePath });
+                return true;
+            },
+        };
+        if (includeOpenSystemFile) {
+            shell.openSystemFile = async (absolutePath, openOptions) => {
+                openedSystemFiles.push({ absolutePath, openOptions });
+                return systemFileResult;
+            };
+        }
+        return { shell, systemFs, transport: { kind: "plugin-bridge/1" } };
+    };
+
+    // 1. In-vault .webp in System-FS routes through shell.openVaultFile when appId is null.
+    const adapter = createFsAdapter(createContext());
+    const caps = await adapter.getCapabilities();
+    assert.equal(caps.canOpenSystemFile, false);
+    const inVaultWebp = {
+        extension: "webp",
+        isDir: false,
+        isSymlink: false,
+        mimeType: "image/webp",
+        name: "hero.webp",
+        path: "/home/stefan/Vault/images/hero.webp",
+    };
+    await adapter.openEntry(inVaultWebp, null);
+    assert.deepEqual(openedVaultFiles, [
+        { openOptions: { mimeType: "image/webp" }, relativePath: "images/hero.webp" },
+    ]);
+    assert.deepEqual(launchedApps, []);
+
+    // 2. Explicit appId and openExternally bypass Stratomicon File handling and launch OS app directly.
+    await adapter.openEntry(inVaultWebp, "gimp.desktop");
+    await adapter.openExternally(inVaultWebp);
+    assert.deepEqual(launchedApps, [
+        { appId: "gimp.desktop", entryPath: "/home/stefan/Vault/images/hero.webp" },
+        { appId: null, entryPath: "/home/stefan/Vault/images/hero.webp" },
+    ]);
+    assert.equal(openedVaultFiles.length, 1);
+
+    // 3. Symlinks and .stratomicon entries inside vault do not route to shell.openVaultFile.
+    await adapter.openEntry({ ...inVaultWebp, isSymlink: true }, null);
+    await adapter.openEntry(
+        { extension: "nom", isDir: false, isSymlink: false, mimeType: "", name: "config.nom", path: "/home/stefan/Vault/.stratomicon/config.nom" },
+        null
+    );
+    assert.equal(openedVaultFiles.length, 1);
+    assert.equal(launchedApps.length, 4);
+
+    // 4. Out-of-vault file routes to shell.openSystemFile when available, falling back when it returns false.
+    const hostFileHandlingAdapter = createFsAdapter(createContext({ includeOpenSystemFile: true }));
+    const hostCaps = await hostFileHandlingAdapter.getCapabilities();
+    assert.equal(hostCaps.canOpenSystemFile, true);
+    const externalWebp = {
+        extension: "webp",
+        isDir: false,
+        isSymlink: false,
+        mimeType: "image/webp",
+        name: "photo.webp",
+        path: "/home/stefan/Pictures/photo.webp",
+    };
+    await hostFileHandlingAdapter.openEntry(externalWebp, null);
+    assert.deepEqual(openedSystemFiles, [
+        { absolutePath: "/home/stefan/Pictures/photo.webp", openOptions: { mimeType: "image/webp" } },
+    ]);
+    assert.equal(launchedApps.length, 4);
+
+    systemFileResult = false;
+    await hostFileHandlingAdapter.openEntry(externalWebp, null);
+    assert.equal(openedSystemFiles.length, 2);
+    assert.equal(launchedApps.length, 5);
+    assert.deepEqual(launchedApps[4], { appId: null, entryPath: "/home/stefan/Pictures/photo.webp" });
+
+    // 5. Read-only System-FS (no os:launch) still opens in-vault files via shell.openVaultFile and out-of-vault via openSystemFile.
+    systemFileResult = true;
+    const noLaunchAdapter = createFsAdapter(createContext({ includeLaunch: false, includeOpenSystemFile: true }));
+    await noLaunchAdapter.openEntry(inVaultWebp, null);
+    await noLaunchAdapter.openEntry(externalWebp, null);
+    assert.equal(openedVaultFiles.length, 2);
+    assert.equal(openedSystemFiles.length, 3);
+});

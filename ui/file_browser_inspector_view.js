@@ -41,13 +41,14 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
 
     const entry = selected[0];
     const openWithApps = Array.isArray(model.openWithApps) ? model.openWithApps : [];
-    const activeApp = resolveSelectedApp(openWithApps, model.selectedAppId ?? null);
-    const signature = buildInspectorSignature(entry, model, openWithApps);
-    if (tryUpdateCachedInspector(container, signature, entry, activeApp)) {
+    const useFileHandling = Boolean(model.useFileHandling) && !entry.isDir;
+    const activeApp = resolveSelectedApp(openWithApps, model.selectedAppId ?? null, useFileHandling);
+    const signature = buildInspectorSignature(entry, model, openWithApps, useFileHandling);
+    if (tryUpdateCachedInspector(container, signature, entry, activeApp, useFileHandling)) {
         return;
     }
 
-    const built = buildSingleEntryInspector(documentObject, ui, scope, entry, model, openWithApps, activeApp);
+    const built = buildSingleEntryInspector(documentObject, ui, scope, entry, model, openWithApps, activeApp, useFileHandling);
     container.replaceChildren(built.fragment);
     INSPECTOR_DOM_CACHE.set(container, {
         appSelect: built.appSelect,
@@ -78,7 +79,8 @@ function buildInspectorMetadataTable(
     model,
     openWithApps,
     activeApp,
-    primaryDisabled
+    primaryDisabled,
+    useFileHandling
 ) {
     const uiDom = ui.dom;
     const table = uiDom.createElement(documentObject, "dl", { className: scope.className("inspector-dl") });
@@ -107,7 +109,8 @@ function buildInspectorMetadataTable(
         entry,
         openWithApps,
         activeApp,
-        primaryDisabled
+        primaryDisabled,
+        useFileHandling
     );
     table.append(openWithRow.dt, openWithRow.dd);
     return { appSelect: openWithRow.select, table };
@@ -118,9 +121,10 @@ function buildInspectorMetadataTable(
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {InspectorRenderModel} model Inspector render context.
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
+ * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
  * @returns {string}
  */
-function buildInspectorSignature(entry, model, openWithApps) {
+function buildInspectorSignature(entry, model, openWithApps, useFileHandling) {
     const appRows = [];
     for (const app of openWithApps) {
         appRows.push([
@@ -151,6 +155,7 @@ function buildInspectorSignature(entry, model, openWithApps) {
         model.capabilities?.homeLabel ?? "",
         Boolean(model.inQuickPreview),
         model.showPrimaryButton !== false,
+        useFileHandling,
         appRows,
     ]);
 }
@@ -164,16 +169,19 @@ function buildInspectorSignature(entry, model, openWithApps) {
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
  * @param {SystemAppInfo | null} activeApp Currently selected or default launch app.
  * @param {boolean} primaryDisabled True when launching the file is disabled.
+ * @param {boolean} useFileHandling True when default option uses Stratomicon File handling.
  * @returns {{ dd: HTMLElement, dt: HTMLElement, select: HTMLSelectElement }}
  */
-function buildOpenWithRow(documentObject, ui, scope, entry, openWithApps, activeApp, primaryDisabled) {
+function buildOpenWithRow(documentObject, ui, scope, entry, openWithApps, activeApp, primaryDisabled, useFileHandling) {
     const dt = ui.dom.createElement(documentObject, "dt", { textContent: "Opens with" });
     const dd = ui.dom.createElement(documentObject, "dd");
-    const selectOptions =
-        openWithApps.length === 0
-            ? [{ label: "System default", value: "" }]
-            : openWithApps.map((app) => ({ label: app.name, value: app.id }));
-    const activeValue = openWithApps.length === 0 ? "" : activeApp ? activeApp.id : "";
+    const appOptions = openWithApps.map((app) => ({ label: app.name, value: app.id }));
+    const selectOptions = useFileHandling
+        ? [{ label: "File handling (Stratomicon)", value: "" }, ...appOptions]
+        : openWithApps.length === 0
+          ? [{ label: "System default", value: "" }]
+          : appOptions;
+    const activeValue = activeApp ? activeApp.id : "";
     const select = ui.components.createSelect(documentObject, {
         ariaLabel: "Opens with",
         attrs: { "data-sf-opens-with": entry.path },
@@ -195,14 +203,15 @@ function buildOpenWithRow(documentObject, ui, scope, entry, openWithApps, active
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {SystemAppInfo | null} activeApp Currently selected launch app.
  * @param {boolean} primaryDisabled True when launching the entry is disabled.
+ * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
  * @returns {{ primaryButton: HTMLButtonElement, primaryLabelNode: HTMLElement }}
  */
-function buildPrimaryCtaButton(documentObject, ui, scope, entry, activeApp, primaryDisabled) {
+function buildPrimaryCtaButton(documentObject, ui, scope, entry, activeApp, primaryDisabled, useFileHandling) {
     const primaryButton = ui.components.createButton(documentObject, {
         attrs: { "data-sf-inspector-open": entry.path },
         className: scope.className("inspector-cta"),
         disabled: primaryDisabled,
-        label: buildPrimaryCtaLabel(entry, activeApp),
+        label: buildPrimaryCtaLabel(entry, activeApp, useFileHandling),
         variant: "solid",
     });
     const primaryLabelNode = /** @type {HTMLElement} */ (primaryButton.children[0]);
@@ -219,13 +228,17 @@ function buildPrimaryCtaButton(documentObject, ui, scope, entry, activeApp, prim
  * Formats the primary open CTA button text for a single selected entry.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {SystemAppInfo | null} activeApp Active Open With app.
+ * @param {boolean} [useFileHandling] True when default open routes through Stratomicon File handling.
  * @returns {string}
  */
-function buildPrimaryCtaLabel(entry, activeApp) {
+function buildPrimaryCtaLabel(entry, activeApp, useFileHandling = false) {
     if (entry.isDir) {
         return "Open folder";
     }
-    return activeApp ? `Open with ${activeApp.name}` : "Open externally";
+    if (activeApp) {
+        return `Open with ${activeApp.name}`;
+    }
+    return useFileHandling ? "Open" : "Open externally";
 }
 
 /**
@@ -237,6 +250,7 @@ function buildPrimaryCtaLabel(entry, activeApp) {
  * @param {InspectorRenderModel} model Inspector render context.
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
  * @param {SystemAppInfo | null} activeApp Active Open With app.
+ * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
  * @returns {{
  *   appSelect: HTMLSelectElement | null,
  *   fragment: DocumentFragment,
@@ -245,7 +259,7 @@ function buildPrimaryCtaLabel(entry, activeApp) {
  *   rootElement: HTMLElement,
  * }}
  */
-function buildSingleEntryInspector(documentObject, ui, scope, entry, model, openWithApps, activeApp) {
+function buildSingleEntryInspector(documentObject, ui, scope, entry, model, openWithApps, activeApp, useFileHandling) {
     const uiDom = ui.dom;
     const fragment = documentObject.createDocumentFragment();
     const previewStage = ui.components.createCard(documentObject, {
@@ -268,7 +282,7 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
 
     const primaryDisabled =
         isEntryTrashed(entry) ||
-        (!entry.isDir && model.capabilities.mode === "system" && !model.capabilities.canOpenWith);
+        (!entry.isDir && !useFileHandling && model.capabilities.mode === "system" && !model.capabilities.canOpenWith);
     const { appSelect, table } = buildInspectorMetadataTable(
         documentObject,
         ui,
@@ -277,7 +291,8 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
         model,
         openWithApps,
         activeApp,
-        primaryDisabled
+        primaryDisabled,
+        useFileHandling
     );
     fragment.append(previewStage, title, subtitle, table);
 
@@ -291,7 +306,8 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
         scope,
         entry,
         activeApp,
-        primaryDisabled
+        primaryDisabled,
+        useFileHandling
     );
     footer.appendChild(primaryButton);
     fragment.appendChild(footer);
@@ -382,14 +398,18 @@ function renderMultiSelectionInspector(documentObject, ui, scope, container, ent
  * Resolves the active Open With app from an explicit user choice, default flag, or first available app.
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate apps.
  * @param {string | null} selectedAppId Optional user-chosen app ID.
+ * @param {boolean} [useFileHandling] True when default unselected state uses Stratomicon File handling.
  * @returns {SystemAppInfo | null}
  */
-function resolveSelectedApp(openWithApps, selectedAppId) {
+function resolveSelectedApp(openWithApps, selectedAppId, useFileHandling = false) {
     if (selectedAppId) {
         const matched = openWithApps.find((app) => app.id === selectedAppId);
         if (matched) {
             return matched;
         }
+    }
+    if (useFileHandling) {
+        return null;
     }
     return openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
 }
@@ -412,9 +432,10 @@ function syncSelectOptionsSelection(selectElement, nextValue) {
  * @param {string} signature Current structural signature.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {SystemAppInfo | null} activeApp Active Open With app.
+ * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
  * @returns {boolean}
  */
-function tryUpdateCachedInspector(container, signature, entry, activeApp) {
+function tryUpdateCachedInspector(container, signature, entry, activeApp, useFileHandling) {
     const cached = INSPECTOR_DOM_CACHE.get(container);
     if (!cached || cached.signature !== signature || getFirstElementChild(container) !== cached.rootElement) {
         return false;
@@ -431,7 +452,7 @@ function tryUpdateCachedInspector(container, signature, entry, activeApp) {
         syncSelectOptionsSelection(cached.appSelect, nextSelectValue);
     }
     if (cached.primaryLabelNode !== null) {
-        const nextLabel = buildPrimaryCtaLabel(entry, activeApp);
+        const nextLabel = buildPrimaryCtaLabel(entry, activeApp, useFileHandling);
         if (cached.primaryLabelNode.textContent !== nextLabel) {
             cached.primaryLabelNode.textContent = nextLabel;
         }
@@ -457,5 +478,6 @@ function tryUpdateCachedInspector(container, signature, entry, activeApp) {
  *   selectedAppId?: string | null,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   showPrimaryButton?: boolean,
+ *   useFileHandling?: boolean,
  * }} InspectorRenderModel
  */

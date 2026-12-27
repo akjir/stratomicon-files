@@ -24,7 +24,7 @@ import {
     OPTION_PINNED_PATHS,
     setTabFocusPath,
 } from "./file_browser_model.js";
-import { findVisibleEntry } from "./file_browser_state.js";
+import { findVisibleEntry, usesStratomiconFileHandling } from "./file_browser_state.js";
 import { getActiveTab, getOppositePaneId, getPane } from "./file_browser_workspace.js";
 
 /**
@@ -179,6 +179,7 @@ export function openEntryContextMenuAction(deps, menuActions, paneId, entryPath,
                 paneId,
                 selectedEntries,
                 showRevealContainingFolder,
+                useFileHandling: usesStratomiconFileHandling(currentEntry, state, shell),
             })
         );
     };

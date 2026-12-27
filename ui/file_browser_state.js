@@ -15,6 +15,7 @@ import {
     normalizeConfigOptions,
     normalizeViewMode,
     resolveImmediateChildPath,
+    resolveVaultRelativePathFromSystemPath,
 } from "./file_browser_model.js";
 import { createSplitWorkspace, getActiveTab } from "./file_browser_workspace.js";
 
@@ -110,7 +111,9 @@ export function createInitialExplorerState(ui) {
             canDeleteNonNom: false,
             canMoveFolder: false,
             canOpenExternally: false,
+            canOpenSystemFile: false,
             canOpenTerminal: false,
+            canOpenVaultFile: false,
             canOpenWith: false,
             canRecents: true,
             canReveal: false,
@@ -476,6 +479,36 @@ export function trimPaneRuntimeCaches(paneState, tab, isActivePane) {
         cleared = true;
     }
     return cleared;
+}
+
+/**
+ * Returns true when opening `entry` with the default action (`appId = null`) should route through
+ * Stratomicon File handling (Vault mode, host `shell.openSystemFile`, or non-symlink in-vault desktop file).
+ * @param {import("./fs_adapter.js").ExplorerEntry | null | undefined} entry Target entry.
+ * @param {ExplorerRuntimeState} state Current explorer state.
+ * @param {Partial<ShellPluginApi> | null} [shell] Optional host Shell API.
+ * @returns {boolean}
+ */
+export function usesStratomiconFileHandling(entry, state, shell = null) {
+    if (!entry || entry.isDir || (entry.trashId !== null && entry.trashId !== undefined)) {
+        return false;
+    }
+    if (state.capabilities.mode === "vault") {
+        return true;
+    }
+    if (state.capabilities.canOpenSystemFile || typeof shell?.openSystemFile === "function") {
+        return true;
+    }
+    if (
+        entry.isSymlink ||
+        state.capabilities.canOpenVaultFile === false ||
+        typeof state.activeVaultPath !== "string" ||
+        state.activeVaultPath.length === 0 ||
+        (shell !== null && typeof shell?.openVaultFile !== "function")
+    ) {
+        return false;
+    }
+    return resolveVaultRelativePathFromSystemPath(entry.path, state.activeVaultPath) !== null;
 }
 
 /**

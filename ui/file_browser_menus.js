@@ -429,12 +429,14 @@ function buildFileEntryMenu(entry, options) {
     const { actions, capabilities, openWithApps, paneId, selectedEntries } = options;
     const defaultApp = openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
     const isVaultMode = capabilities.mode === "vault";
-    const openLabel = isVaultMode
+    const useFileHandling = options.useFileHandling === true || isVaultMode;
+    const openLabel = useFileHandling
         ? "Open"
         : defaultApp
           ? `Open with ${defaultApp.name}`
           : "Open externally";
-    const openDisabled = capabilities.mode === "system" && !capabilities.canOpenWith;
+    const openWithDisabled = capabilities.mode === "system" && !capabilities.canOpenWith;
+    const openDisabled = !useFileHandling && openWithDisabled;
     const flags = resolveSelectionCapabilities(entry, selectedEntries, capabilities);
 
     /** @type {Array<ContextMenuItem>} */
@@ -442,11 +444,11 @@ function buildFileEntryMenu(entry, options) {
         {
             disabled: openDisabled,
             label: openLabel,
-            onSelect: () => actions.openEntry(paneId, entry, isVaultMode ? null : (defaultApp?.id ?? null)),
+            onSelect: () => actions.openEntry(paneId, entry, useFileHandling ? null : (defaultApp?.id ?? null)),
             shortcut: "↵",
         },
     ];
-    if (isVaultMode && capabilities.canOpenExternally && typeof actions.openEntryExternally === "function") {
+    if (useFileHandling && capabilities.canOpenExternally && typeof actions.openEntryExternally === "function") {
         items.push({
             icon: "external",
             label: "Open externally",
@@ -456,11 +458,11 @@ function buildFileEntryMenu(entry, options) {
     if (!isVaultMode && openWithApps.length > 0) {
         items.push({
             children: openWithApps.map((app) => ({
-                disabled: openDisabled,
+                disabled: openWithDisabled,
                 label: app.isDefault ? `${app.name} (default)` : app.name,
                 onSelect: () => actions.openEntry(paneId, entry, app.id),
             })),
-            disabled: openDisabled,
+            disabled: openWithDisabled,
             label: "Open with",
         });
     }
@@ -793,6 +795,7 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
  *   paneId: ViewportPaneId,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   showRevealContainingFolder?: boolean,
+ *   useFileHandling?: boolean,
  * }} EntryMenuOptions
  */
 

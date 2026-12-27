@@ -243,7 +243,11 @@ export function createVaultFallbackAdapter(context) {
                 throw new Error("Invalid entry path.");
             }
             if (typeof shell?.openVaultFile === "function") {
-                await Promise.resolve(shell.openVaultFile(entry.path));
+                const mimeType = typeof entry?.mimeType === "string" ? entry.mimeType.trim() : "";
+                const openOptions = mimeType.length > 0 ? { mimeType } : undefined;
+                await Promise.resolve(
+                    openOptions ? shell.openVaultFile(entry.path, openOptions) : shell.openVaultFile(entry.path)
+                );
                 await recordRecent(entry);
                 return;
             }
@@ -398,7 +402,9 @@ async function buildVaultCapabilities(files, shell, transport) {
         canOpenExternally: Boolean(
             typeof transport?.openFileExternally === "function" && platformCaps?.externalOpenSupported !== false
         ),
+        canOpenSystemFile: false,
         canOpenTerminal: false,
+        canOpenVaultFile: typeof shell?.openVaultFile === "function",
         canOpenWith: false,
         canRecents: true,
         canReveal: Boolean(

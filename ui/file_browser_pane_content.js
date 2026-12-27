@@ -135,7 +135,13 @@ export function renderColumnsView(documentObject, ui, host, model, savedScroll) 
     const listColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-items-container": model.paneId, role: "listbox" }, className: "sf-columns-list" });
     const detailColumn = uiDom.createElement(documentObject, "div", { attrs: { "data-sf-columns-inspector": model.paneId }, className: "sf-columns-detail" });
     const index = createContentDomIndex(splitRoot, "columns", model, listColumn, detailColumn);
-    const inspectorState = { capabilities: model.capabilities, openWithApps: model.openWithApps, selectedAppId: model.selectedAppId ?? null, selectedEntries: model.selectedEntries };
+    const inspectorState = {
+        capabilities: model.capabilities,
+        openWithApps: model.openWithApps,
+        selectedAppId: model.selectedAppId ?? null,
+        selectedEntries: model.selectedEntries,
+        useFileHandling: Boolean(model.useFileHandling),
+    };
     renderDetailsInspector(documentObject, ui, detailColumn, inspectorState);
     splitRoot.append(listColumn, detailColumn);
     const listScrollTop = savedScroll?.listScrollTop ?? 0;
@@ -231,7 +237,13 @@ export function syncPaneSelectionDom(documentObject, ui, refs, model) {
         ? index.columnsDetailNode
         : /** @type {HTMLElement | null} */ (refs.contentHost.querySelector("[data-sf-columns-inspector]"));
     if (detailColumn) {
-        const inspectorState = { capabilities: model.capabilities, openWithApps: model.openWithApps, selectedAppId: model.selectedAppId ?? null, selectedEntries: model.selectedEntries };
+        const inspectorState = {
+        capabilities: model.capabilities,
+        openWithApps: model.openWithApps,
+        selectedAppId: model.selectedAppId ?? null,
+        selectedEntries: model.selectedEntries,
+        useFileHandling: Boolean(model.useFileHandling),
+    };
         renderDetailsInspector(documentObject, ui, detailColumn, inspectorState);
     }
 }

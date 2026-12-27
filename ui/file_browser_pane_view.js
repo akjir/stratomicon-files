@@ -642,6 +642,7 @@ function syncPaneToolbarState(refs, model) {
  *   sortBy?: "kind" | "name" | "newest" | "oldest" | "size",
  *   sortDirection?: "asc" | "desc",
  *   truncated: boolean,
+ *   useFileHandling?: boolean,
  *   viewMode: "columns" | "grid" | "list",
  *   visibleRows: ReadonlyArray<VisiblePaneRow>,
  * }} PaneRenderModel
@@ -656,6 +657,7 @@ function syncPaneToolbarState(refs, model) {
  *   selectedAppId?: string | null,
  *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   selectedIds: ReadonlySet<string>,
+ *   useFileHandling?: boolean,
  *   viewMode: "columns" | "grid" | "list",
  * }} PaneSelectionModel
  */

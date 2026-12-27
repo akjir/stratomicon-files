@@ -218,7 +218,18 @@ function subscribeCoreTopics(deps) {
         } else if (topic === "core:vault:opened") {
             disposers.push(
                 shell.on(topic, (rawPayload) => {
+                    const syncPath = readIncomingVaultPath(rawPayload, shell);
                     const vaultChanged = resolveVaultTransition(state, shell, rawPayload);
+                    if (syncPath === null && typeof shell?.getVaultSnapshot === "function") {
+                        void Promise.resolve(shell.getVaultSnapshot())
+                            .then((snapshot) => {
+                                if (!lifecycleSignal.aborted && typeof snapshot?.vaultPath === "string") {
+                                    state.activeVaultPath = snapshot.vaultPath || null;
+                                    deps.renderChromeOnly();
+                                }
+                            })
+                            .catch(() => {});
+                    }
                     if (vaultChanged) {
                         if (state.capabilities.mode === "vault") {
                             controller.resetForVaultChange({ clearPlaces: false, resetTabsToRoot: true });

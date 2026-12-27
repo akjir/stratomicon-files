@@ -14,6 +14,7 @@ import {
     isSafeSystemPath,
     matchesSearchFilter,
     parseSearchQuery,
+    resolveVaultRelativePathFromSystemPath,
     stripControlCharacters,
 } from "./file_browser_model.js";
 import {
@@ -141,9 +142,11 @@ async function buildSystemCapabilities(systemFs, shell, currentHomePath) {
             ),
             canMoveFolder: Boolean(rawCapabilities?.canWrite && typeof systemFs.moveEntries === "function"),
             canOpenExternally: Boolean(rawCapabilities?.canOpenWith && typeof systemFs.openWithApp === "function"),
+            canOpenSystemFile: typeof shell?.openSystemFile === "function",
             canOpenTerminal: Boolean(
                 rawCapabilities?.canOpenTerminal && typeof systemFs.openTerminal === "function"
             ),
+            canOpenVaultFile: typeof shell?.openVaultFile === "function",
             canOpenWith: Boolean(rawCapabilities?.canOpenWith && typeof systemFs.listOpenWithApps === "function"),
             canRecents: Boolean(rawCapabilities?.canRecents && typeof systemFs.listRecents === "function"),
             canReveal: false,
@@ -321,15 +324,23 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async openEntry(entry, appId = null) {
             const validPath = resolveValidatedSystemPath(entry?.path, cachedHomePath, cachedSeparator);
+            const safeAppId = typeof appId === "string" && appId.length > 0 ? appId : null;
+            if (safeAppId === null && (await tryOpenViaStratomiconFileHandling(shell, validPath, entry))) {
+                return;
+            }
             if (typeof systemFs.openWithApp === "function") {
-                const safeAppId = typeof appId === "string" && appId.length > 0 ? appId : null;
                 await systemFs.openWithApp(validPath, safeAppId);
                 return;
             }
             throw new Error("Opening files externally requires Stratomicon os:launch support.");
         },
         async openExternally(entry) {
-            await this.openEntry(entry, null);
+            const validPath = resolveValidatedSystemPath(entry?.path, cachedHomePath, cachedSeparator);
+            if (typeof systemFs.openWithApp === "function") {
+                await systemFs.openWithApp(validPath, null);
+                return;
+            }
+            throw new Error("Opening files externally requires Stratomicon os:launch support.");
         },
         async openTerminal(dirPath) {
             if (typeof systemFs.openTerminal !== "function") {
@@ -443,6 +454,42 @@ function resolveListingPaths(rawListing, validDirPath) {
 }
 
 /**
+ * Attempts to open desktop `validPath` through Stratomicon File handling (`shell.openVaultFile`
+ * for non-symlink files inside the active vault, or `shell.openSystemFile` when supported by host).
+ * @param {ShellPluginContext["shell"]} shell Host Shell API.
+ * @param {string} validPath Validated absolute desktop file path.
+ * @param {ExplorerEntry | null | undefined} entry Target entry metadata.
+ * @returns {Promise<boolean>}
+ */
+async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
+    const mimeType = typeof entry?.mimeType === "string" ? entry.mimeType.trim() : "";
+    const openOptions = mimeType.length > 0 ? { mimeType } : undefined;
+    if (!entry?.isSymlink && typeof shell?.openVaultFile === "function") {
+        const snapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
+        const vaultPath = typeof snapshot?.vaultPath === "string" ? snapshot.vaultPath : "";
+        const vaultRelativePath =
+            vaultPath.length > 0 ? resolveVaultRelativePathFromSystemPath(validPath, vaultPath) : null;
+        if (vaultRelativePath !== null) {
+            const opened = await Promise.resolve(
+                openOptions ? shell.openVaultFile(vaultRelativePath, openOptions) : shell.openVaultFile(vaultRelativePath)
+            );
+            if (opened !== false) {
+                return true;
+            }
+        }
+    }
+    if (typeof shell?.openSystemFile === "function") {
+        const opened = await Promise.resolve(
+            openOptions ? shell.openSystemFile(validPath, openOptions) : shell.openSystemFile(validPath)
+        );
+        if (opened === true) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * @typedef {{
  *   childCount: number | null,
  *   createdAtMs: number | null,
@@ -483,7 +530,9 @@ function resolveListingPaths(rawListing, validDirPath) {
  *   canDeleteNonNom: boolean,
  *   canMoveFolder: boolean,
  *   canOpenExternally: boolean,
+ *   canOpenSystemFile: boolean,
  *   canOpenTerminal: boolean,
+ *   canOpenVaultFile: boolean,
  *   canOpenWith: boolean,
  *   canRecents: boolean,
  *   canReveal: boolean,

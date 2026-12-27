@@ -132,7 +132,8 @@ interface SystemFsCapabilities {
 
 - `VaultFileEntry` exposes `createdAtMs`, `modifiedAtMs`, `isHidden`, `mimeType`, `entityId`, and `entityDirective`.
 - `context.files` (`file:write`) exposes `createRawTextFile(relativePath, content)`, `saveRawTextFile(relativePath, content)`, `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, and `moveFolder(oldRelativePath, newRelativePath)`. `ui/fs_adapter_vault_ops.js` prefers `createRawTextFile` before `saveRawTextFile`.
-- `context.shell.openVaultFile(relativePath)` opens Vault files inside Stratomicon; `context.transport.openFileExternally(relativePath)` supports the secondary Vault `Open externally` context menu item.
+- `context.shell.openVaultFile(relativePath, options)` opens Vault files inside Stratomicon honoring `Settings -> File handling` (used in Vault mode and automatically for non-symlink in-vault desktop paths in System-FS mode); `context.transport.openFileExternally(relativePath)` supports the secondary Vault `Open externally` context menu item.
+- Optional `context.shell.openSystemFile(absolutePath, options)` (when provided by Stratomicon Core) routes out-of-vault desktop files through `Settings -> File handling` before falling back to `context.systemFs.openWithApp(path, null)`.
 - `context.transport.kind === "plugin-bridge/1"` delivers Core reactive events over the bridge (`canWatch: true`), while `revealFileInExplorer` is omitted in the external bridge (`canReveal` is gated strictly on `typeof transport?.revealFileInExplorer === "function"`).
 - Reactive Core events include `core:file:*`, `core:folder:*`, `core:entity:*`, `core:document:*`, `core:fs:changed`, `core:index:rebuilt`, `core:vault:opened`, `core:vault:closed`, `core:config:changed`, `core:plugins:changed`, and `core:resync`.
 
@@ -158,7 +159,7 @@ Mounted Tile Windows receive `{ container, launchParams, restoredState, signal, 
 
 ### 4.3 Per-Vault Workspace Session State (`context.state`)
 
-Stratomicon injects a frozen per-vault `context.state` API (`registerProvider`, `markDirty`, `load`, `save`, `clear`, `isEnabled`, `runRestore`) governed by **Settings -> General -> Restore workspace state** (`app.restore_workspace_state`) and **Reset saved state**:
+Stratomicon injects a frozen per-vault `context.state` API (`registerProvider`, `markDirty`, `load`, `save`, `clear`, `isEnabled`, `runRestore`) governed by **Settings -> Appearance -> Restore workspace state** (`app.restore_workspace_state`) and **Reset saved state**:
 - External plugin entries persist in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`, bounded to `64 KiB` UTF-8 JSON and max depth `16` per plugin.
 - Only the mounted `files-browser` window registers a `context.state` provider; the isolated `files-settings` iframe never calls `registerProvider`, `save`, or `markDirty`.
 

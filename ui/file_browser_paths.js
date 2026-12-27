@@ -365,6 +365,37 @@ export function resolveImmediateChildPath(descendantPath, ancestorPath, mode = "
 }
 
 /**
+ * Resolves a validated vault-relative path when desktop `systemPath` resides strictly inside `vaultPath`,
+ * returning `null` for out-of-vault paths, the vault root itself, unexpanded tildes, or unsafe vault segments.
+ * @param {unknown} systemPath Absolute desktop file path.
+ * @param {unknown} vaultPath Active Stratomicon vault root path.
+ * @returns {string | null}
+ */
+export function resolveVaultRelativePathFromSystemPath(systemPath, vaultPath) {
+    if (!isSafeSystemPath(systemPath) || !isSafeSystemPath(vaultPath)) {
+        return null;
+    }
+    const candidatePath = /** @type {string} */ (systemPath);
+    const rootPath = /** @type {string} */ (vaultPath);
+    if (
+        candidatePath === "~" ||
+        candidatePath.startsWith("~/") ||
+        candidatePath.startsWith("~\\") ||
+        rootPath === "~" ||
+        rootPath.startsWith("~/") ||
+        rootPath.startsWith("~\\")
+    ) {
+        return null;
+    }
+    const relativeSegments = resolveRelativeSystemSegments(candidatePath, rootPath);
+    if (!relativeSegments || relativeSegments.length === 0) {
+        return null;
+    }
+    const relativePath = relativeSegments.join("/");
+    return isSafeVaultRelativePath(relativePath) ? relativePath : null;
+}
+
+/**
  * Strips C0/DEL/C1 control and Unicode BiDi override code units from untrusted text,
  * stopping early once `maxLength` safe characters are collected.
  * @param {unknown} text Raw text.

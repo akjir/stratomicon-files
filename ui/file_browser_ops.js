@@ -16,6 +16,7 @@ import {
     emptyTransferResult, formatCopyPathToast, groupEntriesByParentDir, mergeSiblingNames,
     openEntryPreviewModal, resolveSiblingNamesForDir, statPathsInChunks, validateCreateCandidate,
 } from "./file_browser_ops_helpers.js";
+import { usesStratomiconFileHandling } from "./file_browser_state.js";
 import {
     buildUndoMoveRecords, formatTransferStatus, partitionTransferEntries, runTransferBatch,
 } from "./file_browser_transfer.js";
@@ -99,6 +100,7 @@ export function createFileOperations(deps) {
         }
         openEntryPreviewModal({
             adapter, documentObject, entry, lifecycleSignal, onOpenEntry: openEntry, overlays, paneId, state,
+            useFileHandling: usesStratomiconFileHandling(entry, state, shell ?? null),
         });
     };
 
@@ -120,7 +122,9 @@ export function createFileOperations(deps) {
             );
             return;
         }
-        if (state.capabilities.mode === "system" && !state.capabilities.canOpenWith) {
+        const hasExplicitApp = typeof appId === "string" && appId.length > 0;
+        const canRouteViaFileHandling = !hasExplicitApp && usesStratomiconFileHandling(entry, state, shell ?? null);
+        if (state.capabilities.mode === "system" && !state.capabilities.canOpenWith && !canRouteViaFileHandling) {
             notifyStatus("Opening files externally requires Stratomicon os:launch approval.", "error");
             return;
         }

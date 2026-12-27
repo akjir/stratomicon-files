@@ -25,7 +25,7 @@ import {
 } from "./file_browser_pane_view.js";
 import { loadNormalizedConfigOptions, persistConfigOption } from "./file_browser_session.js";
 import { isRelevantConfigChange } from "./file_browser_shell_events.js";
-import { findVisibleEntry, getSelectedEntries, resolvePaneViewMode } from "./file_browser_state.js";
+import { findVisibleEntry, getSelectedEntries, resolvePaneViewMode, usesStratomiconFileHandling } from "./file_browser_state.js";
 import { EMPTY_STRING_SET, getExplorerStyleScope, resolveEventElement } from "./file_browser_ui_helpers.js";
 import { getActiveTab, getPane } from "./file_browser_workspace.js";
 import { clampSplitRatio, hasHostWorkspaceStateApi } from "./file_browser_workspace_state.js";
@@ -213,7 +213,8 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
     const localState = {
         capabilities: {
             canChmod: false, canCompress: false, canCopy: false, canDeleteNonNom: false,
-            canMoveFolder: false, canOpenExternally: false, canOpenTerminal: false, canOpenWith: false,
+            canMoveFolder: false, canOpenExternally: false, canOpenSystemFile: false, canOpenTerminal: false,
+            canOpenVaultFile: false, canOpenWith: false,
             canRecents: true, canReveal: false, canTrash: false, canWatch: false, canWrite: false,
             homeLabel: "Vault", homePath: "", mode: "vault", pathSeparator: "/", platform: "linux",
         },
@@ -406,6 +407,7 @@ export function renderChromeViews(documentObject, state) {
             openWithApps: resolveMatchedOpenWithApps(focusedPaneState, focusedSelected),
             selectedAppId: focusedPaneState.selectedOpenWithAppId,
             selectedEntries: focusedSelected,
+            useFileHandling: focusedSelected.length === 1 && usesStratomiconFileHandling(focusedSelected[0], state),
         });
     }
 }
@@ -448,6 +450,7 @@ export function renderMountedPane(documentObject, state, controller, paneId, glo
         sortBy: state.config.sortBy,
         sortDirection: state.config.sortDirection,
         truncated: paneState.truncated,
+        useFileHandling: selectedEntries.length === 1 && usesStratomiconFileHandling(selectedEntries[0], state),
         viewMode: resolvePaneViewMode(state, paneId),
         visibleRows: paneState.visibleRows,
     });
@@ -473,6 +476,7 @@ export function syncMountedPaneSelection(documentObject, state, paneId) {
         selectedAppId: paneState.selectedOpenWithAppId,
         selectedEntries,
         selectedIds: paneState.selection.selectedIds,
+        useFileHandling: selectedEntries.length === 1 && usesStratomiconFileHandling(selectedEntries[0], state),
         viewMode: resolvePaneViewMode(state, paneId),
     });
 }
