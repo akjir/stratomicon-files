@@ -97,7 +97,7 @@ export function createFileExplorerController(options) {
     };
 
     const syncShellHeader = () => {
-        if (lifecycleSignal.aborted || !isActiveOwner()) {
+        if (lifecycleSignal.aborted || !state.windowMounted) {
             return;
         }
         syncHeader();
@@ -213,7 +213,17 @@ export function createFileExplorerController(options) {
         clearStatusFeedback,
         disposeWatches, handleFsChangedEvent,
         initialize: (initOptions = {}) =>
-            initializeExplorer(runtime, context, adapter, loadConfigOptions, () => { initialized = true; }, initOptions),
+            initializeExplorer(
+                runtime,
+                context,
+                adapter,
+                loadConfigOptions,
+                () => {
+                    initialized = true;
+                    state.initialized = true;
+                },
+                initOptions
+            ),
         isActiveOwner, isInteractionBlocked, loadConfigOptions,
         markSessionStateDirty: () => scheduleSessionPersist(runtime),
         refreshAllPanes, refreshInspectorApps, refreshPane,
@@ -317,6 +327,7 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
     }
     if (appliedLaunch) {
         state.launchLocationApplied = true;
+        runtime.syncShellHeader();
         broadcastWindowStateSnapshot(shell, pluginId, state);
         await loader.refreshAllPanes();
         return;
@@ -342,6 +353,7 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
             return;
         }
     }
+    runtime.syncShellHeader();
     broadcastWindowStateSnapshot(shell, pluginId, state);
     await loader.refreshAllPanes();
 }

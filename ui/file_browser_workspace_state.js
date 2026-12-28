@@ -166,8 +166,8 @@ export async function resetExplorerWorkspaceState(runtime) {
             state.navigation.defaultLocation,
             createExplorerNavigationOptions()
         );
+        syncShellHeader?.();
         if (isActiveOwner()) {
-            syncShellHeader();
             await loader.refreshAllPanes();
         } else {
             state.dirtyWhileInactive = true;
@@ -235,8 +235,8 @@ export async function restoreExplorerWorkspaceState(runtime, adapter, saved) {
         if (lifecycleSignal.aborted || state.sessionRestoreEpoch !== expectedEpoch) {
             return undefined;
         }
+        syncShellHeader?.();
         if (isActiveOwner()) {
-            syncShellHeader();
             await loader.refreshAllPanes();
         } else {
             state.dirtyWhileInactive = true;

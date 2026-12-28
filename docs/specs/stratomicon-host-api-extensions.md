@@ -153,7 +153,7 @@ interface SystemFsCapabilities {
 
 Mounted Tile Windows receive `{ container, launchParams, restoredState, signal, windowId, windowShell, workspaceId }`:
 - `windowShell.registerDrawerView("left" | "right" | "bottom", spec)` mounts opt-in window drawers (`files-places` Left drawer with sticky footer, `files-inspector` Right drawer).
-- `windowShell.setTitle`, `setSubtitle`, `setHeaderBadge`, and `setHeaderActions` update Tile Window chrome (deduplicated to stay well below `plugin-bridge/1`'s 120 req/s rate limit).
+- `windowShell.setTitle` (active folder or view name reflected in the Fast Window Switcher and top-bar switcher pill), `setSubtitle` (full parent-qualified path when distinct from the title), `setHeaderBadge`, and `setHeaderActions` update Tile Window chrome with per-field deduplication to stay well below `plugin-bridge/1`'s 120 req/s rate limit.
 - `windowShell.startDrag(pointerEvent, spec)` and `windowShell.registerDropTarget(spec)` implement host-brokered `STRAT-PLUGIN-024` cross-window drag and drop across isolated plugin iframes and Core windows (`app-docs`):
   - `stratomicon/vault-files`: Vault-relative `{ entries: [{ displayName, entityId, kind, relativePath }] }` payloads exchanged bidirectionally between `stratomicon-files` and `app-docs`.
   - `stratomicon/system-fs-entries`: Desktop absolute `{ entries: [{ isDir, name, path }] }` payloads exchanged across Desktop System-FS `stratomicon-files` windows.

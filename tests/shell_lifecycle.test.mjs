@@ -23,7 +23,7 @@ function getCurrentTitle(harness, windowId = null) {
     if (crumbs.length > 0) {
         return crumbs[crumbs.length - 1].textContent;
     }
-    return harness.getHeaderState(resolvedId)?.subtitle ?? "";
+    return harness.getHeaderState(resolvedId)?.title ?? "";
 }
 
 function getStatusSummaryText(harness, windowId = null) {
@@ -85,7 +85,9 @@ test("activate registers Tile Window and Settings slots, mounts drawers and Foli
     harness.mountWindow();
     await flushMicrotasks();
 
-    assert.equal(harness.getHeaderState()?.title, "Files");
+    assert.equal(harness.getHeaderState()?.title, "Vault");
+    assert.equal(harness.getHeaderState()?.subtitle, null);
+    assert.deepEqual(harness.getHeaderState()?.badge, { text: "Vault", tone: "info" });
     assert.equal(
         harness.settingsHost.querySelector(".sf-settings-heading")?.textContent,
         "Files options"
@@ -116,13 +118,16 @@ test("activate registers Tile Window and Settings slots, mounts drawers and Foli
     assert.ok(leftDrawer.textContent.includes("HOME"));
     assert.ok(leftDrawer.textContent.includes("Recents"));
     assert.ok(leftDrawer.textContent.includes("Trash"));
-    assert.equal(harness.getHeaderState()?.subtitle, "Vault");
+    assert.equal(harness.getHeaderState()?.title, "Vault");
+    assert.equal(harness.getHeaderState()?.subtitle, null);
 
-    // Navigate into images/ via sidebar click and verify XSS payload renders safely as textContent.
+    // Navigate into images/ via sidebar click and verify header title updates and XSS payload renders safely as textContent.
     const imagesPlaceBtn = leftDrawer.querySelector('[data-sf-place-path="images"]');
     assert.ok(imagesPlaceBtn);
     imagesPlaceBtn.click();
     await flushMicrotasks();
+    assert.equal(harness.getHeaderState()?.title, "images");
+    assert.equal(harness.getHeaderState()?.subtitle, null);
     assert.ok(getPane(harness, "left").textContent.includes("<img onerror=alert(1)>.png"));
 
     // Cycle view modes via sticky Left drawer footer: list -> grid -> columns -> list.
@@ -2697,4 +2702,119 @@ test("System-FS honors Stratomicon File handling across double-click, Enter, con
     assert.equal(launched.length, launchedBeforeSymlink + 1);
     assert.deepEqual(launched[launched.length - 1], { appId: null, filePath: "/home/stefan/Pictures/link.webp" });
     hostHandle.dispose();
+});
+
+test("windowShell title tracks current folder across System-FS navigation, Recents, Trash, hidden-workspace restore, and deduplicates RPCs", async () => {
+    const devDir = createShellEntry("/home/stefan", "Development", { isDir: true });
+    const repoDir = createShellEntry("/home/stefan/Development", "stratomicon-files", { isDir: true });
+    const readmeFile = createShellEntry("/home/stefan/Development/stratomicon-files", "README.md", { isDir: false });
+    const hostMock = createDesktopFsMock({
+        directories: new Map([
+            ["/home/stefan", [devDir]],
+            ["/home/stefan/Development", [repoDir]],
+            ["/home/stefan/Development/stratomicon-files", [readmeFile]],
+        ]),
+        places: [
+            { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+            { icon: "folder", id: "dev", kind: "user_dir", label: "Development", path: "/home/stefan/Development" },
+        ],
+    });
+    const harness = createMockPluginContext({
+        enableHostState: true,
+        systemFs: hostMock.systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+
+    const handle = await activate(harness.context);
+    const { windowId } = harness.mountWindow();
+    // Before async initialize() completes, header must NOT flash a bogus Vault title or Vault badge on System-FS.
+    assert.equal(harness.getHeaderState(windowId)?.title, "Files");
+    assert.equal(harness.getHeaderState(windowId)?.badge, null);
+
+    await flushMicrotasks();
+    assert.equal(harness.getHeaderState(windowId)?.title, "Home");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, "/home/stefan");
+    assert.equal(harness.getHeaderState(windowId)?.badge, null);
+
+    // Navigate Home -> Development -> stratomicon-files.
+    const leftDrawer = harness.getDrawerHost("left", windowId);
+    leftDrawer.querySelector('[data-sf-place-path="/home/stefan/Development"]').click();
+    await flushMicrotasks();
+    assert.equal(harness.getHeaderState(windowId)?.title, "Development");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, "/home/stefan/Development");
+
+    const repoRow = getPane(harness, windowId).querySelector('[data-sf-entry-path="/home/stefan/Development/stratomicon-files"]');
+    assert.ok(repoRow);
+    await simulateRealisticDoubleClick(repoRow, harness.context.documentObject);
+    await flushMicrotasks();
+    assert.equal(harness.getHeaderState(windowId)?.title, "stratomicon-files");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, "/home/stefan/Development/stratomicon-files");
+
+    // Navigate to Recents and Trash virtual views -> title reflects view name and subtitle clears.
+    leftDrawer.querySelector('[data-sf-view-kind="recents"]').click();
+    await flushMicrotasks();
+    assert.equal(harness.getHeaderState(windowId)?.title, "Recents");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, null);
+
+    leftDrawer.querySelector('[data-sf-view-kind="trash"]').click();
+    await flushMicrotasks();
+    assert.equal(harness.getHeaderState(windowId)?.title, "Trash");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, null);
+
+    // Verify toggling hidden files on the same view does not alter title/subtitle or re-bind actions.
+    const actionsSnapshot = harness.getHeaderState(windowId)?.actions;
+    harness.context.documentObject.dispatchEvent({ bubbles: true, ctrlKey: true, key: "h", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(harness.getHeaderState(windowId)?.title, "Trash");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, null);
+    assert.equal(harness.getHeaderState(windowId)?.actions, actionsSnapshot, "header actions must stay deduplicated");
+
+    // Background/hidden-workspace restore must still update windowShell.setTitle for Fast Window Switcher (All workspaces).
+    harness.context.documentObject.visibilityState = "hidden";
+    const savedState = {
+        data: {
+            defaultWindow: null,
+            mode: "system",
+            windows: {
+                [windowId]: {
+                    history: [
+                        {
+                            data: { path: "/home/stefan/Development/stratomicon-files" },
+                            icon: null,
+                            key: "/home/stefan/Development/stratomicon-files",
+                            kind: "directory",
+                            title: "stratomicon-files",
+                            tooltip: "/home/stefan/Development/stratomicon-files",
+                        },
+                    ],
+                    historyIndex: 0,
+                    location: {
+                        data: { path: "/home/stefan/Development/stratomicon-files" },
+                        icon: null,
+                        key: "/home/stefan/Development/stratomicon-files",
+                        kind: "directory",
+                        title: "stratomicon-files",
+                        tooltip: "/home/stefan/Development/stratomicon-files",
+                    },
+                    state: { viewMode: null },
+                    version: 1,
+                },
+            },
+        },
+        version: 2,
+    };
+    await harness.context.state.save(savedState.data, { version: savedState.version });
+    const restoreResult = await harness.context.state.runRestore();
+    assert.equal(restoreResult, true);
+    assert.equal(harness.getHeaderState(windowId)?.title, "stratomicon-files");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, "/home/stefan/Development/stratomicon-files");
+
+    // Reset while hidden also updates the Fast Switcher title back to Home immediately.
+    harness.context.documentObject.visibilityState = "hidden";
+    await harness.context.state.clear();
+    await harness.context.state.runRestore();
+    assert.equal(harness.getHeaderState(windowId)?.title, "Home");
+    assert.equal(harness.getHeaderState(windowId)?.subtitle, "/home/stefan");
+
+    handle.dispose();
 });

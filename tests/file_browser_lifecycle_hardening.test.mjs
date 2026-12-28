@@ -29,7 +29,7 @@ function getCurrentTitle(harness, windowId = null) {
     if (crumbs.length > 0) {
         return crumbs[crumbs.length - 1].textContent;
     }
-    return harness.getHeaderState(resolvedId)?.subtitle ?? "";
+    return harness.getHeaderState(resolvedId)?.title ?? "";
 }
 
 function getStatusSummaryText(harness, windowId = null) {

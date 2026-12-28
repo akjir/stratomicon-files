@@ -790,6 +790,30 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
     await waitForCondition(() => doc1.querySelector('[data-sf-entry-path="docs/alpha.nom"]'));
     await waitForCondition(() => doc2.querySelector('[data-sf-entry-path="notes/beta.nom"]'));
 
+    // Verify real Stratomicon workspaceStore and Fast Window Switcher show each window's current folder, never "Files".
+    await waitForCondition(
+        () =>
+            first.shell.workspaceStore.getWindow(win1.windowId)?.title === "docs" &&
+            first.shell.workspaceStore.getWindow(win2.windowId)?.title === "notes",
+        120
+    );
+    const switcherPill1 = first.documentObject.getElementById("tile-active-window-pill");
+    assert.ok(switcherPill1, "Top bar Fast Switcher pill must exist");
+    switcherPill1.click();
+    const switcherTitles1 = first.documentObject
+        .querySelectorAll(".tile-switcher-row-title")
+        .map((node) => node.textContent?.replace(/Focused$/, "").trim());
+    assert.ok(
+        switcherTitles1.includes("docs") && switcherTitles1.includes("notes"),
+        `Fast Window Switcher must display current folders 'docs' and 'notes', got ${JSON.stringify(switcherTitles1)}`
+    );
+    assert.equal(
+        switcherTitles1.includes("Files"),
+        false,
+        "Fast Window Switcher must not display generic 'Files' title for navigated windows"
+    );
+    first.documentObject.querySelector(".tile-switcher-header .tile-win-btn")?.click();
+
     // Wait for per-window context.state (version 2) to persist BOTH windows.
     await waitForCondition(() => {
         const persisted = first.transport.workspaceStateByVault.get("/tmp/demo-vault")?.plugins?.[PLUGIN_ID];
@@ -888,6 +912,21 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
         await waitForCondition(() => restoredFrame2.frameDocument.querySelector('[data-sf-entry-path="notes/alpha.nom"]')),
         "Window 2 must restore 'notes'"
     );
+    await waitForCondition(
+        () =>
+            second.shell.workspaceStore.getWindow(win1.windowId)?.title === "docs" &&
+            second.shell.workspaceStore.getWindow(win2.windowId)?.title === "notes",
+        120
+    );
+    second.documentObject.getElementById("tile-active-window-pill")?.click();
+    const switcherTitles2 = second.documentObject
+        .querySelectorAll(".tile-switcher-row-title")
+        .map((node) => node.textContent?.replace(/Focused$/, "").trim());
+    assert.ok(
+        switcherTitles2.includes("docs") && switcherTitles2.includes("notes"),
+        `Restored Fast Window Switcher must display 'docs' and 'notes', got ${JSON.stringify(switcherTitles2)}`
+    );
+    second.documentObject.querySelector(".tile-switcher-header .tile-win-btn")?.click();
 
     second.shell.dispose();
     await settleSandboxMessages(5);
@@ -1264,9 +1303,24 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
     ]);
     assert.deepEqual(launchedOsApps, [], "plugin-handled .webp must not invoke OS external launcher");
 
-    // 3. Re-focus files-browser and double-click symlink link.webp -> skips shell.openSystemFile and opens externally.
+    // 3. Re-focus files-browser, verify Fast Window Switcher shows current System-FS folder, and double-click symlink.
     const filesRecord = shell.workspaceStore.getAllWindows().find((win) => win.typeId === WINDOW_TYPE_ID);
     assert.ok(filesRecord);
+    await waitForCondition(
+        () =>
+            shell.workspaceStore.getWindow(filesRecord.windowId)?.title === "Pictures" &&
+            shell.workspaceStore.getWindow(filesRecord.windowId)?.subtitle === "/home/stefan/Pictures",
+        120
+    );
+    documentObject.getElementById("tile-active-window-pill")?.click();
+    const systemSwitcherTitles = documentObject
+        .querySelectorAll(".tile-switcher-row-title")
+        .map((node) => node.textContent?.replace(/Focused$/, "").trim());
+    assert.ok(
+        systemSwitcherTitles.includes("Pictures"),
+        `Fast Window Switcher must display current System-FS folder 'Pictures', got ${JSON.stringify(systemSwitcherTitles)}`
+    );
+    documentObject.querySelector(".tile-switcher-header .tile-win-btn")?.click();
     shell.workspaceStore.focusWindow(filesRecord.windowId);
     const symlinkRow = windowFrame.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Pictures/link.webp"]');
     assert.ok(symlinkRow);

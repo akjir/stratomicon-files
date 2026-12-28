@@ -52,6 +52,7 @@ import {
     resolveSystemPathFromVaultRelativePath,
     resolveVaultDirRelativePathFromSystemPath,
     resolveVaultRelativePathFromSystemPath,
+    resolveWindowShellHeaderMeta,
     setFocusPath,
     sortEntries,
     splitHighlightSegments,
@@ -1379,4 +1380,113 @@ test("resolveVaultRelativePathFromSystemPath maps in-vault desktop paths safely 
     assert.equal(resolveSystemPathFromVaultRelativePath("../escape.md", "/home/stefan/Vault", "/"), null);
     assert.equal(resolveSystemPathFromVaultRelativePath(".stratomicon/config.nom", "/home/stefan/Vault", "/"), null);
     assert.equal(resolveSystemPathFromVaultRelativePath("docs/note.md", "~/Vault", "/"), null);
+});
+
+test("resolveWindowShellHeaderMeta derives current folder title and disambiguating subtitle across Vault and System-FS", () => {
+    const vaultCaps = { homeLabel: "Vault", homePath: "", mode: "vault", pathSeparator: "/" };
+    const linuxCaps = { homeLabel: "~", homePath: "/home/stefan", mode: "system", pathSeparator: "/" };
+    const winCaps = { homeLabel: "~", homePath: "C:\\Users\\Stefan", mode: "system", pathSeparator: "\\" };
+    const posixRootFallbackCaps = { homeLabel: "~", homePath: "/", mode: "system", pathSeparator: "/" };
+
+    // Vault mode: root, single top-level folder, nested folder, and Recents.
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(createExplorerLocation({ kind: "directory", path: "" }, "Vault"), vaultCaps),
+        { subtitle: null, title: "Vault" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(createExplorerLocation({ kind: "directory", path: "docs" }, "Vault"), vaultCaps),
+        { subtitle: null, title: "docs" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "docs/specs/2026" }, "Vault"),
+            vaultCaps
+        ),
+        { subtitle: "docs/specs/2026", title: "2026" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(createExplorerLocation({ kind: "recents" }, "Vault"), vaultCaps),
+        { subtitle: null, title: "Recents" }
+    );
+
+    // Desktop Linux mode: Home, custom Home place label, subfolders, root, Recents, Trash.
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "/home/stefan", title: "~" }, "~"),
+            linuxCaps
+        ),
+        { subtitle: "/home/stefan", title: "Home" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "/home/stefan/Pictures" }, "~"),
+            { ...linuxCaps, homePath: "/home/stefan/Pictures" },
+            [{ icon: "home", id: "home", kind: "home", label: "Pictures", path: "/home/stefan/Pictures" }]
+        ),
+        { subtitle: "/home/stefan/Pictures", title: "Pictures" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "/home/stefan/Development/stratomicon-files" }, "~"),
+            linuxCaps
+        ),
+        { subtitle: "/home/stefan/Development/stratomicon-files", title: "stratomicon-files" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(createExplorerLocation({ kind: "directory", path: "/etc" }, "~"), linuxCaps),
+        { subtitle: "/etc", title: "etc" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "/" }, "~"),
+            posixRootFallbackCaps
+        ),
+        { subtitle: null, title: "/" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(createExplorerLocation({ kind: "recents" }, "~"), linuxCaps),
+        { subtitle: null, title: "Recents" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(createExplorerLocation({ kind: "trash" }, "~"), linuxCaps),
+        { subtitle: null, title: "Trash" }
+    );
+
+    // Desktop Windows mode: Home (case-insensitive match), nested folder, and drive roots.
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "c:\\users\\stefan" }, "~"),
+            winCaps
+        ),
+        { subtitle: "c:\\users\\stefan", title: "Home" }
+    );
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "C:\\Users\\Stefan\\Documents" }, "~"),
+            winCaps
+        ),
+        { subtitle: "C:\\Users\\Stefan\\Documents", title: "Documents" }
+    );
+    for (const driveRoot of ["C:\\", "C:/", "C:"]) {
+        assert.deepEqual(
+            resolveWindowShellHeaderMeta(createExplorerLocation({ kind: "directory", path: driveRoot }, "~"), winCaps),
+            { subtitle: null, title: "C:\\" }
+        );
+    }
+
+    // Security & length bounds: strips C0/BiDi chars, keeps literal XSS text, preserves full short leaf title on long paths.
+    assert.deepEqual(
+        resolveWindowShellHeaderMeta(
+            createExplorerLocation({ kind: "directory", path: "/home/stefan/\u202e\nEvil\u0000Dir" }, "~"),
+            linuxCaps
+        ),
+        { subtitle: "/home/stefan/EvilDir", title: "EvilDir" }
+    );
+    const deepPath = `/home/stefan/${"nested-segment/".repeat(10)}stratomicon-files`;
+    const deepMeta = resolveWindowShellHeaderMeta(
+        createExplorerLocation({ kind: "directory", path: deepPath }, "~"),
+        linuxCaps
+    );
+    assert.equal(deepMeta.title, "stratomicon-files");
+    assert.equal(deepMeta.subtitle?.length, 128);
 });

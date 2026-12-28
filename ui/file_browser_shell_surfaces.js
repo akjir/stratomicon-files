@@ -14,10 +14,10 @@ import {
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { bindPaneInteractions } from "./file_browser_interactions.js";
 import {
-    computeSelectionByteSummary, formatFileSize, getExplorerViewState, getLocationPath,
-    normalizeConfigOptions, normalizeSortField, normalizeViewMode, OPTION_FOLDERS_FIRST,
-    OPTION_HIDDEN_PLACES, OPTION_RESTORE_SESSION, OPTION_SESSION_PATH, OPTION_SHOW_HIDDEN,
-    OPTION_SORT_BY, OPTION_VIEW_MODE, PLUGIN_ID, WINDOW_TYPE_ID,
+    computeSelectionByteSummary, formatFileSize, getExplorerViewState, normalizeConfigOptions,
+    normalizeSortField, normalizeViewMode, OPTION_FOLDERS_FIRST, OPTION_HIDDEN_PLACES,
+    OPTION_RESTORE_SESSION, OPTION_SESSION_PATH, OPTION_SHOW_HIDDEN, OPTION_SORT_BY,
+    OPTION_VIEW_MODE, PLUGIN_ID, resolveWindowShellHeaderMeta, WINDOW_TYPE_ID,
 } from "./file_browser_model.js";
 import {
     buildPaneDom, disposePaneVirtualizer, renderPane, syncPaneSelectionDom,
@@ -445,7 +445,7 @@ export function syncMountedPaneSelection(documentObject, state) {
 }
 
 /**
- * Synchronizes `windowShell` title, subtitle, badge, and structured header actions with deduplication.
+ * Synchronizes `windowShell` title, subtitle, badge, and structured header actions with per-field deduplication.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
  */
@@ -455,36 +455,47 @@ export function syncWindowShellHeader(state, controller) {
     if (!windowShell || !refs) {
         return;
     }
-    const loc = state.navigation.location;
-    const subtitle =
-        loc.kind === "directory"
-            ? getLocationPath(loc) || state.capabilities.homeLabel
-            : loc.title;
-    const badgeText = state.capabilities.mode === "vault" ? "Vault" : null;
-    const signature = `${subtitle}|${badgeText ?? ""}|${state.config.showHidden}`;
-    if (refs.lastHeaderSignature === signature) {
+    if (!refs.headerActionsBound) {
+        refs.headerActionsBound = true;
+        void Promise.resolve(
+            windowShell.setHeaderActions?.([
+                {
+                    icon: "plus",
+                    id: `${PLUGIN_ID}-new-window`,
+                    onClick: () => controller.actions.openNewWindow(),
+                    title: "New Files window",
+                },
+                {
+                    icon: "help",
+                    id: `${PLUGIN_ID}-shortcuts`,
+                    onClick: () => controller.actions.openShortcutsModal(),
+                    title: "Keyboard shortcuts (?)",
+                },
+            ])
+        ).catch(() => {});
+    }
+    if (!state.initialized) {
         return;
     }
-    refs.lastHeaderSignature = signature;
-    void Promise.resolve(windowShell.setTitle?.("Files")).catch(() => {});
-    void Promise.resolve(windowShell.setSubtitle?.(subtitle)).catch(() => {});
-    void Promise.resolve(windowShell.setHeaderBadge?.(badgeText, "info")).catch(() => {});
-    void Promise.resolve(
-        windowShell.setHeaderActions?.([
-            {
-                icon: "plus",
-                id: `${PLUGIN_ID}-new-window`,
-                onClick: () => controller.actions.openNewWindow(),
-                title: "New Files window",
-            },
-            {
-                icon: "help",
-                id: `${PLUGIN_ID}-shortcuts`,
-                onClick: () => controller.actions.openShortcutsModal(),
-                title: "Keyboard shortcuts (?)",
-            },
-        ])
-    ).catch(() => {});
+    const { subtitle, title } = resolveWindowShellHeaderMeta(
+        state.navigation.location,
+        state.capabilities,
+        state.places
+    );
+    const badgeText = state.capabilities.mode === "vault" ? "Vault" : null;
+    if (!refs.headerMetaSynced || refs.lastHeaderTitle !== title) {
+        refs.lastHeaderTitle = title;
+        void Promise.resolve(windowShell.setTitle?.(title)).catch(() => {});
+    }
+    if (!refs.headerMetaSynced || refs.lastHeaderSubtitle !== subtitle) {
+        refs.lastHeaderSubtitle = subtitle;
+        void Promise.resolve(windowShell.setSubtitle?.(subtitle)).catch(() => {});
+    }
+    if (!refs.headerMetaSynced || refs.lastHeaderBadge !== badgeText) {
+        refs.lastHeaderBadge = badgeText;
+        void Promise.resolve(windowShell.setHeaderBadge?.(badgeText, "info")).catch(() => {});
+    }
+    refs.headerMetaSynced = true;
 }
 
 /**
@@ -577,7 +588,11 @@ function buildWindowShellDom(documentObject, ui, scope) {
     statusBar.append(statusSummary, statusFeedback, statusUndoButton);
     root.append(paneHost, statusBar);
     return {
-        lastHeaderSignature: "",
+        headerActionsBound: false,
+        headerMetaSynced: false,
+        lastHeaderBadge: null,
+        lastHeaderSubtitle: null,
+        lastHeaderTitle: "",
         paneHost,
         root,
         statusBar,
@@ -1004,7 +1019,11 @@ function trackMountCleanup(state, cleanup) {
 
 /**
  * @typedef {{
- *   lastHeaderSignature: string,
+ *   headerActionsBound: boolean,
+ *   headerMetaSynced: boolean,
+ *   lastHeaderBadge: string | null,
+ *   lastHeaderSubtitle: string | null,
+ *   lastHeaderTitle: string,
  *   paneHost: HTMLElement,
  *   root: HTMLElement,
  *   statusBar: HTMLElement,
