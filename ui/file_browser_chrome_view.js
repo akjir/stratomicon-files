@@ -144,7 +144,7 @@ export function buildRightInspectorDom(documentObject, ui) {
 }
 
 /**
- * Builds the Settings -> Plugin options -> Stratomicon files card DOM tree using `context.ui.components`.
+ * Builds the Settings -> Plugin options -> Files card DOM tree using `context.ui.components`.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {SettingsRefs}
@@ -155,7 +155,7 @@ export function buildSettingsDom(documentObject, ui) {
 
     const heading = uiDom.createElement(documentObject, "div", {
         className: scope.className("settings-heading"),
-        textContent: "Stratomicon files options",
+        textContent: "Files options",
     });
     const modeNote = uiDom.createElement(documentObject, "p", {
         attrs: { "data-sf-settings-mode": "true" },
@@ -323,7 +323,7 @@ export function renderSettingsState(refs, state) {
         refs.modeNote.textContent = `Backend: Desktop System-FS (${state.capabilities.platform}; ${grants.join(", ")}). Preferences persist in config.nom.`;
     } else {
         refs.modeNote.textContent =
-            "Backend: Vault mode. Approve desktop host permissions in Settings -> Plugins -> Stratomicon files to enable full OS filesystem browsing.";
+            "Backend: Vault mode. Approve desktop host permissions in Settings -> Plugins -> Files to enable full OS filesystem browsing.";
     }
 }
 

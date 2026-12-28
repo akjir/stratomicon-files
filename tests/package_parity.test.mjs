@@ -152,8 +152,10 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants wit
     assert.ok(manifest.startsWith("NOM 1.0.0\n"), "manifest must begin with NOM 1.0.0");
     assert.match(manifest, /plugin_spec\s+0\.4\.0/);
     assert.match(manifest, /\bid\s+stratomicon-files\b/);
+    assert.match(manifest, /\bname\s+"Files"/);
     assert.match(manifest, /\bversion\s+0\.1\.0\b/);
     assert.match(manifest, /\borigin\s+external\b/);
+    assert.doesNotMatch(manifest, /Stratomicon\s+files/i);
     assert.match(manifest, /\bconfig:read\b/);
     assert.match(manifest, /\bconfig:write\b/);
     assert.match(manifest, /\bfile:read\b/);
@@ -174,6 +176,7 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants wit
     assert.ok(windowBlock, "window ui_slot block must exist");
     assert.match(windowBlock[0], /\bid\s+files-browser\b/);
     assert.match(windowBlock[0], /\bregion\s+window\b/);
+    assert.match(windowBlock[0], /\btitle\s+"Files"/);
     assert.match(windowBlock[0], /\bicon\s+folder\b/);
     assert.match(windowBlock[0], /\bwindow_mode\s+multi\b/);
     assert.match(windowBlock[0], /\bplacement\s+top\b/);
@@ -185,6 +188,7 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants wit
     assert.ok(settingsBlock, "settings ui_slot block must exist");
     assert.match(settingsBlock[0], /\bid\s+files-settings\b/);
     assert.match(settingsBlock[0], /\bregion\s+settings\b/);
+    assert.match(settingsBlock[0], /\btitle\s+"Files"/);
 });
 
 test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing", () => {

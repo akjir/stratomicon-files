@@ -522,7 +522,7 @@ export function createMockPluginContext(options = {}) {
             : [],
         enabled: true,
         id: "stratomicon-files",
-        name: "Stratomicon files",
+        name: "Files",
         origin: "external",
         permissions: [
             "config:read",
@@ -871,7 +871,7 @@ export function createMockPluginContext(options = {}) {
             dirty: false,
             icon: typeSpec.icon ?? "folder",
             subtitle: null,
-            title: typeSpec.title ?? "Stratomicon files",
+            title: typeSpec.title ?? "Files",
         };
         const drawerOpenState = {
             bottom: Boolean(mountOptions.initialDrawerState?.bottomOpen),

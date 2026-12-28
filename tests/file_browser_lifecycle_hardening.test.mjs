@@ -1029,7 +1029,7 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
         assert.equal(sys.harness.configStore.has("hidden_places"), false);
     }
 
-    // Exercise Settings controls: viewMode, foldersFirst, hidden (no startSplit), and Open Stratomicon files button.
+    // Exercise Settings controls: viewMode, foldersFirst, hidden (no startSplit), and Open Files button.
     const viewSelect = settingsHost.querySelector("[data-sf-settings-view]");
     assert.equal(viewSelect.classList.contains("skit-select"), true);
     viewSelect.value = "grid";
@@ -1051,7 +1051,8 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     assert.equal(sys.harness.configStore.get("show_hidden"), true);
 
     const openFilesBtn = settingsHost.querySelector('[data-sf-settings-open-files="true"]');
-    assert.ok(openFilesBtn, "Settings card must render Open Stratomicon files launch button");
+    assert.ok(openFilesBtn, "Settings card must render Open Files launch button");
+    assert.equal(openFilesBtn.textContent, "Open Files");
     openFilesBtn.click();
     await flushMicrotasks();
     assert.equal(sys.harness.getSettingsClosedCount(), 1);

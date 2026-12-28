@@ -555,7 +555,7 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
         approvedHostPermissions: [],
         enabled: true,
         id: PLUGIN_ID,
-        name: "Stratomicon files",
+        name: "Files",
         origin: "external",
         packageSha256: "test-sha-files-010",
         permissions: [
@@ -584,7 +584,7 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
                 placement: "top",
                 region: "window",
                 tagName: null,
-                title: "Stratomicon files",
+                title: "Files",
                 windowMode: "multi",
             },
             {
@@ -598,7 +598,7 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
                 placement: "none",
                 region: "settings",
                 tagName: null,
-                title: "Stratomicon files",
+                title: "Files",
                 windowMode: "single",
             },
         ],
@@ -1012,7 +1012,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
                     approvedHostPermissions: ["system_fs:read", "os:launch"],
                     enabled: true,
                     id: PLUGIN_ID,
-                    name: "Stratomicon files",
+                    name: "Files",
                     origin: "external",
                     packageSha256: "test-sha-files-010",
                     permissions: [
@@ -1041,7 +1041,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
                             placement: "top",
                             region: "window",
                             tagName: null,
-                            title: "Stratomicon files",
+                            title: "Files",
                             windowMode: "multi",
                         },
                         {
@@ -1055,7 +1055,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
                             placement: "none",
                             region: "settings",
                             tagName: null,
-                            title: "Stratomicon files",
+                            title: "Files",
                             windowMode: "single",
                         },
                     ],
@@ -1208,12 +1208,13 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
     await shell.bootstrap(baseTransport);
     await settleSandboxMessages(10);
 
-    // 1. Open Settings -> Stratomicon files, verify auto-height, and launch window via the Settings button.
+    // 1. Open Settings -> Files, verify auto-height, and launch window via the Settings button.
     shell.elements.ribbonSettingsButton.click();
     const settingsTabBtn = await waitForCondition(() =>
         shell.elements.settingsPluginNavList.querySelector("button")
     );
-    assert.ok(settingsTabBtn, "Settings modal must list Stratomicon files plugin section");
+    assert.ok(settingsTabBtn, "Settings modal must list Files plugin section");
+    assert.equal(settingsTabBtn.textContent?.trim(), "Files");
     settingsTabBtn.click();
 
     const settingsFrame = await waitForCondition(() =>
@@ -1228,7 +1229,8 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
     const launchBtn = await waitForCondition(() =>
         settingsFrame.frameDocument.querySelector('[data-sf-settings-open-files="true"]')
     );
-    assert.ok(launchBtn, "Settings card must render Open Stratomicon files button");
+    assert.ok(launchBtn, "Settings card must render Open Files button");
+    assert.equal(launchBtn.textContent, "Open Files");
     launchBtn.click();
 
     const windowFrame = await waitForCondition(() =>

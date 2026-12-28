@@ -339,7 +339,7 @@ export function formatPluginError(error) {
     if (cleaned.length > 0) {
         return cleaned;
     }
-    return "Stratomicon files operation failed.";
+    return "Files operation failed.";
 }
 
 /**

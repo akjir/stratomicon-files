@@ -172,7 +172,7 @@ export function mountExplorerWindowSurface(deps) {
 }
 
 /**
- * Mounts the standalone `Settings -> Stratomicon files` card inside its own isolated Settings iframe.
+ * Mounts the standalone `Settings -> Files` card inside its own isolated Settings iframe.
  * Reads and persists `config.nom` via `context.config` and probes backend capabilities via `createFsAdapter`.
  * @param {HTMLElement} container Host settings container.
  * @param {ShellPluginContext} context Plugin activation context.
@@ -206,7 +206,7 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
             ui.components.createButton(documentObject, {
                 attrs: { "data-sf-settings-open-files": "true" },
                 className: "sf-btn",
-                label: "Open Stratomicon files",
+                label: "Open Files",
                 onClick: () => {
                     void Promise.resolve(context.shell.spawnWindow?.(WINDOW_TYPE_ID))
                         .catch(() => null)
@@ -466,7 +466,7 @@ export function syncWindowShellHeader(state, controller) {
         return;
     }
     refs.lastHeaderSignature = signature;
-    void Promise.resolve(windowShell.setTitle?.("Stratomicon files")).catch(() => {});
+    void Promise.resolve(windowShell.setTitle?.("Files")).catch(() => {});
     void Promise.resolve(windowShell.setSubtitle?.(subtitle)).catch(() => {});
     void Promise.resolve(windowShell.setHeaderBadge?.(badgeText, "info")).catch(() => {});
     void Promise.resolve(

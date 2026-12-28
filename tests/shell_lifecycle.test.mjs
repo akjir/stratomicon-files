@@ -73,15 +73,31 @@ test("activate registers Tile Window and Settings slots, mounts drawers and Foli
     const handle = await activate(harness.context);
     assert.equal(harness.registered.windowTypes.length, 1);
     assert.equal(harness.registered.windowTypes[0].id, WINDOW_SLOT_ID);
+    assert.equal(harness.registered.windowTypes[0].title, "Files");
     assert.equal(harness.registered.windowTypes[0].default, false);
     assert.equal(harness.registered.windowTypes[0].windowMode, "multi");
     assert.equal(harness.registered.windowTypes[0].placement, "top");
     assert.equal(harness.registered.settingsSections.length, 1);
+    assert.equal(harness.registered.settingsSections[0].title, "Files");
     assert.equal(harness.registered.drawers.left.length, 0, "drawers mount lazily with the window");
 
     harness.mountSettings();
     harness.mountWindow();
     await flushMicrotasks();
+
+    assert.equal(harness.getHeaderState()?.title, "Files");
+    assert.equal(
+        harness.settingsHost.querySelector(".sf-settings-heading")?.textContent,
+        "Files options"
+    );
+    assert.match(
+        harness.settingsHost.querySelector('[data-sf-settings-mode="true"]')?.textContent ?? "",
+        /Settings -> Plugins -> Files\b/
+    );
+    assert.equal(
+        harness.settingsHost.querySelector('[data-sf-settings-open-files="true"]')?.textContent,
+        "Open Files"
+    );
 
     assert.equal(harness.registered.drawers.left.length, 1);
     assert.equal(harness.registered.drawers.right.length, 1);
@@ -1880,14 +1896,14 @@ test("activate rejects cleanly when host-provided context.ui (stratomicon-ui) is
     const missingUiHarness = createMockPluginContext({ ui: null });
     await assert.rejects(
         () => activate(missingUiHarness.context),
-        /context\.ui/i,
+        /^Error: Files requires host-provided context\.ui \(stratomicon-ui\)\.$/,
         "activate must reject with a clear error when context.ui is absent"
     );
 
     const incompleteUiHarness = createMockPluginContext({ ui: { dom: {} } });
     await assert.rejects(
         () => activate(incompleteUiHarness.context),
-        /context\.ui/i,
+        /^Error: Files received an incomplete context\.ui \(stratomicon-ui\) host namespace\.$/,
         "activate must reject when context.ui lacks required sub-namespaces"
     );
 
@@ -1902,7 +1918,7 @@ test("activate rejects cleanly when host-provided context.ui (stratomicon-ui) is
     const missingComponentsThemeHarness = createMockPluginContext({ ui: legacyPreSpecUi });
     await assert.rejects(
         () => activate(missingComponentsThemeHarness.context),
-        /context\.ui/i,
+        /^Error: Files received an incomplete context\.ui \(stratomicon-ui\) host namespace\.$/,
         "activate must reject when context.ui lacks STRAT-UIKIT components or theme"
     );
 });
@@ -2644,7 +2660,8 @@ test("System-FS honors Stratomicon File handling across double-click, Enter, con
     const unmountSettings = hostHarness.mountSettings();
     await flushMicrotasks();
     const launchBtn = hostHarness.settingsHost.querySelector('[data-sf-settings-open-files="true"]');
-    assert.ok(launchBtn, "Settings card must render Open Stratomicon files launcher");
+    assert.ok(launchBtn, "Settings card must render Open Files launcher");
+    assert.equal(launchBtn.textContent, "Open Files");
     launchBtn.click();
     await flushMicrotasks();
     assert.deepEqual(

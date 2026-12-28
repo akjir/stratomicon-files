@@ -119,7 +119,7 @@ export async function activate(context) {
                         }),
                     order: 35,
                     placement: "top",
-                    title: "Stratomicon files",
+                    title: "Files",
                     windowMode: "multi",
                 })
             );
@@ -131,7 +131,7 @@ export async function activate(context) {
                     id: SETTINGS_SECTION_ID,
                     mount: (container) => mountStandaloneSettingsSurface(container, context, ui, pluginId),
                     order: 40,
-                    title: "Stratomicon files",
+                    title: "Files",
                 })
             );
         }
@@ -466,7 +466,7 @@ function bootExplorerWindowRuntime(deps) {
  */
 function requireStratomiconUi(rawUi) {
     if (!rawUi || typeof rawUi !== "object") {
-        throw new Error("Stratomicon Files requires host-provided context.ui (stratomicon-ui).");
+        throw new Error("Files requires host-provided context.ui (stratomicon-ui).");
     }
     const candidate = /** @type {Record<string, any>} */ (rawUi);
     if (
@@ -491,7 +491,7 @@ function requireStratomiconUi(rawUi) {
         !candidate.theme?.UI_Z_INDEX
     ) {
         throw new Error(
-            "Stratomicon Files received an incomplete context.ui (stratomicon-ui) host namespace."
+            "Files received an incomplete context.ui (stratomicon-ui) host namespace."
         );
     }
     return /** @type {Readonly<StratomiconUiApi>} */ (rawUi);

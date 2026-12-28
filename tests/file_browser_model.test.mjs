@@ -290,6 +290,8 @@ test("formatters, unique copy naming, and safe SVG placeholder builders produce 
         "Conflict on disk"
     );
     assert.equal(formatPluginError("  Plain error\x00 "), "Plain error");
+    assert.equal(formatPluginError(null), "Files operation failed.");
+    assert.equal(formatPluginError("   "), "Files operation failed.");
 
     assert.equal(normalizePathForCompare("/home/stefan/", "system"), "/home/stefan");
     assert.equal(normalizePathForCompare("/", "system"), "/");

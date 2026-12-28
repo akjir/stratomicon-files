@@ -3,7 +3,7 @@ NOM 1.0.0
 plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
     plugin_spec 0.4.0
     id stratomicon-files
-    name "Stratomicon files"
+    name "Files"
     version 0.1.0
     description "Multi-window desktop file explorer plugin modeled on Folio and Omafile for Stratomicon's Tile App Shell with cross-window drag and drop."
     origin external
@@ -17,7 +17,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
     ui_slot slot-window 2026-12-06T00:00:00Z {
         id files-browser
         region window
-        title "Stratomicon files"
+        title "Files"
         icon folder
         window_mode multi
         placement top
@@ -30,7 +30,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
     ui_slot slot-settings 2026-12-06T00:00:00Z {
         id files-settings
         region settings
-        title "Stratomicon files"
+        title "Files"
         order 40
     }
 
