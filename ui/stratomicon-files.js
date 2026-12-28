@@ -17,10 +17,10 @@ import {
     resolveExplorerDropTarget,
 } from "./file_browser_interactions.js";
 import { PLUGIN_ID, WINDOW_SLOT_ID } from "./file_browser_model.js";
+import { mountStandaloneSettingsSurface } from "./file_browser_settings_surface.js";
 import { subscribeToShellEvents } from "./file_browser_shell_events.js";
 import {
     mountExplorerWindowSurface,
-    mountStandaloneSettingsSurface,
     renderChromeViews,
     renderMountedPane,
     syncMountedPaneSelection,
@@ -294,6 +294,17 @@ function bootExplorerWindowRuntime(deps) {
         }
     };
 
+    const emitWindowClosed = () => {
+        if (parentSignal.aborted || !windowId || typeof shell?.emit !== "function") {
+            return;
+        }
+        try {
+            void Promise.resolve(shell.emit(`${pluginId}:window-closed`, { windowId })).catch(() => {});
+        } catch {
+            // Ignore sibling notification errors during host shutdown.
+        }
+    };
+
     const cleanupWindow = () => {
         if (disposed) {
             return;
@@ -327,13 +338,7 @@ function bootExplorerWindowRuntime(deps) {
             disposeEntry();
         }
         disposers.length = 0;
-        if (!parentSignal.aborted && windowId && typeof shell?.emit === "function") {
-            try {
-                void Promise.resolve(shell.emit(`${pluginId}:window-closed`, { windowId })).catch(() => {});
-            } catch {
-                // Ignore sibling notification errors during host shutdown.
-            }
-        }
+        emitWindowClosed();
     };
 
     if (parentSignal.aborted || windowContext.signal?.aborted) {
@@ -399,6 +404,10 @@ function bootExplorerWindowRuntime(deps) {
             documentObject,
             dragController,
             globalObject,
+            onCaptureCloseState: () => {
+                emitWindowClosed();
+                return controller.captureCloseState();
+            },
             pluginId,
             renderChromeOnly,
             renderPaneOnly,
@@ -420,15 +429,6 @@ function bootExplorerWindowRuntime(deps) {
             shell,
             state,
         });
-        if (windowId && typeof shell?.emit === "function") {
-            try {
-                void Promise.resolve(
-                    shell.emit(`${pluginId}:window-state-request`, { requesterWindowId: windowId })
-                ).catch(() => {});
-            } catch {
-                // Ignore sibling sync request errors in isolated test doubles.
-            }
-        }
     } catch (error) {
         cleanupWindow();
         throw error;

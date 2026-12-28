@@ -16,11 +16,13 @@ import { resolveStratomiconUiEntryPath } from "./helpers/stratomicon_ui.mjs";
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_PATH = path.join(REPOSITORY_ROOT, "plugin.nom");
 const RULESET_PATH = path.join(REPOSITORY_ROOT, "rulesets", "config.nom");
+const EXPECTED_PLUGIN_VERSION = "0.10.0";
+const EXPECTED_RULESET_SCHEMA_VERSION = "0.1.0";
 const DEFAULT_NOMP_PATH = path.join(
     REPOSITORY_ROOT,
     "dist",
     "plugins",
-    "stratomicon-files-0.1.0.nomp"
+    `stratomicon-files-${EXPECTED_PLUGIN_VERSION}.nomp`
 );
 const HASH_DOMAIN = Buffer.from("stratomicon-plugin-sha256-v1\n", "utf8");
 const EXPECTED_RUNTIME_FILES = [
@@ -29,8 +31,10 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_actions.js",
     "ui/file_browser_chrome_view.js",
     "ui/file_browser_clipboard.js",
+    "ui/file_browser_commands.js",
     "ui/file_browser_context_menu.js",
     "ui/file_browser_controller.js",
+    "ui/file_browser_inspector_preview.js",
     "ui/file_browser_inspector_view.js",
     "ui/file_browser_interactions.js",
     "ui/file_browser_loader.js",
@@ -41,24 +45,33 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_ops.js",
     "ui/file_browser_ops_helpers.js",
     "ui/file_browser_pane_content.js",
+    "ui/file_browser_pane_items.js",
     "ui/file_browser_pane_view.js",
+    "ui/file_browser_path_security.js",
     "ui/file_browser_paths.js",
+    "ui/file_browser_preview_cache.js",
     "ui/file_browser_session.js",
+    "ui/file_browser_settings_surface.js",
+    "ui/file_browser_settings_view.js",
     "ui/file_browser_shell_events.js",
     "ui/file_browser_shell_surfaces.js",
     "ui/file_browser_shortcuts.js",
     "ui/file_browser_sort.js",
     "ui/file_browser_state.js",
     "ui/file_browser_thumbnail_bindings.js",
+    "ui/file_browser_thumbnail_policy.js",
     "ui/file_browser_thumbnails.js",
     "ui/file_browser_transfer.js",
+    "ui/file_browser_transfer_codec.js",
     "ui/file_browser_transfer_drag.js",
+    "ui/file_browser_transfer_hit_test.js",
     "ui/file_browser_ui_helpers.js",
     "ui/file_browser_virtualizer.js",
     "ui/file_browser_workspace.js",
     "ui/file_browser_workspace_state.js",
     "ui/file_icons.js",
     "ui/fs_adapter.js",
+    "ui/fs_adapter_outcome_helpers.js",
     "ui/fs_adapter_system_codec.js",
     "ui/fs_adapter_vault.js",
     "ui/fs_adapter_vault_bridge.js",
@@ -66,6 +79,35 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/stratomicon-files.css",
     "ui/stratomicon-files.js",
 ];
+
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function resolvePythonExecutable() {
+    const candidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+    for (const candidate of candidates) {
+        try {
+            execFileSync(candidate, ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"], {
+                stdio: "ignore",
+            });
+            return candidate;
+        } catch {
+            // Try next candidate.
+        }
+    }
+    throw new Error("Python 3.9+ executable not found");
+}
+
+function runPackPlugin(outputPath) {
+    const packScript = path.join(REPOSITORY_ROOT, "scripts", "pack-plugin.sh");
+    if (process.platform === "win32") {
+        const bashBin = process.env.STRATOMICON_BASH || "bash";
+        execFileSync(bashBin, [packScript, outputPath], { cwd: REPOSITORY_ROOT });
+        return;
+    }
+    execFileSync(packScript, [outputPath], { cwd: REPOSITORY_ROOT });
+}
 
 function parseZipArchive(archiveBuffer) {
     const eocdSignature = 0x06054b50;
@@ -156,7 +198,7 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants wit
     assert.match(manifest, /plugin_spec\s+0\.4\.0/);
     assert.match(manifest, /\bid\s+stratomicon-files\b/);
     assert.match(manifest, /\bname\s+"Files"/);
-    assert.match(manifest, /\bversion\s+0\.1\.0\b/);
+    assert.match(manifest, new RegExp(`\\bversion\\s+${escapeRegExp(EXPECTED_PLUGIN_VERSION)}\\b`));
     assert.match(manifest, /\borigin\s+external\b/);
     assert.doesNotMatch(manifest, /Stratomicon\s+files/i);
     assert.match(manifest, /\bclipboard:read\b/);
@@ -200,6 +242,11 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
     const ruleset = fs.readFileSync(RULESET_PATH, "utf8");
     assert.ok(ruleset.startsWith("NOM 1.0.0\n"));
     assert.match(ruleset, /\bruleset_spec\s+0\.5\.0\b/);
+    assert.match(
+        ruleset,
+        new RegExp(`\\bversion\\s+${escapeRegExp(EXPECTED_RULESET_SCHEMA_VERSION)}\\b`),
+        "rulesets/config.nom keeps its independent schema version"
+    );
     assert.match(ruleset, /\bnamespace\s+stratomicon-files\b/);
     assert.match(ruleset, /\bdirective\s+stratomicon-files::config\b/);
     assert.match(ruleset, /\bvalues\s+name\s+kind\s+newest\s+oldest\s+size\b/);
@@ -234,15 +281,14 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
 });
 
 test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.4.0 .nomp archive with unpacked SHA-256 parity", () => {
-    assert.ok(fs.existsSync(DEFAULT_NOMP_PATH), "dist/plugins/stratomicon-files-0.1.0.nomp must exist");
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-pack-"));
     try {
+        const firstArchive = path.join(tempDir, "first.nomp");
         const secondArchive = path.join(tempDir, "second.nomp");
-        execFileSync(path.join(REPOSITORY_ROOT, "scripts", "pack-plugin.sh"), [secondArchive], {
-            cwd: REPOSITORY_ROOT,
-        });
+        runPackPlugin(firstArchive);
+        runPackPlugin(secondArchive);
 
-        const firstBytes = fs.readFileSync(DEFAULT_NOMP_PATH);
+        const firstBytes = fs.readFileSync(firstArchive);
         const secondBytes = fs.readFileSync(secondArchive);
         assert.ok(firstBytes.length <= 32 * 1024 * 1024, ".nomp must stay <= 32 MiB");
         assert.equal(
@@ -250,6 +296,14 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.4.0 .nomp archive with
             true,
             "packing must be deterministic byte-for-byte"
         );
+        if (fs.existsSync(DEFAULT_NOMP_PATH)) {
+            const distBytes = fs.readFileSync(DEFAULT_NOMP_PATH);
+            assert.equal(
+                distBytes.equals(firstBytes),
+                true,
+                "pre-built dist .nomp archive must match freshly packed archive byte-for-byte"
+            );
+        }
 
         const entries = parseZipArchive(firstBytes);
         assert.ok(entries.length <= 512, "entry count must stay <= 512");
@@ -297,7 +351,7 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.4.0 .nomp archive with
     }
 });
 
-test("stratomicon-files.code-workspace stays aligned with repo tooling and check-rules.py detects drift", () => {
+test("stratomicon-files.code-workspace stays aligned with repo tooling and excludes HELPER_SCRIPTS", () => {
     const workspacePath = path.join(REPOSITORY_ROOT, "stratomicon-files.code-workspace");
     assert.ok(fs.existsSync(workspacePath), "stratomicon-files.code-workspace must exist");
 
@@ -321,11 +375,18 @@ test("stratomicon-files.code-workspace stays aligned with repo tooling and check
     try {
         fs.mkdirSync(path.join(tempDir, "scripts"), { recursive: true });
         fs.mkdirSync(path.join(tempDir, "tests"), { recursive: true });
-        fs.writeFileSync(path.join(tempDir, "plugin.nom"), "NOM 1.0.0\nplugin x 2026-12-06T00:00:00Z {\n    id stratomicon-files\n}\n");
+        fs.writeFileSync(
+            path.join(tempDir, "plugin.nom"),
+            "NOM 1.0.0\nplugin x 2026-12-06T00:00:00Z {\n    id stratomicon-files\n}\n"
+        );
         fs.writeFileSync(path.join(tempDir, ".gitignore"), "/dist\n/coverage\n");
         const addedScript = path.join(tempDir, "scripts", "new-tool.sh");
         fs.writeFileSync(addedScript, "#!/usr/bin/env bash\n");
         fs.chmodSync(addedScript, 0o755);
+        // Executable wt-title.py simulates Windows os.X_OK == True and must remain excluded via HELPER_SCRIPTS.
+        const helperScript = path.join(tempDir, "scripts", "wt-title.py");
+        fs.writeFileSync(helperScript, "#!/usr/bin/env python3\n");
+        fs.chmodSync(helperScript, 0o755);
 
         const driftedWorkspace = {
             folders: [{ name: "wrong-name", path: "." }],
@@ -375,10 +436,11 @@ test("stratomicon-files.code-workspace stays aligned with repo tooling and check
             `${JSON.stringify(driftedWorkspace, null, 4)}\n`
         );
 
-        const stdout = execFileSync("python3", ["-B", "-c", script, REPOSITORY_ROOT, tempDir], {
-            cwd: REPOSITORY_ROOT,
-            encoding: "utf8",
-        });
+        const stdout = execFileSync(
+            resolvePythonExecutable(),
+            ["-B", "-c", script, REPOSITORY_ROOT, tempDir],
+            { cwd: REPOSITORY_ROOT, encoding: "utf8" }
+        );
         const driftErrors = JSON.parse(stdout);
         const joined = driftErrors.join("\n");
         assert.match(joined, /wrong-name/);
@@ -386,9 +448,129 @@ test("stratomicon-files.code-workspace stays aligned with repo tooling and check
         assert.match(joined, /\[markdown\]/);
         assert.match(joined, /scripts\/missing\.sh/);
         assert.match(joined, /scripts\/new-tool\.sh/);
+        assert.doesNotMatch(joined, /scripts\/wt-title\.py/);
         assert.match(joined, /coverage/);
         assert.match(joined, /tests\/missing\.test\.mjs/);
         assert.match(joined, /problemMatcher/);
+    } finally {
+        fs.rmSync(tempDir, { force: true, recursive: true });
+    }
+});
+
+test("check-rules.py validates comment-aware NOM parity, version-mirror drift, and comment-stripped JS DAG", () => {
+    const script = [
+        "import importlib.util, json, pathlib, sys",
+        "repo_root = pathlib.Path(sys.argv[1])",
+        "temp_root = pathlib.Path(sys.argv[2])",
+        "spec = importlib.util.spec_from_file_location('check_rules', repo_root / 'scripts' / 'check-rules.py')",
+        "mod = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(mod)",
+        "repo_errors = []",
+        "repo_ver = mod.check_manifest_and_ruleset_parity(repo_errors, root=repo_root)",
+        "assert repo_errors == [], f'unexpected repo manifest errors: {repo_errors}'",
+        "assert repo_ver is not None",
+        "mod.check_version_mirrors(repo_ver, repo_errors, root=repo_root)",
+        "assert repo_errors == [], f'unexpected repo mirror errors: {repo_errors}'",
+        "fixture_errors = []",
+        "fixture_ver = mod.check_manifest_and_ruleset_parity(fixture_errors, root=temp_root)",
+        "mirror_errors = []",
+        "mod.check_version_mirrors(fixture_ver, mirror_errors, root=temp_root)",
+        "js_errors = []",
+        "js_advisories = []",
+        "js_files = mod.iter_workspace_files(temp_root)",
+        "mod.check_js_rules(js_files, js_errors, js_advisories, root=temp_root)",
+        "print(json.dumps({'fixture_errors': fixture_errors, 'fixture_ver': fixture_ver, 'mirror_errors': mirror_errors, 'js_errors': js_errors}))",
+    ].join("\n");
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-mirrors-"));
+    try {
+        const stale = "0.0.1";
+        const verKey = "version";
+        const writeFixture = (rel, content) => {
+            const full = path.join(tempDir, rel);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, content);
+        };
+        writeFixture(
+            "plugin.nom",
+            [
+                "NOM 1.0.0",
+                "plugin 5fIlEbRw01 2026-12-06T00:00:00Z {",
+                "    plugin_spec 0.4.0",
+                "    id stratomicon-files",
+                `    # ${verKey} 9.9.9 }`,
+                `    ${verKey} ${EXPECTED_PLUGIN_VERSION} # active plugin version`,
+                "    origin external",
+                "    ui_slot slot-window 2026-12-06T00:00:00Z {",
+                `        ${verKey} ${stale}`,
+                "    }",
+                "}",
+                "",
+            ].join("\n")
+        );
+        writeFixture(
+            "rulesets/config.nom",
+            [
+                "NOM 1.0.0",
+                "ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {",
+                "    ruleset_spec 0.5.0",
+                `    ${verKey} ${EXPECTED_RULESET_SCHEMA_VERSION}`,
+                "    namespace stratomicon-files",
+                "}",
+                "",
+            ].join("\n")
+        );
+        writeFixture("README.md", `Stratomicon Files (\`${stale}\`)\nstratomicon-files-${stale}.nomp\n`);
+        writeFixture("docs/architecture.md", `\`stratomicon-files\` (\`${stale}\`)\nstratomicon-files-${stale}.nomp\n`);
+        writeFixture(
+            "docs/codebase-map.md",
+            `\`docs/specs/plugin-contract.md\`: Normative \`${stale}\` contract\n\`${verKey} ${stale}\`\n`
+        );
+        writeFixture("docs/guides/development.md", `\`stratomicon-files\` (\`${stale}\`)\nstratomicon-files-${stale}.nomp\n`);
+        writeFixture(
+            "docs/specs/plugin-contract.md",
+            `# Stratomicon Files Plugin Contract (v${stale})\nThis specification defines the \`${stale}\` manifest.\n\`${verKey} ${stale}\`\n`
+        );
+        writeFixture("docs/specs/stratomicon-host-api-extensions.md", `\`stratomicon-files\` (\`${stale}\`)\n`);
+        writeFixture("tests/package_parity.test.mjs", `const EXPECTED_PLUGIN_VERSION = "${stale}";\n`);
+
+        // Commented-out cycle must be ignored; dynamic import cycle must be detected (even after a regex literal containing ").
+        writeFixture(
+            "ui/alpha.js",
+            'const BAD = /[<>:"|?*]/;\n// import "./beta.js";\n/* import "./beta.js"; */\nexport const a = BAD;\n'
+        );
+        writeFixture("ui/beta.js", 'import { a } from "./alpha.js";\nexport const b = a;\n');
+        writeFixture(
+            "ui/dyn_one.js",
+            'const RE = /[<>:"|?*]/;\nexport const load = () => import("./dyn_two.js");\nexport const re = RE;\n'
+        );
+        writeFixture("ui/dyn_two.js", 'import { load } from "./dyn_one.js";\nexport const two = load;\n');
+
+        const stdout = execFileSync(
+            resolvePythonExecutable(),
+            ["-B", "-c", script, REPOSITORY_ROOT, tempDir],
+            { cwd: REPOSITORY_ROOT, encoding: "utf8" }
+        );
+        const result = JSON.parse(stdout);
+        assert.deepEqual(result.fixture_errors, []);
+        assert.equal(result.fixture_ver, EXPECTED_PLUGIN_VERSION);
+
+        const joinedMirrors = result.mirror_errors.join("\n");
+        for (const mirrorPath of [
+            "README.md",
+            "docs/architecture.md",
+            "docs/codebase-map.md",
+            "docs/guides/development.md",
+            "docs/specs/plugin-contract.md",
+            "docs/specs/stratomicon-host-api-extensions.md",
+            "tests/package_parity.test.mjs",
+        ]) {
+            assert.ok(joinedMirrors.includes(mirrorPath), `expected mirror drift error for ${mirrorPath}`);
+        }
+
+        const joinedJs = result.js_errors.join("\n");
+        assert.doesNotMatch(joinedJs, /alpha\.js/);
+        assert.match(joinedJs, /dyn_one\.js -> ui\/dyn_two\.js -> ui\/dyn_one\.js/);
     } finally {
         fs.rmSync(tempDir, { force: true, recursive: true });
     }

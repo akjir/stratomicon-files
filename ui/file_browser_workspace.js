@@ -157,9 +157,18 @@ export function navigateLocation(navigation, nextLocation, navOptions = {}) {
     const options = resolveNavigationOptions(navigation);
     const normalized = normalizeLocation(nextLocation, options.defaultTitle, options.cloneLocationData);
     if (navOptions.replaceHistory) {
+        if (!Array.isArray(navigation.historyStates) || navigation.historyStates.length !== navigation.history.length) {
+            navigation.historyStates = new Array(navigation.history.length).fill(null);
+        }
         navigation.location = cloneLocation(normalized, options.cloneLocationData);
         navigation.history[navigation.historyIndex] = cloneLocation(normalized, options.cloneLocationData);
         navigation.historyStates[navigation.historyIndex] = null;
+        navigation.historyIndex = collapseAdjacentHistoryDuplicates(
+            navigation.history,
+            navigation.historyStates,
+            navigation.historyIndex,
+            options.isSameLocation
+        );
         options.onNavigate?.(navigation, navigation.location, "navigate");
         return navigation;
     }
@@ -291,6 +300,59 @@ function cloneSafeRecord(source) {
 }
 
 /**
+ * Collapses adjacent duplicate history entries immediately before and after `activeIndex`,
+ * keeping an optional parallel `historyStates` array synchronized and returning the adjusted index.
+ * @param {Array<UiWorkspaceLocation>} history Mutable history stack.
+ * @param {Array<unknown> | null} historyStates Optional parallel per-entry state stack.
+ * @param {number} activeIndex Index of the active location just written.
+ * @param {(first: UiWorkspaceLocation, second: UiWorkspaceLocation) => boolean} isSameLocation Equality predicate.
+ * @returns {number}
+ */
+function collapseAdjacentHistoryDuplicates(history, historyStates, activeIndex, isSameLocation) {
+    let index = activeIndex;
+    if (index + 1 < history.length && isSameLocation(history[index], history[index + 1])) {
+        history.splice(index + 1, 1);
+        historyStates?.splice(index + 1, 1);
+    }
+    if (index > 0 && isSameLocation(history[index - 1], history[index])) {
+        history.splice(index - 1, 1);
+        historyStates?.splice(index - 1, 1);
+        index -= 1;
+    }
+    return index;
+}
+
+/**
+ * Extracts a single-window record from a legacy v1 pane's active tab, or returns `null` when invalid.
+ * @param {unknown} pane Legacy v1 serialized pane object.
+ * @returns {Record<string, any> | null}
+ */
+function extractSerializedTabRecord(pane) {
+    if (!isPlainObject(pane) || !Array.isArray(pane.tabs) || pane.tabs.length === 0) {
+        return null;
+    }
+    const rawIndex = Number.isInteger(pane.activeTabIndex) ? pane.activeTabIndex : 0;
+    const clamped = Math.max(0, Math.min(pane.tabs.length - 1, rawIndex));
+    const activeTab = pane.tabs[clamped];
+    if (!isPlainObject(activeTab)) {
+        return null;
+    }
+    if (isPlainObject(activeTab.location)) {
+        return activeTab;
+    }
+    if (Array.isArray(activeTab.history) && activeTab.history.length > 0) {
+        const historyIdx = Number.isInteger(activeTab.historyIndex)
+            ? Math.max(0, Math.min(activeTab.history.length - 1, activeTab.historyIndex))
+            : activeTab.history.length - 1;
+        const inferredLocation = activeTab.history[historyIdx];
+        if (isPlainObject(inferredLocation)) {
+            return { ...activeTab, location: inferredLocation };
+        }
+    }
+    return null;
+}
+
+/**
  * Extracts a single-window record from either a current navigation snapshot or a legacy v1 split snapshot.
  * @param {unknown} rawSnapshot Raw serialized payload.
  * @returns {Record<string, any> | null}
@@ -307,33 +369,11 @@ function extractSerializedWindowRecord(rawSnapshot) {
             rawSnapshot.focusedPaneId === "right" && isPlainObject(rawSnapshot.panes.right)
                 ? rawSnapshot.panes.right
                 : rawSnapshot.panes.left;
-        const pane =
-            isPlainObject(preferredPane) && Array.isArray(preferredPane.tabs) && preferredPane.tabs.length > 0
-                ? preferredPane
-                : rawSnapshot.panes.left;
-        const tabs = isPlainObject(pane) && Array.isArray(pane.tabs) ? pane.tabs : null;
-        if (!tabs || tabs.length === 0) {
-            return null;
-        }
-        const rawIndex = Number.isInteger(pane.activeTabIndex) ? pane.activeTabIndex : 0;
-        const clamped = Math.max(0, Math.min(tabs.length - 1, rawIndex));
-        const activeTab = tabs[clamped];
-        if (!isPlainObject(activeTab)) {
-            return null;
-        }
-        if (isPlainObject(activeTab.location)) {
-            return activeTab;
-        }
-        if (Array.isArray(activeTab.history) && activeTab.history.length > 0) {
-            const historyIdx = Number.isInteger(activeTab.historyIndex)
-                ? Math.max(0, Math.min(activeTab.history.length - 1, activeTab.historyIndex))
-                : activeTab.history.length - 1;
-            const inferredLocation = activeTab.history[historyIdx];
-            if (isPlainObject(inferredLocation)) {
-                return { ...activeTab, location: inferredLocation };
-            }
-        }
-        return null;
+        const fallbackPane =
+            preferredPane === rawSnapshot.panes.right
+                ? rawSnapshot.panes.left
+                : rawSnapshot.panes.right;
+        return extractSerializedTabRecord(preferredPane) ?? extractSerializedTabRecord(fallbackPane);
     }
     return null;
 }
@@ -387,10 +427,6 @@ function normalizeNavigationOptions(rawOptions) {
         typeof rawOptions?.createViewState === "function"
             ? rawOptions.createViewState
             : () => ({});
-    const cloneViewState =
-        typeof rawOptions?.cloneViewState === "function"
-            ? rawOptions.cloneViewState
-            : (state) => (isPlainObject(state) ? cloneSafeRecord(state) : {});
     const isSameLocation =
         typeof rawOptions?.isSameLocation === "function"
             ? rawOptions.isSameLocation
@@ -409,7 +445,6 @@ function normalizeNavigationOptions(rawOptions) {
         typeof rawOptions?.onNavigate === "function" ? rawOptions.onNavigate : null;
     return {
         cloneLocationData,
-        cloneViewState,
         createViewState,
         defaultTitle,
         isSameLocation,
@@ -419,7 +454,8 @@ function normalizeNavigationOptions(rawOptions) {
 }
 
 /**
- * Reconciles a serialized history stack, deduplicating adjacent matches and clamping `historyIndex`.
+ * Reconciles a serialized history stack, preserving the tail/active window when oversized,
+ * deduplicating adjacent matches, and clamping `historyIndex`.
  * @param {Array<unknown>} rawHistory Raw serialized history array.
  * @param {number} rawIndex Serialized active history index.
  * @param {UiWorkspaceLocation} activeLocation Reconciled active location.
@@ -428,12 +464,26 @@ function normalizeNavigationOptions(rawOptions) {
  * @returns {{ history: Array<UiWorkspaceLocation>, historyIndex: number, location: UiWorkspaceLocation }}
  */
 function reconcileHistory(rawHistory, rawIndex, activeLocation, options, reconcileLocation) {
+    if (rawHistory.length === 0) {
+        return {
+            history: [cloneLocation(activeLocation, options.cloneLocationData)],
+            historyIndex: 0,
+            location: cloneLocation(activeLocation, options.cloneLocationData),
+        };
+    }
+    const clampedRawIndex = Math.max(0, Math.min(rawHistory.length - 1, rawIndex));
+    const windowStart =
+        rawHistory.length > options.maxHistoryEntries
+            ? Math.min(clampedRawIndex, rawHistory.length - options.maxHistoryEntries)
+            : 0;
+    const windowLength = Math.min(rawHistory.length - windowStart, options.maxHistoryEntries);
+    const adjustedRawIndex = clampedRawIndex - windowStart;
+
     /** @type {Array<UiWorkspaceLocation>} */
     const history = [];
     let resolvedIndex = -1;
-    const limit = Math.min(rawHistory.length, options.maxHistoryEntries);
-    for (let index = 0; index < limit; index += 1) {
-        const reconciled = reconcileSingleLocation(rawHistory[index], options, reconcileLocation);
+    for (let offset = 0; offset < windowLength; offset += 1) {
+        const reconciled = reconcileSingleLocation(rawHistory[windowStart + offset], options, reconcileLocation);
         if (!reconciled) {
             continue;
         }
@@ -441,7 +491,7 @@ function reconcileHistory(rawHistory, rawIndex, activeLocation, options, reconci
         if (!previous || !options.isSameLocation(previous, reconciled)) {
             history.push(reconciled);
         }
-        if (index <= rawIndex) {
+        if (offset <= adjustedRawIndex) {
             resolvedIndex = history.length - 1;
         }
     }
@@ -452,10 +502,11 @@ function reconcileHistory(rawHistory, rawIndex, activeLocation, options, reconci
             location: cloneLocation(activeLocation, options.cloneLocationData),
         };
     }
-    const clampedIndex = Math.max(0, Math.min(history.length - 1, resolvedIndex < 0 ? history.length - 1 : resolvedIndex));
+    let clampedIndex = Math.max(0, Math.min(history.length - 1, resolvedIndex < 0 ? 0 : resolvedIndex));
     if (!options.isSameLocation(history[clampedIndex], activeLocation)) {
         history[clampedIndex] = cloneLocation(activeLocation, options.cloneLocationData);
     }
+    clampedIndex = collapseAdjacentHistoryDuplicates(history, null, clampedIndex, options.isSameLocation);
     return {
         history,
         historyIndex: clampedIndex,
@@ -537,7 +588,6 @@ function stepNavigationHistory(navigation, delta, reason) {
 /**
  * @typedef {{
  *   cloneLocationData: (data: Record<string, unknown>) => Record<string, unknown>,
- *   cloneViewState: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
  *   createViewState: (location: UiWorkspaceLocation) => Record<string, unknown>,
  *   defaultTitle: string,
  *   isSameLocation: (first: UiWorkspaceLocation, second: UiWorkspaceLocation) => boolean,

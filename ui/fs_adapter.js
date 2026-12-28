@@ -188,8 +188,9 @@ function createSystemFsAdapter(context, systemFs) {
             }
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
+            const resolvedEntries = entries.map((entry, index) => ({ ...entry, path: sourcePaths[index] }));
             const bridged = await tryRunSystemVaultBridgedTransfer({
-                entries,
+                entries: resolvedEntries,
                 filesApi: context.files,
                 mode: "copy",
                 options,
@@ -206,7 +207,7 @@ function createSystemFsAdapter(context, systemFs) {
                 validTargetDir,
                 sanitizeTransferOptions(options)
             );
-            return normalizeTransferOutcomes(rawOutcomes, entries, validTargetDir, cachedSeparator);
+            return normalizeTransferOutcomes(rawOutcomes, resolvedEntries, validTargetDir, cachedSeparator);
         },
         async createDirectory(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
@@ -297,8 +298,9 @@ function createSystemFsAdapter(context, systemFs) {
             }
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
+            const resolvedEntries = entries.map((entry, index) => ({ ...entry, path: sourcePaths[index] }));
             const bridged = await tryRunSystemVaultBridgedTransfer({
-                entries,
+                entries: resolvedEntries,
                 filesApi: context.files,
                 mode: "move",
                 options,
@@ -315,7 +317,7 @@ function createSystemFsAdapter(context, systemFs) {
                 validTargetDir,
                 sanitizeTransferOptions(options)
             );
-            return normalizeTransferOutcomes(rawOutcomes, entries, validTargetDir, cachedSeparator);
+            return normalizeTransferOutcomes(rawOutcomes, resolvedEntries, validTargetDir, cachedSeparator);
         },
         async openEntry(entry, appId = null) {
             const validPath = resolveValidatedSystemPath(entry?.path, cachedHomePath, cachedSeparator);

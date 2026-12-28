@@ -13,8 +13,12 @@ import {
     getParentPath,
     isSameOrDescendantPath,
     isWithinScalarLimit,
+    NATURAL_NAME_COLLATOR,
     normalizePathForCompare,
+    stripCaseInsensitivePrefix,
     stripControlCharacters,
+    WINDOWS_DRIVE_PATTERN,
+    WINDOWS_DRIVE_PREFIX_PATTERN,
 } from "./file_browser_paths.js";
 
 const ARCHIVE_EXTENSIONS = Object.freeze(new Set(["7z", "bz2", "gz", "nomp", "rar", "tar", "xz", "zip"]));
@@ -42,12 +46,9 @@ const INTERNAL_SORT_FIELDS = new Set(["name", "kind", "newest", "oldest", "size"
 const MAX_HIGHLIGHT_RANGES_PER_TOKEN = 256;
 const MAX_HIGHLIGHT_SPANS = 64;
 const MAX_QUERY_LENGTH = 160;
-const NATURAL_NAME_COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const VIDEO_EXTENSIONS = Object.freeze(
     new Set(["3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ogv", "webm", "wmv"])
 );
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
-const WINDOWS_SYSTEM_ROOT_PATTERN = /^[A-Za-z]:[\\/]/;
 
 export const VALID_SORT_DIRECTIONS = createReadonlyStringSet(INTERNAL_SORT_DIRECTIONS);
 export const VALID_SORT_FIELDS = createReadonlyStringSet(INTERNAL_SORT_FIELDS);
@@ -126,7 +127,7 @@ export function computeSearchRelativePath(entryPath, rootPath) {
     if (typeof rootPath !== "string" || rootPath.length === 0) {
         return entryPath;
     }
-    const mode = rootPath.startsWith("/") || WINDOWS_SYSTEM_ROOT_PATTERN.test(rootPath) ? "system" : "vault";
+    const mode = rootPath.startsWith("/") || WINDOWS_DRIVE_PATTERN.test(rootPath) ? "system" : "vault";
     const normalizedRoot = normalizePathForCompare(rootPath, mode);
     const normalizedEntry = normalizePathForCompare(entryPath, mode);
     if (normalizedRoot.length === 0) {
@@ -695,7 +696,7 @@ function resolvePathMode(entryPath, capabilities) {
     if (capabilities?.mode === "system" || capabilities?.mode === "vault") {
         return capabilities.mode;
     }
-    return entryPath.startsWith("/") || WINDOWS_SYSTEM_ROOT_PATTERN.test(entryPath) ? "system" : "vault";
+    return entryPath.startsWith("/") || WINDOWS_DRIVE_PATTERN.test(entryPath) ? "system" : "vault";
 }
 
 /**
@@ -723,29 +724,6 @@ function snapRangeToCodePointBoundaries(source, start, end) {
         }
     }
     return { end: snappedEnd, start: snappedStart };
-}
-
-/**
- * Strips a Windows drive-path `normalizedRoot` prefix from `normalizedEntry` case-insensitively by segments.
- * @param {string} normalizedEntry Forward-slash normalized entry path.
- * @param {string} normalizedRoot Forward-slash normalized root path.
- * @returns {string}
- */
-function stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot) {
-    if (!WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedEntry)) {
-        return normalizedEntry;
-    }
-    const rootParts = normalizedRoot.split("/").filter(Boolean);
-    const entryParts = normalizedEntry.split("/").filter(Boolean);
-    if (entryParts.length < rootParts.length) {
-        return normalizedEntry;
-    }
-    for (let index = 0; index < rootParts.length; index += 1) {
-        if (entryParts[index].toLowerCase() !== rootParts[index].toLowerCase()) {
-            return normalizedEntry;
-        }
-    }
-    return entryParts.slice(rootParts.length).join("/");
 }
 
 /**

@@ -9,9 +9,6 @@
 import {
     createExplorerLocation,
     getLocationPath,
-    isSafeSystemPath,
-    isSafeVaultRelativePath,
-    isWithinScalarLimit,
     normalizeConfigOptions,
     normalizePathCompareKey,
     OPTION_HIDDEN_PLACES,
@@ -27,7 +24,6 @@ import {
 import { navigateLocation } from "./file_browser_workspace.js";
 
 const MAX_PINNED = 64;
-const MAX_SESSION_PATH_SCALARS = 512;
 /** @type {WeakMap<ExplorerRuntimeState, number>} */
 const SESSION_WRITE_EPOCHS = new WeakMap();
 
@@ -42,8 +38,18 @@ export const SESSION_SAVE_DEBOUNCE_MS = 250;
  */
 export async function applyLegacySessionRestore(runtime, adapter, homeLocation) {
     const { lifecycleSignal, state } = runtime;
-    const restoredSession = await resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal);
     if (lifecycleSignal.aborted) {
+        return false;
+    }
+    state.sessionRestoreEpoch += 1;
+    const expectedRestoreEpoch = state.sessionRestoreEpoch;
+    const expectedHistoryEpoch = state.historyEpoch;
+    const restoredSession = await resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal);
+    if (
+        lifecycleSignal.aborted ||
+        state.sessionRestoreEpoch !== expectedRestoreEpoch ||
+        state.historyEpoch !== expectedHistoryEpoch
+    ) {
         return false;
     }
     navigateLocation(state.navigation, restoredSession.location, { replaceHistory: true });
@@ -77,23 +83,21 @@ export async function clearPersistedSession(runtime) {
 }
 
 /**
- * Appends `placePath` to `hiddenPlaces` if bounded and not already present, or returns `null` when unchanged.
+ * Appends `placePath` to `hiddenPlaces` if mode-compatible, bounded, and not already present, or returns `null`.
  * @param {ExplorerRuntimeState} state Explorer state.
  * @param {string} placePath Place path to hide.
  * @returns {Array<string> | null}
  */
 export function computeAddedHiddenPlaces(state, placePath) {
-    if (
-        typeof placePath !== "string" ||
-        placePath.length === 0 ||
-        !isWithinScalarLimit(placePath, MAX_SESSION_PATH_SCALARS) ||
-        state.config.hiddenPlaces.length >= MAX_PINNED
-    ) {
+    const mode = state.capabilities.mode;
+    if (!isSafePinnedPath(placePath, mode) || state.config.hiddenPlaces.length >= MAX_PINNED) {
         return null;
     }
-    const mode = state.capabilities.mode;
     const targetKey = normalizePathCompareKey(placePath, mode);
-    if (state.config.hiddenPlaces.some((item) => normalizePathCompareKey(item, mode) === targetKey)) {
+    if (
+        targetKey.length === 0 ||
+        state.config.hiddenPlaces.some((item) => normalizePathCompareKey(item, mode) === targetKey)
+    ) {
         return null;
     }
     return [...state.config.hiddenPlaces, placePath];
@@ -158,10 +162,10 @@ export function computeReorderedPinnedPaths(state, draggedPath, targetPath, posi
  * @returns {Array<string> | null}
  */
 export function computeToggledPinnedPaths(state, directoryPath) {
-    if (typeof directoryPath !== "string" || directoryPath.length === 0) {
+    const mode = state.capabilities.mode;
+    if (!isSafePinnedPath(directoryPath, mode)) {
         return null;
     }
-    const mode = state.capabilities.mode;
     const targetKey = normalizePathCompareKey(directoryPath, mode);
     if (targetKey.length === 0) {
         return null;
@@ -170,7 +174,7 @@ export function computeToggledPinnedPaths(state, directoryPath) {
     if (exists) {
         return state.config.pinnedPaths.filter((item) => normalizePathCompareKey(item, mode) !== targetKey);
     }
-    if (!isSafePinnedPath(directoryPath, mode) || state.config.pinnedPaths.length >= MAX_PINNED) {
+    if (state.config.pinnedPaths.length >= MAX_PINNED) {
         return null;
     }
     return [...state.config.pinnedPaths, directoryPath];
@@ -484,22 +488,13 @@ function getSessionPersistEpoch(state) {
 }
 
 /**
- * Returns true when `candidatePath` is a non-empty bounded path passing mode-scoped safety validation.
+ * Returns true when `candidatePath` is a non-empty bounded path strictly compatible with `mode`.
  * @param {unknown} candidatePath Candidate folder path.
  * @param {"system" | "vault"} mode Active filesystem mode.
  * @returns {candidatePath is string}
  */
 function isSafePinnedPath(candidatePath, mode) {
-    if (
-        typeof candidatePath !== "string" ||
-        candidatePath.length === 0 ||
-        !isWithinScalarLimit(candidatePath, MAX_SESSION_PATH_SCALARS)
-    ) {
-        return false;
-    }
-    return mode === "system"
-        ? isSafeSystemPath(candidatePath)
-        : isSafeVaultRelativePath(candidatePath);
+    return typeof candidatePath === "string" && isPathCompatibleWithMode(candidatePath, mode);
 }
 
 /**

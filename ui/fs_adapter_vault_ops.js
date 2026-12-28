@@ -11,7 +11,13 @@ import {
     isSafeVaultRelativePath,
     joinDirectoryPath,
 } from "./file_browser_model.js";
+import {
+    appendBatchOutcome,
+    buildErrorBatchOutcome,
+    createCodedError,
+} from "./fs_adapter_outcome_helpers.js";
 
+const MAX_VAULT_TEXT_COPY_BYTES = 2 * 1024 * 1024;
 const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
 
 /**
@@ -64,7 +70,7 @@ export async function deleteSingleVaultEntry(entry, filesApi, transport) {
  *   loadProjection: (includeHidden: boolean) => Promise<import("./fs_adapter_vault.js").VaultProjection>,
  *   mode: "copy" | "move",
  *   options?: { conflictPolicy?: string },
- *   pruneRecentPath: (path: string, isDir?: boolean) => void,
+ *   pruneRecentPath: (path: string, isDir?: boolean) => Promise<void> | void,
  *   targetDir: string,
  *   transport: Readonly<ScopedPluginTransport>,
  * }} params Batch transfer parameters.
@@ -101,15 +107,33 @@ export async function runVaultTransferBatch(params) {
                 targetSiblings,
                 transport,
             });
-            outcomes.push(outcome);
-            classifyBatchOutcome(outcome, succeeded, skipped, failed);
+            appendBatchOutcome(outcome, outcomes, succeeded, skipped, failed);
         } catch (error) {
-            const failedOutcome = buildVaultErrorOutcome(entry?.path, error);
-            outcomes.push(failedOutcome);
-            failed.push(failedOutcome);
+            appendBatchOutcome(
+                buildErrorBatchOutcome(entry?.path, error),
+                outcomes,
+                succeeded,
+                skipped,
+                failed
+            );
         }
     }
     return { failed, outcomes, skipped, succeeded };
+}
+
+/**
+ * Validates that `entry` carries a safe vault-relative path and single-segment name.
+ * @param {import("./fs_adapter.js").ExplorerEntry | null | undefined} entry Candidate entry.
+ */
+function assertValidVaultSourceEntry(entry) {
+    if (
+        !isSafeVaultRelativePath(entry?.path) ||
+        typeof entry?.name !== "string" ||
+        entry.name.length === 0 ||
+        entry.name.includes("/")
+    ) {
+        throw createCodedError("Invalid entry path.", "invalid_path");
+    }
 }
 
 /**
@@ -127,41 +151,6 @@ function buildTargetChildIndex(projection, dirPath) {
         targetByLowerName.set(lowerName, entry);
     }
     return { targetByLowerName, targetSiblings };
-}
-
-/**
- * Converts a caught vault per-entry error into a structured `SystemFsBatchOutcome` failure record.
- * @param {unknown} sourcePath Source entry path.
- * @param {unknown} error Caught exception.
- * @returns {SystemFsBatchOutcome}
- */
-function buildVaultErrorOutcome(sourcePath, error) {
-    const record = error && typeof error === "object" ? /** @type {{ code?: unknown }} */ (error) : null;
-    const errorCode =
-        typeof record?.code === "string" && record.code.length > 0 ? record.code : "operation_failed";
-    return {
-        destinationPath: null,
-        errorCode,
-        sourcePath: typeof sourcePath === "string" ? sourcePath : "",
-        status: "error",
-    };
-}
-
-/**
- * Appends a normalized batch outcome into its matching bucket array.
- * @param {SystemFsBatchOutcome} outcome Batch outcome item.
- * @param {Array<SystemFsBatchOutcome>} succeeded Succeeded bucket.
- * @param {Array<SystemFsBatchOutcome>} skipped Skipped bucket.
- * @param {Array<SystemFsBatchOutcome>} failed Failed bucket.
- */
-function classifyBatchOutcome(outcome, succeeded, skipped, failed) {
-    if (outcome.status === "ok") {
-        succeeded.push(outcome);
-    } else if (outcome.status === "skipped") {
-        skipped.push(outcome);
-    } else {
-        failed.push(outcome);
-    }
 }
 
 /**
@@ -185,11 +174,12 @@ async function copyVaultEntryWithPolicy(options) {
         return copyVaultFolderWithPolicy(options);
     }
     const hasNativeCopy = typeof filesApi?.copyVaultFile === "function";
+    const usesCreateRawText =
+        typeof filesApi?.createRawTextFile === "function" ||
+        typeof transport?.createRawTextFile === "function";
     const hasTextCopy =
         typeof transport?.readVaultFileBase64 === "function" &&
-        (typeof filesApi?.createRawTextFile === "function" ||
-            typeof transport?.createRawTextFile === "function" ||
-            typeof transport?.saveRawTextFile === "function");
+        (usesCreateRawText || typeof transport?.saveRawTextFile === "function");
     if (!hasNativeCopy && !hasTextCopy) {
         throw createCodedError(
             "Copying files requires Stratomicon system_fs:write host support.",
@@ -213,25 +203,64 @@ async function copyVaultEntryWithPolicy(options) {
     if (!isSafeVaultRelativePath(destinationPath)) {
         throw createCodedError("Target file path is invalid.", "invalid_path");
     }
-    if (conflictPolicy === "overwrite" && destinationPath === entry.path) {
+    if (conflictPolicy === "overwrite" && destinationPath.toLowerCase() === entry.path.toLowerCase()) {
         return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
     }
 
     /** @type {string | null} */
     let decodedPayload = null;
     if (!hasNativeCopy) {
+        if (destinationPath.toLowerCase().endsWith(".nom")) {
+            throw createCodedError(
+                "Copying .nom documents requires Stratomicon copyVaultFile or system_fs:write support.",
+                "unsupported_nom_copy"
+            );
+        }
+        if (
+            typeof entry.sizeBytes === "number" &&
+            Number.isFinite(entry.sizeBytes) &&
+            entry.sizeBytes > MAX_VAULT_TEXT_COPY_BYTES
+        ) {
+            throw createCodedError(
+                "Copying files larger than 2 MiB requires Stratomicon copyVaultFile or system_fs:write support.",
+                "file_too_large"
+            );
+        }
         decodedPayload = await readValidatedVaultTextPayload(entry.path, transport);
     }
-    if (existing !== null && conflictPolicy === "overwrite" && existing.path !== entry.path) {
-        const usesRawSaveOnly = !existing.isDir && !hasNativeCopy && existing.path === destinationPath;
-        if (!usesRawSaveOnly) {
+    let overwriteViaRawSave = false;
+    if (
+        existing !== null &&
+        conflictPolicy === "overwrite" &&
+        existing.path.toLowerCase() !== entry.path.toLowerCase()
+    ) {
+        const hasSaveRawText = typeof transport?.saveRawTextFile === "function";
+        const canDeleteExisting = existing.isDir
+            ? typeof filesApi?.deleteFolder === "function"
+            : Boolean(
+                  (existing.documentId &&
+                      (typeof transport?.deleteEntity === "function" ||
+                          typeof transport?.deleteDocument === "function")) ||
+                      typeof filesApi?.deleteVaultFile === "function"
+              );
+        const canOverwriteInPlace = !existing.isDir && !hasNativeCopy && existing.path === destinationPath;
+        const usesRawSaveOnly =
+            canOverwriteInPlace && hasSaveRawText && (!usesCreateRawText || !canDeleteExisting);
+        if (usesRawSaveOnly) {
+            overwriteViaRawSave = true;
+        } else {
             await deleteSingleVaultEntry(existing, filesApi, transport);
-            pruneRecentPath(existing.path, existing.isDir);
+            await pruneRecentPath(existing.path, existing.isDir);
+            const lowerExisting = entry.name.toLowerCase();
+            targetByLowerName.delete(lowerExisting);
+            targetSiblings.delete(lowerExisting);
         }
     }
 
     if (hasNativeCopy) {
         await filesApi.copyVaultFile(entry.path, destinationPath);
+    } else if (overwriteViaRawSave) {
+        await transport.saveRawTextFile(destinationPath, /** @type {string} */ (decodedPayload));
     } else {
         await writeVaultTextCopy(destinationPath, /** @type {string} */ (decodedPayload), filesApi, transport);
     }
@@ -287,7 +316,10 @@ async function copyVaultFolderWithPolicy(options) {
     }
     if (existing !== null && conflictPolicy === "overwrite" && existing.path.toLowerCase() !== lowerSource) {
         await deleteSingleVaultEntry(existing, filesApi, transport);
-        pruneRecentPath(existing.path, existing.isDir);
+        await pruneRecentPath(existing.path, existing.isDir);
+        const lowerExisting = entry.name.toLowerCase();
+        targetByLowerName.delete(lowerExisting);
+        targetSiblings.delete(lowerExisting);
     }
     await filesApi.copyFolder(entry.path, destinationPath);
     targetSiblings.add(targetName.toLowerCase());
@@ -296,38 +328,20 @@ async function copyVaultFolderWithPolicy(options) {
 }
 
 /**
- * Validates that `entry` carries a safe vault-relative path and single-segment name.
- * @param {import("./fs_adapter.js").ExplorerEntry | null | undefined} entry Candidate entry.
- */
-function assertValidVaultSourceEntry(entry) {
-    if (
-        !isSafeVaultRelativePath(entry?.path) ||
-        typeof entry?.name !== "string" ||
-        entry.name.length === 0 ||
-        entry.name.includes("/")
-    ) {
-        throw createCodedError("Invalid entry path.", "invalid_path");
-    }
-}
-
-/**
- * Creates a standard `Error` instance annotated with a structured `code` string.
- * @param {string} message Human-readable error message.
- * @param {string} code Structured error code.
- * @returns {Error & { code: string }}
- */
-function createCodedError(message, code) {
-    return Object.assign(new Error(message), { code });
-}
-
-/**
- * Decodes a Base64 string to UTF-8 text when valid and NUL-free, or returns `null` for binary data.
+ * Decodes a Base64 string to UTF-8 text when within `maxBytes`, valid, and NUL-free, or returns `null`.
  * @param {string} base64Text Base64 payload.
+ * @param {number} [maxBytes] Maximum inclusive decoded byte limit.
  * @returns {string | null}
  */
-function decodeBase64ToUtf8IfText(base64Text) {
+function decodeBase64ToUtf8IfText(base64Text, maxBytes = MAX_VAULT_TEXT_COPY_BYTES) {
+    if (exceedsBase64ByteLimit(base64Text, maxBytes)) {
+        return null;
+    }
     try {
         const binaryString = globalThis.atob(base64Text);
+        if (binaryString.length > maxBytes) {
+            return null;
+        }
         const bytes = new Uint8Array(binaryString.length);
         for (let index = 0; index < binaryString.length; index += 1) {
             const code = binaryString.charCodeAt(index);
@@ -340,6 +354,38 @@ function decodeBase64ToUtf8IfText(base64Text) {
     } catch {
         return null;
     }
+}
+
+/**
+ * Checks whether a Base64 string decodes to more than `maxBytes` bytes without calling `atob()`.
+ * @param {string} base64Text Base64 payload.
+ * @param {number} maxBytes Maximum inclusive decoded byte count.
+ * @returns {boolean}
+ */
+function exceedsBase64ByteLimit(base64Text, maxBytes) {
+    const maxEncodedChars = Math.ceil(maxBytes / 3) * 4;
+    if (base64Text.length < maxEncodedChars - 1) {
+        return false;
+    }
+    let nonWhitespaceCount = 0;
+    let trailingPadding = 0;
+    for (let index = 0; index < base64Text.length; index += 1) {
+        const code = base64Text.charCodeAt(index);
+        if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+            continue;
+        }
+        nonWhitespaceCount += 1;
+        if (code === 0x3d) {
+            trailingPadding += 1;
+        } else {
+            trailingPadding = 0;
+        }
+        if (nonWhitespaceCount > maxEncodedChars + 2) {
+            return true;
+        }
+    }
+    const decodedBytes = Math.floor((nonWhitespaceCount * 3) / 4) - Math.min(trailingPadding, 2);
+    return decodedBytes > maxBytes;
 }
 
 /**
@@ -399,11 +445,13 @@ async function moveVaultEntryWithPolicy(options) {
     if (!isSafeVaultRelativePath(directPath)) {
         throw createCodedError("Target path is invalid.", "invalid_path");
     }
-    if (directPath === entry.path) {
-        return { destinationPath: directPath, errorCode: null, sourcePath: entry.path, status: "ok" };
-    }
-    if (entry.isDir && (targetDir === entry.path || targetDir.startsWith(`${entry.path}/`))) {
+    const lowerSource = entry.path.toLowerCase();
+    const lowerTargetDir = targetDir.toLowerCase();
+    if (entry.isDir && (lowerTargetDir === lowerSource || lowerTargetDir.startsWith(`${lowerSource}/`))) {
         throw createCodedError("Cannot move a folder into itself.", "self_target");
+    }
+    if (directPath.toLowerCase() === lowerSource) {
+        return { destinationPath: directPath, errorCode: null, sourcePath: entry.path, status: "ok" };
     }
     if (entry.isDir && typeof filesApi?.moveFolder !== "function") {
         throw createCodedError(
@@ -417,7 +465,7 @@ async function moveVaultEntryWithPolicy(options) {
 
     const existing = targetByLowerName.get(entry.name.toLowerCase()) ?? null;
     let targetName = entry.name;
-    if (existing !== null && existing.path !== entry.path) {
+    if (existing !== null && existing.path.toLowerCase() !== lowerSource) {
         const earlyOutcome = resolveEarlyConflictOutcome(conflictPolicy, entry.path);
         if (earlyOutcome !== null) {
             return earlyOutcome;
@@ -426,12 +474,15 @@ async function moveVaultEntryWithPolicy(options) {
             targetName = buildUniqueCopyName(entry.name, targetSiblings, { alreadyLowercaseSet: true });
         } else if (conflictPolicy === "overwrite") {
             await deleteSingleVaultEntry(existing, filesApi, transport);
-            pruneRecentPath(existing.path, existing.isDir);
+            await pruneRecentPath(existing.path, existing.isDir);
+            const lowerExisting = entry.name.toLowerCase();
+            targetByLowerName.delete(lowerExisting);
+            targetSiblings.delete(lowerExisting);
         }
     }
 
     const destinationPath = await moveSingleVaultEntry(entry, targetDir, targetName, filesApi);
-    pruneRecentPath(entry.path, Boolean(entry.isDir));
+    await pruneRecentPath(entry.path, Boolean(entry.isDir));
     targetSiblings.add(targetName.toLowerCase());
     targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
     return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
@@ -460,7 +511,18 @@ async function readValidatedVaultTextPayload(sourcePath, transport) {
     if (typeof binary?.bytesBase64 !== "string") {
         throw createCodedError("Failed to read source file content.", "read_failed");
     }
-    const decoded = decodeBase64ToUtf8IfText(binary.bytesBase64);
+    if (
+        (typeof binary?.sizeBytes === "number" &&
+            Number.isFinite(binary.sizeBytes) &&
+            binary.sizeBytes > MAX_VAULT_TEXT_COPY_BYTES) ||
+        exceedsBase64ByteLimit(binary.bytesBase64, MAX_VAULT_TEXT_COPY_BYTES)
+    ) {
+        throw createCodedError(
+            "Copying files larger than 2 MiB requires Stratomicon copyVaultFile or system_fs:write support.",
+            "file_too_large"
+        );
+    }
+    const decoded = decodeBase64ToUtf8IfText(binary.bytesBase64, MAX_VAULT_TEXT_COPY_BYTES);
     if (decoded === null) {
         throw createCodedError(
             "Copying binary files requires Stratomicon copyVaultFile or system_fs:write support.",
@@ -517,7 +579,7 @@ async function writeVaultTextCopy(targetPath, content, filesApi, transport) {
  *   conflictPolicy: "fail" | "overwrite" | "rename" | "skip",
  *   entry: import("./fs_adapter.js").ExplorerEntry,
  *   filesApi: Readonly<PluginFilesApi> | undefined,
- *   pruneRecentPath: (path: string, isDir?: boolean) => void,
+ *   pruneRecentPath: (path: string, isDir?: boolean) => Promise<void> | void,
  *   targetByLowerName: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   targetDir: string,
  *   targetSiblings: Set<string>,

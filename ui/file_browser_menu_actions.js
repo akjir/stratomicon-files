@@ -105,7 +105,7 @@ export function openEmptyContextMenuAction(deps, menuActions, event) {
 export function openEntryContextMenuAction(deps, menuActions, entryPath, event) {
     const {
         clipboard = null, contextMenu = null, getSelected, isActiveOwner, lifecycleSignal, overlays,
-        refreshInspectorApps, shell, state, syncSelectionView,
+        refreshInspectorApps, refreshInspectorPreview = null, shell, state, syncSelectionView,
     } = deps;
     if (
         !isActiveOwner() ||
@@ -129,6 +129,13 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
         state.ui.selection.selectSingle(paneState.selection, entryPath);
         setFocusPath(state.navigation, entryPath);
         syncSelectionView();
+        if (typeof refreshInspectorPreview === "function") {
+            void refreshInspectorPreview().then((previewChanged) => {
+                if (previewChanged && !lifecycleSignal.aborted) {
+                    syncSelectionView();
+                }
+            });
+        }
     }
     const clientX = event.clientX ?? 0;
     const clientY = event.clientY ?? 0;
@@ -174,6 +181,7 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
     };
 
     const needsAppsRefresh =
+        paneState.selection.selectedIds.size === 1 &&
         !entry.isDir &&
         state.navigation.location.kind !== "trash" &&
         state.capabilities.canOpenWith &&
@@ -182,6 +190,7 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
         openMenuNow();
         return;
     }
+    contextMenu?.close?.();
     void refreshInspectorApps().then((changed) => {
         if (
             lifecycleSignal.aborted ||

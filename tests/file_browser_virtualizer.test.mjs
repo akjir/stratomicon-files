@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 import { MockDocument } from "./helpers/mock_dom.mjs";
@@ -1063,4 +1064,176 @@ test("createPaneVirtualizer supports single-pass initialScrollTop and explicit o
 
     virtualizer.dispose();
     preScrolledVirtualizer.dispose();
+});
+
+test("computeVirtualWindow includes bottom partial row when overscanRows is 0 and scrollTop is mid-row", () => {
+    // List view: viewport=310px (10 rows), safeScrollTop=15px covers [15, 325) -> rows 0..10 (11 rows).
+    const listPartial = computeVirtualWindow({
+        columnsPerRow: 1,
+        overscanRows: 0,
+        scrollTop: LIST_HEADER_HEIGHT_PX + 15,
+        totalCount: 100,
+        viewMode: "list",
+        viewportHeight: 310,
+    });
+    assert.equal(listPartial.startIndex, 0);
+    assert.equal(listPartial.endIndex, 11, "mid-row scroll with overscan=0 must include bottom partially visible row");
+    assert.equal(listPartial.bottomSpacerPx, (100 - 11) * LIST_ROW_HEIGHT_PX);
+
+    // Mid-list fractional scroll by 1px: safeScrollTop=5*31+1=156 covers [156, 466) -> rows 5..15 (11 rows).
+    const listMidPartial = computeVirtualWindow({
+        columnsPerRow: 1,
+        overscanRows: 0,
+        scrollTop: LIST_HEADER_HEIGHT_PX + 5 * LIST_ROW_HEIGHT_PX + 1,
+        totalCount: 100,
+        viewMode: "list",
+        viewportHeight: 310,
+    });
+    assert.equal(listMidPartial.startIndex, 5);
+    assert.equal(listMidPartial.endIndex, 16);
+    assert.equal(listMidPartial.topSpacerPx, 5 * LIST_ROW_HEIGHT_PX);
+    assert.equal(listMidPartial.bottomSpacerPx, (100 - 16) * LIST_ROW_HEIGHT_PX);
+
+    // Exact row boundary remains 10 rows with overscan=0.
+    const listExact = computeVirtualWindow({
+        columnsPerRow: 1,
+        overscanRows: 0,
+        scrollTop: LIST_HEADER_HEIGHT_PX + 5 * LIST_ROW_HEIGHT_PX,
+        totalCount: 100,
+        viewMode: "list",
+        viewportHeight: 310,
+    });
+    assert.equal(listExact.startIndex, 5);
+    assert.equal(listExact.endIndex, 15);
+
+    // Grid view: viewport=576px (3 rows), safeScrollTop=10px covers [10, 586) -> rows 0..3 (4 rows * 4 cols = 16).
+    const gridPartial = computeVirtualWindow({
+        columnsPerRow: 4,
+        overscanRows: 0,
+        scrollTop: 18 + 10,
+        totalCount: 100,
+        viewMode: "grid",
+        viewportHeight: 576,
+    });
+    assert.equal(gridPartial.startIndex, 0);
+    assert.equal(gridPartial.endIndex, 16, "grid mid-row scroll with overscan=0 must include bottom partial row");
+    assert.equal(gridPartial.bottomSpacerPx, (25 - 4) * GRID_ROW_HEIGHT_PX);
+});
+
+test("createPaneVirtualizer bails out on non-forced 0x0 collapse and avoids TDZ on synchronous ResizeObserver callbacks", () => {
+    // 1. Non-forced updateWindow(false) preserves existing Grid columns when container collapses to 0x0.
+    const gridContainer = createMockScrollContainer({ clientHeight: 400, clientWidth: 658 });
+    const frameHost = createFakeAnimationFrameHost();
+    const renderedWindows = [];
+    const virtualizer = createPaneVirtualizer({
+        globalObject: frameHost.globalObject,
+        onRenderWindow(windowState) {
+            renderedWindows.push(windowState);
+        },
+        readBoundingRect: STRATOMICON_UI.dom.readBoundingRect,
+        scrollContainer: gridContainer,
+        totalCount: 600,
+        viewMode: "grid",
+    });
+
+    assert.equal(virtualizer.updateWindow(true), true);
+    assert.equal(renderedWindows.length, 1);
+    assert.equal(renderedWindows[0].columnsPerRow, 4);
+    const previousRange = virtualizer.getRenderedRange();
+
+    // Hide/collapse container to 0x0 and fire ResizeObserver + direct non-forced update.
+    gridContainer.clientWidth = 0;
+    gridContainer.clientHeight = 0;
+    gridContainer.setBoundingRect({ bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 });
+    frameHost.triggerResize();
+    frameHost.flushFrames();
+    assert.equal(virtualizer.updateWindow(false), false, "non-forced update must bail out on 0x0 collapse");
+    assert.equal(renderedWindows.length, 1, "0x0 collapse must not collapse Grid columns to 1 or re-render");
+    assert.deepEqual(virtualizer.getRenderedRange(), previousRange);
+
+    // Restoring container dimensions resumes normal re-windowing.
+    gridContainer.clientWidth = 820;
+    gridContainer.clientHeight = 400;
+    gridContainer.setBoundingRect({ bottom: 400, height: 400, left: 0, right: 820, top: 0, width: 820 });
+    frameHost.triggerResize();
+    frameHost.flushFrames();
+    assert.equal(renderedWindows.length, 2);
+    assert.equal(renderedWindows[1].columnsPerRow, 5);
+
+    // Forced updateWindow(true) still runs even on 0x0 container.
+    gridContainer.clientWidth = 0;
+    gridContainer.clientHeight = 0;
+    gridContainer.setBoundingRect({ bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 });
+    assert.equal(virtualizer.updateWindow(true), true, "forced updateWindow(true) still runs when 0x0");
+    assert.equal(renderedWindows.length, 3);
+    virtualizer.dispose();
+
+    // 2. Initial render (lastWindow === null) still runs on 0x0 container.
+    const initialZeroContainer = createMockScrollContainer({
+        clientHeight: 0,
+        clientWidth: 0,
+        rect: { bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 },
+    });
+    const initialZeroWindows = [];
+    const initialZeroVirtualizer = createPaneVirtualizer({
+        onRenderWindow(windowState) {
+            initialZeroWindows.push(windowState);
+        },
+        readBoundingRect: STRATOMICON_UI.dom.readBoundingRect,
+        scrollContainer: initialZeroContainer,
+        totalCount: 500,
+        viewMode: "list",
+    });
+    assert.equal(initialZeroVirtualizer.updateWindow(false), true, "initial render must still run when 0x0");
+    assert.equal(initialZeroWindows.length, 1);
+    initialZeroVirtualizer.dispose();
+
+    // 3. Synchronous ResizeObserver callback during construction must not throw TDZ ReferenceError.
+    let syncObserverDisconnected = 0;
+    class SynchronousResizeObserver {
+        constructor(callback) {
+            this.callback = callback;
+        }
+        disconnect() {
+            syncObserverDisconnected += 1;
+        }
+        observe() {
+            this.callback([]);
+        }
+    }
+    const syncContainer = createMockScrollContainer({ clientHeight: 310, clientWidth: 600 });
+    const syncWindows = [];
+    const syncVirtualizer = createPaneVirtualizer({
+        globalObject: { ResizeObserver: SynchronousResizeObserver },
+        onRenderWindow(windowState) {
+            syncWindows.push(windowState);
+        },
+        readBoundingRect: STRATOMICON_UI.dom.readBoundingRect,
+        scrollContainer: syncContainer,
+        totalCount: 500,
+        viewMode: "list",
+    });
+    assert.equal(syncWindows.length, 1, "synchronous ResizeObserver callback renders safely");
+    syncVirtualizer.dispose();
+    assert.equal(syncObserverDisconnected, 1, "synchronous ResizeObserver disconnects cleanly on dispose");
+});
+
+test("stratomicon-files.css grid tile height and grid row gap align with GRID_ROW_HEIGHT_PX", () => {
+    const css = fs.readFileSync(new URL("../ui/stratomicon-files.css", import.meta.url), "utf8");
+    const gridViewBlock = css.match(/\.sf-grid-view\s*\{[^}]*\}/);
+    const gridTileBlock = css.match(/\.sf-grid-tile\s*\{[^}]*\}/);
+    assert.ok(gridViewBlock, ".sf-grid-view block must exist");
+    assert.ok(gridTileBlock, ".sf-grid-tile block must exist");
+
+    const gapMatch = gridViewBlock[0].match(/gap\s*:\s*(\d+)px\s+(\d+)px/);
+    const heightMatch = gridTileBlock[0].match(/height\s*:\s*(\d+)px/);
+    assert.ok(gapMatch, ".sf-grid-view must declare explicit pixel row and column gap");
+    assert.ok(heightMatch, ".sf-grid-tile must declare explicit fixed pixel height");
+    const rowGapPx = Number.parseInt(gapMatch[1], 10);
+    const colGapPx = Number.parseInt(gapMatch[2], 10);
+    const tileHeightPx = Number.parseInt(heightMatch[1], 10);
+    assert.equal(colGapPx, GRID_COL_GAP_PX);
+    assert.equal(tileHeightPx + rowGapPx, GRID_ROW_HEIGHT_PX, "tile height + grid row gap must equal GRID_ROW_HEIGHT_PX");
+    assert.match(gridTileBlock[0], /box-sizing\s*:\s*border-box/);
+    assert.match(gridTileBlock[0], /overflow\s*:\s*hidden/);
 });

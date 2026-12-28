@@ -12,6 +12,7 @@ import { createUiIcon } from "./file_icons.js";
 const DEFAULT_ESTIMATED_ITEM_HEIGHT = 28;
 const DEFAULT_ESTIMATED_MENU_WIDTH = 220;
 const DEFAULT_ESTIMATED_SEPARATOR_HEIGHT = 9;
+const MAX_MENU_NESTING_DEPTH = 8;
 const VIEWPORT_PADDING_PX = 8;
 
 /**
@@ -34,6 +35,7 @@ export function createContextMenuController(options) {
         itemButtons: [],
         items: [],
         menuElement: null,
+        restoreFocusElement: null,
         submenuButton: null,
         submenuElement: null,
         submenuFocusedIndex: -1,
@@ -41,7 +43,11 @@ export function createContextMenuController(options) {
         submenuItems: [],
     };
 
-    const closeSubmenu = () => {
+    const closeSubmenu = (restoreParentFocus = false) => {
+        const parentButton = runtime.submenuButton;
+        if (restoreParentFocus === true && parentButton) {
+            focusElementSafely(parentButton);
+        }
         if (runtime.submenuElement) {
             runtime.submenuElement.remove();
             runtime.submenuElement = null;
@@ -55,8 +61,10 @@ export function createContextMenuController(options) {
         runtime.submenuItems = [];
     };
 
-    const close = () => {
-        closeSubmenu();
+    const close = (restoreFocus = false) => {
+        const elementToRestore = restoreFocus === true ? runtime.restoreFocusElement : null;
+        runtime.restoreFocusElement = null;
+        closeSubmenu(false);
         if (runtime.activeController) {
             runtime.activeController.abort();
             runtime.activeController = null;
@@ -68,36 +76,64 @@ export function createContextMenuController(options) {
         runtime.focusedIndex = -1;
         runtime.itemButtons = [];
         runtime.items = [];
+        if (elementToRestore && isElementConnected(elementToRestore, documentObject)) {
+            focusElementSafely(elementToRestore);
+        }
     };
 
     const openSubmenuForItem = (parentButton, children) => {
-        closeSubmenu();
-        if (runtime.disposed || !runtime.menuElement || !Array.isArray(children) || children.length === 0) {
+        if (runtime.disposed || !runtime.menuElement) {
+            closeSubmenu(false);
+            return;
+        }
+        if (runtime.submenuButton === parentButton && runtime.submenuElement) {
+            const parentIndex = runtime.itemButtons.indexOf(parentButton);
+            if (parentIndex >= 0) {
+                runtime.focusedIndex = parentIndex;
+            }
+            return;
+        }
+        closeSubmenu(false);
+        if (!Array.isArray(children) || children.length === 0) {
+            return;
+        }
+        const normalizedChildren = normalizeMenuItems(children);
+        if (normalizedChildren.length === 0) {
             return;
         }
         const hostBody = documentObject.body ?? documentObject.documentElement;
         if (!hostBody) {
             return;
         }
-        const built = buildMenuSurface(documentObject, ui, scope, children, true, {
+        const built = buildMenuSurface(documentObject, ui, scope, normalizedChildren, true, {
             onActivate: (item) => {
-                close();
+                close(false);
                 item.onSelect?.();
             },
             onHoverSubmenu: null,
         });
         hostBody.appendChild(built.element);
-        positionSubmenuElement(built.element, parentButton, runtime.menuElement, children, ui, globalObject);
+        positionSubmenuElement(built.element, parentButton, runtime.menuElement, normalizedChildren, ui, globalObject);
         parentButton.setAttribute("aria-expanded", "true");
         runtime.submenuButton = parentButton;
         runtime.submenuElement = built.element;
         runtime.submenuItemButtons = built.buttons;
         runtime.submenuItems = built.actionableItems;
         runtime.submenuFocusedIndex = -1;
+        const parentIndex = runtime.itemButtons.indexOf(parentButton);
+        if (parentIndex >= 0) {
+            runtime.focusedIndex = parentIndex;
+        }
     };
 
     const show = (anchorOrEvent, rawItems) => {
-        close();
+        const currentActiveElement = documentObject?.activeElement ?? null;
+        const preOpenFocusElement = isNodeInsideMenus(runtime, currentActiveElement)
+            ? runtime.restoreFocusElement
+            : isFocusableElement(currentActiveElement)
+                ? /** @type {HTMLElement} */ (currentActiveElement)
+                : null;
+        close(false);
         if (runtime.disposed || !Array.isArray(rawItems)) {
             return;
         }
@@ -111,20 +147,21 @@ export function createContextMenuController(options) {
         }
         const activeController = new AbortController();
         runtime.activeController = activeController;
+        runtime.restoreFocusElement = preOpenFocusElement;
         const built = buildMenuSurface(documentObject, ui, scope, normalizedItems, false, {
             onActivate: (item, buttonElement) => {
                 if (Array.isArray(item.children) && item.children.length > 0) {
                     openSubmenuForItem(buttonElement, item.children);
                     return;
                 }
-                close();
+                close(false);
                 item.onSelect?.();
             },
             onHoverSubmenu: (item, buttonElement) => {
-                if (Array.isArray(item.children) && item.children.length > 0) {
+                if (!item.disabled && Array.isArray(item.children) && item.children.length > 0) {
                     openSubmenuForItem(buttonElement, item.children);
                 } else {
-                    closeSubmenu();
+                    closeSubmenu(false);
                 }
             },
         });
@@ -135,6 +172,7 @@ export function createContextMenuController(options) {
         runtime.itemButtons = built.buttons;
         runtime.items = built.actionableItems;
         runtime.focusedIndex = -1;
+        focusElementSafely(built.element);
 
         attachMenuDismissListeners({
             close,
@@ -149,11 +187,11 @@ export function createContextMenuController(options) {
     };
 
     return {
-        close,
+        close: () => close(false),
         containsNode: (node) => isNodeInsideMenus(runtime, node),
         dispose() {
             runtime.disposed = true;
-            close();
+            close(false);
         },
         isOpen: () => runtime.menuElement !== null,
         show,
@@ -163,8 +201,8 @@ export function createContextMenuController(options) {
 /**
  * Attaches keyboard, pointer-outside, blur, and resize listeners for one active menu session.
  * @param {{
- *   close: () => void,
- *   closeSubmenu: () => void,
+ *   close: (restoreFocus?: boolean) => void,
+ *   closeSubmenu: (restoreParentFocus?: boolean) => void,
  *   containsNode: (node: Node | null | undefined) => boolean,
  *   documentObject: Document,
  *   globalObject: Record<string, any>,
@@ -176,10 +214,13 @@ export function createContextMenuController(options) {
 function attachMenuDismissListeners(deps) {
     const { close, closeSubmenu, containsNode, documentObject, globalObject, openSubmenuForItem, runtime, signal } =
         deps;
+    const handleDismiss = () => {
+        close(false);
+    };
     const handlePointerOutside = (event) => {
         const target = resolveEventElement(event?.target ?? null);
         if (!containsNode(target)) {
-            close();
+            close(false);
         }
     };
     const handleKeyDown = (event) => {
@@ -189,8 +230,8 @@ function attachMenuDismissListeners(deps) {
     documentObject.addEventListener("mousedown", handlePointerOutside, { capture: true, signal });
     documentObject.addEventListener("keydown", handleKeyDown, { capture: true, signal });
     if (typeof globalObject?.addEventListener === "function") {
-        globalObject.addEventListener("blur", close, { signal });
-        globalObject.addEventListener("resize", close, { signal });
+        globalObject.addEventListener("blur", handleDismiss, { signal });
+        globalObject.addEventListener("resize", handleDismiss, { signal });
     }
 }
 
@@ -271,9 +312,7 @@ function buildMenuItemButton(documentObject, ui, scope, item, handlers) {
     });
     if (handlers.onHoverSubmenu) {
         button.addEventListener("mouseenter", () => {
-            if (!item.disabled) {
-                handlers.onHoverSubmenu?.(item, button);
-            }
+            handlers.onHoverSubmenu?.(item, button);
         });
     }
     return button;
@@ -373,6 +412,25 @@ function findNextEnabledButtonIndex(buttons, currentIndex, direction) {
 }
 
 /**
+ * Focuses `element` without scrolling when supported, falling back to plain `.focus()`.
+ * @param {HTMLElement | null | undefined} element Target focusable element.
+ */
+function focusElementSafely(element) {
+    if (!isFocusableElement(element)) {
+        return;
+    }
+    try {
+        element.focus({ preventScroll: true });
+    } catch {
+        try {
+            element.focus();
+        } catch {
+            // Ignore focus failures on detached or non-focusable host elements.
+        }
+    }
+}
+
+/**
  * Focuses one button inside the active menu or submenu and updates highlight state.
  * @param {Array<HTMLButtonElement>} buttons Candidate buttons.
  * @param {number} index Target index.
@@ -389,8 +447,8 @@ function focusMenuButtonAt(buttons, index) {
  * @param {KeyboardEvent} event Keyboard event.
  * @param {MenuRuntimeState} runtime Mutable menu runtime state.
  * @param {{
- *   close: () => void,
- *   closeSubmenu: () => void,
+ *   close: (restoreFocus?: boolean) => void,
+ *   closeSubmenu: (restoreParentFocus?: boolean) => void,
  *   openSubmenuForItem: (button: HTMLButtonElement, children: Array<ContextMenuItem>) => void,
  * }} actions Menu actions.
  */
@@ -400,10 +458,14 @@ function handleMenuKeyDown(event, runtime, actions) {
         event.preventDefault?.();
         event.stopPropagation?.();
         if (runtime.submenuElement) {
-            actions.closeSubmenu();
+            actions.closeSubmenu(true);
         } else {
-            actions.close();
+            actions.close(true);
         }
+        return;
+    }
+    if (key === "Tab") {
+        actions.close(false);
         return;
     }
     const inSubmenu = runtime.submenuElement !== null;
@@ -448,8 +510,7 @@ function handleMenuKeyDown(event, runtime, actions) {
     if (key === "ArrowLeft" && inSubmenu) {
         event.preventDefault?.();
         event.stopPropagation?.();
-        actions.closeSubmenu();
-        focusMenuButtonAt(runtime.itemButtons, runtime.focusedIndex);
+        actions.closeSubmenu(true);
         return;
     }
     if ((key === "Enter" || key === " ") && currentIndex >= 0) {
@@ -463,10 +524,45 @@ function handleMenuKeyDown(event, runtime, actions) {
                 focusMenuButtonAt(runtime.submenuItemButtons, runtime.submenuFocusedIndex);
                 return;
             }
-            actions.close();
+            actions.close(false);
             item.onSelect?.();
         }
     }
+}
+
+/**
+ * Returns true when `element` is focusable and still connected to `documentObject`.
+ * @param {HTMLElement | null | undefined} element Candidate focus target.
+ * @param {Document} documentObject Active document.
+ * @returns {boolean}
+ */
+function isElementConnected(element, documentObject) {
+    if (!isFocusableElement(element)) {
+        return false;
+    }
+    if (typeof element.isConnected === "boolean") {
+        return element.isConnected;
+    }
+    if (typeof documentObject?.contains === "function") {
+        return documentObject.contains(element);
+    }
+    if (typeof documentObject?.documentElement?.contains === "function") {
+        return documentObject.documentElement.contains(element);
+    }
+    return true;
+}
+
+/**
+ * Returns true when `candidate` is an element node exposing a `.focus()` method.
+ * @param {unknown} candidate Candidate active element.
+ * @returns {candidate is HTMLElement}
+ */
+function isFocusableElement(candidate) {
+    if (!candidate || typeof candidate !== "object") {
+        return false;
+    }
+    const element = /** @type {Record<string, any>} */ (candidate);
+    return element.nodeType === 1 && typeof element.focus === "function";
 }
 
 /**
@@ -488,11 +584,15 @@ function isNodeInsideMenus(runtime, node) {
 }
 
 /**
- * Filters invalid entries and trims leading, trailing, and duplicate separators.
+ * Filters invalid entries, trims leading/trailing/duplicate separators, and recursively normalizes submenu children.
  * @param {Array<ContextMenuItem>} rawItems Raw item descriptors.
+ * @param {number} [depth] Current submenu nesting depth.
  * @returns {Array<ContextMenuItem>}
  */
-function normalizeMenuItems(rawItems) {
+function normalizeMenuItems(rawItems, depth = 0) {
+    if (!Array.isArray(rawItems)) {
+        return [];
+    }
     /** @type {Array<ContextMenuItem>} */
     const normalized = [];
     for (const rawItem of rawItems) {
@@ -506,7 +606,21 @@ function normalizeMenuItems(rawItems) {
             continue;
         }
         if (typeof rawItem.label === "string" && rawItem.label.length > 0) {
-            normalized.push(rawItem);
+            if (rawItem.children !== undefined) {
+                const normalizedChildren =
+                    depth < MAX_MENU_NESTING_DEPTH && Array.isArray(rawItem.children)
+                        ? normalizeMenuItems(rawItem.children, depth + 1)
+                        : [];
+                const cloned = { ...rawItem };
+                if (normalizedChildren.length > 0) {
+                    cloned.children = normalizedChildren;
+                } else {
+                    delete cloned.children;
+                }
+                normalized.push(cloned);
+            } else {
+                normalized.push(rawItem);
+            }
         }
     }
     while (normalized.length > 0 && normalized[normalized.length - 1].type === "separator") {
@@ -623,6 +737,7 @@ function resolveMenuAnchorPoint(anchorOrEvent, ui) {
  *   itemButtons: Array<HTMLButtonElement>,
  *   items: Array<Extract<ContextMenuItem, { label: string }>>,
  *   menuElement: HTMLElement | null,
+ *   restoreFocusElement: HTMLElement | null,
  *   submenuButton: HTMLButtonElement | null,
  *   submenuElement: HTMLElement | null,
  *   submenuFocusedIndex: number,

@@ -352,6 +352,29 @@ export function createManagedPaneThumbnailScope(options) {
         }
     };
 
+    const removeSlotForTarget = (observeTarget) => {
+        if (!observeTarget) {
+            return;
+        }
+        const existingSlot = slotByTarget.get(observeTarget);
+        if (!existingSlot) {
+            return;
+        }
+        if (observer !== null && typeof observer.unobserve === "function") {
+            try {
+                observer.unobserve(observeTarget);
+            } catch {
+                // Ignore observer unobserve errors in minimal DOMs.
+            }
+        }
+        detachSlot(existingSlot);
+        const existingIndex = slots.indexOf(existingSlot);
+        if (existingIndex >= 0) {
+            slots.splice(existingIndex, 1);
+        }
+        slotByTarget.delete(observeTarget);
+    };
+
     const startObservation = () => {
         if (disposed || trimmed || isServiceDead() || slots.length === 0) {
             return;
@@ -402,25 +425,30 @@ export function createManagedPaneThumbnailScope(options) {
             disconnectObserver();
             for (const slot of slots) {
                 detachSlot(slot);
+                slotByTarget.delete(slot.observeTarget);
             }
             slots.length = 0;
             activePaneScopes.delete(scope);
         },
         observeAll() {
-            if (disposed || trimmed) {
+            if (disposed) {
                 return;
             }
             observed = true;
+            if (trimmed) {
+                return;
+            }
             startObservation();
         },
         registerSlot(slotSpec) {
             if (disposed) {
                 return;
             }
+            const observeTarget = slotSpec.tileElement ?? slotSpec.imageElement;
+            removeSlotForTarget(observeTarget);
             slotSpec.imageElement.decoding = "async";
             slotSpec.imageElement.draggable = false;
             slotSpec.imageElement.hidden = true;
-            const observeTarget = slotSpec.tileElement ?? slotSpec.imageElement;
             /** @type {ManagedPaneSlot} */
             const slot = {
                 abortController: null,
@@ -445,6 +473,8 @@ export function createManagedPaneThumbnailScope(options) {
             if (observed && !trimmed) {
                 if (observer !== null) {
                     observer.observe(observeTarget);
+                } else if (typeof globalObject?.IntersectionObserver === "function") {
+                    startObservation();
                 } else if (slots.length <= EAGER_FALLBACK_CAP) {
                     void loadSlot(slot);
                 }
@@ -468,6 +498,12 @@ export function createManagedPaneThumbnailScope(options) {
             for (const slot of slots) {
                 detachSlot(slot);
             }
+        },
+        unregisterSlot(observeTarget) {
+            if (disposed || !observeTarget) {
+                return;
+            }
+            removeSlotForTarget(observeTarget);
         },
     };
 
@@ -573,6 +609,7 @@ function clearThumbnailStateAttrs(element) {
  *   registerSlot: (slotSpec: PaneThumbnailSlotSpec) => void,
  *   restoreIfTrimmed: () => void,
  *   trimMemory: () => void,
+ *   unregisterSlot: (observeTarget: Element | null | undefined) => void,
  * }} PaneThumbnailScope
  */
 

@@ -11,26 +11,25 @@ import {
     expandHomeShorthand,
     isSafeSystemPath,
     isSafeVaultRelativePath,
+    isStrictAbsoluteSystemPath,
+    isTildeShorthand,
     isWithinScalarLimit,
     joinDirectoryPath,
+    LEADING_DOUBLE_SEPARATOR_PATTERN,
+    NATURAL_NAME_COLLATOR,
     normalizePathCompareKey,
     stripControlCharacters,
+    stripTrailingSeparatorsPreservingRoot,
+    WINDOWS_DRIVE_ONLY_PATTERN,
+    WINDOWS_DRIVE_PATTERN,
 } from "./file_browser_paths.js";
 
 const DEFAULT_TYPEAHEAD_TIMEOUT_MS = 700;
-const LEADING_DOUBLE_SEPARATOR_PATTERN = /^[\\/]{2}/;
 const MAX_ADDRESS_INPUT_CHARS = 4096;
 const MAX_COMPATIBLE_PATH_SCALARS = 512;
 const MAX_TYPEAHEAD_CHARS = 64;
 const MAX_TYPEAHEAD_TIMEOUT_MS = 5000;
 const MIN_TYPEAHEAD_TIMEOUT_MS = 100;
-const NATURAL_NAME_COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
-const POSIX_ROOT_ONLY_PATTERN = /^\/+$/;
-const TRAILING_SEPARATORS_PATTERN = /[\\/]+$/;
-const WINDOWS_DRIVE_ONLY_PATTERN = /^[A-Za-z]:$/;
-const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:[\\/]/;
-const WINDOWS_DRIVE_ROOT_PATTERN = /^[A-Za-z]:[\\/]$/;
-const WINDOWS_DRIVE_ROOT_TRAILING_PATTERN = /^[A-Za-z]:[\\/]+$/;
 
 /**
  * Computes Tab-completion candidates and the next completed value for a parsed address seed.
@@ -194,7 +193,7 @@ export function isPathCompatibleWithMode(candidatePath, mode) {
         return false;
     }
     if (mode === "system") {
-        return isSafeSystemPath(candidatePath) && !candidatePath.startsWith("~");
+        return isStrictAbsoluteSystemPath(candidatePath);
     }
     return isSafeVaultRelativePath(candidatePath);
 }
@@ -408,20 +407,15 @@ function computeSystemCompletionSeed(rawInput, options) {
     if (trimmed.length === 0) {
         return null;
     }
-    const useTildePrefix = trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
+    const useTildePrefix = isTildeShorthand(trimmed);
     const homePath = typeof options?.homePath === "string" ? options.homePath : "";
     const defaultSeparator = resolveDefaultSystemSeparator(options);
     const expanded = useTildePrefix ? expandHomeShorthand(trimmed, homePath, defaultSeparator) : trimmed;
-    if (
-        expanded === "~" ||
-        expanded.startsWith("~/") ||
-        expanded.startsWith("~\\") ||
-        LEADING_DOUBLE_SEPARATOR_PATTERN.test(expanded)
-    ) {
+    if (isTildeShorthand(expanded) || LEADING_DOUBLE_SEPARATOR_PATTERN.test(expanded)) {
         return null;
     }
     const resolvedSeparator = resolveSystemSeparator(expanded, defaultSeparator);
-    const cleanHomePath = stripSystemTrailingSeparators(homePath);
+    const cleanHomePath = stripTrailingSeparatorsPreservingRoot(homePath);
     const isTildeRoot = useTildePrefix && cleanHomePath.length > 0 && expanded === cleanHomePath;
     const split = splitSystemSeedPath(expanded, isTildeRoot);
     if (split === null || split.prefix.trim() === "..") {
@@ -430,7 +424,7 @@ function computeSystemCompletionSeed(rawInput, options) {
     if (WINDOWS_DRIVE_PATTERN.test(expanded) && split.prefix.includes(":")) {
         return null;
     }
-    if (!isSafeSystemPath(split.parentDir)) {
+    if (!isStrictAbsoluteSystemPath(split.parentDir)) {
         return null;
     }
     return { parentDir: split.parentDir, prefix: split.prefix, separator: resolvedSeparator, useTildePrefix };
@@ -446,7 +440,6 @@ function computeVaultCompletionSeed(rawInput) {
     const lowered = trimmed.toLowerCase();
     if (
         trimmed.startsWith("/") ||
-        trimmed.includes("..") ||
         trimmed.includes("\\") ||
         trimmed.includes(":") ||
         lowered.includes("%2f") ||
@@ -457,6 +450,9 @@ function computeVaultCompletionSeed(rawInput) {
     const lastSlashIndex = trimmed.lastIndexOf("/");
     const parentDir = lastSlashIndex >= 0 ? trimmed.slice(0, lastSlashIndex) : "";
     const prefix = lastSlashIndex >= 0 ? trimmed.slice(lastSlashIndex + 1) : trimmed;
+    if (prefix.trim() === "..") {
+        return null;
+    }
     if (parentDir !== "" && !isSafeVaultRelativePath(parentDir)) {
         return null;
     }
@@ -659,11 +655,11 @@ function resolveTypeaheadMatch(rows, nextBuffer, lowerKey, currentIndex) {
  * @returns {{ parentDir: string, prefix: string } | null}
  */
 function splitSystemSeedPath(expandedPath, forceDirectoryRoot) {
-    if (forceDirectoryRoot || expandedPath === "/" || WINDOWS_DRIVE_ROOT_PATTERN.test(expandedPath)) {
+    if (forceDirectoryRoot) {
         return { parentDir: expandedPath, prefix: "" };
     }
     if (expandedPath.endsWith("/") || expandedPath.endsWith("\\")) {
-        return { parentDir: stripSystemTrailingSeparators(expandedPath), prefix: "" };
+        return { parentDir: stripTrailingSeparatorsPreservingRoot(expandedPath), prefix: "" };
     }
     const lastSeparatorIndex = Math.max(expandedPath.lastIndexOf("/"), expandedPath.lastIndexOf("\\"));
     if (lastSeparatorIndex < 0) {
@@ -677,25 +673,6 @@ function splitSystemSeedPath(expandedPath, forceDirectoryRoot) {
         ? `${rawParent}${expandedPath[lastSeparatorIndex]}`
         : rawParent;
     return { parentDir, prefix: expandedPath.slice(lastSeparatorIndex + 1) };
-}
-
-/**
- * Strips trailing separators from a system path while preserving POSIX `"/"` and Windows drive roots.
- * @param {string} rawPath System directory path.
- * @returns {string}
- */
-function stripSystemTrailingSeparators(rawPath) {
-    const trimmed = rawPath.trim();
-    if (trimmed.length === 0) {
-        return "";
-    }
-    if (POSIX_ROOT_ONLY_PATTERN.test(trimmed)) {
-        return "/";
-    }
-    if (WINDOWS_DRIVE_ROOT_TRAILING_PATTERN.test(trimmed)) {
-        return trimmed.slice(0, 3);
-    }
-    return trimmed.replace(TRAILING_SEPARATORS_PATTERN, "");
 }
 
 /**

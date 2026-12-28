@@ -6,11 +6,43 @@
  * cross-environment first-element lookup, bounding-rect hit testing, and frozen empty sets.
  */
 
-/** @type {ReadonlySet<string>} */
-export const EMPTY_STRING_SET = Object.freeze(new Set());
-
 /** @type {WeakMap<Readonly<StratomiconUiApi>, Readonly<UiStyleScope>>} */
 const STYLE_SCOPE_CACHE = new WeakMap();
+
+/**
+ * Immutable empty `Set<string>` preventing accidental mutation of shared sentinel state.
+ * @extends {Set<string>}
+ */
+class ReadonlyEmptyStringSet extends Set {
+    /**
+     * Rejects insertion into the shared empty sentinel set.
+     * @returns {never}
+     */
+    add() {
+        throw new TypeError("EMPTY_STRING_SET is immutable.");
+    }
+
+    /**
+     * Rejects clearing the shared empty sentinel set.
+     * @returns {never}
+     */
+    clear() {
+        throw new TypeError("EMPTY_STRING_SET is immutable.");
+    }
+
+    /**
+     * Rejects deletion from the shared empty sentinel set.
+     * @returns {never}
+     */
+    delete() {
+        throw new TypeError("EMPTY_STRING_SET is immutable.");
+    }
+}
+
+Object.freeze(ReadonlyEmptyStringSet.prototype);
+
+/** @type {ReadonlySet<string>} */
+export const EMPTY_STRING_SET = Object.freeze(new ReadonlyEmptyStringSet());
 
 /**
  * Returns the cached `"sf"` `UiStyleScope` for `ui`, allocating at most once per host UI instance.

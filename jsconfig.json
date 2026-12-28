@@ -27,9 +27,8 @@
     ],
     "exclude": [
         "tests/**",
-        "target/**",
         "build/**",
         "dist/**",
-        "wasm/**"
+        "node_modules/**"
     ]
 }

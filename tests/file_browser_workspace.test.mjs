@@ -148,3 +148,235 @@ test("serializeWindowNavigation and hydrateWindowNavigation round-trip v2 state,
         null
     );
 });
+
+test("reconcileHistory clamps negative historyIndex, slices oversized tail/active window, and collapses adjacent duplicates", () => {
+    // Negative historyIndex clamps to 0 instead of jumping to tail.
+    const negativeHydrated = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/a", "a"), dirLoc("/b", "b"), dirLoc("/c", "c")],
+            historyIndex: -1,
+            location: dirLoc("/a", "a"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home", "Home")
+    );
+    assert.ok(negativeHydrated);
+    assert.equal(negativeHydrated.historyIndex, 0);
+    assert.deepEqual(
+        negativeHydrated.history.map((loc) => loc.key),
+        ["dir:/a", "dir:/b", "dir:/c"]
+    );
+    assert.equal(negativeHydrated.location.key, "dir:/a");
+    assert.equal(canGoBack(negativeHydrated), false);
+    assert.equal(canGoForward(negativeHydrated), true);
+
+    // Oversized history slices tail/active region instead of 0..maxHistoryEntries.
+    const oversizedTail = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/1"), dirLoc("/2"), dirLoc("/3"), dirLoc("/4"), dirLoc("/5")],
+            historyIndex: 4,
+            location: dirLoc("/5"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home"),
+        { maxHistoryEntries: 3 }
+    );
+    assert.ok(oversizedTail);
+    assert.deepEqual(
+        oversizedTail.history.map((loc) => loc.key),
+        ["dir:/3", "dir:/4", "dir:/5"]
+    );
+    assert.equal(oversizedTail.historyIndex, 2);
+    assert.equal(oversizedTail.location.key, "dir:/5");
+
+    const oversizedMidTail = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/1"), dirLoc("/2"), dirLoc("/3"), dirLoc("/4"), dirLoc("/5")],
+            historyIndex: 3,
+            location: dirLoc("/4"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home"),
+        { maxHistoryEntries: 3 }
+    );
+    assert.ok(oversizedMidTail);
+    assert.deepEqual(
+        oversizedMidTail.history.map((loc) => loc.key),
+        ["dir:/3", "dir:/4", "dir:/5"]
+    );
+    assert.equal(oversizedMidTail.historyIndex, 1);
+    assert.equal(oversizedMidTail.location.key, "dir:/4");
+
+    const oversizedHead = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/1"), dirLoc("/2"), dirLoc("/3"), dirLoc("/4"), dirLoc("/5")],
+            historyIndex: 0,
+            location: dirLoc("/1"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home"),
+        { maxHistoryEntries: 3 }
+    );
+    assert.ok(oversizedHead);
+    assert.deepEqual(
+        oversizedHead.history.map((loc) => loc.key),
+        ["dir:/1", "dir:/2", "dir:/3"]
+    );
+    assert.equal(oversizedHead.historyIndex, 0);
+    assert.equal(oversizedHead.location.key, "dir:/1");
+
+    // Placing activeLocation at clampedIndex collapses left, right, and double-sided adjacent duplicates.
+    const leftDup = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/a"), dirLoc("/b"), dirLoc("/c")],
+            historyIndex: 1,
+            location: dirLoc("/a"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home")
+    );
+    assert.ok(leftDup);
+    assert.deepEqual(leftDup.history.map((loc) => loc.key), ["dir:/a", "dir:/c"]);
+    assert.equal(leftDup.historyIndex, 0);
+    assert.equal(leftDup.historyStates.length, 2);
+
+    const rightDup = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/a"), dirLoc("/b"), dirLoc("/c")],
+            historyIndex: 1,
+            location: dirLoc("/c"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home")
+    );
+    assert.ok(rightDup);
+    assert.deepEqual(rightDup.history.map((loc) => loc.key), ["dir:/a", "dir:/c"]);
+    assert.equal(rightDup.historyIndex, 1);
+    assert.equal(rightDup.historyStates.length, 2);
+
+    const bothDup = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/a"), dirLoc("/b"), dirLoc("/a")],
+            historyIndex: 1,
+            location: dirLoc("/a"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home")
+    );
+    assert.ok(bothDup);
+    assert.deepEqual(bothDup.history.map((loc) => loc.key), ["dir:/a"]);
+    assert.equal(bothDup.historyIndex, 0);
+    assert.equal(bothDup.historyStates.length, 1);
+});
+
+test("navigateLocation with replaceHistory collapses adjacent duplicates and keeps historyStates synchronized", () => {
+    // Collapse left duplicate while preserving forward historyState.
+    const leftNav = createWindowNavigation(dirLoc("/a", "a"));
+    setHistoryState(leftNav, "focus-a");
+    navigateLocation(leftNav, dirLoc("/b", "b"));
+    setHistoryState(leftNav, "focus-b");
+    navigateLocation(leftNav, dirLoc("/c", "c"));
+    setHistoryState(leftNav, "focus-c");
+    assert.equal(goBack(leftNav), true);
+    navigateLocation(leftNav, dirLoc("/a", "a-replaced"), { replaceHistory: true });
+    assert.deepEqual(leftNav.history.map((loc) => loc.key), ["dir:/a", "dir:/c"]);
+    assert.equal(leftNav.historyIndex, 0);
+    assert.equal(leftNav.location.title, "a-replaced");
+    assert.equal(getHistoryState(leftNav), null);
+    assert.equal(goForward(leftNav), true);
+    assert.equal(getHistoryState(leftNav), "focus-c");
+
+    // Collapse right duplicate while preserving back historyState.
+    const rightNav = createWindowNavigation(dirLoc("/a", "a"));
+    setHistoryState(rightNav, "focus-a");
+    navigateLocation(rightNav, dirLoc("/b", "b"));
+    setHistoryState(rightNav, "focus-b");
+    navigateLocation(rightNav, dirLoc("/c", "c"));
+    setHistoryState(rightNav, "focus-c");
+    assert.equal(goBack(rightNav), true);
+    navigateLocation(rightNav, dirLoc("/c", "c-replaced"), { replaceHistory: true });
+    assert.deepEqual(rightNav.history.map((loc) => loc.key), ["dir:/a", "dir:/c"]);
+    assert.equal(rightNav.historyIndex, 1);
+    assert.equal(rightNav.location.title, "c-replaced");
+    assert.equal(getHistoryState(rightNav), null);
+    assert.equal(goBack(rightNav), true);
+    assert.equal(getHistoryState(rightNav), "focus-a");
+
+    // Collapse both neighbors simultaneously on [A, B, A] -> replace B with A.
+    const bothNav = createWindowNavigation(dirLoc("/a", "a1"));
+    setHistoryState(bothNav, "focus-a1");
+    navigateLocation(bothNav, dirLoc("/b", "b"));
+    setHistoryState(bothNav, "focus-b");
+    navigateLocation(bothNav, dirLoc("/a", "a2"));
+    setHistoryState(bothNav, "focus-a2");
+    assert.equal(goBack(bothNav), true);
+    navigateLocation(bothNav, dirLoc("/a", "a-merged"), { replaceHistory: true });
+    assert.deepEqual(bothNav.history.map((loc) => loc.key), ["dir:/a"]);
+    assert.equal(bothNav.historyIndex, 0);
+    assert.deepEqual(bothNav.historyStates, [null]);
+    assert.equal(bothNav.location.title, "a-merged");
+    assert.equal(canGoBack(bothNav), false);
+    assert.equal(canGoForward(bothNav), false);
+});
+
+test("legacy v1 split migration falls back to opposite pane when preferredPane has no valid tabs", () => {
+    const emptyLeftPayload = {
+        focusedPaneId: "left",
+        panes: {
+            left: { activeTabIndex: 0, tabs: [] },
+            right: {
+                activeTabIndex: 0,
+                tabs: [{ history: [dirLoc("/right", "right")], historyIndex: 0, state: { viewMode: "grid" } }],
+            },
+        },
+        split: true,
+        version: 1,
+    };
+    const fromRightFallback = hydrateWindowNavigation(emptyLeftPayload, dirLoc("/home"), {
+        createViewState: () => ({ viewMode: null }),
+        hydrateViewState: (raw) => ({ viewMode: raw.viewMode ?? null }),
+    });
+    assert.ok(fromRightFallback);
+    assert.equal(fromRightFallback.location.key, "dir:/right");
+    assert.equal(fromRightFallback.state.viewMode, "grid");
+
+    const emptyRightPayload = {
+        focusedPaneId: "right",
+        panes: {
+            left: {
+                activeTabIndex: 0,
+                tabs: [{ history: [dirLoc("/left", "left")], historyIndex: 0, state: { viewMode: "list" } }],
+            },
+            right: { activeTabIndex: 0, tabs: [] },
+        },
+        split: true,
+        version: 1,
+    };
+    const fromLeftFallback = hydrateWindowNavigation(emptyRightPayload, dirLoc("/home"), {
+        createViewState: () => ({ viewMode: null }),
+        hydrateViewState: (raw) => ({ viewMode: raw.viewMode ?? null }),
+    });
+    assert.ok(fromLeftFallback);
+    assert.equal(fromLeftFallback.location.key, "dir:/left");
+    assert.equal(fromLeftFallback.state.viewMode, "list");
+
+    const invalidPreferredTabPayload = {
+        focusedPaneId: "left",
+        panes: {
+            left: { activeTabIndex: 0, tabs: [{ history: [] }] },
+            right: { activeTabIndex: 0, tabs: [{ location: dirLoc("/right-valid") }] },
+        },
+        split: true,
+        version: 1,
+    };
+    const fromInvalidPreferred = hydrateWindowNavigation(invalidPreferredTabPayload, dirLoc("/home"));
+    assert.ok(fromInvalidPreferred);
+    assert.equal(fromInvalidPreferred.location.key, "dir:/right-valid");
+});

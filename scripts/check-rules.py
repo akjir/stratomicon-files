@@ -2,26 +2,27 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Stefan Stark
 
-"""Automated hygiene, boundary, DAG, and manifest parity checker for stratomicon-files.
+"""Automated hygiene, boundary, DAG, CSS, script, and manifest/version parity checker for stratomicon-files.
 
-Enforces mechanical AGENTS.md, rust-standards, and javascript-standards rules
-in a single pass using Python stdlib only.
+Enforces mechanical AGENTS.md and javascript-standards rules in a single pass
+using Python stdlib only.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import defaultdict
 import json
-import os
 import pathlib
 import re
 import sys
 
+sys.dont_write_bytecode = True
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SKIP_DIRS = {".git", "target", "node_modules", ".cargo", "build", "dist", "__pycache__"}
+SKIP_DIRS = {".git", "node_modules", "build", "dist", "__pycache__"}
 TEXT_EXTENSIONS = {
-    ".rs",
     ".js",
     ".mjs",
     ".css",
@@ -30,10 +31,11 @@ TEXT_EXTENSIONS = {
     ".nom",
     ".sh",
     ".py",
-    ".toml",
     ".json",
     ".ts",
     ".code-workspace",
+    ".yml",
+    ".yaml",
 }
 WORKSPACE_FILENAME = "stratomicon-files.code-workspace"
 REQUIRED_WORKSPACE_SETTINGS: dict[str, object] = {
@@ -47,17 +49,27 @@ REQUIRED_WORKSPACE_SETTINGS: dict[str, object] = {
 }
 WORKSPACE_PATH_PREFIXES = ("scripts/", "tests/", "ui/", "rulesets/", "docs/", "types/")
 WORKSPACE_PATH_EXTENSIONS = (".sh", ".py", ".js", ".mjs", ".json", ".nom")
+HELPER_SCRIPTS = frozenset({"scripts/wt-title.py"})
 GITIGNORE_ROOT_DIR_RE = re.compile(r"^/([A-Za-z0-9._-]+)/?$")
 SPDX_SLASH_HEADER = "// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright (C) 2026 Stefan Stark\n"
 SPDX_HASH_HEADER = "# SPDX-License-Identifier: GPL-3.0-or-later\n# Copyright (C) 2026 Stefan Stark\n"
-SLASH_HEADER_EXTENSIONS = {".rs", ".js", ".mjs", ".ts"}
+SLASH_HEADER_EXTENSIONS = {".js", ".mjs", ".ts"}
 HASH_HEADER_EXTENSIONS = {".sh", ".py"}
 MAX_AGENTS_MD_BYTES = 24_000
 ADVISORY_PROD_LINE_LIMIT = 800
+MAX_PLUGIN_Z_INDEX = 1200
 
-RUST_DEBUG_MACRO_RE = re.compile(r"\b(?:println|eprintln|dbg)!")
-RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
-RUST_CRATE_IMPORT_RE = re.compile(r"\bcrate::([a-z][a-z0-9_]*)(?:::([a-z][a-z0-9_]*))?")
+SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+NOM_FIELD_RE = re.compile(r"^([a-z_]+)\s+(.+)$")
+WASM_BLOCK_RE = re.compile(r"^wasm\b")
+FORBIDDEN_MANIFEST_TOKENS = (
+    (re.compile(r"^required\s+true\b"), "forbidden Core-only field 'required true'"),
+    (re.compile(r"\bribbon_bottom\b"), "forbidden Core-only placement 'ribbon_bottom'"),
+    (re.compile(r"\blog:read\b"), "forbidden Core-only permission 'log:read'"),
+    (re.compile(r"\blog:manage\b"), "forbidden Core-only permission 'log:manage'"),
+    (re.compile(r"\bwasm:execute\b"), "forbidden WASM permission 'wasm:execute'"),
+)
+
 JS_FORBIDDEN_SINKS = (
     (re.compile(r"\.innerHTML\b"), "forbidden DOM sink .innerHTML"),
     (re.compile(r"\.outerHTML\b"), "forbidden DOM sink .outerHTML"),
@@ -73,24 +85,97 @@ JS_TRANSPORT_LEAKS = (
     (re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() in plugin UI"),
     (re.compile(r"\bEventSource\b"), "direct EventSource in plugin UI"),
 )
+JS_COMMENT_OR_STRING_RE = re.compile(
+    r"""'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?|`(?:\\[\s\S]|[^`\\])*`?|//[^\n]*|/\*[\s\S]*?(?:\*/|$)"""
+)
 JS_IMPORT_RE = re.compile(
     r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
 )
-MANIFEST_ID_RE = re.compile(r"(?m)^\s*id\s+([a-z][a-z0-9-]{0,31})\s*$")
-MANIFEST_VERSION_RE = re.compile(
-    r"(?m)^\s*version\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*$"
+JS_DYNAMIC_IMPORT_RE = re.compile(
+    r"""\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
 )
-MANIFEST_COMMANDS_RE = re.compile(r"(?m)^\s*commands\s+([^\n]+?)\s*$")
-CARGO_VERSION_RE = re.compile(r'(?m)^version\s*=\s*"([^"]+)"\s*$')
-PLUGIN_INFO_JSON_RE = re.compile(
-    r'const\s+PLUGIN_INFO_JSON\s*:\s*&str\s*=\s*r#"(\{[^#]+\})"#;'
+JS_URL_PATHNAME_RE = re.compile(r"\bnew\s+URL\s*\([^)]*import\.meta\.url[^)]*\)\.pathname\b")
+SH_BARE_PYTHON3_RE = re.compile(r"(?m)^\s*python3\s+")
+
+CSS_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+CSS_HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+CSS_COLOR_FN_RE = re.compile(r"\b(?:rgb|rgba|hsl|hsla|oklch)\s*\(", re.IGNORECASE)
+CSS_ROOT_RE = re.compile(r":root\b")
+CSS_IMPORTANT_RE = re.compile(r"!important\b", re.IGNORECASE)
+CSS_REDUCED_MOTION_RE = re.compile(r"@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)")
+CSS_Z_INDEX_RE = re.compile(r"z-index\s*:\s*(-?\d+)", re.IGNORECASE)
+
+NOMP_ARCHIVE_RE = re.compile(r"stratomicon-files-(\d+\.\d+\.\d+)\.nomp")
+README_TITLE_VER_RE = re.compile(r"Stratomicon Files \(`(\d+\.\d+\.\d+)`\)")
+BACKTICK_PLUGIN_VER_RE = re.compile(r"`stratomicon-files`\s*\(`(\d+\.\d+\.\d+)`\)")
+BACKTICK_VERSION_FIELD_RE = re.compile(r"`version\s+(\d+\.\d+\.\d+)`")
+CODEBASE_MAP_CONTRACT_RE = re.compile(
+    r"`docs/specs/plugin-contract\.md`:\s+Normative\s+`(\d+\.\d+\.\d+)`\s+contract"
+)
+CONTRACT_HEADING_RE = re.compile(
+    r"^#\s+Stratomicon Files Plugin Contract\s+\(v(\d+\.\d+\.\d+)\)",
+    re.MULTILINE,
+)
+CONTRACT_LEAD_RE = re.compile(r"This specification defines the\s+`(\d+\.\d+\.\d+)`\s+")
+PARITY_CONST_RE = re.compile(r'EXPECTED_PLUGIN_VERSION\s*=\s*"(\d+\.\d+\.\d+)"')
+PARITY_ESCAPED_REGEX_RE = re.compile(r"/\\bversion\\s\+(\d+\\\.\d+\\\.\d+)\\b/")
+
+VERSION_MIRROR_SPECS: tuple[tuple[str, tuple[tuple[str, re.Pattern[str], bool, bool], ...]], ...] = (
+    (
+        "README.md",
+        (
+            ("README title version", README_TITLE_VER_RE, True, False),
+            ("README .nomp path", NOMP_ARCHIVE_RE, True, False),
+        ),
+    ),
+    (
+        "docs/architecture.md",
+        (
+            ("architecture intro version", BACKTICK_PLUGIN_VER_RE, True, False),
+            ("architecture .nomp path", NOMP_ARCHIVE_RE, True, False),
+        ),
+    ),
+    (
+        "docs/codebase-map.md",
+        (
+            ("codebase-map manifest version", BACKTICK_VERSION_FIELD_RE, True, False),
+            ("codebase-map contract version", CODEBASE_MAP_CONTRACT_RE, True, False),
+        ),
+    ),
+    (
+        "docs/guides/development.md",
+        (
+            ("development guide version", BACKTICK_PLUGIN_VER_RE, True, False),
+            ("development guide .nomp path", NOMP_ARCHIVE_RE, True, False),
+        ),
+    ),
+    (
+        "docs/specs/plugin-contract.md",
+        (
+            ("plugin-contract heading version", CONTRACT_HEADING_RE, True, False),
+            ("plugin-contract lead version", CONTRACT_LEAD_RE, True, False),
+            ("plugin-contract manifest version", BACKTICK_VERSION_FIELD_RE, True, False),
+        ),
+    ),
+    (
+        "docs/specs/stratomicon-host-api-extensions.md",
+        (("host-api-extensions version", BACKTICK_PLUGIN_VER_RE, True, False),),
+    ),
+    (
+        "tests/package_parity.test.mjs",
+        (
+            ("package_parity EXPECTED_PLUGIN_VERSION", PARITY_CONST_RE, True, False),
+            ("package_parity .nomp path", NOMP_ARCHIVE_RE, False, False),
+            ("package_parity escaped version regex", PARITY_ESCAPED_REGEX_RE, False, True),
+        ),
+    ),
 )
 
 
-def iter_workspace_files() -> list[pathlib.Path]:
+def iter_workspace_files(root: pathlib.Path = ROOT) -> list[pathlib.Path]:
     """Collects sorted regular workspace files while skipping build and VCS trees."""
     collected: list[pathlib.Path] = []
-    stack = [ROOT]
+    stack = [root]
     while stack:
         current = stack.pop()
         for entry in sorted(current.iterdir()):
@@ -105,27 +190,132 @@ def iter_workspace_files() -> list[pathlib.Path]:
     return collected
 
 
-def split_rust_production_lines(text: str) -> list[str]:
-    """Returns lines before the first top-level #[cfg(test)] block."""
-    match = re.search(r"(?m)^#\[cfg\(test\)\]", text)
-    prod_text = text[: match.start()] if match else text
-    return prod_text.splitlines()
-
-
 def strip_inline_comment(line: str) -> str:
-    """Removes single-line comments to reduce false positives on prose comments."""
+    """Removes single-line JS comments to reduce false positives on prose comments."""
     idx = line.find("//")
     if idx >= 0 and "://" not in line[max(0, idx - 5) : idx + 3]:
         return line[:idx]
     return line
 
 
-def check_file_hygiene(files: list[pathlib.Path], errors: list[str]) -> None:
+def strip_js_comments(text: str) -> str:
+    """Blanks JS `//` and `/* ... */` comments outside string literals while preserving newlines."""
+    def replace_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("//"):
+            return ""
+        if token.startswith("/*"):
+            return "\n" * token.count("\n")
+        return token
+
+    return JS_COMMENT_OR_STRING_RE.sub(replace_token, text)
+
+
+def strip_nom_comment(line: str) -> str:
+    """Removes an unquoted `#` trailing comment from one NOM line."""
+    in_string = False
+    escaped = False
+    for index, character in enumerate(line):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+        elif character == '"':
+            in_string = True
+        elif character == "#":
+            return line[:index]
+    return line
+
+
+def count_nom_braces(code: str) -> tuple[int, int]:
+    """Counts unquoted `{` and `}` characters in a comment-stripped NOM line."""
+    open_count = 0
+    close_count = 0
+    in_string = False
+    escaped = False
+    for character in code:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+        elif character == '"':
+            in_string = True
+        elif character == "{":
+            open_count += 1
+        elif character == "}":
+            close_count += 1
+    return open_count, close_count
+
+
+def parse_nom_depth1_fields(
+    nom_path: pathlib.Path, block_keyword: str, errors: list[str], label: str
+) -> tuple[dict[str, str], list[tuple[int, str]]]:
+    """Parses depth-1 key/value fields and body lines inside a top-level NOM block."""
+    fields: dict[str, str] = {}
+    body_lines: list[tuple[int, str]] = []
+    if nom_path.is_symlink() or not nom_path.is_file():
+        errors.append(f"{label}: missing or symlinked NOM file")
+        return fields, body_lines
+
+    text = nom_path.read_text(encoding="utf-8")
+    saw_header = False
+    in_block = False
+    depth = 0
+    block_prefix = f"{block_keyword} "
+
+    for line_no, raw_line in enumerate(text.splitlines(), 1):
+        code = strip_nom_comment(raw_line).strip()
+        if not code:
+            continue
+        if not saw_header:
+            if code != "NOM 1.0.0":
+                errors.append(f"{label}:{line_no}: expected 'NOM 1.0.0' framing header")
+                return fields, body_lines
+            saw_header = True
+            continue
+        open_count, close_count = count_nom_braces(code)
+        if not in_block:
+            if code.startswith(block_prefix) and open_count > 0:
+                in_block = True
+                depth = open_count - close_count
+                continue
+            errors.append(f"{label}:{line_no}: expected top-level '{block_keyword} ... {{' block")
+            return fields, body_lines
+        body_lines.append((line_no, code))
+        if depth == 1:
+            if WASM_BLOCK_RE.match(code) and open_count > 0:
+                errors.append(f"{label}:{line_no}: zero-WASM invariant violated (wasm block declared)")
+            else:
+                match = NOM_FIELD_RE.match(code)
+                if match is not None and open_count == 0 and close_count == 0:
+                    key, value = match.group(1), match.group(2).strip()
+                    if key in fields:
+                        errors.append(f"{label}:{line_no}: duplicate depth-1 field '{key}'")
+                    else:
+                        fields[key] = value
+        depth += open_count - close_count
+        if depth <= 0:
+            break
+
+    if not saw_header or not in_block:
+        errors.append(f"{label}: incomplete NOM '{block_keyword}' block")
+    return fields, body_lines
+
+
+def check_file_hygiene(
+    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+) -> None:
     """Enforces LF line endings, trailing EOF newline, and zero trailing whitespace."""
     for path in files:
         if path.suffix not in TEXT_EXTENSIONS:
             continue
-        rel = path.relative_to(ROOT).as_posix()
+        rel = path.relative_to(root).as_posix()
         raw = path.read_bytes()
         if not raw:
             continue
@@ -139,13 +329,15 @@ def check_file_hygiene(files: list[pathlib.Path], errors: list[str]) -> None:
                 errors.append(f"{rel}:{line_no}: trailing whitespace")
 
 
-def check_license_headers(files: list[pathlib.Path], errors: list[str]) -> None:
+def check_license_headers(
+    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+) -> None:
     """Enforces the 2-line SPDX GPL-3.0-or-later header on source and script files."""
     for path in files:
         suffix = path.suffix
         if suffix not in SLASH_HEADER_EXTENSIONS and suffix not in HASH_HEADER_EXTENSIONS:
             continue
-        rel = path.relative_to(ROOT).as_posix()
+        rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
         if suffix in SLASH_HEADER_EXTENSIONS:
             valid = text.startswith(SPDX_SLASH_HEADER + "\n")
@@ -161,9 +353,9 @@ def check_license_headers(files: list[pathlib.Path], errors: list[str]) -> None:
             )
 
 
-def check_agents_budget(errors: list[str]) -> None:
+def check_agents_budget(errors: list[str], root: pathlib.Path = ROOT) -> None:
     """Verifies AGENTS.md remains strictly below the 24,000-byte rule budget."""
-    agents_path = ROOT / "AGENTS.md"
+    agents_path = root / "AGENTS.md"
     if not agents_path.exists():
         errors.append("AGENTS.md: missing root agent rules file")
         return
@@ -174,90 +366,110 @@ def check_agents_budget(errors: list[str]) -> None:
         )
 
 
-def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
-    """Checks WASM crate rules: zero debug macros, zero #[allow], unsafe isolation, and DAG."""
-    rust_src_files = [
-        path
-        for path in files
-        if path.suffix == ".rs" and path.relative_to(ROOT).as_posix().startswith("wasm/src/")
-    ]
-    for path in rust_src_files:
-        rel = path.relative_to(ROOT).as_posix()
-        text = path.read_text(encoding="utf-8")
-        if rel != "wasm/src/lib.rs" and "#![forbid(unsafe_code)]" not in text:
-            errors.append(f"{rel}: domain module missing #![forbid(unsafe_code)]")
-        prod_lines = split_rust_production_lines(text)
-        if len(prod_lines) > ADVISORY_PROD_LINE_LIMIT:
-            advisories.append(
-                f"{rel}: {len(prod_lines)} production lines (> {ADVISORY_PROD_LINE_LIMIT})"
+def check_manifest_and_ruleset_parity(
+    errors: list[str], root: pathlib.Path = ROOT
+) -> str | None:
+    """Validates plugin.nom and rulesets/config.nom via comment-aware depth-1 NOM parsing."""
+    manifest_fields, manifest_lines = parse_nom_depth1_fields(
+        root / "plugin.nom", "plugin", errors, "plugin.nom"
+    )
+    if manifest_fields:
+        if manifest_fields.get("plugin_spec") != "0.4.0":
+            errors.append(
+                f"plugin.nom: expected depth-1 'plugin_spec 0.4.0' (found {manifest_fields.get('plugin_spec')!r})"
             )
-        for idx, line in enumerate(prod_lines, 1):
-            stripped = line.lstrip()
-            if stripped.startswith("//"):
-                continue
-            if RUST_DEBUG_MACRO_RE.search(line):
-                errors.append(f"{rel}:{idx}: forbidden stdout/stderr debug macro in WASM crate")
-            if RUST_ALLOW_ATTR_RE.search(line):
-                errors.append(f"{rel}:{idx}: forbidden lint suppression {stripped}")
+        if manifest_fields.get("id") != "stratomicon-files":
+            errors.append(
+                f"plugin.nom: expected depth-1 'id stratomicon-files' (found {manifest_fields.get('id')!r})"
+            )
+        if manifest_fields.get("origin") != "external":
+            errors.append(
+                f"plugin.nom: expected depth-1 'origin external' (found {manifest_fields.get('origin')!r})"
+            )
+        plugin_version = manifest_fields.get("version")
+        if not plugin_version or SEMVER_RE.match(plugin_version) is None:
+            errors.append(
+                f"plugin.nom: expected strict SemVer depth-1 'version X.Y.Z' (found {plugin_version!r})"
+            )
+            plugin_version = None
+    else:
+        plugin_version = None
 
-    check_rust_module_cycles(rust_src_files, errors)
+    for line_no, code in manifest_lines:
+        for pattern, reason in FORBIDDEN_MANIFEST_TOKENS:
+            if pattern.search(code):
+                errors.append(f"plugin.nom:{line_no}: {reason}")
+
+    for path in iter_workspace_files(root):
+        if path.suffix.lower() == ".wasm":
+            rel = path.relative_to(root).as_posix()
+            errors.append(f"{rel}: zero-WASM invariant violated (unexpected .wasm binary)")
+
+    ruleset_fields, _ruleset_lines = parse_nom_depth1_fields(
+        root / "rulesets" / "config.nom", "ruleset", errors, "rulesets/config.nom"
+    )
+    if ruleset_fields:
+        if ruleset_fields.get("ruleset_spec") != "0.5.0":
+            errors.append(
+                "rulesets/config.nom: expected depth-1 'ruleset_spec 0.5.0' "
+                f"(found {ruleset_fields.get('ruleset_spec')!r})"
+            )
+        if ruleset_fields.get("namespace") != "stratomicon-files":
+            errors.append(
+                "rulesets/config.nom: expected depth-1 'namespace stratomicon-files' "
+                f"(found {ruleset_fields.get('namespace')!r})"
+            )
+        schema_version = ruleset_fields.get("version")
+        if not schema_version or SEMVER_RE.match(schema_version) is None:
+            errors.append(
+                "rulesets/config.nom: expected strict SemVer depth-1 'version X.Y.Z' "
+                f"(found {schema_version!r})"
+            )
+
+    return plugin_version
 
 
-def check_rust_module_cycles(rust_src_files: list[pathlib.Path], errors: list[str]) -> None:
-    """Enforces an acyclic internal Rust module DAG (0 circular SCCs) inside wasm/src/."""
-    src_root = ROOT / "wasm" / "src"
-    module_to_file: dict[tuple[str, ...], pathlib.Path] = {}
-    file_to_module: dict[pathlib.Path, tuple[str, ...]] = {}
-    for path in rust_src_files:
-        rel_parts = path.relative_to(src_root).parts
-        if rel_parts == ("lib.rs",):
+def check_version_mirrors(
+    plugin_version: str, errors: list[str], root: pathlib.Path = ROOT
+) -> None:
+    """Enforces 1:1 version alignment between plugin.nom and all documentation/test mirrors."""
+    for rel_path, checks in VERSION_MIRROR_SPECS:
+        target = root / rel_path
+        if target.is_symlink() or not target.is_file():
+            errors.append(f"{rel_path}: missing version mirror file")
             continue
-        if rel_parts[-1] == "mod.rs":
-            mod_key = tuple(rel_parts[:-1])
-        else:
-            mod_key = tuple(list(rel_parts[:-1]) + [path.stem])
-        resolved = path.resolve()
-        module_to_file[mod_key] = resolved
-        file_to_module[resolved] = mod_key
-
-    graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
-    for path in rust_src_files:
-        resolved = path.resolve()
-        if resolved not in file_to_module:
-            continue
-        prod_lines = split_rust_production_lines(path.read_text(encoding="utf-8"))
-        seen_targets: set[pathlib.Path] = set()
-        for line in prod_lines:
-            stripped = line.lstrip()
-            if stripped.startswith("//"):
+        text = target.read_text(encoding="utf-8")
+        for label, pattern, required, unescape_dots in checks:
+            matches = list(pattern.finditer(text))
+            if required and not matches:
+                errors.append(f"{rel_path}: missing {label} (expected {plugin_version})")
                 continue
-            code = strip_inline_comment(line)
-            for match in RUST_CRATE_IMPORT_RE.finditer(code):
-                first = match.group(1)
-                second = match.group(2)
-                target: pathlib.Path | None = None
-                if second and (first, second) in module_to_file:
-                    target = module_to_file[(first, second)]
-                elif (first,) in module_to_file:
-                    target = module_to_file[(first,)]
-                if target is not None and target != resolved and target not in seen_targets:
-                    seen_targets.add(target)
-                    graph[resolved].append(target)
-
-    find_cycles(graph, errors, "Rust module")
+            for match in matches:
+                found = match.group(1).replace(r"\.", ".") if unescape_dots else match.group(1)
+                if found != plugin_version:
+                    line_no = text.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{rel_path}:{line_no}: {label} drift: found {found}, "
+                        f"expected {plugin_version} (sync via scripts/bump-versions.py)"
+                    )
 
 
-def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
-    """Checks plugin UI JS security sinks, transport isolation, circular ES imports, and sizes."""
+def check_js_rules(
+    files: list[pathlib.Path],
+    errors: list[str],
+    advisories: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Checks plugin UI JS security sinks, transport isolation, comment-stripped ES DAG, and sizes."""
     js_prod_files = [
         path
         for path in files
-        if path.suffix in {".js", ".mjs"} and path.relative_to(ROOT).as_posix().startswith("ui/")
+        if path.suffix in {".js", ".mjs"} and path.relative_to(root).as_posix().startswith("ui/")
     ]
     graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
 
     for path in js_prod_files:
-        rel = path.relative_to(ROOT).as_posix()
+        rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
         lines = text.splitlines()
         if len(lines) > ADVISORY_PROD_LINE_LIMIT:
@@ -273,57 +485,166 @@ def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: lis
             for pattern, reason in JS_TRANSPORT_LEAKS:
                 if pattern.search(code):
                     errors.append(f"{rel}:{idx}: {reason}")
-        for match in JS_IMPORT_RE.finditer(text):
-            target = (path.parent / match.group(1)).resolve()
-            if target.exists():
-                graph[path.resolve()].append(target)
+        stripped_text = strip_js_comments(text)
+        seen_targets: set[pathlib.Path] = set()
+        for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
+            for match in pattern.finditer(stripped_text):
+                target = (path.parent / match.group(1)).resolve()
+                if target.exists() and target not in seen_targets:
+                    seen_targets.add(target)
+                    graph[path.resolve()].append(target)
 
-    find_cycles(graph, errors, "JS ES-module")
+    find_cycles(graph, errors, "JS ES-module", root=root)
 
 
-def check_manifest_wasm_parity(errors: list[str]) -> None:
-    """Verifies plugin.nom, wasm/Cargo.toml, and PLUGIN_INFO_JSON stay aligned."""
-    manifest_path = ROOT / "plugin.nom"
-    cargo_path = ROOT / "wasm" / "Cargo.toml"
-    lib_path = ROOT / "wasm" / "src" / "lib.rs"
-    if not manifest_path.exists() or not cargo_path.exists() or not lib_path.exists():
+def check_css_rules(errors: list[str], root: pathlib.Path = ROOT) -> None:
+    """Enforces STRAT-UIKIT token, scoping, layering, and reduced-motion rules on ui/stratomicon-files.css."""
+    css_path = root / "ui" / "stratomicon-files.css"
+    if css_path.is_symlink() or not css_path.is_file():
+        errors.append("ui/stratomicon-files.css: missing plugin stylesheet")
         return
 
-    manifest_text = manifest_path.read_text(encoding="utf-8")
-    cargo_text = cargo_path.read_text(encoding="utf-8")
-    lib_text = lib_path.read_text(encoding="utf-8")
+    raw = css_path.read_text(encoding="utf-8")
+    stripped = CSS_BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
 
-    id_match = MANIFEST_ID_RE.search(manifest_text)
-    version_match = MANIFEST_VERSION_RE.search(manifest_text)
-    commands_match = MANIFEST_COMMANDS_RE.search(manifest_text)
-    cargo_version_match = CARGO_VERSION_RE.search(cargo_text)
-    info_match = PLUGIN_INFO_JSON_RE.search(lib_text)
+    for match in CSS_HEX_COLOR_RE.finditer(stripped):
+        line_no = stripped.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"ui/stratomicon-files.css:{line_no}: forbidden literal hex color {match.group(0)}"
+        )
+    for match in CSS_COLOR_FN_RE.finditer(stripped):
+        line_no = stripped.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"ui/stratomicon-files.css:{line_no}: forbidden literal color function {match.group(0).strip()}"
+        )
+    for match in CSS_ROOT_RE.finditer(stripped):
+        line_no = stripped.count("\n", 0, match.start()) + 1
+        errors.append(f"ui/stratomicon-files.css:{line_no}: plugin CSS must not override :root")
+    for match in CSS_IMPORTANT_RE.finditer(stripped):
+        line_no = stripped.count("\n", 0, match.start()) + 1
+        errors.append(f"ui/stratomicon-files.css:{line_no}: plugin CSS must not use !important")
+    for match in CSS_Z_INDEX_RE.finditer(stripped):
+        value = int(match.group(1))
+        if value > MAX_PLUGIN_Z_INDEX:
+            line_no = stripped.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"ui/stratomicon-files.css:{line_no}: z-index {value} exceeds ceiling {MAX_PLUGIN_Z_INDEX}"
+            )
+    if CSS_REDUCED_MOTION_RE.search(stripped) is None:
+        errors.append(
+            "ui/stratomicon-files.css: missing @media (prefers-reduced-motion: reduce) block"
+        )
 
-    if not id_match or not version_match:
-        errors.append("plugin.nom: missing id or version field")
-        return
-    manifest_id = id_match.group(1)
-    manifest_version = version_match.group(1)
-    manifest_commands = commands_match.group(1).split() if commands_match else []
 
-    if not cargo_version_match or cargo_version_match.group(1) != manifest_version:
-        errors.append("parity: wasm/Cargo.toml version does not match plugin.nom version")
+def _module_sets_dont_write_bytecode(tree: ast.Module) -> bool:
+    """Returns True when a Python module sets `sys.dont_write_bytecode = True` at top level."""
+    for statement in tree.body:
+        if not isinstance(statement, ast.Assign):
+            continue
+        if not (isinstance(statement.value, ast.Constant) and statement.value.value is True):
+            continue
+        for target in statement.targets:
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "sys"
+                and target.attr == "dont_write_bytecode"
+            ):
+                return True
+    return False
 
-    if not info_match:
-        errors.append("parity: wasm/src/lib.rs missing PLUGIN_INFO_JSON literal")
-        return
-    try:
-        guest_info = json.loads(info_match.group(1))
-    except json.JSONDecodeError as exc:
-        errors.append(f"parity: invalid PLUGIN_INFO_JSON in wasm/src/lib.rs: {exc}")
-        return
 
-    if guest_info.get("pluginId") != manifest_id:
-        errors.append("parity: PLUGIN_INFO_JSON pluginId does not match plugin.nom id")
-    if guest_info.get("version") != manifest_version:
-        errors.append("parity: PLUGIN_INFO_JSON version does not match plugin.nom version")
-    if guest_info.get("commands") != manifest_commands:
-        errors.append("parity: PLUGIN_INFO_JSON commands do not match plugin.nom wasm.commands")
+def check_script_cross_os_hygiene(
+    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+) -> None:
+    """Enforces cross-OS LF writes, explicit UTF-8 encoding, bytecode suppression, and portable shell idioms."""
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        if path.suffix == ".py" and rel.startswith(("scripts/", "tests/scripts/")):
+            text = path.read_text(encoding="utf-8")
+            try:
+                tree = ast.parse(text, filename=rel)
+            except SyntaxError as error:
+                errors.append(f"{rel}:{error.lineno or 1}: invalid Python syntax ({error.msg})")
+                continue
+            if not _module_sets_dont_write_bytecode(tree):
+                errors.append(
+                    f"{rel}:1: Python script must set sys.dont_write_bytecode = True "
+                    "(CROSS-OS-SCRIPT-HYGIENE)"
+                )
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if isinstance(node.func, ast.Attribute) and node.func.attr in {"write_text", "read_text"}:
+                    method = node.func.attr
+                    keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    line_no = node.lineno
+                    if "encoding" not in keywords:
+                        errors.append(
+                            f"{rel}:{line_no}: Path.{method}() must specify encoding=\"utf-8\" "
+                            "(CROSS-OS-SCRIPT-HYGIENE)"
+                        )
+                    if method == "write_text":
+                        newline_val = keywords.get("newline")
+                        is_lf = (
+                            isinstance(newline_val, ast.Constant) and newline_val.value == "\n"
+                        )
+                        if not is_lf:
+                            errors.append(
+                                f"{rel}:{line_no}: Path.write_text() must specify newline=\"\\n\" so "
+                                "Windows does not emit CRLF (CROSS-OS-SCRIPT-HYGIENE)"
+                            )
+                    continue
+                is_subprocess_runner = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"run", "Popen", "call", "check_call", "check_output"}
+                ) or (
+                    isinstance(node.func, ast.Name) and node.func.id == "run_cmd"
+                )
+                if not is_subprocess_runner:
+                    continue
+                cmd_arg = node.args[0] if node.args else None
+                if cmd_arg is None:
+                    for kw in node.keywords:
+                        if kw.arg == "args":
+                            cmd_arg = kw.value
+                            break
+                if (
+                    isinstance(cmd_arg, (ast.List, ast.Tuple))
+                    and cmd_arg.elts
+                    and isinstance(cmd_arg.elts[0], ast.Constant)
+                    and cmd_arg.elts[0].value in {"bash", "sh"}
+                ):
+                    shell_name = cmd_arg.elts[0].value
+                    errors.append(
+                        f"{rel}:{node.lineno}: bare '{shell_name}' subprocess call resolves to "
+                        "Windows System32 WSL stub; use resolve_bash_executable() instead "
+                        "(CROSS-OS-SCRIPT-HYGIENE)"
+                    )
+        elif path.suffix == ".mjs" and rel.startswith("tests/"):
+            text = path.read_text(encoding="utf-8")
+            for match in JS_URL_PATHNAME_RE.finditer(text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line_no}: new URL(..., import.meta.url).pathname breaks on Windows "
+                    "drive paths (produces /C:/...); use fileURLToPath(...) instead "
+                    "(CROSS-OS-JS-PATH)"
+                )
+        elif path.suffix == ".sh" and rel.startswith("scripts/"):
+            text = path.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            for line_no, line in enumerate(lines, 1):
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                if SH_BARE_PYTHON3_RE.match(line):
+                    window = "\n".join(lines[max(0, line_no - 5) : line_no])
+                    if "command -v python3" not in window:
+                        errors.append(
+                            f"{rel}:{line_no}: bare 'python3' fails on Windows Git Bash where "
+                            "setup-python provides 'python'; resolve Python portably "
+                            "(CROSS-OS-SCRIPT-HYGIENE)"
+                        )
 
 
 def is_workspace_repo_path(token: str) -> bool:
@@ -365,9 +686,10 @@ def check_workspace_folders(folders: object, root: pathlib.Path, errors: list[st
 
     manifest_id: str | None = None
     manifest_path = root / "plugin.nom"
-    if manifest_path.exists():
-        id_match = MANIFEST_ID_RE.search(manifest_path.read_text(encoding="utf-8"))
-        manifest_id = id_match.group(1) if id_match else None
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        probe_errors: list[str] = []
+        fields, _ = parse_nom_depth1_fields(manifest_path, "plugin", probe_errors, "plugin.nom")
+        manifest_id = fields.get("id")
 
     for index, folder in enumerate(folders):
         if not isinstance(folder, dict) or not isinstance(folder.get("path"), str):
@@ -524,19 +846,21 @@ def check_workspace_launch(
 def check_workspace_script_coverage(
     root: pathlib.Path, referenced_scripts: set[str], errors: list[str]
 ) -> None:
-    """Ensures every top-level executable script in scripts/ is exposed in workspace tasks."""
+    """Ensures every top-level user-facing script in scripts/ (excluding HELPER_SCRIPTS) has a task."""
     scripts_dir = root / "scripts"
     if not scripts_dir.is_dir():
         return
     for entry in sorted(scripts_dir.iterdir()):
         if not entry.is_file() or entry.name.startswith((".", "_")):
             continue
-        if entry.suffix not in {".sh", ".py"} or not os.access(entry, os.X_OK):
+        if entry.suffix not in {".sh", ".py"}:
             continue
         relative_path = f"scripts/{entry.name}"
+        if relative_path in HELPER_SCRIPTS:
+            continue
         if relative_path not in referenced_scripts:
             errors.append(
-                f"{WORKSPACE_FILENAME}: executable script {relative_path} is not referenced by any task"
+                f"{WORKSPACE_FILENAME}: script {relative_path} is not referenced by any task"
             )
 
 
@@ -565,7 +889,10 @@ def check_workspace_config(errors: list[str], root: pathlib.Path = ROOT) -> None
 
 
 def find_cycles(
-    graph: dict[pathlib.Path, list[pathlib.Path]], errors: list[str], label: str
+    graph: dict[pathlib.Path, list[pathlib.Path]],
+    errors: list[str],
+    label: str,
+    root: pathlib.Path = ROOT,
 ) -> None:
     """Detects circular dependencies via iterative three-color DFS."""
     state: dict[pathlib.Path, int] = {}
@@ -587,7 +914,7 @@ def find_cycles(
                 if nxt_state == 1:
                     cycle_start = path_stack.index(nxt)
                     cycle = tuple(
-                        p.relative_to(ROOT).as_posix()
+                        p.relative_to(root).as_posix()
                         for p in path_stack[cycle_start:] + [nxt]
                     )
                     if cycle not in reported:
@@ -604,7 +931,12 @@ def find_cycles(
 
 
 def main() -> int:
-    """Runs all automated hygiene and boundary checks and reports findings."""
+    """Runs all automated hygiene, boundary, DAG, CSS, script, and parity checks."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Check stratomicon-files engineering rules.")
     parser.add_argument(
         "--show-advisories",
@@ -620,9 +952,12 @@ def main() -> int:
     check_agents_budget(errors)
     check_file_hygiene(files, errors)
     check_license_headers(files, errors)
-    check_rust_rules(files, errors, advisories)
+    plugin_version = check_manifest_and_ruleset_parity(errors)
+    if plugin_version is not None:
+        check_version_mirrors(plugin_version, errors)
     check_js_rules(files, errors, advisories)
-    check_manifest_wasm_parity(errors)
+    check_css_rules(errors)
+    check_script_cross_os_hygiene(files, errors)
     check_workspace_config(errors)
 
     if args.show_advisories and advisories:

@@ -2,41 +2,42 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Host-brokered cross-window typed data transfer (`STRAT-PLUGIN-024`) for `stratomicon-files`.
- * Handles outgoing `windowShell.startDrag` sessions and incoming `windowShell.registerDropTarget`
- * hit-testing, drop highlights, and commits across sibling `stratomicon-files` windows and
- * Stratomicon's Vault Workspace (`app-docs`).
+ * Host-brokered cross-window typed data transfer (`STRAT-PLUGIN-024`) controller for `stratomicon-files`.
+ * Handles outgoing `windowShell.startDrag` sessions, payload/metadata byte bounding, and incoming
+ * `windowShell.registerDropTarget` highlight lifecycle and validated drop commits.
  */
 
+import { getLocationPath } from "./file_browser_model.js";
 import {
-    extractBasename,
-    getLocationPath,
-    getParentPath,
-    isSameOrDescendantPath,
-    isSafeSystemPath,
-    isSafeVaultRelativePath,
-    normalizePathCompareKey,
-    resolveSystemPathFromVaultRelativePath,
-    resolveVaultRelativePathFromSystemPath,
-} from "./file_browser_model.js";
-import { getPaneScrollContainer } from "./file_browser_pane_view.js";
-import { buildStubEntry } from "./file_browser_transfer.js";
-import { isPointInPositiveRect } from "./file_browser_ui_helpers.js";
+    collectValidatedTransferCandidates,
+    hydrateTransferCandidates,
+    isSafeTransferEntryPath,
+    MAX_TRANSFER_CANDIDATES,
+    measureUtf8Bytes,
+    projectSystemEntriesToVault,
+    supportsFolderCopy,
+    TRANSFER_MIME_SYSTEM_FS,
+    TRANSFER_MIME_VAULT_FILES,
+} from "./file_browser_transfer_codec.js";
+import {
+    canPinDirectoryPaths,
+    nudgeScrollContainerEdge,
+    resolveIncomingTransferTarget,
+} from "./file_browser_transfer_hit_test.js";
 
 const CLICK_SUPPRESS_MS = 250;
 const DROP_TARGET_CLASS = "sf-drop-target";
 const DROP_TARGET_PANE_CLASS = "sf-drop-target-pane";
-const EDGE_SCROLL_MARGIN_PX = 32;
-const EDGE_SCROLL_STEP_PX = 16;
 const ITEM_DRAGGING_CLASS = "sf-item-dragging";
+const MAX_DROP_CANDIDATES = MAX_TRANSFER_CANDIDATES;
 const MAX_PAYLOAD_BYTES = 240_000;
-const MAX_PINNED_PATHS = 64;
+const MAX_SAME_PLUGIN_META_BYTES = 28_000;
 const MAX_SAME_PLUGIN_META_ENTRIES = 160;
-const MAX_STAT_CONCURRENCY = 8;
-const UTF8_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
-export const TRANSFER_TYPE_SYSTEM_FS = "stratomicon/system-fs-entries";
-export const TRANSFER_TYPE_VAULT_FILES = "stratomicon/vault-files";
+export const TRANSFER_TYPE_SYSTEM_FS = TRANSFER_MIME_SYSTEM_FS;
+export const TRANSFER_TYPE_VAULT_FILES = TRANSFER_MIME_VAULT_FILES;
+
+export { resolveIncomingTransferTarget };
 
 /**
  * Builds a validated `WindowTransferDragSpec` for `entries`, or returns `null` when dragging is disallowed.
@@ -47,34 +48,43 @@ export const TRANSFER_TYPE_VAULT_FILES = "stratomicon/vault-files";
  * @returns {WindowTransferDragSpec | null}
  */
 export function buildEntryDragSpec(state, entries) {
-    const cleanEntries = entries.filter((entry) => Boolean(entry) && entry.trashId === null);
+    const mode = state.capabilities.mode;
+    const cleanEntries = entries.filter(
+        (entry) => Boolean(entry) && entry.trashId === null && isSafeTransferEntryPath(entry.path, mode)
+    );
     if (cleanEntries.length === 0) {
         return null;
     }
-    const mode = state.capabilities.mode;
-    const allDirs = cleanEntries.every((entry) => entry.isDir);
-    const hasFolders = cleanEntries.some((entry) => entry.isDir);
-    const canPin = allDirs && canPinDirectoryPaths(state, cleanEntries.map((entry) => entry.path));
+    const { payloadEntries } = buildTransferPayloadEntries(state, cleanEntries);
+    const boundedPayload = buildBoundedPayload(payloadEntries, mode, state.activeVaultPath);
+    const effectiveCount = boundedPayload.entries.length;
+    if (effectiveCount === 0) {
+        return null;
+    }
+    const effectiveEntries =
+        effectiveCount === cleanEntries.length ? cleanEntries : cleanEntries.slice(0, effectiveCount);
+    const allDirs = effectiveEntries.every((entry) => entry.isDir);
+    const hasFolders = effectiveEntries.some((entry) => entry.isDir);
+    const canPin = allDirs && canPinDirectoryPaths(state, effectiveEntries.map((entry) => entry.path));
     const allowedEffects = resolveOutgoingAllowedEffects(state.capabilities, hasFolders, canPin);
     if (allowedEffects.length === 0) {
         return null;
     }
-    const { payloadEntries, types } = buildTransferTypesAndEntries(state, cleanEntries);
-    const kinds = collectUniqueEntryKinds(cleanEntries);
+    const types = resolvePayloadTransferTypes(mode, boundedPayload.entries);
+    const kinds = collectUniqueEntryKinds(effectiveEntries);
     const sourceDir =
         state.navigation.location.kind === "directory" ? getLocationPath(state.navigation.location) : null;
-    const boundedMeta = buildBoundedSamePluginMeta(cleanEntries, mode, sourceDir);
-    const boundedPayload = buildBoundedPayload(payloadEntries, mode, state.activeVaultPath);
+    const boundedMeta = buildBoundedSamePluginMeta(effectiveEntries, mode, sourceDir);
 
     return {
         allowedEffects,
         hints: { allDirs, canPin, hasFolders, kinds, mode },
-        itemCount: cleanEntries.length,
+        itemCount: effectiveCount,
         payload: boundedPayload,
         preview: {
-            count: cleanEntries.length,
+            count: effectiveCount,
             icon: allDirs ? "folder" : "file-text",
-            label: cleanEntries.length === 1 ? cleanEntries[0].name : `${cleanEntries.length} items`,
+            label: effectiveCount === 1 ? effectiveEntries[0].name : `${effectiveCount} items`,
         },
         samePluginMeta: boundedMeta,
         types,
@@ -89,6 +99,7 @@ export function buildEntryDragSpec(state, entries) {
  */
 export function createExplorerTransferDragController(deps) {
     const { adapter, controller, lifecycleSignal, state } = deps;
+    let activeDragToken = 0;
     let suppressClickUntil = 0;
     /** @type {Element | null} */
     let highlightedElement = null;
@@ -207,25 +218,34 @@ export function createExplorerTransferDragController(deps) {
         if (!spec) {
             return false;
         }
+        const token = ++activeDragToken;
         markDraggingElements(entries, sourceElement);
-        void Promise.resolve(windowShell.startDrag(pointerEvent, spec))
-            .then((result) => {
+        let dragPromise;
+        try {
+            dragPromise = Promise.resolve(windowShell.startDrag(pointerEvent, spec));
+        } catch {
+            if (token === activeDragToken) {
                 clearDraggingState();
-                if (!result || result.cancelled) {
+            }
+            return false;
+        }
+        void dragPromise
+            .then((result) => {
+                if (token === activeDragToken) {
+                    clearDraggingState();
+                }
+                if (disposed || lifecycleSignal.aborted || token !== activeDragToken || !result || result.cancelled) {
                     return;
                 }
                 suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
-                if (
-                    !lifecycleSignal.aborted &&
-                    result.accepted &&
-                    result.effect === "move" &&
-                    result.targetWindowId !== state.windowId
-                ) {
+                if (result.accepted && result.effect === "move" && result.targetWindowId !== state.windowId) {
                     void controller.refreshAllPanes();
                 }
             })
             .catch(() => {
-                clearDraggingState();
+                if (token === activeDragToken) {
+                    clearDraggingState();
+                }
             });
         return true;
     };
@@ -234,6 +254,7 @@ export function createExplorerTransferDragController(deps) {
         clearDropHighlight,
         dispose() {
             disposed = true;
+            activeDragToken += 1;
             clearDropHighlight();
             clearDraggingState();
             dropTargetDisposer?.();
@@ -246,79 +267,67 @@ export function createExplorerTransferDragController(deps) {
 }
 
 /**
- * Resolves the active incoming transfer drop target at `(offer.localX, offer.localY)` across
- * Left drawer Trash, places/pinned/devices, `PINNED` pin zone, breadcrumbs, folder rows, and pane body.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
- * @param {Readonly<WindowTransferOffer>} offer Host-normalized transfer offer.
- * @returns {ResolvedIncomingTarget | null}
- */
-export function resolveIncomingTransferTarget(state, offer) {
-    if (!offer || !isOfferCompatibleWithState(state, offer)) {
-        return null;
-    }
-    const effect = resolveEffectiveOfferMode(offer);
-    const meta = extractOfferMetadata(state, offer);
-    const canDropDir = canAcceptDirectoryTransfer(state.capabilities, effect, meta.hasFolders);
-    const readBoundingRect = state.ui.dom.readBoundingRect;
-
-    const sidebarMatch = resolveSidebarTransferTarget(state, offer, effect, meta, canDropDir, readBoundingRect);
-    if (sidebarMatch) {
-        return sidebarMatch;
-    }
-    if (!canDropDir) {
-        return null;
-    }
-    return resolvePaneTransferTarget(state, offer, effect, meta, readBoundingRect);
-}
-
-/**
- * Serializes and bounds outgoing `payload` entries under `MAX_PAYLOAD_BYTES` UTF-8 bytes.
+ * Bounds outgoing `payload` entries under `MAX_PAYLOAD_BYTES` UTF-8 bytes in `O(N)` time.
  * @param {Array<Record<string, unknown>>} payloadEntries Full normalized entry list.
  * @param {"system" | "vault"} mode Active filesystem mode.
  * @param {string | null} vaultPath Active vault path when known.
  * @returns {{ entries: Array<Record<string, unknown>>, mode: "system" | "vault", vaultPath: string | null }}
  */
 function buildBoundedPayload(payloadEntries, mode, vaultPath) {
-    const full = { entries: payloadEntries, mode, vaultPath };
-    if (measureUtf8Bytes(full) <= MAX_PAYLOAD_BYTES) {
-        return full;
-    }
+    let usedBytes = measureUtf8Bytes({ entries: [], mode, vaultPath });
+    /** @type {Array<Record<string, unknown>>} */
     const trimmed = [];
     for (const item of payloadEntries) {
-        trimmed.push(item);
-        if (measureUtf8Bytes({ entries: trimmed, mode, vaultPath }) > MAX_PAYLOAD_BYTES) {
-            trimmed.pop();
+        const itemBytes = measureUtf8Bytes(item);
+        const nextBytes = usedBytes + (trimmed.length > 0 ? 1 : 0) + itemBytes;
+        if (nextBytes > MAX_PAYLOAD_BYTES) {
             break;
         }
+        trimmed.push(item);
+        usedBytes = nextBytes;
     }
     return { entries: trimmed, mode, vaultPath };
 }
 
 /**
- * Serializes bounded same-plugin hover metadata (`< 32 KiB`) for accurate self/parent hit-testing.
+ * Serializes bounded same-plugin hover metadata (`<= 28_000` UTF-8 bytes and `<= 160` entries)
+ * for accurate self/parent hit-testing beneath the host `32 KiB` limit.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Dragged entries.
  * @param {"system" | "vault"} mode Active filesystem mode.
  * @param {string | null} sourceDir Source directory path when known.
  * @returns {{ entries: Array<{ isDir: boolean, path: string }>, mode: "system" | "vault", sourceDir: string | null, truncated: boolean }}
  */
 function buildBoundedSamePluginMeta(entries, mode, sourceDir) {
-    const truncated = entries.length > MAX_SAME_PLUGIN_META_ENTRIES;
-    const capped = truncated ? entries.slice(0, MAX_SAME_PLUGIN_META_ENTRIES) : entries;
-    return {
-        entries: capped.map((entry) => ({ isDir: entry.isDir, path: entry.path })),
-        mode,
-        sourceDir,
-        truncated,
-    };
+    let usedBytes = measureUtf8Bytes({ entries: [], mode, sourceDir, truncated: false });
+    /** @type {Array<{ isDir: boolean, path: string }>} */
+    const metaEntries = [];
+    let truncated = false;
+    for (const entry of entries) {
+        if (metaEntries.length >= MAX_SAME_PLUGIN_META_ENTRIES) {
+            truncated = true;
+            break;
+        }
+        const item = { isDir: entry.isDir, path: entry.path };
+        const itemBytes = measureUtf8Bytes(item);
+        const nextBytes = usedBytes + (metaEntries.length > 0 ? 1 : 0) + itemBytes;
+        if (nextBytes > MAX_SAME_PLUGIN_META_BYTES) {
+            truncated = true;
+            break;
+        }
+        metaEntries.push(item);
+        usedBytes = nextBytes;
+    }
+    return { entries: metaEntries, mode, sourceDir, truncated };
 }
 
 /**
- * Builds standard transfer MIME types and payload entries for `cleanEntries`.
+ * Builds normalized transfer payload entries for `cleanEntries`, attaching `relativePath`
+ * for Vault entries and non-symlink Desktop entries inside `state.activeVaultPath`.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} cleanEntries Non-trashed entries.
- * @returns {{ payloadEntries: Array<Record<string, unknown>>, types: Array<string> }}
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} cleanEntries Non-trashed validated entries.
+ * @returns {{ payloadEntries: Array<Record<string, unknown>> }}
  */
-function buildTransferTypesAndEntries(state, cleanEntries) {
+function buildTransferPayloadEntries(state, cleanEntries) {
     if (state.capabilities.mode === "vault") {
         return {
             payloadEntries: cleanEntries.map((entry) => ({
@@ -330,21 +339,12 @@ function buildTransferTypesAndEntries(state, cleanEntries) {
                 path: entry.path,
                 relativePath: entry.path,
             })),
-            types: [TRANSFER_TYPE_VAULT_FILES],
         };
     }
-    const vaultPath = typeof state.activeVaultPath === "string" ? state.activeVaultPath : "";
-    let allInVault = vaultPath.length > 0;
-    const payloadEntries = [];
-    for (const entry of cleanEntries) {
-        const relativePath =
-            vaultPath.length > 0 && !entry.isSymlink
-                ? resolveVaultRelativePathFromSystemPath(entry.path, vaultPath)
-                : null;
-        if (relativePath === null) {
-            allInVault = false;
-        }
-        payloadEntries.push({
+    const { relativePaths } = projectSystemEntriesToVault(cleanEntries, state.activeVaultPath);
+    const payloadEntries = cleanEntries.map((entry, index) => {
+        const relativePath = relativePaths[index];
+        return {
             displayName: entry.name,
             entityId: entry.documentId,
             isDir: entry.isDir,
@@ -352,42 +352,9 @@ function buildTransferTypesAndEntries(state, cleanEntries) {
             name: entry.name,
             path: entry.path,
             ...(relativePath !== null ? { relativePath } : {}),
-        });
-    }
-    const types = allInVault
-        ? [TRANSFER_TYPE_SYSTEM_FS, TRANSFER_TYPE_VAULT_FILES]
-        : [TRANSFER_TYPE_SYSTEM_FS];
-    return { payloadEntries, types };
-}
-
-/**
- * Returns true when `capabilities` allows dropping an offer with `effect` and `hasFolders` into a directory.
- * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @param {"copy" | "move"} effect Effective transfer mode.
- * @param {boolean} hasFolders True when any dragged item is a folder.
- * @returns {boolean}
- */
-function canAcceptDirectoryTransfer(capabilities, effect, hasFolders) {
-    if (effect === "copy") {
-        return capabilities.canCopy && !(hasFolders && capabilities.mode === "vault");
-    }
-    return capabilities.canWrite && (!hasFolders || capabilities.canMoveFolder);
-}
-
-/**
- * Returns true when at least one folder in `candidatePaths` is unpinned and pins remain below 64.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {ReadonlyArray<string>} candidatePaths Candidate folder paths.
- * @returns {boolean}
- */
-function canPinDirectoryPaths(state, candidatePaths) {
-    const pinnedPaths = state.config?.pinnedPaths ?? [];
-    if (candidatePaths.length === 0 || pinnedPaths.length >= MAX_PINNED_PATHS) {
-        return false;
-    }
-    const mode = state.capabilities.mode;
-    const pinnedKeys = new Set(pinnedPaths.map((path) => normalizePathCompareKey(path, mode)));
-    return candidatePaths.some((path) => !pinnedKeys.has(normalizePathCompareKey(path, mode)));
+        };
+    });
+    return { payloadEntries };
 }
 
 /**
@@ -405,12 +372,13 @@ function collectUniqueEntryKinds(entries) {
 }
 
 /**
- * Executes a validated incoming transfer drop against Pin, Trash, or directory move/copy.
+ * Executes a validated incoming transfer drop against Pin, Trash, or directory move/copy while
+ * guarding against mid-hydration abort or `state.historyEpoch` transitions.
  * @param {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   lifecycleSignal: AbortSignal,
- *   match: ResolvedIncomingTarget,
+ *   match: import("./file_browser_transfer_hit_test.js").ResolvedIncomingTarget,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  *   transfer: Readonly<WindowTransferDropPayload>,
  * }} args Drop commit dependencies.
@@ -418,8 +386,9 @@ function collectUniqueEntryKinds(entries) {
  */
 async function commitIncomingTransfer(args) {
     const { adapter, controller, lifecycleSignal, match, state, transfer } = args;
+    const expectedEpoch = state.historyEpoch;
     const entries = await resolveDropPayloadEntries(adapter, state, transfer, lifecycleSignal);
-    if (lifecycleSignal.aborted || entries.length === 0) {
+    if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch || entries.length === 0) {
         return { accepted: false };
     }
     if (match.kind === "pin") {
@@ -444,205 +413,8 @@ async function commitIncomingTransfer(args) {
 }
 
 /**
- * Extracts normalized hover metadata from `offer.hints` and (when same-plugin) `offer.samePluginMeta`.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Readonly<WindowTransferOffer>} offer Incoming offer.
- * @returns {OfferMetadata}
- */
-function extractOfferMetadata(state, offer) {
-    const hints = offer.hints && typeof offer.hints === "object" ? offer.hints : {};
-    const kinds = Array.isArray(hints.kinds) ? hints.kinds : [];
-    const hasFolders = hints.hasFolders === true || kinds.includes("folder");
-    const allDirs = hints.allDirs === true || (kinds.length > 0 && kinds.every((item) => item === "folder"));
-    /** @type {Array<string>} */
-    const samePluginPaths = [];
-    let samePluginMetaMatched = false;
-
-    if (
-        offer.isSamePlugin &&
-        offer.samePluginMeta &&
-        typeof offer.samePluginMeta === "object" &&
-        offer.samePluginMeta.mode === state.capabilities.mode &&
-        Array.isArray(offer.samePluginMeta.entries)
-    ) {
-        samePluginMetaMatched = true;
-        for (const item of offer.samePluginMeta.entries) {
-            if (item && typeof item === "object" && typeof item.path === "string" && item.path.length > 0) {
-                samePluginPaths.push(item.path);
-            }
-        }
-    }
-    return { allDirs, hasFolders, samePluginMetaMatched, samePluginPaths };
-}
-
-/**
- * Searches `[data-sf-drop-dir]` elements inside `root` for a valid directory drop target at `(localX, localY)`.
- * @param {Element} root Container root to search.
- * @param {Readonly<WindowTransferOffer>} offer Transfer offer.
- * @param {"copy" | "move"} effect Resolved transfer mode.
- * @param {OfferMetadata} meta Extracted offer metadata.
- * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Bounding-rect reader.
- * @param {HTMLElement | null} [scrollContainer] Optional scroll container for viewport clipping and edge scroll.
- * @returns {ResolvedIncomingTarget | null}
- */
-function findDropDirInContainer(root, offer, effect, meta, capabilities, readBoundingRect, scrollContainer = null) {
-    const candidates = root.querySelectorAll("[data-sf-drop-dir]");
-    const scrollClips = Boolean(
-        scrollContainer &&
-            (scrollContainer.scrollHeight > scrollContainer.clientHeight ||
-                scrollContainer.scrollWidth > scrollContainer.clientWidth)
-    );
-    const clipRect = scrollClips ? readBoundingRect(scrollContainer) : null;
-    for (const candidate of candidates) {
-        const insideScroll = Boolean(scrollContainer && scrollContainer.contains(candidate));
-        if (insideScroll && clipRect && !isPointInPositiveRect(clipRect, offer.localX, offer.localY)) {
-            continue;
-        }
-        if (!isPointInPositiveRect(readBoundingRect(candidate), offer.localX, offer.localY)) {
-            continue;
-        }
-        const targetPath = candidate.getAttribute("data-sf-drop-dir");
-        if (
-            targetPath === null ||
-            !isValidOfferDirectoryTarget(targetPath, meta, effect, capabilities, false)
-        ) {
-            continue;
-        }
-        return {
-            effect,
-            element: candidate,
-            isPaneBody: false,
-            kind: "directory",
-            label: effect === "copy" ? "Copy into folder" : "Move into folder",
-            path: targetPath,
-            scrollContainer: insideScroll ? scrollContainer : null,
-        };
-    }
-    return null;
-}
-
-/**
- * Returns true when `offer` carries a transfer type compatible with `state.capabilities.mode`.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Readonly<WindowTransferOffer>} offer Transfer offer.
- * @returns {boolean}
- */
-function isOfferCompatibleWithState(state, offer) {
-    if (!Array.isArray(offer.types) || offer.types.length === 0) {
-        return false;
-    }
-    if (state.capabilities.mode === "vault") {
-        return offer.types.includes(TRANSFER_TYPE_VAULT_FILES);
-    }
-    if (offer.types.includes(TRANSFER_TYPE_SYSTEM_FS)) {
-        return true;
-    }
-    return (
-        offer.types.includes(TRANSFER_TYPE_VAULT_FILES) &&
-        typeof state.activeVaultPath === "string" &&
-        isSafeSystemPath(state.activeVaultPath)
-    );
-}
-
-/**
- * Returns true when `(pointerX, pointerY)` lies outside an overflowing Left sidebar viewport.
- * @param {import("./file_browser_chrome_view.js").LeftPanelRefs | null | undefined} leftRefs Sidebar DOM refs.
- * @param {number} pointerX Local X coordinate.
- * @param {number} pointerY Local Y coordinate.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Bounding-rect reader.
- * @returns {boolean}
- */
-function isOutsideOverflowingSidebar(leftRefs, pointerX, pointerY, readBoundingRect) {
-    const root = leftRefs?.root;
-    if (!root || !(root.scrollHeight > root.clientHeight)) {
-        return false;
-    }
-    return !isPointInPositiveRect(readBoundingRect(root), pointerX, pointerY);
-}
-
-/**
- * Returns true when `(pointerX, pointerY)` hits an existing pinned sidebar button.
- * @param {HTMLElement | null | undefined} pinnedList Pinned list container.
- * @param {number} pointerX Local X coordinate.
- * @param {number} pointerY Local Y coordinate.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Bounding-rect reader.
- * @returns {boolean}
- */
-function isOverExistingPinnedItem(pinnedList, pointerX, pointerY, readBoundingRect) {
-    if (!pinnedList || pinnedList.hidden) {
-        return false;
-    }
-    for (const node of pinnedList.querySelectorAll("[data-sf-pinned-path]")) {
-        if (isPointInPositiveRect(readBoundingRect(node), pointerX, pointerY)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * Validates that `targetPath` is not a self/descendant drop or same-parent Move no-op.
- * @param {string} targetPath Candidate destination directory path.
- * @param {OfferMetadata} meta Extracted offer metadata.
- * @param {"copy" | "move"} effect Resolved transfer mode.
- * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @param {boolean} requireDifferentParent When true, reject if `samePluginPaths` cannot prove a move changes parent.
- * @returns {boolean}
- */
-function isValidOfferDirectoryTarget(targetPath, meta, effect, capabilities, requireDifferentParent) {
-    if (!meta.samePluginMetaMatched || meta.samePluginPaths.length === 0) {
-        return !requireDifferentParent;
-    }
-    const normalizedTarget = normalizePathCompareKey(targetPath, capabilities.mode);
-    let hasActionable = false;
-    for (const sourcePath of meta.samePluginPaths) {
-        if (isSameOrDescendantPath(sourcePath, targetPath, capabilities.mode, capabilities.pathSeparator)) {
-            return false;
-        }
-        if (effect === "copy") {
-            hasActionable = true;
-            continue;
-        }
-        const parentPath = getParentPath(sourcePath, capabilities.mode) ?? "";
-        if (normalizePathCompareKey(parentPath, capabilities.mode) !== normalizedTarget) {
-            hasActionable = true;
-        }
-    }
-    return hasActionable;
-}
-
-/**
- * Measures UTF-8 JSON byte size of `value`.
- * @param {unknown} value JSON-serializable payload.
- * @returns {number}
- */
-function measureUtf8Bytes(value) {
-    const encoded = JSON.stringify(value);
-    return UTF8_ENCODER ? UTF8_ENCODER.encode(encoded).byteLength : encoded.length * 3;
-}
-
-/**
- * Gently scrolls `scrollContainer` when the dragged pointer approaches its top or bottom edges.
- * @param {HTMLElement} scrollContainer Scrollable container.
- * @param {number} pointerY Local Y coordinate.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Bounding-rect reader.
- */
-function nudgeScrollContainerEdge(scrollContainer, pointerY, readBoundingRect) {
-    const rect = readBoundingRect(scrollContainer);
-    if (!rect || rect.height <= EDGE_SCROLL_MARGIN_PX * 2) {
-        return;
-    }
-    if (pointerY - rect.top < EDGE_SCROLL_MARGIN_PX) {
-        scrollContainer.scrollTop = Math.max(0, (scrollContainer.scrollTop ?? 0) - EDGE_SCROLL_STEP_PX);
-    } else if (rect.bottom - pointerY < EDGE_SCROLL_MARGIN_PX) {
-        const maxScroll = Math.max(0, (scrollContainer.scrollHeight ?? 0) - (scrollContainer.clientHeight ?? 0));
-        scrollContainer.scrollTop = Math.min(maxScroll, (scrollContainer.scrollTop ?? 0) + EDGE_SCROLL_STEP_PX);
-    }
-}
-
-/**
- * Resolves valid `ExplorerEntry` records from a committed transfer payload, statting paths in bounded chunks.
+ * Resolves valid `ExplorerEntry` records from a committed transfer payload, capping at `256`
+ * candidates, rejecting tilde shorthands, and statting in bounded chunks.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
  * @param {Readonly<WindowTransferDropPayload>} transfer Committed transfer payload.
@@ -658,122 +430,18 @@ async function resolveDropPayloadEntries(adapter, state, transfer, lifecycleSign
     if (rawEntries.length === 0) {
         return [];
     }
-    const candidates = collectValidatedDropCandidates(rawEntries, state, transfer.types);
-    if (candidates.length === 0) {
-        return [];
-    }
-    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
-    const resolved = [];
-    for (let offset = 0; offset < candidates.length; offset += MAX_STAT_CONCURRENCY) {
-        if (lifecycleSignal.aborted) {
-            return [];
-        }
-        const chunk = candidates.slice(offset, offset + MAX_STAT_CONCURRENCY);
-        const batch = await Promise.all(
-            chunk.map(async (candidate) => {
-                const statted = await adapter.statPath(candidate.path).catch(() => null);
-                if (statted && statted.trashId === null) {
-                    return statted;
-                }
-                const stub = buildStubEntry(candidate.path, candidate.name, candidate.isDir);
-                stub.documentId = candidate.entityId;
-                return stub;
-            })
-        );
-        for (const item of batch) {
-            if (item) {
-                resolved.push(item);
-            }
-        }
-    }
-    return resolved;
-}
-
-/**
- * Extracts deduplicated validated drop candidate descriptors from `rawEntries`.
- * @param {ReadonlyArray<unknown>} rawEntries Untrusted payload entry list.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
- * @param {ReadonlyArray<string>} types Declared transfer MIME types.
- * @returns {Array<{ entityId: string | null, isDir: boolean, name: string, path: string }>}
- */
-function collectValidatedDropCandidates(rawEntries, state, types) {
-    const mode = state.capabilities.mode;
-    const seen = new Set();
-    /** @type {Array<{ entityId: string | null, isDir: boolean, name: string, path: string }>} */
-    const candidates = [];
-    for (const raw of rawEntries) {
-        if (!raw || typeof raw !== "object") {
-            continue;
-        }
-        const record = /** @type {Record<string, unknown>} */ (raw);
-        const resolvedPath = resolveSingleCandidatePath(record, state, types);
-        if (!resolvedPath) {
-            continue;
-        }
-        const key = normalizePathCompareKey(resolvedPath, mode);
-        if (seen.has(key)) {
-            continue;
-        }
-        seen.add(key);
-        const isDir = record.isDir === true || record.kind === "folder";
-        const entityId = typeof record.entityId === "string" && record.entityId.length > 0 ? record.entityId : null;
-        const name = extractBasename(resolvedPath);
-        if (name.length > 0) {
-            candidates.push({ entityId, isDir, name, path: resolvedPath });
-        }
-    }
-    return candidates;
-}
-
-/**
- * Resolves one validated path in the active backend's path space from a transfer payload item.
- * @param {Record<string, unknown>} record Raw payload entry object.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
- * @param {ReadonlyArray<string>} types Declared transfer MIME types.
- * @returns {string | null}
- */
-function resolveSingleCandidatePath(record, state, types) {
-    if (state.capabilities.mode === "vault") {
-        const candidate =
-            typeof record.relativePath === "string"
-                ? record.relativePath
-                : typeof record.path === "string"
-                  ? record.path
-                  : "";
-        return isSafeVaultRelativePath(candidate) ? candidate : null;
-    }
-    if (types.includes(TRANSFER_TYPE_SYSTEM_FS) && typeof record.path === "string" && isSafeSystemPath(record.path)) {
-        return record.path;
-    }
-    if (
-        types.includes(TRANSFER_TYPE_VAULT_FILES) &&
-        typeof record.relativePath === "string" &&
-        isSafeVaultRelativePath(record.relativePath) &&
-        typeof state.activeVaultPath === "string"
-    ) {
-        return resolveSystemPathFromVaultRelativePath(
-            record.relativePath,
-            state.activeVaultPath,
-            state.capabilities.pathSeparator
-        );
-    }
-    return null;
-}
-
-/**
- * Resolves the effective `"copy"` or `"move"` transfer mode permitted by `offer`.
- * @param {Readonly<WindowTransferOffer>} offer Transfer offer.
- * @returns {"copy" | "move"}
- */
-function resolveEffectiveOfferMode(offer) {
-    const allowed = Array.isArray(offer.allowedEffects) ? offer.allowedEffects : ["move"];
-    if (offer.requestedEffect === "copy" && allowed.includes("copy")) {
-        return "copy";
-    }
-    if (offer.requestedEffect === "move" && allowed.includes("move")) {
-        return "move";
-    }
-    return allowed[0] === "copy" ? "copy" : "move";
+    const types = Array.isArray(transfer.types) ? transfer.types : [];
+    const candidates = collectValidatedTransferCandidates(rawEntries, {
+        activeVaultPath: state.activeVaultPath,
+        allowSystemPath: types.includes(TRANSFER_TYPE_SYSTEM_FS),
+        allowVaultPath: types.includes(TRANSFER_TYPE_VAULT_FILES),
+        allowVaultPathFallback: true,
+        maxCandidates: MAX_DROP_CANDIDATES,
+        mode: state.capabilities.mode,
+        pathSeparator: state.capabilities.pathSeparator,
+    });
+    const hydrated = await hydrateTransferCandidates(adapter, candidates, lifecycleSignal);
+    return hydrated ?? [];
 }
 
 /**
@@ -790,11 +458,7 @@ function resolveOutgoingAllowedEffects(capabilities, hasFolders, canPin) {
         capabilities.mode === "vault"
             ? (capabilities.canWrite && (!hasFolders || capabilities.canMoveFolder)) || canPin
             : capabilities.canWrite || capabilities.canTrash || canPin;
-    const supportsFolderCopy =
-        typeof capabilities.canCopyFolder === "boolean"
-            ? capabilities.canCopyFolder
-            : capabilities.mode !== "vault";
-    const canCopy = capabilities.canCopy && (!hasFolders || supportsFolderCopy);
+    const canCopy = capabilities.canCopy && (!hasFolders || supportsFolderCopy(capabilities));
     if (canMove) {
         effects.push("move");
     }
@@ -805,132 +469,22 @@ function resolveOutgoingAllowedEffects(capabilities, hasFolders, canPin) {
 }
 
 /**
- * Resolves a drop target inside the mounted explorer pane (breadcrumbs, visible folders, then pane body).
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Readonly<WindowTransferOffer>} offer Incoming offer.
- * @param {"copy" | "move"} effect Effective transfer mode.
- * @param {OfferMetadata} meta Extracted offer metadata.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Bounding-rect reader.
- * @returns {ResolvedIncomingTarget | null}
+ * Computes advertised MIME transfer types from the bounded outgoing entry list.
+ * @param {"system" | "vault"} mode Active filesystem mode.
+ * @param {ReadonlyArray<Record<string, unknown>>} boundedEntries Bounded payload entries.
+ * @returns {Array<string>}
  */
-function resolvePaneTransferTarget(state, offer, effect, meta, readBoundingRect) {
-    const refs = state.pane.refs;
-    if (!refs) {
-        return null;
+function resolvePayloadTransferTypes(mode, boundedEntries) {
+    if (mode === "vault") {
+        return [TRANSFER_TYPE_VAULT_FILES];
     }
-    const scrollContainer = getPaneScrollContainer(refs);
-    const dirMatch = findDropDirInContainer(
-        refs.root, offer, effect, meta, state.capabilities, readBoundingRect, scrollContainer
-    );
-    if (dirMatch) {
-        return dirMatch;
-    }
-    if (!isPointInPositiveRect(readBoundingRect(scrollContainer), offer.localX, offer.localY)) {
-        return null;
-    }
-    const location = state.navigation.location;
-    if (location.kind !== "directory") {
-        return null;
-    }
-    const targetPath = getLocationPath(location);
-    const sameWindowMoveGuard = offer.isSameWindow && effect === "move";
-    if (!isValidOfferDirectoryTarget(targetPath, meta, effect, state.capabilities, sameWindowMoveGuard)) {
-        return null;
-    }
-    return {
-        effect,
-        element: refs.body,
-        isPaneBody: true,
-        kind: "directory",
-        label: effect === "copy" ? `Copy to ${location.title}` : `Move to ${location.title}`,
-        path: targetPath,
-        scrollContainer,
-    };
+    const allHaveRelativePath =
+        boundedEntries.length > 0 &&
+        boundedEntries.every((item) => typeof item.relativePath === "string" && item.relativePath.length > 0);
+    return allHaveRelativePath
+        ? [TRANSFER_TYPE_SYSTEM_FS, TRANSFER_TYPE_VAULT_FILES]
+        : [TRANSFER_TYPE_SYSTEM_FS];
 }
-
-/**
- * Resolves Trash, sidebar directory places, and `PINNED` drop zones inside the Left drawer.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Readonly<WindowTransferOffer>} offer Incoming offer.
- * @param {"copy" | "move"} effect Effective transfer mode.
- * @param {OfferMetadata} meta Extracted offer metadata.
- * @param {boolean} canDropDir True when directory transfer is allowed.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Bounding-rect reader.
- * @returns {ResolvedIncomingTarget | null}
- */
-function resolveSidebarTransferTarget(state, offer, effect, meta, canDropDir, readBoundingRect) {
-    const leftRefs = state.leftRefs;
-    if (!leftRefs || isOutsideOverflowingSidebar(leftRefs, offer.localX, offer.localY, readBoundingRect)) {
-        return null;
-    }
-    if (state.capabilities.canTrash && offer.isSamePlugin && state.capabilities.mode === "system") {
-        const trashNode = leftRefs.viewsList?.querySelector("[data-sf-drop-trash]");
-        if (trashNode && isPointInPositiveRect(readBoundingRect(trashNode), offer.localX, offer.localY)) {
-            return {
-                effect: "move",
-                element: trashNode,
-                isPaneBody: false,
-                kind: "trash",
-                label: "Move to Trash",
-                path: null,
-                scrollContainer: null,
-            };
-        }
-    }
-    if (canDropDir) {
-        for (const container of [leftRefs.placesList, leftRefs.pinnedList, leftRefs.devicesList]) {
-            if (!container || container.hidden) {
-                continue;
-            }
-            const dirMatch = findDropDirInContainer(
-                container, offer, effect, meta, state.capabilities, readBoundingRect
-            );
-            if (dirMatch) {
-                return dirMatch;
-            }
-        }
-    }
-    if (isOverExistingPinnedItem(leftRefs.pinnedList, offer.localX, offer.localY, readBoundingRect)) {
-        return null;
-    }
-    if (offer.isSamePlugin && meta.allDirs && canPinDirectoryPaths(state, meta.samePluginPaths)) {
-        for (const pinZone of [leftRefs.pinnedHeading, leftRefs.pinnedList]) {
-            if (pinZone && !pinZone.hidden && isPointInPositiveRect(readBoundingRect(pinZone), offer.localX, offer.localY)) {
-                return {
-                    effect,
-                    element: pinZone,
-                    isPaneBody: false,
-                    kind: "pin",
-                    label: "Pin folder",
-                    path: null,
-                    scrollContainer: null,
-                };
-            }
-        }
-    }
-    return null;
-}
-
-/**
- * @typedef {{
- *   allDirs: boolean,
- *   hasFolders: boolean,
- *   samePluginMetaMatched: boolean,
- *   samePluginPaths: Array<string>,
- * }} OfferMetadata
- */
-
-/**
- * @typedef {{
- *   effect: "copy" | "move",
- *   element: Element | null,
- *   isPaneBody: boolean,
- *   kind: "directory" | "pin" | "trash",
- *   label: string,
- *   path: string | null,
- *   scrollContainer: HTMLElement | null,
- * }} ResolvedIncomingTarget
- */
 
 /**
  * @typedef {{

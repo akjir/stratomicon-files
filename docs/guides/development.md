@@ -1,28 +1,28 @@
 # Development, Packaging, and Manual Verification Guide
 
-This guide covers testing, `.nomp` packaging, local Stratomicon installation, and manual verification of `stratomicon-files` (`0.1.0`) on Windows and Linux desktop (`STRAT-PLUGIN 0.4.0` Tile App Shell).
+This guide covers testing, `.nomp` packaging, local Stratomicon installation, and manual verification of `stratomicon-files` (`0.10.0`) on Windows and Linux desktop (`STRAT-PLUGIN 0.4.0` Tile App Shell).
 
 ## 1. Prerequisites
 
 - Python 3 (for `scripts/check-rules.py` and deterministic `.nomp` packaging).
 - Node.js (uses the built-in `node --test` runner; zero npm packages required).
 - Sibling checkout of `akjir/stratomicon` at `../stratomicon` (or `STRATOMICON_UI_PATH` pointing to `stratomicon/frontend/stratomicon-ui/index.js`) so Node tests load Stratomicon's real 7-namespace `stratomicon-ui` package (`context.ui`) and run the real `createShellHost` + `IframeSandbox` integration test. Linked worktrees under `../stratomicon-files-wt/<slug>` resolve the primary checkout's sibling `../stratomicon` automatically.
-- Optional: TypeScript (`tsc`) for static JSDoc checking against `jsconfig.json` and `types/stratomicon-plugin.d.ts`.
+- TypeScript (`tsc`) for static JSDoc checking against `jsconfig.json` and `types/stratomicon-plugin.d.ts` (required by default in `scripts/verify.sh`; pass `--allow-missing-tsc` for non-CI local runs when unavailable).
 
 ## 2. Packaging a Deterministic `.nomp` Archive
 
-Build `dist/plugins/stratomicon-files-0.1.0.nomp` (or pass a custom output file path as argument 1):
+Build `dist/plugins/stratomicon-files-0.10.0.nomp` (or pass a custom output file path as argument 1):
 
 ```bash
 ./scripts/pack-plugin.sh
-./scripts/pack-plugin.sh /tmp/stratomicon-files-0.1.0.nomp
+./scripts/pack-plugin.sh /tmp/stratomicon-files-0.10.0.nomp
 ```
 
-The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 39 files total), enforces `STRAT-PLUGIN 0.4.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest. Shared `stratomicon-ui` modules and `.skit-*` styles come directly from Stratomicon (`context.ui` and `stratomicon-ui.css`).
+The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 52 files total), enforces `STRAT-PLUGIN 0.4.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest. Shared `stratomicon-ui` modules and `.skit-*` styles come directly from Stratomicon (`context.ui` and `stratomicon-ui.css`).
 
 ## 3. Verification Gates
 
-Run all verification gates (hygiene and DAG checks, `.nomp` packaging, Node test suites, Python script tests, and `tsc --noEmit` when available):
+Run all verification gates (hygiene, version-mirror parity, CSS rules, ES-module DAG, shell syntax, `.nomp` packaging, Node test suites, Python script tests, and `tsc --noEmit`):
 
 ```bash
 ./scripts/verify.sh
@@ -37,7 +37,13 @@ Run fast inner-loop checks while iterating:
 Run rule checks with file-size advisories printed:
 
 ```bash
-python3 scripts/check-rules.py --show-advisories
+python3 -B scripts/check-rules.py --show-advisories
+```
+
+Preview a commit-time minor version bump and mirror sync (`plugin.nom`, docs, and `tests/package_parity.test.mjs`; leaves `rulesets/config.nom` schema version untouched):
+
+```bash
+python3 -B scripts/bump-versions.py
 ```
 
 List active local-only `wt/<slug>` sibling worktrees (used by `/wt-task` and `/wt-merge`):
@@ -52,7 +58,7 @@ List active local-only `wt/<slug>` sibling worktrees (used by `/wt-task` and `/w
 
 ```bash
 mkdir -p "<vault>/.stratomicon/plugins"
-cp dist/plugins/stratomicon-files-0.1.0.nomp "<vault>/.stratomicon/plugins/"
+cp dist/plugins/stratomicon-files-0.10.0.nomp "<vault>/.stratomicon/plugins/"
 ```
 
 2. Launch Stratomicon (`STRAT-PLUGIN 0.4.0` Tile App Shell) on Linux or Windows and open `<vault>`:

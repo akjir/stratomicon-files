@@ -3,8 +3,8 @@
 
 /**
  * Ambient TypeScript type contracts for Stratomicon external plugin UI modules.
- * Mirrors Stratomicon `frontend/types/*.d.ts` (`STRAT-PLUGIN 0.4.0`, Tile App Shell
- * `UI Framework 0.2.0`, isolated `plugin-bridge/1` external iframe sandbox, 7-namespace
+ * Mirrors Stratomicon `types/frontend/*.d.ts` (`STRAT-PLUGIN 0.4.0`, Tile App Shell
+ * `UI Framework 0.3.0-draft`, isolated `plugin-bridge/1` external iframe sandbox, 7-namespace
  * `STRAT-UI` kit, per-vault workspace session state, and desktop System-FS host APIs).
  */
 
@@ -46,9 +46,12 @@ interface VaultSnapshot {
     stats?: {
         blockCount: number;
         brokenLinkCount: number;
-        documentCount: number;
+        documentCount?: number;
+        entityCount?: number;
+        entityCountsByDirective?: Record<string, number>;
+        indexStatus?: "current" | "degraded" | "dirty" | "rebuilding";
         linkCount: number;
-        templateCount: number;
+        templateCount?: number;
     };
     vaultName?: string;
     vaultPath: string;
@@ -65,19 +68,46 @@ type ConfigValue = boolean | number | string | string[];
 interface PluginDescriptor {
     active: boolean;
     approvedHostPermissions?: string[];
+    codeAuditability?: string;
+    configModules?: string[];
     description?: string;
     enabled: boolean;
+    executionModel?: string;
+    hostPermissionsDeclared?: ReadonlyArray<string>;
     id: string;
+    isolationLevel?: string;
+    missingDependencies?: string[];
     name: string;
     origin: string;
     packageFormat?: string;
     packageSha256?: string | null;
     permissions?: string[];
     required: boolean;
+    requires?: string[];
     riskCategory?: string;
     riskLabel?: string;
     riskLevel: string;
     status: string;
+    trustRequirement?: string;
+    ui?: {
+        entry: string;
+        styles: string | null;
+        tagName: string | null;
+    } | null;
+    uiSlots?: Array<{
+        capabilities: string[];
+        default: boolean;
+        icon: string | null;
+        id: string;
+        minHeight: number | null;
+        minWidth: number | null;
+        order: number;
+        placement: "bottom" | "none" | "top";
+        region: string;
+        tagName: string | null;
+        title: string;
+        windowMode: TileWindowMode;
+    }>;
     version?: string;
     wasmApproved?: boolean;
     wasmArtifactAvailable?: boolean;
@@ -136,42 +166,63 @@ interface PluginStateProvider {
 }
 
 interface PluginStateApi {
-    clear: () => Promise<boolean>;
+    clear: (expectedVaultEpoch?: number | null) => Promise<boolean>;
     isEnabled: () => boolean;
     load: () => Promise<WorkspaceStateEntry | null>;
     markDirty: () => void;
     registerProvider: (provider: PluginStateProvider) => () => void;
     runRestore: () => Promise<boolean>;
-    save: (data: unknown, options?: { immediate?: boolean; version?: number }) => Promise<boolean>;
+    save: (
+        data: unknown,
+        options?: { expectedVaultEpoch?: number | null; immediate?: boolean; version?: number }
+    ) => Promise<boolean>;
+}
+
+interface LogRecordResponse {
+    recorded: boolean;
+}
+
+interface LogBatchRecordResponse {
+    droppedCount: number;
+    recordedCount: number;
+}
+
+interface PluginLogBatchEntry {
+    event: string;
+    fields?: Record<string, unknown>;
+    level: string;
+    message?: string | null;
 }
 
 interface PluginLogApi {
+    batch: (entries: PluginLogBatchEntry[]) => Promise<LogBatchRecordResponse>;
     debug: (
         event: string,
         fields?: Record<string, unknown>,
         message?: string | null
-    ) => Promise<unknown>;
+    ) => Promise<LogRecordResponse>;
     error: (
         event: string,
         fields?: Record<string, unknown>,
         message?: string | null
-    ) => Promise<unknown>;
+    ) => Promise<LogRecordResponse>;
     event: (
         level: string,
         event: string,
         fields?: Record<string, unknown>,
         message?: string | null
-    ) => Promise<unknown>;
+    ) => Promise<LogRecordResponse>;
     info: (
         event: string,
         fields?: Record<string, unknown>,
         message?: string | null
-    ) => Promise<unknown>;
+    ) => Promise<LogRecordResponse>;
     warn: (
         event: string,
         fields?: Record<string, unknown>,
         message?: string | null
-    ) => Promise<unknown>;
+    ) => Promise<LogRecordResponse>;
+    withContext: (defaultFields: Record<string, unknown>) => Readonly<PluginLogApi>;
 }
 
 interface SystemPlaceEntry {
@@ -249,27 +300,33 @@ interface SystemFsHostApi {
     compressEntries?: (
         paths: string[],
         targetArchivePath: string,
-        options?: { format?: string; jobId?: string }
+        options?: { format?: string; jobId?: string } | null
     ) => Promise<SystemFsEntry | unknown>;
     copyEntries?: (
         sourcePaths: string[],
         targetDir: string,
-        options?: { conflictPolicy?: string; jobId?: string }
+        options?: { conflictPolicy?: string; jobId?: string } | null
     ) => Promise<SystemFsBatchOutcome[] | unknown>;
     createDirectory?: (parentPath: string, name: string) => Promise<SystemFsEntry | unknown>;
     createFile?: (parentPath: string, name: string) => Promise<SystemFsEntry | unknown>;
-    deletePermanently?: (paths: string[], options?: { jobId?: string }) => Promise<null | unknown>;
+    deletePermanently?: (
+        paths: string[],
+        options?: { jobId?: string } | null
+    ) => Promise<null | unknown>;
     emptyTrash?: () => Promise<null | unknown>;
     getCapabilities?: () => SystemFsCapabilities | Promise<SystemFsCapabilities>;
-    listDirectory?: (path: string, options?: { includeHidden?: boolean }) => Promise<SystemDirListing>;
+    listDirectory?: (
+        path: string,
+        options?: { includeHidden?: boolean } | null
+    ) => Promise<SystemDirListing>;
     listOpenWithApps?: (path: string) => Promise<SystemAppInfo[]>;
     listPlaces?: () => Promise<SystemPlaceEntry[]>;
-    listRecents?: (options?: { limit?: number }) => Promise<SystemFsEntry[]>;
+    listRecents?: (options?: { limit?: number } | null) => Promise<SystemFsEntry[]>;
     listTrash?: () => Promise<SystemTrashEntry[]>;
     moveEntries?: (
         sourcePaths: string[],
         targetDir: string,
-        options?: { conflictPolicy?: string; jobId?: string }
+        options?: { conflictPolicy?: string; jobId?: string } | null
     ) => Promise<SystemFsBatchOutcome[] | unknown>;
     openTerminal?: (directoryPath: string) => Promise<null | unknown>;
     openWithApp?: (path: string, appId?: string | null) => Promise<null | unknown>;
@@ -283,7 +340,7 @@ interface SystemFsHostApi {
             jobId?: string;
             maxResults?: number;
             query?: string;
-        }
+        } | null
     ) => Promise<SystemFsEntry[]>;
     setExecutable?: (path: string, executable: boolean) => Promise<SystemFsEntry | unknown>;
     statPath?: (path: string) => Promise<SystemFsEntry | null>;
@@ -294,12 +351,17 @@ interface SystemFsHostApi {
 
 interface ScopedPluginTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
+    createBinaryVaultFile?: (
+        relativePath: string,
+        bytesBase64: string
+    ) => Promise<VaultFileEntry | unknown>;
     createDocument?: (request: Record<string, unknown>) => Promise<unknown>;
     createEntity?: (request: Record<string, unknown>) => Promise<unknown>;
     createFolder?: (relativePath: string) => Promise<string[]>;
     createRawTextFile?: (relativePath: string, content?: string) => Promise<unknown>;
     deleteDocument?: (documentId: string) => Promise<unknown>;
     deleteEntity?: (entityId: string) => Promise<unknown>;
+    getVaultSnapshot?: () => Promise<VaultSnapshot>;
     hasEventStream?: boolean;
     invokePluginCommand?: (
         pluginId: string,
@@ -307,10 +369,24 @@ interface ScopedPluginTransport {
         payload?: Record<string, unknown>
     ) => Promise<unknown>;
     kind: string;
+    listEntities?: (filter?: Record<string, unknown>) => Promise<unknown[]>;
+    listEntitiesPage?: (filter?: Record<string, unknown>) => Promise<unknown>;
     listFolders?: () => Promise<string[]>;
     listVaultFiles?: () => Promise<VaultFileEntry[]>;
+    listVaultFilesPage?: (filter?: Record<string, unknown>) => Promise<unknown>;
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<unknown>;
+    pluginLogBatch?: (
+        pluginId: string,
+        entries: PluginLogBatchEntry[]
+    ) => Promise<LogBatchRecordResponse>;
+    pluginLogEvent?: (
+        pluginId: string,
+        level: string,
+        event: string,
+        fields?: Record<string, unknown>,
+        message?: string | null
+    ) => Promise<LogRecordResponse>;
     pluginMoveVaultFile?: (
         pluginId: string,
         oldRelativePath: string,
@@ -321,6 +397,7 @@ interface ScopedPluginTransport {
         oldRelativePath: string,
         newName: string
     ) => Promise<unknown>;
+    queryVault?: (query?: Record<string, unknown>) => Promise<unknown>;
     readVaultFileBase64?: (relativePath: string) => Promise<{
         bytesBase64: string;
         fileName: string;
@@ -330,7 +407,11 @@ interface ScopedPluginTransport {
     }>;
     resolvePluginAssetUrl?: (pluginId: string, assetPath: string) => string | null;
     revealFileInExplorer?: (relativePath: string) => Promise<null>;
-    saveRawTextFile?: (relativePath: string, content: string) => Promise<unknown>;
+    saveRawTextFile?: (
+        relativePath: string,
+        content: string,
+        expectedRevision?: string | null
+    ) => Promise<unknown>;
 }
 
 type ContextMenuItem =
@@ -351,57 +432,57 @@ type ContextMenuItem =
 
 type TileWindowMode = "multi" | "single";
 type WindowDrawerSide = "bottom" | "left" | "right";
-type WindowTransferEffect = "copy" | "move" | "none";
+type WindowTransferEffect = "copy" | "move";
 
 interface WindowTransferPreview {
-    count?: number;
-    icon?: string;
+    count?: number | null;
+    icon?: string | null;
     label: string;
 }
 
 interface WindowTransferDragSpec {
-    allowedEffects?: ReadonlyArray<"copy" | "move">;
-    hints?: Record<string, unknown>;
+    allowedEffects?: ReadonlyArray<WindowTransferEffect>;
+    hints?: Record<string, unknown> | null;
     itemCount?: number;
     payload: unknown;
     preview?: WindowTransferPreview;
-    samePluginMeta?: Record<string, unknown>;
+    samePluginMeta?: Record<string, unknown> | null;
     thresholdPx?: number;
     types: ReadonlyArray<string>;
 }
 
 interface WindowTransferOffer {
-    readonly allowedEffects: ReadonlyArray<"copy" | "move">;
+    readonly allowedEffects: ReadonlyArray<WindowTransferEffect>;
     readonly clientX: number;
     readonly clientY: number;
-    readonly hints: Readonly<Record<string, unknown>>;
+    readonly hints: Readonly<Record<string, unknown>> | null;
     readonly isSamePlugin: boolean;
     readonly isSameWindow: boolean;
     readonly itemCount: number;
     readonly localX: number;
     readonly localY: number;
-    readonly requestedEffect: "copy" | "move";
-    readonly samePluginMeta?: Readonly<Record<string, unknown>>;
-    readonly sessionId: string;
+    readonly requestedEffect: WindowTransferEffect;
+    readonly samePluginMeta?: Readonly<Record<string, unknown>> | null;
+    readonly sessionId: number;
     readonly sourcePluginId: string;
     readonly sourceWindowId: string;
     readonly types: ReadonlyArray<string>;
 }
 
 interface WindowTransferDropPayload extends WindowTransferOffer {
-    readonly effect: "copy" | "move";
+    readonly effect: WindowTransferEffect;
     readonly payload: unknown;
 }
 
 interface WindowDropEvaluation {
     accepted: boolean;
-    effect?: "copy" | "move";
-    label?: string;
+    effect?: WindowTransferEffect | "none";
+    label?: string | null;
 }
 
 interface WindowDropCommitResult {
     accepted: boolean;
-    effect?: "copy" | "move";
+    effect?: WindowTransferEffect | "none";
 }
 
 interface WindowDropTargetSpec {
@@ -409,16 +490,26 @@ interface WindowDropTargetSpec {
     onDragLeave?: () => void;
     onDragOver: (
         offer: Readonly<WindowTransferOffer>
-    ) => Promise<boolean | WindowDropEvaluation> | boolean | WindowDropEvaluation;
+    ) =>
+        | Promise<boolean | WindowDropEvaluation | null | undefined>
+        | boolean
+        | WindowDropEvaluation
+        | null
+        | undefined;
     onDrop: (
         transfer: Readonly<WindowTransferDropPayload>
-    ) => Promise<boolean | WindowDropCommitResult> | boolean | WindowDropCommitResult;
+    ) =>
+        | Promise<boolean | WindowDropCommitResult | null | undefined>
+        | boolean
+        | WindowDropCommitResult
+        | null
+        | undefined;
 }
 
 interface WindowTransferResult {
     readonly accepted: boolean;
     readonly cancelled: boolean;
-    readonly effect: WindowTransferEffect;
+    readonly effect: WindowTransferEffect | "none";
     readonly targetWindowId: string | null;
 }
 
@@ -426,6 +517,7 @@ interface ExternalFileDropEvent {
     clientX?: number;
     clientY?: number;
     paths: string[];
+    windowId?: string | null;
 }
 
 interface WindowDrawerViewSpec {
@@ -604,7 +696,9 @@ interface WindowShellApi {
     registerDropTarget?: (spec: WindowDropTargetSpec) => () => void;
     setDirty: (dirty: boolean) => Promise<unknown> | void;
     setDrawerOpen: (side: WindowDrawerSide, open: boolean) => void;
-    setHeaderActions: (actions: Array<WindowHeaderActionDescriptor>) => Promise<unknown> | void;
+    setHeaderActions: (
+        actions: Array<HTMLElement | WindowHeaderActionDescriptor>
+    ) => Promise<unknown> | void;
     setHeaderBadge: (
         text: string | null,
         tone?: "error" | "info" | "success" | "warn"
@@ -613,7 +707,7 @@ interface WindowShellApi {
     setSubtitle: (subtitle: string | null) => Promise<unknown> | void;
     setTitle: (nextTitle: string) => Promise<unknown> | void;
     startDrag?: (
-        pointerEvent: PointerEvent,
+        pointerEvent: PointerEvent | Record<string, any>,
         spec: WindowTransferDragSpec
     ) => Promise<Readonly<WindowTransferResult>>;
 }
@@ -672,9 +766,16 @@ interface ShellPromptSpec {
 interface ShellPopoverSpec {
     align?: "start" | "end";
     anchor: HTMLElement;
-    ariaLabel: string;
+    ariaLabel?: string;
     mount: (container: HTMLElement, close: () => void) => (() => void) | void;
     placement?: "top" | "bottom";
+}
+
+interface ShellActiveEntityInfo {
+    entityId: string;
+    relativePath: string | null;
+    title: string | null;
+    windowId: string;
 }
 
 interface ShellPluginApi {
@@ -683,8 +784,9 @@ interface ShellPluginApi {
     closeWindow?: (windowId: string) => Promise<boolean>;
     copyText?: (text: string) => Promise<boolean>;
     createIcon?: (iconName: string, extraClass?: string) => Element;
-    emit: (eventName: string, payload?: unknown) => void;
+    emit: (eventName: string, payload?: unknown) => Promise<unknown> | void;
     focusWindow?: (windowId: string) => Promise<boolean> | boolean;
+    getActiveEntity?: () => Readonly<ShellActiveEntityInfo> | null;
     getFocusedWindowId?: () => Promise<string | null> | string | null;
     getOpenWindows?: () =>
         | Promise<ReadonlyArray<Readonly<ShellOpenWindowInfo>>>
@@ -759,18 +861,50 @@ interface ShellPluginApi {
         capabilities?: string[];
         default?: boolean;
         description?: string;
+        findWindowForVaultFile?: (relativePath: string) => string | null;
         icon?: string;
         id: string;
         minHeight?: number;
         minWidth?: number;
+        mobileLabel?: string;
         mount: (
             context: Readonly<WindowMountContext>
         ) => (() => void) | { dispose: () => void } | void;
+        onOpenEntity?: (payload: {
+            blockId: string | null;
+            entityId: string;
+            newWindow: boolean;
+            windowId: string;
+        }) => void;
+        onOpenLink?: (payload: {
+            kind: "local_path" | "url";
+            label: string | null;
+            newWindow: boolean;
+            target: string;
+            windowId: string;
+        }) => void;
+        onOpenSystemFile?: (payload: {
+            newWindow: boolean;
+            systemFile: Readonly<Record<string, unknown>>;
+            windowId: string;
+        }) => void;
+        onOpenVaultFile?: (payload: {
+            newWindow: boolean;
+            opened?: Record<string, unknown> | null;
+            relativePath: string;
+            siblings?: string[] | null;
+            windowId: string;
+        }) => void;
         order?: number;
         placement?: "bottom" | "none" | "top";
+        ribbonVisible?: boolean | (() => boolean);
         title?: string;
         windowMode?: TileWindowMode;
     }) => () => void;
+    setWindowActiveEntity?: (
+        windowId: string,
+        entityInfo: { entityId: string; relativePath?: string | null; title?: string | null } | null
+    ) => Promise<boolean> | boolean;
     showConfirm?: (spec: ShellDialogSpec) => Promise<boolean>;
     showContextMenu?: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
     showDialog?: (spec: ShellDialogSpec) => { close: () => void };
@@ -860,7 +994,7 @@ interface PluginThumbnailsApi {
         options: ThumbnailBindImageOptions
     ) => ThumbnailImageBinding;
     request: (options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>;
-    trimMemory?: () => void;
+    trimMemory: () => void;
 }
 
 /** Semantic category of a Tier B structured `FilePreview`. */
@@ -904,14 +1038,20 @@ interface PluginPreviewsApi {
 }
 
 interface ShellPluginContext {
+    bridge?: Readonly<{
+        on: (topic: string, handler: (payload?: any) => void) => () => void;
+        protocol: string;
+        request: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+    }>;
     config: Readonly<PluginConfigApi>;
     documentObject: Document;
     files?: Readonly<PluginFilesApi>;
     globalObject?: Record<string, unknown>;
     log: Readonly<PluginLogApi>;
-    plugin: PluginDescriptor;
+    plugin: Readonly<PluginDescriptor>;
+    pluginId?: string;
     previews?: Readonly<PluginPreviewsApi>;
-    shell: ShellPluginApi;
+    shell: Readonly<ShellPluginApi>;
     readonly signal?: AbortSignal;
     state?: Readonly<PluginStateApi>;
     systemFs?: Readonly<SystemFsHostApi>;
@@ -926,7 +1066,8 @@ type UiChildInput =
     | false
     | null
     | undefined
-    | ReadonlyArray<Node | string | false | null | undefined>;
+    | ReadonlyArray<UiChildInput>
+    | Iterable<UiChildInput>;
 
 interface UiElementOptions {
     attrs?: Readonly<Record<string, string | null | undefined>>;
@@ -942,7 +1083,7 @@ interface UiElementOptions {
 }
 
 interface UiSvgIconOptions {
-    className?: string;
+    className?: string | ReadonlyArray<string | false | null | undefined> | null;
     fill?: string;
     size?: "md" | "sm" | "xs";
     strokeWidth?: string;
@@ -969,11 +1110,11 @@ interface UiThemeTokenMap {
     readonly dangerSoft: string;
     readonly fontMono: string;
     readonly fontSans: string;
-    readonly onAccent?: string;
-    readonly onDanger?: string;
+    readonly onAccent: string;
+    readonly onDanger: string;
     readonly radius: string;
     readonly radiusSm: string;
-    readonly selectChevron?: string;
+    readonly selectChevron: string;
     readonly shadowPopover: string;
     readonly success: string;
     readonly successSoft: string;
@@ -1275,7 +1416,7 @@ interface UiToggleHandle {
     isChecked: () => boolean;
     root: HTMLElement;
     setChecked: (checked: boolean) => void;
-    setDisabled?: (disabled: boolean) => void;
+    setDisabled: (disabled: boolean) => void;
 }
 
 interface UiToolbarOptions {
@@ -1444,7 +1585,7 @@ interface UiShortcutManagerOptions {
 }
 
 interface UiShortcutManager {
-    attach: (documentObject: Document, signal: AbortSignal) => void;
+    attach: (documentObject: Document, signal?: AbortSignal | null) => void;
     getSections: () => UiOverlayShortcutSection[];
     handleKeyDown: (event: KeyboardEvent) => boolean;
 }
@@ -1515,15 +1656,15 @@ interface StratomiconUiComponentsApi {
     createIconButton: (documentObject: Document, options: UiIconButtonOptions) => HTMLButtonElement;
     createInput: (documentObject: Document, options?: UiInputOptions) => HTMLInputElement;
     createListRow: (documentObject: Document, options: UiListRowOptions) => HTMLElement;
-    createProgressBar?: (documentObject: Document, options?: UiProgressBarOptions) => UiProgressBarHandle;
+    createProgressBar: (documentObject: Document, options?: UiProgressBarOptions) => UiProgressBarHandle;
     createSection: (documentObject: Document, options: UiSectionOptions) => UiSectionHandle;
     createSelect: (documentObject: Document, options: UiSelectOptions) => HTMLSelectElement;
     createSurface: (documentObject: Document, options?: UiSurfaceOptions) => HTMLElement;
-    createTabs?: (documentObject: Document, options: UiTabsOptions) => UiTabsHandle;
+    createTabs: (documentObject: Document, options: UiTabsOptions) => UiTabsHandle;
     createTextarea: (documentObject: Document, options?: UiTextareaOptions) => HTMLTextAreaElement;
     createToggle: (documentObject: Document, options: UiToggleOptions) => UiToggleHandle;
     createToolbar: (documentObject: Document, options?: UiToolbarOptions) => HTMLElement;
-    createVirtualList?: <T = unknown>(
+    createVirtualList: <T = unknown>(
         documentObject: Document,
         options: UiVirtualListOptions<T>
     ) => UiVirtualListHandle<T>;

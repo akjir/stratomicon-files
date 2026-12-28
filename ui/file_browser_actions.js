@@ -494,6 +494,8 @@ async function persistSortStateAction(deps, nextSortBy, nextSortDirection, epoch
     }
     await persistOption(OPTION_SORT_DIRECTION, nextSortDirection);
     if (!lifecycleSignal.aborted && epoch === getCurrentEpoch()) {
+        state.config.sortBy = nextSortBy;
+        state.config.sortDirection = nextSortDirection;
         rebuildAllRows();
         syncAllViews();
     }
@@ -641,6 +643,7 @@ function toggleExpandFolderAction(deps, dirPath) {
  */
 function toggleSearchAction(deps, forceOpen) {
     const { cancelPaneSearchJob, refreshPane, renderPaneOnly, state } = deps;
+    state.entryMenuEpoch += 1;
     const viewState = getExplorerViewState(state.navigation);
     const nextOpen = forceOpen === null ? !viewState.searchOpen : Boolean(forceOpen);
     viewState.searchOpen = nextOpen;

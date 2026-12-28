@@ -16,7 +16,7 @@ import {
 } from "../ui/file_browser_menus.js";
 import { createExplorerLocation, getExplorerViewState } from "../ui/file_browser_model.js";
 import { createFileOperations } from "../ui/file_browser_ops.js";
-import { copyPathText, createMoveUndoAction } from "../ui/file_browser_ops_helpers.js";
+import { copyPathText, createMoveUndoAction, deduplicateValidSystemPaths } from "../ui/file_browser_ops_helpers.js";
 import {
     clearRefreshTimer,
     createPaneRuntimeState,
@@ -3099,5 +3099,333 @@ test("createPaneLoader keeps pinned places overlapping host places, filters cros
     assert.ok(depth8Row, "depth 8 row should render");
     assert.equal(depth8Row.depth, 8);
     assert.equal(depth8Row.expanded, false, "depth 8 row must NOT be marked expanded: true");
+});
+
+test("file_browser_transfer handles all conflict error codes, guards Windows case-variant self-deletion, pre-stats vanished source, and notes Trash on post-trash failure", async () => {
+    // 1. already_exists, folder_already_exists, target_path_exists all trigger conflict prompts.
+    for (const conflictCode of ["already_exists", "folder_already_exists", "target_path_exists"]) {
+        const fileEntry = makeEntry({ name: "doc.txt", path: "/src/doc.txt" });
+        let prompted = false;
+        const result = await runTransferBatch({
+            adapter: {
+                async copyEntries(entries, targetDir, opts) {
+                    if (opts.conflictPolicy === "fail") {
+                        const failed = [
+                            { destinationPath: null, errorCode: conflictCode, sourcePath: entries[0].path, status: "error" },
+                        ];
+                        return { failed, outcomes: failed, skipped: [], succeeded: [] };
+                    }
+                    const ok = [
+                        { destinationPath: `${targetDir}/doc (copy).txt`, errorCode: null, sourcePath: entries[0].path, status: "ok" },
+                    ];
+                    return { failed: [], outcomes: ok, skipped: [], succeeded: ok };
+                },
+                async statPath(candidatePath) {
+                    return makeEntry({ name: "doc.txt", path: candidatePath });
+                },
+            },
+            capabilities: makeCapabilities(),
+            crossDirEntries: [fileEntry],
+            entryByPath: new Map([[fileEntry.path, fileEntry]]),
+            lifecycleSignal: new AbortController().signal,
+            mode: "copy",
+            overlays: {
+                async choose() {
+                    prompted = true;
+                    return { actionId: "rename", applyToAll: false };
+                },
+            },
+            sameParentEntries: [],
+            targetDir: "/dest",
+        });
+        assert.equal(prompted, true, `errorCode ${conflictCode} must trigger conflict resolution dialog`);
+        assert.equal(result.succeeded.length, 1);
+    }
+
+    // 2. partitionTransferEntries treats Windows case-variant parent directory as same-parent.
+    const winCaps = makeCapabilities({
+        homeLabel: "Stefan",
+        homePath: "C:\\Users\\Stefan",
+        pathSeparator: "\\",
+        platform: "windows",
+    });
+    const winFile = makeEntry({ name: "note.txt", path: "C:\\Users\\Stefan\\Docs\\note.txt" });
+    const winMovePartition = partitionTransferEntries([winFile], "c:\\users\\stefan\\docs", "move", winCaps);
+    assert.equal(winMovePartition.crossDirEntries.length, 0, "Windows case-variant move into same dir must be a no-op");
+    assert.equal(winMovePartition.sameParentEntries.length, 0);
+
+    const winCopyPartition = partitionTransferEntries([winFile], "c:\\users\\stefan\\docs", "copy", winCaps);
+    assert.equal(winCopyPartition.crossDirEntries.length, 0);
+    assert.deepEqual(winCopyPartition.sameParentEntries.map((item) => item.path), [winFile.path]);
+
+    // 3. replaceConflictingEntry blocks Windows case-variant self-path BEFORE trashEntries or deletePermanently.
+    let selfTrashed = false;
+    let selfDeleted = false;
+    const selfGuardResult = await runTransferBatch({
+        adapter: {
+            async copyEntries(entries) {
+                const failed = [
+                    { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: entries[0].path, status: "error" },
+                ];
+                return { failed, outcomes: failed, skipped: [], succeeded: [] };
+            },
+            async deletePermanently() {
+                selfDeleted = true;
+            },
+            async statPath(candidatePath) {
+                return makeEntry({ name: "note.txt", path: candidatePath });
+            },
+            async trashEntries() {
+                selfTrashed = true;
+            },
+        },
+        capabilities: winCaps,
+        crossDirEntries: [winFile],
+        entryByPath: new Map([[winFile.path, winFile]]),
+        lifecycleSignal: new AbortController().signal,
+        mode: "copy",
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
+        sameParentEntries: [],
+        targetDir: "c:\\users\\stefan\\docs",
+    });
+    assert.equal(selfTrashed, false, "self-path guard must prevent trashing Windows case-variant source");
+    assert.equal(selfDeleted, false, "self-path guard must prevent permanently deleting Windows case-variant source");
+    assert.equal(selfGuardResult.failed.length, 1);
+
+    // 4. Vanished source fails pre-stat cleanly without trashing/deleting the existing target.
+    const vanishedSource = makeEntry({ name: "vanished.txt", path: "/src/vanished.txt" });
+    let trashedExisting = false;
+    const vanishedResult = await runTransferBatch({
+        adapter: {
+            async copyEntries(entries) {
+                const failed = [
+                    { destinationPath: null, errorCode: "already_exists", sourcePath: entries[0].path, status: "error" },
+                ];
+                return { failed, outcomes: failed, skipped: [], succeeded: [] };
+            },
+            async statPath(candidatePath) {
+                if (candidatePath === "/src/vanished.txt") {
+                    return null;
+                }
+                return makeEntry({ name: "vanished.txt", path: candidatePath });
+            },
+            async trashEntries() {
+                trashedExisting = true;
+            },
+        },
+        capabilities: makeCapabilities({ canTrash: true }),
+        crossDirEntries: [vanishedSource],
+        entryByPath: new Map([[vanishedSource.path, vanishedSource]]),
+        lifecycleSignal: new AbortController().signal,
+        mode: "copy",
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
+        sameParentEntries: [],
+        targetDir: "/dest",
+    });
+    assert.equal(trashedExisting, false, "vanished source must NOT destroy existing destination target");
+    assert.equal(vanishedResult.failed.length, 1);
+
+    // 5. Post-trash follow-up transfer failure surfaces clear status note that previous target was moved to Trash.
+    const flakySource = makeEntry({ name: "flaky.txt", path: "/src/flaky.txt" });
+    let trashCount = 0;
+    const postTrashFailResult = await runTransferBatch({
+        adapter: {
+            async moveEntries(entries) {
+                if (trashCount === 0) {
+                    const failed = [
+                        { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: entries[0].path, status: "error" },
+                    ];
+                    return { failed, outcomes: failed, skipped: [], succeeded: [] };
+                }
+                const failed = [
+                    { destinationPath: null, errorCode: "eacces", sourcePath: entries[0].path, status: "error" },
+                ];
+                return { failed, outcomes: failed, skipped: [], succeeded: [] };
+            },
+            async statPath(candidatePath) {
+                return makeEntry({ name: "flaky.txt", path: candidatePath });
+            },
+            async trashEntries() {
+                trashCount += 1;
+            },
+        },
+        capabilities: makeCapabilities({ canTrash: true }),
+        crossDirEntries: [flakySource],
+        entryByPath: new Map([[flakySource.path, flakySource]]),
+        lifecycleSignal: new AbortController().signal,
+        mode: "move",
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
+        sameParentEntries: [],
+        targetDir: "/dest",
+    });
+    assert.equal(trashCount, 1);
+    const failNotice = formatTransferStatus("Moved", postTrashFailResult);
+    assert.equal(failNotice.tone, "error");
+    assert.match(failNotice.message, /Trash/, "failed follow-up transfer after Trash must tell user target is in Trash");
+
+    // 6. Post-trash thrown error in follow-up transfer also surfaces Trash recovery note.
+    let throwTrashCount = 0;
+    const postTrashThrowResult = await runTransferBatch({
+        adapter: {
+            async copyEntries(entries) {
+                if (throwTrashCount === 0) {
+                    const failed = [
+                        { destinationPath: null, errorCode: "target_path_exists", sourcePath: entries[0].path, status: "error" },
+                    ];
+                    return { failed, outcomes: failed, skipped: [], succeeded: [] };
+                }
+                throw Object.assign(new Error("Disk full"), { code: "enospc" });
+            },
+            async statPath(candidatePath) {
+                return makeEntry({ name: "flaky.txt", path: candidatePath });
+            },
+            async trashEntries() {
+                throwTrashCount += 1;
+            },
+        },
+        capabilities: makeCapabilities({ canTrash: true }),
+        crossDirEntries: [flakySource],
+        entryByPath: new Map([[flakySource.path, flakySource]]),
+        lifecycleSignal: new AbortController().signal,
+        mode: "copy",
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
+        sameParentEntries: [],
+        targetDir: "/dest",
+    });
+    assert.equal(postTrashThrowResult.failed[0].errorCode, "enospc");
+    const throwNotice = formatTransferStatus("Copied", postTrashThrowResult);
+    assert.equal(throwNotice.tone, "error");
+    assert.match(throwNotice.message, /Trash/);
+
+    // 7. Non-Trash System-FS type mismatch handles folder_already_exists AND skips deletePermanently if source vanished.
+    const dirSource = makeEntry({ isDir: true, name: "dir", path: "/src/dir" });
+    let permanentDeletes = 0;
+    const nonTrashVanished = await runTransferBatch({
+        adapter: {
+            async copyEntries(entries) {
+                const failed = [
+                    { destinationPath: null, errorCode: "folder_already_exists", sourcePath: entries[0].path, status: "error" },
+                ];
+                return { failed, outcomes: failed, skipped: [], succeeded: [] };
+            },
+            async deletePermanently() {
+                permanentDeletes += 1;
+            },
+            async statPath(candidatePath) {
+                if (candidatePath === "/src/dir") {
+                    return null;
+                }
+                return makeEntry({ isDir: false, name: "dir", path: candidatePath });
+            },
+        },
+        capabilities: makeCapabilities({ canDeleteNonNom: true, canTrash: false }),
+        crossDirEntries: [dirSource],
+        entryByPath: new Map([[dirSource.path, dirSource]]),
+        lifecycleSignal: new AbortController().signal,
+        mode: "copy",
+        overlays: { async choose() { return { actionId: "replace", applyToAll: false }; } },
+        sameParentEntries: [],
+        targetDir: "/dest",
+    });
+    assert.equal(permanentDeletes, 0, "vanished source must not permanently delete existing destination");
+    assert.equal(nonTrashVanished.failed[0].errorCode, "source_not_found");
+});
+
+test("deduplicateValidSystemPaths rejects tilde shorthands and Quick Preview preserves Open With choice without duplicate click listeners", async () => {
+    // 1. deduplicateValidSystemPaths rejects ~, ~/..., ~\... while keeping strict absolute deduplication.
+    assert.deepEqual(
+        deduplicateValidSystemPaths([
+            "~",
+            "~/Documents/a.txt",
+            "~\\Documents\\b.txt",
+            "C:\\Users\\Stefan\\Doc.txt",
+            "c:/users/stefan/doc.txt",
+            "/tmp/ok.txt",
+        ]),
+        ["C:\\Users\\Stefan\\Doc.txt", "/tmp/ok.txt"],
+        "deduplicateValidSystemPaths must reject tilde shorthands and fold Windows drive case"
+    );
+
+    // 2. Quick Preview modal preserves selectedAppId across async inspectEntryPreview re-render and fires open ONCE.
+    const openCalls = [];
+    let resolvePreview = null;
+    const harness = createOpsHarness({
+        adapter: {
+            async listOpenWithApps() {
+                return [
+                    { id: "nvim", isDefault: true, name: "Neovim" },
+                    { id: "code", isDefault: false, name: "VS Code" },
+                ];
+            },
+            async openEntry(entry, appId) {
+                openCalls.push({ appId, path: entry.path });
+            },
+        },
+        capabilities: makeCapabilities({ canOpenWith: true }),
+    });
+    harness.state.thumbnailService = /** @type {any} */ ({
+        bindInspectorStage() {
+            return { dispose() {} };
+        },
+        hasPreviews: true,
+        hasThumbnails: false,
+        inspectEntryPreview() {
+            return new Promise((resolve) => {
+                resolvePreview = resolve;
+            });
+        },
+    });
+    const fileEntry = makeEntry({ name: "readme.md", path: "/home/stefan/readme.md" });
+    harness.ops.previewEntry(fileEntry);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const selectEl = harness.documentObject.body.querySelector("[data-sf-opens-with]");
+    const openBtn = harness.documentObject.body.querySelector("[data-sf-inspector-open]");
+    assert.ok(selectEl !== null && openBtn !== null);
+    selectEl.value = "code";
+    selectEl.dispatchEvent({ type: "change" });
+    assert.equal(openBtn.textContent.includes("Open with VS Code"), true);
+
+    // Async Tier B preview resolves -> must preserve selectEl.value === "code" and NOT attach a duplicate click listener.
+    resolvePreview({
+        animated: false,
+        coverRelativePath: null,
+        excerptLines: ["Line 1", "Line 2"],
+        height: null,
+        kind: "text",
+        metadata: [{ key: "lines", label: "Lines", value: "2" }],
+        thumbnailSupported: false,
+        title: "readme.md",
+        width: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const selectAfter = harness.documentObject.body.querySelector("[data-sf-opens-with]");
+    const openBtnAfter = harness.documentObject.body.querySelector("[data-sf-inspector-open]");
+    assert.ok(selectAfter !== null && openBtnAfter !== null);
+    assert.equal(selectAfter.value, "code", "async preview re-render must preserve chosen Open With app");
+    assert.equal(openBtnAfter.textContent.includes("Open with VS Code"), true);
+    openBtnAfter.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(
+        openCalls,
+        [{ appId: "code", path: "/home/stefan/readme.md" }],
+        "re-rendered Quick Preview openButton must invoke onOpenEntry exactly once"
+    );
+
+    // 3. Rejected inspectEntryPreview must not trigger an unhandled rejection.
+    harness.state.thumbnailService = /** @type {any} */ ({
+        bindInspectorStage() {
+            return { dispose() {} };
+        },
+        hasPreviews: true,
+        hasThumbnails: false,
+        inspectEntryPreview() {
+            return Promise.reject(new Error("preview unavailable"));
+        },
+    });
+    harness.ops.previewEntry(fileEntry);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    harness.overlays.closeAll();
 });
 

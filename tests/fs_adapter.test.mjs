@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { createMockPluginContext } from "./helpers/mock_dom.mjs";
 import { createFsAdapter } from "../ui/fs_adapter.js";
+import { resolveArchiveTargetPath } from "../ui/fs_adapter_system_codec.js";
 
 test("fs_adapter in Vault v1 fallback mode projects directories, counts items, and executes vault operations", async () => {
     const harness = createMockPluginContext({
@@ -1316,14 +1317,14 @@ test("fs_adapter System-FS bridges in-vault and vault-to-external transfers thro
     assert.deepEqual(harness.movedFiles, [{ newPath: "archive/note.md", oldPath: "docs/note.md" }]);
     assert.equal(systemCalls.length, 0, "in-vault file move must not bypass context.files");
 
-    // 2. In-vault conflict policy: fail reports already_exists, skip skips, rename allocates unique copy name.
+    // 2. In-vault conflict policy: fail reports system_fs_conflict, skip skips, rename allocates unique copy name.
     const failConflict = await adapter.copyEntries(
         [{ isDir: false, isSymlink: false, name: "existing.md", path: "/home/stefan/Vault/archive/existing.md" }],
         "/home/stefan/Vault/archive",
         { conflictPolicy: "fail" }
     );
     assert.equal(failConflict.failed.length, 1);
-    assert.equal(failConflict.failed[0].errorCode, "already_exists");
+    assert.equal(failConflict.failed[0].errorCode, "system_fs_conflict");
 
     const skipConflict = await adapter.copyEntries(
         [{ isDir: false, isSymlink: false, name: "existing.md", path: "/home/stefan/Vault/archive/existing.md" }],
@@ -1451,4 +1452,813 @@ test("fs_adapter Vault mode supports recursive folder copy via context.files.cop
     assert.equal(overwriteCopy.succeeded.length, 1);
     assert.equal(overwriteCopy.succeeded[0].destinationPath, "existing/docs");
     assert.ok(harness.deletedFolders.includes("existing/docs"));
+});
+
+test("fs_adapter_outcome_helpers normalizes conflict error codes and classifies batch outcomes", async () => {
+    const outcomeHelpers = await import("../ui/fs_adapter_outcome_helpers.js");
+    assert.equal(outcomeHelpers.normalizeTransferErrorCode("already_exists"), "system_fs_conflict");
+    assert.equal(outcomeHelpers.normalizeTransferErrorCode("target_path_exists"), "system_fs_conflict");
+    assert.equal(outcomeHelpers.normalizeTransferErrorCode("folder_already_exists"), "system_fs_conflict");
+    assert.equal(outcomeHelpers.normalizeTransferErrorCode("system_fs_conflict"), "system_fs_conflict");
+    assert.equal(outcomeHelpers.normalizeTransferErrorCode("self_target"), "self_target");
+    assert.equal(outcomeHelpers.normalizeTransferErrorCode(""), "operation_failed");
+    assert.equal(outcomeHelpers.normalizeTransferErrorCode(null), "operation_failed");
+
+    const coded = outcomeHelpers.createCodedError("Target exists", "target_path_exists");
+    assert.equal(coded.code, "target_path_exists");
+    assert.equal(outcomeHelpers.extractTransferErrorCode(coded), "system_fs_conflict");
+    assert.equal(
+        outcomeHelpers.extractTransferErrorCode({ code: "folder_already_exists" }),
+        "system_fs_conflict"
+    );
+    assert.equal(outcomeHelpers.extractTransferErrorCode(new Error("boom")), "operation_failed");
+
+    const outcomes = [];
+    const succeeded = [];
+    const skipped = [];
+    const failed = [];
+    outcomeHelpers.appendBatchOutcome(
+        { destinationPath: "/a", errorCode: null, sourcePath: "/s1", status: "ok" },
+        outcomes,
+        succeeded,
+        skipped,
+        failed
+    );
+    outcomeHelpers.appendBatchOutcome(
+        { destinationPath: null, errorCode: null, sourcePath: "/s2", status: "skipped" },
+        outcomes,
+        succeeded,
+        skipped,
+        failed
+    );
+    outcomeHelpers.appendBatchOutcome(
+        { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: "/s3", status: "error" },
+        outcomes,
+        succeeded,
+        skipped,
+        failed
+    );
+    assert.equal(outcomes.length, 3);
+    assert.equal(succeeded.length, 1);
+    assert.equal(skipped.length, 1);
+    assert.equal(failed.length, 1);
+});
+
+test("fs_adapter_vault_bridge prevents Windows/trailing-slash self-delete, blocks segment injection, normalizes conflicts, and matches Windows move casing", async () => {
+    const deletedFiles = [];
+    const deletedFolders = [];
+    const movedFiles = [];
+    let copyOverride = null;
+
+    const systemFs = {
+        async copyEntries(sourcePaths, targetDir) {
+            if (typeof copyOverride === "function") {
+                return copyOverride(sourcePaths, targetDir);
+            }
+            return sourcePaths.map((sourcePath) => ({
+                destinationPath: `${targetDir}\\out.txt`,
+                errorCode: null,
+                sourcePath,
+                status: "ok",
+            }));
+        },
+        async getCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: false,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "\\",
+                platform: "windows",
+            };
+        },
+        async listDirectory(dirPath) {
+            const normalized = dirPath.replace(/\//g, "\\").toLowerCase();
+            if (normalized === "c:\\users\\stefan\\vault\\docs") {
+                return {
+                    entries: [
+                        {
+                            isDir: false,
+                            name: "Note.md",
+                            path: "C:\\Users\\Stefan\\Vault\\docs\\Note.md",
+                            sizeBytes: 12,
+                        },
+                    ],
+                    parentPath: "C:\\Users\\Stefan\\Vault",
+                    path: "C:\\Users\\Stefan\\Vault\\docs",
+                    truncated: false,
+                };
+            }
+            if (normalized === "c:\\users\\stefan\\vault") {
+                return {
+                    entries: [
+                        {
+                            isDir: true,
+                            name: "notes",
+                            path: "C:\\Users\\Stefan\\Vault\\notes",
+                            sizeBytes: 0,
+                        },
+                    ],
+                    parentPath: "C:\\Users\\Stefan",
+                    path: "C:\\Users\\Stefan\\Vault",
+                    truncated: false,
+                };
+            }
+            return { entries: [], parentPath: "C:\\Users\\Stefan", path: dirPath, truncated: false };
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "C:\\Users\\Stefan" }];
+        },
+        async moveEntries(sourcePaths, targetDir) {
+            return sourcePaths.map((sourcePath) => ({
+                destinationPath: `${targetDir}\\moved`,
+                errorCode: null,
+                sourcePath,
+                status: "ok",
+            }));
+        },
+    };
+
+    const harness = createMockPluginContext({
+        enableVaultFilesV3: true,
+        files: [
+            { documentId: "doc-1", fileName: "Note.md", isNom: false, relativePath: "docs/Note.md", sizeBytes: 12 },
+            { documentId: "doc-2", fileName: "out.txt", isNom: false, relativePath: "docs/out.txt", sizeBytes: 5 },
+        ],
+        folders: ["docs", "notes", "target"],
+        systemFs,
+        vaultPath: "C:\\Users\\Stefan\\Vault",
+    });
+    harness.context.files.deleteVaultFile = async (rel) => {
+        deletedFiles.push(rel);
+    };
+    harness.context.files.deleteFolder = async (rel) => {
+        deletedFolders.push(rel);
+    };
+    harness.context.files.moveVaultFile = async (oldRel, newRel) => {
+        if (newRel === "target/clash.md") {
+            throw Object.assign(new Error("exists"), { code: "target_path_exists" });
+        }
+        movedFiles.push({ newRel, oldRel });
+    };
+    harness.context.files.copyFolder = async (_src, dest) => {
+        if (dest === "target/notes") {
+            throw Object.assign(new Error("folder exists"), { code: "folder_already_exists" });
+        }
+    };
+
+    const adapter = createFsAdapter(harness.context);
+    await adapter.getCapabilities();
+
+    // 1. Windows case/slash variant self-overwrite on copy & move MUST NOT delete source.
+    const winSelfCopy = await adapter.copyEntries(
+        [{ isDir: false, isSymlink: false, name: "note.md", path: "c:/Users/Stefan/Vault/docs/note.md" }],
+        "C:\\Users\\Stefan\\Vault\\docs",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(winSelfCopy.succeeded.length, 1);
+    assert.deepEqual(deletedFiles, [], "Windows case/slash self-copy overwrite must never delete source");
+
+    const winSelfMove = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "note.md", path: "c:/Users/Stefan/Vault/docs/note.md" }],
+        "C:\\Users\\Stefan\\Vault\\docs",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(winSelfMove.succeeded.length, 1);
+    assert.deepEqual(deletedFiles, [], "Windows case/slash self-move overwrite must never delete source");
+    assert.deepEqual(movedFiles, [], "case-insensitive self-move must short-circuit as no-op");
+
+    // 2. Trailing slash folder self-overwrite MUST NOT delete source folder.
+    const trailingSlashSelf = await adapter.moveEntries(
+        [{ isDir: true, isSymlink: false, name: "notes", path: "C:\\Users\\Stefan\\Vault\\notes\\" }],
+        "C:\\Users\\Stefan\\Vault",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(trailingSlashSelf.succeeded.length, 1);
+    assert.deepEqual(deletedFolders, [], "trailing-slash folder self-move must never delete source");
+
+    // 3. Segment injection in entry.name is rejected with invalid_path before touching filesApi.
+    const injected = await adapter.moveEntries(
+        [
+            { isDir: false, isSymlink: false, name: "../escape.md", path: "C:\\Users\\Stefan\\Vault\\docs\\Note.md" },
+            { isDir: false, isSymlink: false, name: "sub/evil.md", path: "C:\\Users\\Stefan\\Vault\\docs\\Note.md" },
+            { isDir: false, isSymlink: false, name: "CON", path: "C:\\Users\\Stefan\\Vault\\docs\\Note.md" },
+        ],
+        "C:\\Users\\Stefan\\Vault\\target",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(injected.succeeded.length, 0);
+    assert.equal(injected.failed.length, 3);
+    assert.equal(injected.failed[0].errorCode, "invalid_path");
+    assert.equal(injected.failed[1].errorCode, "invalid_path");
+    assert.equal(injected.failed[2].errorCode, "invalid_path");
+    assert.deepEqual(movedFiles, []);
+
+    // 4. Host target_path_exists / folder_already_exists errors normalize to system_fs_conflict.
+    const fileConflictErr = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "clash.md", path: "C:\\Users\\Stefan\\Vault\\docs\\Note.md" }],
+        "C:\\Users\\Stefan\\Vault\\target"
+    );
+    assert.equal(fileConflictErr.failed.length, 1);
+    assert.equal(fileConflictErr.failed[0].errorCode, "system_fs_conflict");
+
+    const folderConflictErr = await adapter.copyEntries(
+        [{ isDir: true, isSymlink: false, name: "notes", path: "C:\\Users\\Stefan\\Vault\\notes" }],
+        "C:\\Users\\Stefan\\Vault\\target"
+    );
+    assert.equal(folderConflictErr.failed.length, 1);
+    assert.equal(folderConflictErr.failed[0].errorCode, "system_fs_conflict");
+
+    // 5. Vault-to-external move matches source case-insensitively on Windows and fails on unmatched copy outcome.
+    copyOverride = (_sourcePaths, targetDir) => [
+        {
+            destinationPath: `${targetDir}\\out.txt`,
+            errorCode: null,
+            sourcePath: "C:/USERS/STEFAN/VAULT/DOCS/OUT.TXT",
+            status: "ok",
+        },
+    ];
+    const winExternalMove = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "out.txt", path: "c:\\Users\\Stefan\\Vault\\docs\\out.txt" }],
+        "C:\\Users\\Stefan\\External"
+    );
+    assert.equal(winExternalMove.succeeded.length, 1);
+    assert.deepEqual(deletedFiles, ["docs/out.txt"]);
+
+    copyOverride = (_sourcePaths, targetDir) => [
+        {
+            destinationPath: `${targetDir}\\ghost.txt`,
+            errorCode: null,
+            sourcePath: "C:\\Users\\Stefan\\Vault\\docs\\unmatched.txt",
+            status: "ok",
+        },
+    ];
+    const unmatchedMove = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "out.txt", path: "c:\\Users\\Stefan\\Vault\\docs\\out.txt" }],
+        "C:\\Users\\Stefan\\External"
+    );
+    assert.equal(unmatchedMove.succeeded.length, 0);
+    assert.equal(unmatchedMove.failed.length, 1);
+    assert.equal(unmatchedMove.failed[0].errorCode, "operation_failed");
+});
+
+test("fs_adapter_vault_ops prevents createRawTextFile, .nom, and 2 MiB overwrite data loss and enforces case-insensitive self_target", async () => {
+    const deletedFiles = [];
+    const createdFiles = [];
+    const existingSet = new Set(["dest/existing.txt", "dest/existing.nom", "dest/bigtarget.txt"]);
+    const exactTwoMiBPayload = Buffer.alloc(2 * 1024 * 1024, 0x61).toString("base64");
+    const overTwoMiBPayload = Buffer.alloc(2 * 1024 * 1024 + 1, 0x61).toString("base64");
+
+    const harness = createMockPluginContext({
+        fileContents: {
+            "dest/bigtarget.txt": "precious-big-target",
+            "dest/existing.nom": "NOM 1.0.0\n",
+            "dest/existing.txt": "old-text",
+            "src/exact.txt": "placeholder",
+            "src/fresh.txt": "new-text",
+            "src/note.nom": "NOM 1.0.0\n",
+            "src/oversized.txt": "placeholder",
+        },
+        files: [
+            { documentId: null, fileName: "existing.txt", isNom: false, relativePath: "dest/existing.txt", sizeBytes: 8 },
+            { documentId: "doc-keep", fileName: "existing.nom", isNom: true, relativePath: "dest/existing.nom", sizeBytes: 10 },
+            { documentId: null, fileName: "bigtarget.txt", isNom: false, relativePath: "dest/bigtarget.txt", sizeBytes: 19 },
+            { documentId: null, fileName: "fresh.txt", isNom: false, relativePath: "src/fresh.txt", sizeBytes: 8 },
+            { documentId: "doc-src", fileName: "note.nom", isNom: true, relativePath: "src/note.nom", sizeBytes: 10 },
+            { documentId: null, fileName: "exact.txt", isNom: false, relativePath: "src/exact.txt", sizeBytes: 2 * 1024 * 1024 },
+            { documentId: null, fileName: "oversized.txt", isNom: false, relativePath: "src/oversized.txt", sizeBytes: 0 },
+        ],
+        folders: ["Docs", "Docs/Sub", "dest", "src"],
+    });
+
+    // No copyVaultFile; uses createRawTextFile (which rejects if target already exists).
+    harness.context.files.createRawTextFile = async (relativePath, content) => {
+        if (existingSet.has(relativePath)) {
+            throw Object.assign(new Error("Target exists"), { code: "target_path_exists" });
+        }
+        existingSet.add(relativePath);
+        createdFiles.push({ length: content.length, relativePath });
+    };
+    harness.context.files.deleteVaultFile = async (relativePath) => {
+        deletedFiles.push(relativePath);
+        existingSet.delete(relativePath);
+    };
+    harness.context.files.moveFolder = async () => {};
+    harness.context.transport.readVaultFileBase64 = async (relativePath) => {
+        if (relativePath === "src/oversized.txt") {
+            return {
+                bytesBase64: overTwoMiBPayload,
+                fileName: "oversized.txt",
+                mimeType: "text/plain",
+                relativePath,
+                sizeBytes: 0,
+            };
+        }
+        if (relativePath === "src/exact.txt") {
+            return {
+                bytesBase64: exactTwoMiBPayload,
+                fileName: "exact.txt",
+                mimeType: "text/plain",
+                relativePath,
+                sizeBytes: 2 * 1024 * 1024,
+            };
+        }
+        const text = harness.vaultContents.get(relativePath) ?? "";
+        return {
+            bytesBase64: Buffer.from(text, "utf8").toString("base64"),
+            fileName: relativePath.split("/").pop() ?? "",
+            mimeType: "text/plain",
+            relativePath,
+            sizeBytes: Buffer.byteLength(text, "utf8"),
+        };
+    };
+
+    const adapter = createFsAdapter(harness.context);
+
+    // 1. Overwrite with createRawTextFile + deleteVaultFile deletes existing target first so createRawTextFile succeeds.
+    const rawCreateOverwrite = await adapter.copyEntries(
+        [{ isDir: false, name: "existing.txt", path: "src/fresh.txt" }],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(rawCreateOverwrite.succeeded.length, 1);
+    assert.deepEqual(deletedFiles, ["dest/existing.txt"]);
+    assert.equal(createdFiles[0].relativePath, "dest/existing.txt");
+
+    // 1b. Overwrite with createRawTextFile + saveRawTextFile (no deleteVaultFile) overwrites in-place via saveRawTextFile.
+    const savedInPlace = [];
+    const v1Harness = createMockPluginContext({
+        fileContents: { "dest/note.md": "old-v1", "src/note.md": "new-v1" },
+        files: [
+            { documentId: null, fileName: "note.md", isNom: false, relativePath: "src/note.md", sizeBytes: 6 },
+            { documentId: null, fileName: "note.md", isNom: false, relativePath: "dest/note.md", sizeBytes: 6 },
+        ],
+        folders: ["src", "dest"],
+    });
+    v1Harness.context.files.createRawTextFile = async () => {
+        throw Object.assign(new Error("Target exists"), { code: "target_path_exists" });
+    };
+    const origV1Save = v1Harness.context.transport.saveRawTextFile;
+    v1Harness.context.transport.saveRawTextFile = async (relativePath, content) => {
+        savedInPlace.push({ content, relativePath });
+        return origV1Save(relativePath, content);
+    };
+    const v1Adapter = createFsAdapter(v1Harness.context);
+    const v1Overwrite = await v1Adapter.copyEntries(
+        [{ isDir: false, name: "note.md", path: "src/note.md" }],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(v1Overwrite.succeeded.length, 1);
+    assert.deepEqual(savedInPlace, [{ content: "new-v1", relativePath: "dest/note.md" }]);
+
+    // 2. .nom destination pre-check fails BEFORE deleting existing .nom target.
+    deletedFiles.length = 0;
+    const nomOverwrite = await adapter.copyEntries(
+        [{ documentId: "doc-src", isDir: false, name: "existing.nom", path: "src/note.nom" }],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(nomOverwrite.succeeded.length, 0);
+    assert.equal(nomOverwrite.failed.length, 1);
+    assert.deepEqual(deletedFiles, [], ".nom text-copy fallback must fail before deleting existing target");
+    assert.deepEqual(harness.deletedDocuments, [], ".nom text-copy fallback must not delete existing document");
+
+    // 3. > 2 MiB Base64 payload fails BEFORE decoding via atob and BEFORE deleting existing target.
+    let atobCalledForOversized = false;
+    const originalAtob = globalThis.atob;
+    globalThis.atob = (input) => {
+        if (input === overTwoMiBPayload) {
+            atobCalledForOversized = true;
+        }
+        return originalAtob(input);
+    };
+    try {
+        const oversizedOverwrite = await adapter.copyEntries(
+            [{ isDir: false, name: "bigtarget.txt", path: "src/oversized.txt" }],
+            "dest",
+            { conflictPolicy: "overwrite" }
+        );
+        assert.equal(oversizedOverwrite.succeeded.length, 0);
+        assert.equal(oversizedOverwrite.failed.length, 1);
+        assert.equal(atobCalledForOversized, false, "oversized Base64 payload must be rejected before atob()");
+        assert.deepEqual(deletedFiles, [], "oversized text copy must fail before deleting existing target");
+
+        // Exact 2 MiB text file succeeds.
+        const exactOverwrite = await adapter.copyEntries(
+            [{ isDir: false, name: "bigtarget.txt", path: "src/exact.txt", sizeBytes: 2 * 1024 * 1024 }],
+            "dest",
+            { conflictPolicy: "overwrite" }
+        );
+        assert.equal(exactOverwrite.succeeded.length, 1);
+        assert.equal(createdFiles.at(-1).length, 2 * 1024 * 1024);
+    } finally {
+        globalThis.atob = originalAtob;
+    }
+
+    // 4. Case-insensitive self_target guard in moveVaultEntryWithPolicy.
+    const selfMoveSameCaseDiff = await adapter.moveEntries(
+        [{ isDir: true, name: "Docs", path: "Docs" }],
+        "docs",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(selfMoveSameCaseDiff.failed.length, 1);
+    assert.equal(selfMoveSameCaseDiff.failed[0].errorCode, "self_target");
+
+    const selfMoveDescendantCaseDiff = await adapter.moveEntries(
+        [{ isDir: true, name: "Docs", path: "Docs" }],
+        "docs/sub",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(selfMoveDescendantCaseDiff.failed.length, 1);
+    assert.equal(selfMoveDescendantCaseDiff.failed[0].errorCode, "self_target");
+});
+
+test("fs_adapter System-FS hardens archive targets, rejects tilde entries in codec, and expands tilde before Vault bridge", async () => {
+    const systemCalls = [];
+    const mockSystemFs = {
+        async compressEntries(paths, archivePath, options) {
+            systemCalls.push({ archivePath, op: "compress", options, paths });
+        },
+        async copyEntries(sourcePaths, targetDir, options) {
+            systemCalls.push({ op: "copy", options, sourcePaths, targetDir });
+            return sourcePaths.map((sourcePath) => ({
+                destinationPath: `${targetDir}/${sourcePath.split("/").pop()}`,
+                errorCode: null,
+                sourcePath,
+                status: "ok",
+            }));
+        },
+        async getCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: true,
+                canOpenTerminal: false,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            return {
+                entries: [
+                    { isDir: false, name: "tilde-bad.txt", path: "~/tilde-bad.txt", sizeBytes: 1 },
+                    { isDir: false, name: "tilde-root", path: "~", sizeBytes: 0 },
+                    { isDir: false, name: "tilde-win.txt", path: "~\\tilde-win.txt", sizeBytes: 1 },
+                    { isDir: false, name: "safe.txt", path: `${dirPath}/safe.txt`, sizeBytes: 2 },
+                ],
+                parentPath: "/home/stefan",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+        async listPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+        },
+        async moveEntries(sourcePaths, targetDir, options) {
+            systemCalls.push({ op: "move", options, sourcePaths, targetDir });
+            return sourcePaths.map((sourcePath) => ({
+                destinationPath: `${targetDir}/${sourcePath.split("/").pop()}`,
+                errorCode: null,
+                sourcePath,
+                status: "ok",
+            }));
+        },
+    };
+
+    const harness = createMockPluginContext({
+        enableVaultFilesV3: true,
+        files: [
+            { documentId: "doc-1", fileName: "note.md", isNom: false, relativePath: "docs/note.md", sizeBytes: 5 },
+        ],
+        folders: ["archive", "docs"],
+        systemFs: mockSystemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+
+    const adapter = createFsAdapter(harness.context);
+    await adapter.getCapabilities();
+
+    // 1. normalizeSystemEntry rejects tilde shorthand paths in directory listings.
+    const listed = await adapter.listDirectory("/home/stefan/Work");
+    assert.deepEqual(
+        listed.entries.map((entry) => entry.name),
+        ["safe.txt"]
+    );
+
+    // 2. resolveArchiveTargetPath never allows absolute archiveName to override explicit parentDir.
+    const sample = [{ isDir: false, name: "safe.txt", path: "/home/stefan/Work/safe.txt" }];
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "/etc/evil.zip", "/home/stefan/Work"),
+        /valid archive filename/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "~/evil.zip", "/home/stefan/Work"),
+        /valid archive filename/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "C:\\evil.zip", "/home/stefan/Work"),
+        /valid archive filename/
+    );
+
+    // Omitted parentDir permits validated absolute paths only if non-root, no trailing separator, safe basename.
+    await assert.rejects(() => adapter.compressEntries(sample, "/", undefined), /valid archive filename/);
+    await assert.rejects(() => adapter.compressEntries(sample, "C:\\", undefined), /valid archive filename/);
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "/home/stefan/Work/out.zip/", undefined),
+        /valid archive filename/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "/home/stefan/Work/CON", undefined),
+        /valid archive filename/
+    );
+    await adapter.compressEntries(sample, "~/Work/ok.zip", undefined);
+    assert.equal(systemCalls[0].archivePath, "/home/stefan/Work/ok.zip");
+
+    // 3. Tilde-prefixed vault entries expand before Vault bridge, and non-vault siblings pass expanded paths to systemFs.
+    const tildeCopy = await adapter.copyEntries(
+        [
+            { isDir: false, isSymlink: false, name: "note.md", path: "~/Vault/docs/note.md" },
+            { isDir: false, isSymlink: false, name: "ext.txt", path: "~/External/ext.txt" },
+        ],
+        "~/Vault/archive"
+    );
+    assert.equal(tildeCopy.succeeded.length, 2);
+    assert.deepEqual(harness.copiedVaultFiles, [
+        { destinationPath: "archive/note.md", sourcePath: "docs/note.md" },
+    ]);
+    const copyCall = systemCalls.find((call) => call.op === "copy");
+    assert.deepEqual(copyCall.sourcePaths, ["/home/stefan/External/ext.txt"]);
+
+    const tildeMove = await adapter.moveEntries(
+        [{ isDir: false, isSymlink: false, name: "note.md", path: "~/Vault/docs/note.md" }],
+        "~/Vault/archive"
+    );
+    assert.equal(tildeMove.succeeded.length, 1);
+    assert.deepEqual(harness.movedFiles, [{ newPath: "archive/note.md", oldPath: "docs/note.md" }]);
+});
+
+test("fs_adapter_vault tracks vault epoch across recents and in-flight projections, awaits pruneRecentPath, and checks openEntry return value", async () => {
+    let vaultEpoch = 1;
+    let snapshotResult = { files: [], folders: [], vaultPath: "/vault-one" };
+    let rejectSnapshot = false;
+    let openVaultReturn = false;
+    let listCallCount = 0;
+    /** @type {Array<(files: Array<unknown>) => void>} */
+    const listResolvers = [];
+
+    const context = {
+        files: {
+            async deleteVaultFile() {},
+            async moveVaultFile() {
+                return {};
+            },
+            async renameFolder() {
+                return { folders: [] };
+            },
+        },
+        shell: {
+            async getPlatformCapabilities() {
+                return { externalOpenSupported: true, os: "linux" };
+            },
+            getVaultEpoch() {
+                return vaultEpoch;
+            },
+            async getVaultSnapshot() {
+                if (rejectSnapshot) {
+                    throw new Error("snapshot unavailable");
+                }
+                return snapshotResult;
+            },
+            async openVaultFile() {
+                return openVaultReturn;
+            },
+        },
+        transport: {
+            async call() {
+                return null;
+            },
+            kind: "plugin-bridge/1",
+            async listFolders() {
+                return [];
+            },
+            listVaultFiles() {
+                listCallCount += 1;
+                return new Promise((resolve) => {
+                    listResolvers.push(resolve);
+                });
+            },
+        },
+    };
+
+    const adapter = createFsAdapter(context);
+    const entry = { documentId: null, isDir: false, name: "a.md", path: "a.md" };
+
+    // 1. openEntry must not record recent when shell.openVaultFile returns false.
+    openVaultReturn = false;
+    await adapter.openEntry(entry);
+    assert.equal((await adapter.listRecents()).length, 0, "openVaultFile returning false must not record recent");
+
+    openVaultReturn = true;
+    await adapter.openEntry(entry);
+    assert.equal((await adapter.listRecents()).length, 1);
+
+    // 2. pruneRecentPath awaits async getVaultSnapshot and removes the pruned entry.
+    await adapter.deletePermanently([entry]);
+    assert.equal((await adapter.listRecents()).length, 0);
+
+    // 3. Re-record in vault 1, then close vault (snapshot null / empty vaultPath or epoch change): recents must NOT leak.
+    await adapter.openEntry(entry);
+    assert.equal((await adapter.listRecents()).length, 1);
+
+    vaultEpoch = 2;
+    snapshotResult = null;
+    assert.equal((await adapter.listRecents()).length, 0, "closed vault (null snapshot) must not leak previous vault recents");
+
+    // Epoch advance + transient snapshot rejection must not fall back to stale vault 1 path.
+    vaultEpoch = 3;
+    rejectSnapshot = true;
+    assert.equal((await adapter.listRecents()).length, 0, "epoch advance with snapshot error must invalidate stale vault path");
+
+    // Restore epoch 1 vault to confirm recents are still intact for vault 1 when reopened.
+    rejectSnapshot = false;
+    vaultEpoch = 4;
+    snapshotResult = { files: [], folders: [], vaultPath: "/vault-one" };
+    assert.equal((await adapter.listRecents()).length, 1);
+
+    // 4. Mid-flight epoch advance in loadVaultProjection replaces stale in-flight snapshot promise.
+    vaultEpoch = 10;
+    const firstListPromise = adapter.listDirectory("");
+    assert.equal(listCallCount, 1);
+
+    vaultEpoch = 11;
+    const secondListPromise = adapter.listDirectory("");
+    assert.equal(listCallCount, 2, "epoch change mid-flight must bypass stale pending snapshot promise");
+
+    // Resolve the second (newer) call first, then the first (older) call, ensuring no clobbering.
+    listResolvers[1]([
+        { documentId: null, fileName: "new-vault.md", isNom: false, relativePath: "new-vault.md", sizeBytes: 5 },
+    ]);
+    const secondListing = await secondListPromise;
+    assert.deepEqual(
+        secondListing.entries.map((item) => item.name),
+        ["new-vault.md"]
+    );
+
+    listResolvers[0]([
+        { documentId: null, fileName: "old-vault.md", isNom: false, relativePath: "old-vault.md", sizeBytes: 5 },
+    ]);
+    const firstListing = await firstListPromise;
+    assert.deepEqual(
+        firstListing.entries.map((item) => item.name),
+        ["old-vault.md"]
+    );
+});
+
+test("Step 5 hardening: resolveArchiveTargetPath rejects ~/ home target, vault bridge guards self-copy without sibling index, and overwrite prunes deleted target cache", async () => {
+    // 1. Archive target rejects "~/", "~\\", "~//", and "~/ " instead of targeting home directory itself.
+    for (const badTilde of ["~/", "~\\", "~//", "~/ "]) {
+        assert.throws(
+            () => resolveArchiveTargetPath(badTilde, undefined, "/home/stefan", "/"),
+            /valid archive filename/,
+            `must reject ${JSON.stringify(badTilde)}`
+        );
+    }
+
+    // 2. Vault bridge copy overwrite onto itself returns ok without invoking copyVaultFile even when listDirectory fails.
+    const bridgeCopyCalls = [];
+    const bridgeDeleteCalls = [];
+    const bridgeHarness = createMockPluginContext({
+        vaultPath: "/home/stefan/Vault",
+    });
+    bridgeHarness.context.files.copyVaultFile = async (src, dst) => {
+        bridgeCopyCalls.push({ dst, src });
+        if (src === "docs/fail.md") {
+            throw new Error("simulated copy failure");
+        }
+    };
+    bridgeHarness.context.files.deleteVaultFile = async (rel) => {
+        bridgeDeleteCalls.push(rel);
+        if (bridgeDeleteCalls.filter((item) => item === rel).length > 1) {
+            throw Object.assign(new Error("already deleted"), { code: "not_found" });
+        }
+    };
+    let listShouldFail = true;
+    const bridgeAdapter = createFsAdapter({
+        ...bridgeHarness.context,
+        systemFs: {
+            async copyEntries() {
+                return [];
+            },
+            async getCapabilities() {
+                return {
+                    canChmod: false,
+                    canCompress: false,
+                    canOpenTerminal: false,
+                    canOpenWith: false,
+                    canRead: true,
+                    canRecents: false,
+                    canTrash: false,
+                    canWatch: false,
+                    canWrite: true,
+                    pathSeparator: "/",
+                    platform: "linux",
+                };
+            },
+            async listDirectory() {
+                if (listShouldFail) {
+                    throw new Error("list unavailable");
+                }
+                return {
+                    entries: [
+                        {
+                            childCount: null,
+                            createdAtMs: null,
+                            extension: ".md",
+                            isDir: false,
+                            isExecutable: false,
+                            isHidden: false,
+                            isReadonly: false,
+                            isSymlink: false,
+                            mimeType: "text/markdown",
+                            modifiedAtMs: null,
+                            name: "target.md",
+                            path: "/home/stefan/Vault/dest/target.md",
+                            permissionsText: null,
+                            sizeBytes: 4,
+                            symlinkTarget: null,
+                        },
+                    ],
+                    parentPath: "/home/stefan/Vault",
+                    path: "/home/stefan/Vault/dest",
+                    truncated: false,
+                };
+            },
+        },
+    });
+    const selfCopyResult = await bridgeAdapter.copyEntries(
+        [{ isDir: false, name: "note.md", path: "/home/stefan/Vault/docs/note.md" }],
+        "/home/stefan/Vault/docs",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(selfCopyResult.succeeded.length, 1);
+    assert.equal(bridgeCopyCalls.length, 0, "self-copy overwrite must not invoke copyVaultFile when sibling index is empty");
+
+    // 3. Vault bridge overwrite removes deleted target from sibling index immediately so a second batch entry does not re-delete it.
+    listShouldFail = false;
+    const batchOverwrite = await bridgeAdapter.copyEntries(
+        [
+            { isDir: false, name: "target.md", path: "/home/stefan/Vault/docs/fail.md" },
+            { isDir: false, name: "target.md", path: "/home/stefan/Vault/docs/ok.md" },
+        ],
+        "/home/stefan/Vault/dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(batchOverwrite.failed.length, 1);
+    assert.equal(batchOverwrite.succeeded.length, 1, "second entry must succeed without deleting already-deleted target");
+    assert.deepEqual(bridgeDeleteCalls, ["dest/target.md"]);
+
+    // 4. Vault fallback ops overwrite also removes deleted target from targetByLowerName/targetSiblings immediately.
+    const opsDeletes = [];
+    const opsHarness = createMockPluginContext({
+        files: [
+            { documentId: null, fileName: "fail.md", isNom: false, relativePath: "src/fail.md", sizeBytes: 4 },
+            { documentId: null, fileName: "ok.md", isNom: false, relativePath: "src/ok.md", sizeBytes: 4 },
+            { documentId: null, fileName: "target.md", isNom: false, relativePath: "dest/target.md", sizeBytes: 4 },
+        ],
+        folders: ["src", "dest"],
+    });
+    opsHarness.context.files.copyVaultFile = async (src) => {
+        if (src === "src/fail.md") {
+            throw new Error("simulated vault copy failure");
+        }
+    };
+    opsHarness.context.files.deleteVaultFile = async (rel) => {
+        opsDeletes.push(rel);
+        if (opsDeletes.filter((item) => item === rel).length > 1) {
+            throw Object.assign(new Error("already deleted"), { code: "not_found" });
+        }
+    };
+    const opsAdapter = createFsAdapter(opsHarness.context);
+    const opsBatch = await opsAdapter.copyEntries(
+        [
+            { isDir: false, name: "target.md", path: "src/fail.md" },
+            { isDir: false, name: "target.md", path: "src/ok.md" },
+        ],
+        "dest",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(opsBatch.failed.length, 1);
+    assert.equal(opsBatch.succeeded.length, 1, "vault ops second entry must succeed without re-deleting target");
+    assert.deepEqual(opsDeletes, ["dest/target.md"]);
 });

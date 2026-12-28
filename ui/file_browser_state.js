@@ -86,7 +86,6 @@ export function cloneLocationSnapshot(location) {
 export function createExplorerNavigationOptions() {
     return {
         cloneLocationData: cloneExplorerLocationData,
-        cloneViewState: (viewState) => cloneExplorerViewState(viewState),
         createViewState: () => createExplorerViewState(),
         defaultTitle: "Files",
         onNavigate: resetExplorerViewOnNavigate,

@@ -8,7 +8,7 @@ description: Runs the Stratomicon Files release workflow: Git and gh pre-flight,
 Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the explicit instruction to execute the release commit, annotated tag, push, and GitHub Release workflow once all gates pass. Never bypass verification gates.
 
 ## 1. Pre-Flight
-1. **Normalize Version & Tag:** Strip any leading `v` -> `<VERSION>` (`^\d+\.\d+\.\d+$`; tags omit `v`, e.g. `0.1.0`). Abort and ask for `X.Y.Z` if invalid.
+1. **Normalize Version & Tag:** Strip any leading `v` -> `<VERSION>` (`^\d+\.\d+\.\d+$`; tags omit `v`, e.g. `0.10.0`). Abort and ask for `X.Y.Z` if invalid.
 2. **Git Branch & Tree:** Confirm `git rev-parse --is-inside-work-tree`, confirm `git branch --show-current` is `main` (or the target release branch), and verify `git status --porcelain` is empty; abort if dirty.
 3. **Verify `gh` CLI & Remote:** Verify `git remote get-url origin`, run `gh auth status`, and resolve `REPO` via `gh repo view --json nameWithOwner --jq .nameWithOwner`. Abort if `origin` or `gh` auth is missing.
 4. **Check Conflicting Tags & Releases:** Abort if any of these return a match:
@@ -18,10 +18,9 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
 5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the repository (`update-documentation`). Run `./scripts/verify.sh`; abort on failure.
 
 ## 2. Version Alignment
-1. `plugin.nom`: set `version <VERSION>`.
-2. `rulesets/config.nom`: set `version <VERSION>`.
-3. `tests/package_parity.test.mjs`: align expected manifest version and `dist/plugins/stratomicon-files-<VERSION>.nomp` path.
-4. `README.md`, `AGENTS.md`, and `docs/` (`docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`): align version references where applicable.
+1. Preview via `python3 -B scripts/bump-versions.py --set <VERSION>` (or `python -B` on Windows), then run `python3 -B scripts/bump-versions.py --set <VERSION> --apply` to update `plugin.nom` (`version <VERSION>`) and all tracked version mirrors (`README.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`, `docs/specs/stratomicon-host-api-extensions.md`, `tests/package_parity.test.mjs`) deterministically.
+2. Keep `rulesets/config.nom` at its independent `STRAT-RULESET 0.5.0` schema version (`0.1.0`) unless the configuration schema itself changed.
+3. Run `python3 -B scripts/check-rules.py` to confirm zero version-mirror drift before proceeding.
 
 ## 3. Changelog (`CHANGELOG.md`, Optional)
 Never create `CHANGELOG.md` unless explicitly requested by the user.
@@ -30,7 +29,7 @@ Never create `CHANGELOG.md` unless explicitly requested by the user.
 
 ## 4. Post-Bump Verification, Commit, Tag & Push
 1. Re-run `./scripts/verify.sh` (which builds the deterministic `dist/plugins/stratomicon-files-<VERSION>.nomp` archive and verifies rules, tests, and `tsc`; abort and fix or roll back on failure).
-2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `wasm/target/`, `__pycache__/`, `*.py[cod]`, `Cargo.lock`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
+2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
 3. Commit, create an annotated tag (no `v`), verify clean `git status --porcelain`, and push:
    ```bash
    git commit -m "Release <VERSION>"

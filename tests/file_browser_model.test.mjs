@@ -36,6 +36,8 @@ import {
     isSafeSystemPath,
     isSafeVaultRelativePath,
     isSameOrDescendantPath,
+    isStrictAbsoluteSystemPath,
+    isTildeShorthand,
     isWithinScalarLimit,
     joinDirectoryPath,
     matchesSearchFilter,
@@ -63,6 +65,8 @@ import {
     VALID_SORT_FIELDS,
     VALID_VIEW_MODES,
 } from "../ui/file_browser_model.js";
+import * as pathSecurityModule from "../ui/file_browser_path_security.js";
+import * as pathsModule from "../ui/file_browser_paths.js";
 import * as sortModule from "../ui/file_browser_sort.js";
 import {
     createInitialExplorerState,
@@ -71,6 +75,7 @@ import {
     getVisibleRowIds,
     indexVisibleRows,
 } from "../ui/file_browser_state.js";
+import { EMPTY_STRING_SET } from "../ui/file_browser_ui_helpers.js";
 import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "../ui/file_icons.js";
 
 test("path validators block traversal, control/BiDi characters, encoded slashes, and .stratomicon", () => {
@@ -1503,4 +1508,104 @@ test("resolveWindowShellHeaderMeta derives current folder title and disambiguati
     );
     assert.equal(deepMeta.title, "stratomicon-files");
     assert.equal(deepMeta.subtitle?.length, 128);
+});
+
+test("path security split, surrogate-safe control stripping, vault segment byte limit, copy overflow sanitization, immutable EMPTY_STRING_SET, and dead icon cleanup", () => {
+    // Layer-0 path security module exports and re-export identity across paths and model modules.
+    assert.equal(pathSecurityModule.MAX_SEGMENT_BYTES, 255);
+    assert.equal(typeof pathSecurityModule.exceedsUtf8ByteLimit, "function");
+    assert.equal(pathSecurityModule.exceedsUtf8ByteLimit("a".repeat(255), 255), false);
+    assert.equal(pathSecurityModule.exceedsUtf8ByteLimit("a".repeat(256), 255), true);
+    assert.equal(pathsModule.isSafeSystemPath, pathSecurityModule.isSafeSystemPath);
+    assert.equal(pathsModule.isSafeVaultRelativePath, pathSecurityModule.isSafeVaultRelativePath);
+    assert.equal(pathsModule.isSafeSingleSegment, pathSecurityModule.isSafeSingleSegment);
+    assert.equal(pathsModule.isStrictAbsoluteSystemPath, pathSecurityModule.isStrictAbsoluteSystemPath);
+    assert.equal(pathsModule.isTildeShorthand, pathSecurityModule.isTildeShorthand);
+    assert.equal(pathsModule.stripControlCharacters, pathSecurityModule.stripControlCharacters);
+    assert.equal(isStrictAbsoluteSystemPath, pathSecurityModule.isStrictAbsoluteSystemPath);
+    assert.equal(isTildeShorthand, pathSecurityModule.isTildeShorthand);
+    assert.equal(typeof pathsModule.stripTrailingSeparatorsPreservingRoot, "function");
+    assert.equal(typeof pathsModule.stripCaseInsensitivePrefix, "function");
+    assert.equal(pathsModule.NATURAL_NAME_COLLATOR instanceof Intl.Collator, true);
+
+    // isTildeShorthand and isStrictAbsoluteSystemPath semantics.
+    assert.equal(isTildeShorthand("~"), true);
+    assert.equal(isTildeShorthand("~/Work"), true);
+    assert.equal(isTildeShorthand("~\\Work"), true);
+    assert.equal(isTildeShorthand("~alice"), false);
+    assert.equal(isTildeShorthand("/home/alice"), false);
+    assert.equal(isTildeShorthand(null), false);
+
+    assert.equal(isStrictAbsoluteSystemPath("/home/alice"), true);
+    assert.equal(isStrictAbsoluteSystemPath("/"), true);
+    assert.equal(isStrictAbsoluteSystemPath("C:\\Users\\Alice"), true);
+    assert.equal(isStrictAbsoluteSystemPath("D:/Projects"), true);
+    assert.equal(isStrictAbsoluteSystemPath("~"), false);
+    assert.equal(isStrictAbsoluteSystemPath("~/Work"), false);
+    assert.equal(isStrictAbsoluteSystemPath("~\\Work"), false);
+    assert.equal(isStrictAbsoluteSystemPath("//server/share"), false);
+    assert.equal(isStrictAbsoluteSystemPath("relative/path"), false);
+
+    // stripControlCharacters preserves UTF-16 surrogate pairs without emitting lone surrogates at maxLength.
+    assert.equal(stripControlCharacters("a\u{1F600}b", 2), "a");
+    assert.equal(stripControlCharacters("a\u{1F600}b", 3), "a\u{1F600}");
+    assert.equal(stripControlCharacters("\u{1F600}", 1), "");
+    assert.equal(stripControlCharacters("\u{1F600}", 2), "\u{1F600}");
+    assert.equal(stripControlCharacters("\x00\u{1F600}\u202Eb", 2), "\u{1F600}");
+    assert.equal(stripControlCharacters("\u{1F600}\u{1F525}", 3), "\u{1F600}");
+    assert.equal(isWithinScalarLimit(stripControlCharacters("a\u{1F600}b", 2), 2), true);
+
+    // areVaultSegmentsSafe enforces 255-byte MAX_SEGMENT_BYTES per segment while allowing 256-byte multi-segment paths.
+    assert.equal(isSafeVaultRelativePath("a".repeat(255)), true);
+    assert.equal(isSafeVaultRelativePath("a".repeat(256)), false);
+    assert.equal(isSafeVaultRelativePath(`${"a".repeat(200)}/${"b".repeat(55)}`), true);
+    assert.equal(isSafeVaultRelativePath("\u20AC".repeat(85)), true);
+    assert.equal(isSafeVaultRelativePath(`${"\u20AC".repeat(85)}a`), false);
+
+    // buildBoundedCopyCandidate overflow branch strips trailing dots/spaces and bare "." to guarantee isSafeSingleSegment.
+    const encoder = new TextEncoder();
+    const trailingSpaceOverflow = buildUniqueCopyName(`a.${"e".repeat(249)} x`, []);
+    assert.equal(trailingSpaceOverflow, `copy.${"e".repeat(249)}`);
+    assert.equal(encoder.encode(trailingSpaceOverflow).length <= 255, true);
+    assert.equal(isSafeSingleSegment(trailingSpaceOverflow), true);
+    assert.equal(trailingSpaceOverflow.endsWith(" "), false);
+
+    const allSpacesOverflow = buildUniqueCopyName(`a.${" ".repeat(251)}x`, []);
+    assert.equal(allSpacesOverflow, "copy");
+    assert.equal(isSafeSingleSegment(allSpacesOverflow), true);
+
+    const allSpacesOverflowSecond = buildUniqueCopyName(`a.${" ".repeat(251)}x`, ["copy"]);
+    assert.equal(allSpacesOverflowSecond, "copy 2");
+    assert.equal(isSafeSingleSegment(allSpacesOverflowSecond), true);
+
+    // EMPTY_STRING_SET is a genuinely immutable Set instance.
+    assert.equal(EMPTY_STRING_SET instanceof Set, true);
+    assert.equal(Object.isFrozen(EMPTY_STRING_SET), true);
+    assert.equal(EMPTY_STRING_SET.size, 0);
+    assert.equal(EMPTY_STRING_SET.has("a"), false);
+    assert.deepEqual([...EMPTY_STRING_SET], []);
+    assert.throws(
+        () => /** @type {Set<string>} */ (EMPTY_STRING_SET).add("a"),
+        { message: "EMPTY_STRING_SET is immutable.", name: "TypeError" }
+    );
+    assert.throws(
+        () => /** @type {Set<string>} */ (EMPTY_STRING_SET).delete("a"),
+        { message: "EMPTY_STRING_SET is immutable.", name: "TypeError" }
+    );
+    assert.throws(
+        () => /** @type {Set<string>} */ (EMPTY_STRING_SET).clear(),
+        { message: "EMPTY_STRING_SET is immutable.", name: "TypeError" }
+    );
+    assert.equal(EMPTY_STRING_SET.size, 0);
+    assert.equal(EMPTY_STRING_SET.has("a"), false);
+
+    // Dead "split" and "split-vertical" icons are removed from UI_ICON_SHAPES and fall back to "file".
+    const doc = new MockDocument();
+    const uiDom = STRATOMICON_UI.dom;
+    const splitIcon = createUiIcon(doc, uiDom, "split");
+    const splitVerticalIcon = createUiIcon(doc, uiDom, "split-vertical");
+    assert.equal(splitIcon.querySelectorAll("rect").length, 0);
+    assert.equal(splitIcon.querySelectorAll("path").length, 1);
+    assert.equal(splitVerticalIcon.querySelectorAll("rect").length, 0);
+    assert.equal(splitVerticalIcon.querySelectorAll("path").length, 1);
 });

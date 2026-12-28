@@ -2,121 +2,44 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Unified host-brokered Shell clipboard (`STRAT-PLUGIN-025`) controller and pure payload
- * builders for `stratomicon-files`: cross-window Copy/Cut/Paste, `app-docs` dual representations,
- * native OS file-list paste, sibling-window `.sf-item-cut` dimming, and legacy fallback.
+ * Unified host-brokered Shell clipboard (`STRAT-PLUGIN-025`) controller for `stratomicon-files`:
+ * cross-window Copy/Cut/Paste, `windowShell.registerClipboardTarget` staging, sibling-window
+ * `.sf-item-cut` dimming, and legacy local fallback.
  */
 
+import { formatPluginError, getLocationPath, PLUGIN_ID } from "./file_browser_model.js";
 import {
-    extractBasename,
-    formatPluginError,
-    getLocationPath,
-    isSafeSystemPath,
-    isSafeVaultRelativePath,
-    normalizePathCompareKey,
-    PLUGIN_ID,
-    resolveSystemPathFromVaultRelativePath,
-    resolveVaultRelativePathFromSystemPath,
-} from "./file_browser_model.js";
-import { buildStubEntry } from "./file_browser_transfer.js";
+    buildClipboardWriteSpec,
+    canPasteFromClipboardInfo,
+    CLIPBOARD_MIME_NOM_ENTITIES,
+    CLIPBOARD_MIME_TEXT,
+    resolveClipboardCapabilities,
+    resolveClipboardPayloadEntries,
+    sanitizeSiblingCutPaths,
+    supportsFolderCopy,
+    TRANSFER_MIME_SYSTEM_FS,
+    TRANSFER_MIME_VAULT_FILES,
+} from "./file_browser_transfer_codec.js";
 
-export const CLIPBOARD_TYPE_NOM_ENTITIES = "stratomicon/nom-entities";
-export const CLIPBOARD_TYPE_SYSTEM_FS = "stratomicon/system-fs-entries";
-export const CLIPBOARD_TYPE_TEXT = "text/plain";
-export const CLIPBOARD_TYPE_VAULT_FILES = "stratomicon/vault-files";
-
-const MAX_CLIPBOARD_ENTRIES = 256;
-const MAX_CLIPBOARD_TEXT_CHARS = 262_144;
-const MAX_SAME_PLUGIN_META_BYTES = 24_000;
-const MAX_STAT_CONCURRENCY = 8;
+const PENDING_TARGET_WRITE_TTL_MS = 5000;
 const REJECTED_PASTE_RESULT = Object.freeze({
     accepted: false,
     consumeCut: false,
     effect: /** @type {"none"} */ ("none"),
     message: null,
 });
-const UTF8_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
-/**
- * Builds a validated `ClipboardWriteSpec` and filtered entry list for `entries` and `effect`.
- * Offers both `stratomicon/system-fs-entries` and `stratomicon/vault-files` when all Desktop
- * System-FS entries are regular non-symlink paths inside `state.activeVaultPath` so `app-docs`
- * accepts them for file operations and `Paste as` actions.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
- * @param {ClipboardEffect} effect Clipboard effect (`"copy"` or `"cut"`).
- * @returns {{ entries: Array<import("./fs_adapter.js").ExplorerEntry>, spec: ClipboardWriteSpec } | null}
- */
-export function buildClipboardWriteSpec(state, entries, effect) {
-    const cleanEntries = filterEntriesForEffect(entries, state.capabilities, effect);
-    if (cleanEntries.length === 0) {
-        return null;
-    }
-    const mode = state.capabilities.mode;
-    const { dataByType, types } =
-        mode === "system"
-            ? buildSystemClipboardPayloads(state, cleanEntries)
-            : buildVaultClipboardPayloads(cleanEntries);
-    if (types.length === 0) {
-        return null;
-    }
-    const plainText = joinBoundedPlainTextPaths(cleanEntries);
-    if (plainText.length > 0) {
-        dataByType[CLIPBOARD_TYPE_TEXT] = plainText;
-        types.push(CLIPBOARD_TYPE_TEXT);
-    }
-    const allDirs = cleanEntries.every((entry) => entry.isDir);
-    const hasFolders = cleanEntries.some((entry) => entry.isDir);
-    /** @type {ClipboardWriteSpec} */
-    const spec = {
-        dataByType,
-        effect,
-        hints: { hasFolders, mode },
-        preview: {
-            count: cleanEntries.length,
-            icon: allDirs ? "folder" : cleanEntries.length === 1 ? "file" : "files",
-            label: cleanEntries.length === 1 ? cleanEntries[0].name : `${cleanEntries.length} items`,
-        },
-        samePluginMeta: buildBoundedSamePluginMeta(cleanEntries, mode),
-        types,
-    };
-    return { entries: cleanEntries, spec };
-}
+export const CLIPBOARD_TYPE_NOM_ENTITIES = CLIPBOARD_MIME_NOM_ENTITIES;
+export const CLIPBOARD_TYPE_SYSTEM_FS = TRANSFER_MIME_SYSTEM_FS;
+export const CLIPBOARD_TYPE_TEXT = CLIPBOARD_MIME_TEXT;
+export const CLIPBOARD_TYPE_VAULT_FILES = TRANSFER_MIME_VAULT_FILES;
 
-/**
- * Synchronously checks whether a metadata-only `ClipboardInfo` snapshot can be pasted into `state`.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Readonly<ClipboardInfo> | null | undefined} info Active host clipboard info.
- * @returns {boolean}
- */
-export function canPasteFromClipboardInfo(state, info) {
-    if (!info || !info.hasContent || !Array.isArray(info.types) || info.types.length === 0) {
-        return false;
-    }
-    const capabilities = state.capabilities;
-    const isCut = info.effect === "cut";
-    const hasFolders = Boolean(info.hints?.hasFolders || info.hints?.hasDirectories);
-    if (capabilities.mode === "system") {
-        const hasSystemEntries = info.types.includes(CLIPBOARD_TYPE_SYSTEM_FS);
-        const hasBridgeableVaultEntries =
-            info.types.includes(CLIPBOARD_TYPE_VAULT_FILES) &&
-            typeof state.activeVaultPath === "string" &&
-            state.activeVaultPath.length > 0;
-        if (!hasSystemEntries && !hasBridgeableVaultEntries) {
-            return false;
-        }
-        return isCut
-            ? capabilities.canWrite && (!hasFolders || capabilities.canMoveFolder)
-            : capabilities.canCopy && (!hasFolders || supportsFolderCopy(capabilities));
-    }
-    if (!info.types.includes(CLIPBOARD_TYPE_VAULT_FILES)) {
-        return false;
-    }
-    if (isCut) {
-        return capabilities.canWrite && (!hasFolders || capabilities.canMoveFolder);
-    }
-    return capabilities.canCopy && (!hasFolders || supportsFolderCopy(capabilities));
-}
+export {
+    buildClipboardWriteSpec,
+    canPasteFromClipboardInfo,
+    resolveClipboardCapabilities,
+    resolveClipboardPayloadEntries,
+};
 
 /**
  * Creates the per-window unified clipboard controller bridging `context.shell.clipboard`,
@@ -126,17 +49,8 @@ export function canPasteFromClipboardInfo(state, info) {
  */
 export function createExplorerClipboardController(deps) {
     const {
-        adapter,
-        context,
-        fileOps,
-        getSelectedEntries,
-        isInteractionBlocked,
-        lifecycleSignal,
-        notifyStatus,
-        pluginId = PLUGIN_ID,
-        scheduleRefresh,
-        state,
-        syncSelectionView,
+        adapter, context, fileOps, getSelectedEntries, isInteractionBlocked,
+        lifecycleSignal, notifyStatus, pluginId = PLUGIN_ID, scheduleRefresh, state, syncSelectionView,
     } = deps;
     const shell = context.shell;
     const clipboardCaps = resolveClipboardCapabilities(context);
@@ -152,233 +66,51 @@ export function createExplorerClipboardController(deps) {
         }
     };
 
-    const resetCutState = (broadcast = false) => {
-        const hadCut = state.clipboard.mode === "cut" || state.clipboard.paths.length > 0;
-        const previousId = state.clipboard.clipboardId;
-        state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
-        if (hadCut && broadcast) {
-            emitSiblingCutEvent({
-                clear: true,
-                clipboardId: previousId,
-                mode: state.capabilities.mode,
-                paths: [],
-                sourceWindowId: state.windowId ?? null,
-            });
-        }
-        if (hadCut) {
+    /** @type {ClipboardControllerRuntime} */
+    const runtime = {
+        adapter,
+        applyCutState(clipboardId, entries, paths, broadcast) {
+            state.clipboard = { clipboardId, entries: [...entries], mode: "cut", paths: [...paths] };
+            if (broadcast) {
+                emitSiblingCutEvent(buildSiblingCutEvent(state, false, clipboardId, [...paths]));
+            }
             syncSelectionView();
-        }
-    };
-
-    const applyCutState = (clipboardId, entries, paths, broadcast) => {
-        state.clipboard = {
-            clipboardId,
-            entries: [...entries],
-            mode: "cut",
-            paths: [...paths],
-        };
-        if (broadcast) {
-            emitSiblingCutEvent({
-                clear: false,
-                clipboardId,
-                mode: state.capabilities.mode,
-                paths: [...paths],
-                sourceWindowId: state.windowId ?? null,
-            });
-        }
-        syncSelectionView();
-    };
-
-    const copyEntries = async (entries) => {
-        const expectedEpoch = state.historyEpoch;
-        if (lifecycleSignal.aborted || !state.capabilities.canCopy) {
-            return false;
-        }
-        const built = buildClipboardWriteSpec(state, entries, "copy");
-        if (!built) {
-            return false;
-        }
-        if (!clipboardCaps.hostManaged) {
-            const hadCut = state.clipboard.mode === "cut";
-            state.clipboard = { clipboardId: null, entries: [...built.entries], mode: "copy", paths: [] };
+        },
+        clipboardCaps,
+        emitSiblingCutEvent,
+        fileOps,
+        getSelectedEntries,
+        isInteractionBlocked,
+        lifecycleSignal,
+        notifyStatus,
+        pendingTargetWrite: null,
+        pluginId,
+        resetCutState(broadcast = false, preservePending = false) {
+            if (!preservePending) {
+                runtime.pendingTargetWrite = null;
+            }
+            const hadCut = state.clipboard.mode === "cut" || state.clipboard.paths.length > 0;
+            const previousId = state.clipboard.clipboardId;
+            state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
+            if (hadCut && broadcast) {
+                emitSiblingCutEvent(buildSiblingCutEvent(state, true, previousId, []));
+            }
             if (hadCut) {
-                emitSiblingCutEvent({
-                    clear: true,
-                    clipboardId: null,
-                    mode: state.capabilities.mode,
-                    paths: [],
-                    sourceWindowId: state.windowId ?? null,
-                });
+                syncSelectionView();
             }
-            notifyStatus(formatClipboardStatus("Copied", built.entries.length, true), "info");
-            syncSelectionView();
-            return true;
-        }
-        if (!clipboardCaps.canWrite) {
-            notifyStatus(
-                "Copying to clipboard requires approving clipboard:write under Settings -> Plugins.",
-                "error"
-            );
-            return false;
-        }
-        try {
-            const written = await shell.clipboard?.write(built.spec);
-            if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
-                return false;
-            }
-            if (!written) {
-                notifyStatus("Clipboard write was rejected. Focus this window and try again.", "warn");
-                return false;
-            }
-            resetCutState(true);
-            notifyStatus(formatClipboardStatus("Copied", built.entries.length, true), "info");
-            syncSelectionView();
-            return true;
-        } catch (error) {
-            if (!lifecycleSignal.aborted && state.historyEpoch === expectedEpoch) {
-                notifyClipboardError(notifyStatus, error, "clipboard:write", "Copying to clipboard");
-            }
-            return false;
-        }
-    };
-
-    const cutEntries = async (entries) => {
-        const expectedEpoch = state.historyEpoch;
-        if (lifecycleSignal.aborted || !state.capabilities.canWrite) {
-            return false;
-        }
-        const built = buildClipboardWriteSpec(state, entries, "cut");
-        if (!built) {
-            return false;
-        }
-        const cutPaths = built.entries.map((entry) => entry.path);
-        if (!clipboardCaps.hostManaged) {
-            applyCutState(null, built.entries, cutPaths, true);
-            notifyStatus(formatClipboardStatus("Cut", built.entries.length, false), "info");
-            return true;
-        }
-        if (!clipboardCaps.canWrite) {
-            notifyStatus(
-                "Cutting to clipboard requires approving clipboard:write under Settings -> Plugins.",
-                "error"
-            );
-            return false;
-        }
-        try {
-            const written = await shell.clipboard?.write(built.spec);
-            if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
-                return false;
-            }
-            if (!written) {
-                notifyStatus("Clipboard write was rejected. Focus this window and try again.", "warn");
-                return false;
-            }
-            const currentInfo = shell.clipboard?.getInfo?.() ?? null;
-            const stillCurrent =
-                !currentInfo || !currentInfo.id || !written.id || currentInfo.id === written.id;
-            if (stillCurrent) {
-                applyCutState(written.id ?? null, built.entries, cutPaths, true);
-            }
-            notifyStatus(formatClipboardStatus("Cut", built.entries.length, false), "info");
-            return true;
-        } catch (error) {
-            if (!lifecycleSignal.aborted && state.historyEpoch === expectedEpoch) {
-                notifyClipboardError(notifyStatus, error, "clipboard:write", "Cutting to clipboard");
-            }
-            return false;
-        }
-    };
-
-    const pasteEntries = async (explicitTargetDir = null, explicitPayload = null) => {
-        const expectedEpoch = state.historyEpoch;
-        if (lifecycleSignal.aborted) {
-            return REJECTED_PASTE_RESULT;
-        }
-        const targetDir = resolvePasteTargetDirectory(state, explicitTargetDir);
-        if (targetDir === null) {
-            return REJECTED_PASTE_RESULT;
-        }
-        if (!clipboardCaps.hostManaged) {
-            return runLegacyLocalPaste(state, fileOps, targetDir, () => resetCutState(true));
-        }
-        if (explicitPayload === null && !clipboardCaps.canRead) {
-            notifyStatus(
-                "Pasting from clipboard requires approving clipboard:read under Settings -> Plugins.",
-                "error"
-            );
-            return REJECTED_PASTE_RESULT;
-        }
-        /** @type {Readonly<ClipboardReadResult> | null} */
-        let payload = explicitPayload;
-        if (payload === null) {
-            try {
-                payload = (await shell.clipboard?.read()) ?? null;
-            } catch (error) {
-                if (!lifecycleSignal.aborted && state.historyEpoch === expectedEpoch) {
-                    notifyClipboardError(notifyStatus, error, "clipboard:read", "Pasting from clipboard");
-                }
-                return REJECTED_PASTE_RESULT;
-            }
-        }
-        if (!payload || lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
-            return REJECTED_PASTE_RESULT;
-        }
-        const resolvedEntries = await resolveClipboardPayloadEntries(adapter, state, payload, lifecycleSignal);
-        if (
-            resolvedEntries.length === 0 ||
-            lifecycleSignal.aborted ||
-            state.historyEpoch !== expectedEpoch
-        ) {
-            return REJECTED_PASTE_RESULT;
-        }
-        const transferMode = payload.effect === "cut" ? "move" : "copy";
-        const result = await fileOps.executeTransfer(resolvedEntries, targetDir, transferMode);
-        if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
-            return REJECTED_PASTE_RESULT;
-        }
-        const accepted = result.succeeded.length > 0;
-        const shouldConsumeCut =
-            payload.effect === "cut" &&
-            !result.cancelled &&
-            result.succeeded.length > 0 &&
-            result.failed.length === 0 &&
-            result.skipped.length === 0;
-        if (explicitPayload === null && shouldConsumeCut) {
-            try {
-                await Promise.resolve(shell.clipboard?.consumeCut?.(payload.id)).catch(() => {});
-            } catch {
-                // Ignore isolated test double consumeCut errors.
-            }
-            resetCutState(true);
-        }
-        return Object.freeze({
-            accepted,
-            consumeCut: shouldConsumeCut,
-            effect: accepted ? (transferMode === "move" ? "cut" : "copy") : "none",
-            message: null,
-        });
-    };
-
-    const canPaste = () => {
-        if (!clipboardCaps.hostManaged) {
-            return canExecuteLegacyLocalPaste(state);
-        }
-        if (!clipboardCaps.canRead || typeof shell.clipboard?.getInfo !== "function") {
-            return false;
-        }
-        return canPasteFromClipboardInfo(state, shell.clipboard.getInfo());
+        },
+        scheduleRefresh,
+        shell,
+        state,
+        syncSelectionView,
     };
 
     const broadcastCutStateIfOwned = () => {
-        if (
-            lifecycleSignal.aborted ||
-            state.clipboard.mode !== "cut" ||
-            state.clipboard.paths.length === 0
-        ) {
+        if (lifecycleSignal.aborted || state.clipboard.mode !== "cut" || state.clipboard.paths.length === 0) {
             return;
         }
         if (clipboardCaps.hostManaged) {
-            const info = shell.clipboard?.getInfo?.() ?? null;
+            const info = shell?.clipboard?.getInfo?.() ?? null;
             if (
                 !info ||
                 !info.hasContent ||
@@ -389,348 +121,43 @@ export function createExplorerClipboardController(deps) {
                 return;
             }
         }
-        emitSiblingCutEvent({
-            clear: false,
-            clipboardId: state.clipboard.clipboardId,
-            mode: state.capabilities.mode,
-            paths: [...state.clipboard.paths],
-            sourceWindowId: state.windowId ?? null,
-        });
+        emitSiblingCutEvent(buildSiblingCutEvent(state, false, state.clipboard.clipboardId, [...state.clipboard.paths]));
     };
 
-    const handleClipboardChanged = (rawInfo) => {
-        if (lifecycleSignal.aborted || state.clipboard.mode !== "cut") {
-            return;
+    const canPaste = () => {
+        if (!clipboardCaps.hostManaged) {
+            return canExecuteLegacyLocalPaste(state);
         }
-        const info = /** @type {Readonly<ClipboardInfo> | null | undefined} */ (rawInfo);
-        if (!info || !info.hasContent || info.effect !== "cut" || info.sourcePluginId !== pluginId) {
-            resetCutState(false);
-            return;
+        if (!clipboardCaps.canRead || typeof shell?.clipboard?.getInfo !== "function") {
+            return false;
         }
-        if (state.clipboard.clipboardId === null && info.sourceWindowId === state.windowId && info.id) {
-            state.clipboard.clipboardId = info.id;
-            emitSiblingCutEvent({
-                clear: false,
-                clipboardId: info.id,
-                mode: state.capabilities.mode,
-                paths: [...state.clipboard.paths],
-                sourceWindowId: state.windowId ?? null,
-            });
-            return;
-        }
-        if (state.clipboard.clipboardId !== null && info.id && info.id !== state.clipboard.clipboardId) {
-            resetCutState(false);
-        }
-    };
-
-    const handleClipboardConsumed = (rawEvent) => {
-        if (lifecycleSignal.aborted) {
-            return;
-        }
-        const event = /** @type {{ id?: string | null, sourcePluginId?: string | null, sourceWindowId?: string | null } | null | undefined} */ (
-            rawEvent
-        );
-        if (event?.sourcePluginId && event.sourcePluginId !== pluginId) {
-            return;
-        }
-        const hadMatchingCut =
-            state.clipboard.mode === "cut" &&
-            (!event?.id || !state.clipboard.clipboardId || state.clipboard.clipboardId === event.id);
-        if (hadMatchingCut) {
-            resetCutState(false);
-            scheduleRefresh();
-        } else if (event?.sourcePluginId === pluginId && event?.sourceWindowId === state.windowId) {
-            scheduleRefresh();
-        }
-    };
-
-    const handleSiblingCutSync = (rawPayload) => {
-        if (lifecycleSignal.aborted || !rawPayload || typeof rawPayload !== "object") {
-            return;
-        }
-        const payload = /** @type {Record<string, unknown>} */ (rawPayload);
-        if (state.windowId !== null && payload.sourceWindowId === state.windowId) {
-            return;
-        }
-        if (payload.mode !== state.capabilities.mode) {
-            return;
-        }
-        const incomingId = typeof payload.clipboardId === "string" && payload.clipboardId.length > 0
-            ? payload.clipboardId
-            : null;
-        if (payload.clear === true || !Array.isArray(payload.paths) || payload.paths.length === 0) {
-            if (
-                state.clipboard.mode === "cut" &&
-                (incomingId === null || state.clipboard.clipboardId === null || state.clipboard.clipboardId === incomingId)
-            ) {
-                resetCutState(false);
-            }
-            return;
-        }
-        if (clipboardCaps.hostManaged) {
-            const hostInfo = shell.clipboard?.getInfo?.() ?? null;
-            if (
-                hostInfo &&
-                ((incomingId !== null && !hostInfo.hasContent) ||
-                    (hostInfo.hasContent &&
-                        (hostInfo.effect !== "cut" ||
-                            hostInfo.sourcePluginId !== pluginId ||
-                            (incomingId !== null && hostInfo.id !== null && hostInfo.id !== incomingId))))
-            ) {
-                return;
-            }
-        }
-        const validPaths = sanitizeSiblingCutPaths(payload.paths, state.capabilities.mode);
-        if (validPaths.length === 0) {
-            return;
-        }
-        applyCutState(incomingId, [], validPaths, false);
-    };
-
-    const registerWindowClipboardTarget = (windowShell) => {
-        if (
-            lifecycleSignal.aborted ||
-            !clipboardCaps.hostManaged ||
-            typeof windowShell?.registerClipboardTarget !== "function"
-        ) {
-            return () => {};
-        }
-        return windowShell.registerClipboardTarget({
-            accepts: [CLIPBOARD_TYPE_SYSTEM_FS, CLIPBOARD_TYPE_VAULT_FILES],
-            onCopy: () => {
-                if (isInteractionBlocked() || !state.capabilities.canCopy || !clipboardCaps.canWrite) {
-                    return null;
-                }
-                const built = buildClipboardWriteSpec(state, getSelectedEntries(), "copy");
-                if (!built) {
-                    return null;
-                }
-                resetCutState(true);
-                notifyStatus(formatClipboardStatus("Copied", built.entries.length, true), "info");
-                return built.spec;
-            },
-            onCut: () => {
-                if (isInteractionBlocked() || !state.capabilities.canWrite || !clipboardCaps.canWrite) {
-                    return null;
-                }
-                const built = buildClipboardWriteSpec(state, getSelectedEntries(), "cut");
-                if (!built) {
-                    return null;
-                }
-                const cutPaths = built.entries.map((entry) => entry.path);
-                applyCutState(null, built.entries, cutPaths, true);
-                notifyStatus(formatClipboardStatus("Cut", built.entries.length, false), "info");
-                return built.spec;
-            },
-            onPaste: async (payload) => {
-                if (isInteractionBlocked()) {
-                    return REJECTED_PASTE_RESULT;
-                }
-                return pasteEntries(null, payload);
-            },
-            onProbe: (info) =>
-                !isInteractionBlocked() &&
-                state.navigation.location.kind === "directory" &&
-                canPasteFromClipboardInfo(state, info),
-            priority: 100,
-        });
+        return canPasteFromClipboardInfo(state, shell.clipboard.getInfo());
     };
 
     return {
         broadcastCutStateIfOwned,
         canPaste,
-        clearCutState: (options = {}) => resetCutState(Boolean(options?.broadcast)),
-        copyEntries,
-        cutEntries,
+        clearCutState: (options = {}) => runtime.resetCutState(Boolean(options?.broadcast)),
+        copyEntries: (entries) => executeClipboardWrite(runtime, entries, "copy"),
+        cutEntries: (entries) => executeClipboardWrite(runtime, entries, "cut"),
         getClipboardCapabilities: () => ({ ...clipboardCaps }),
-        handleClipboardChanged,
-        handleClipboardConsumed,
-        handleSiblingCutSync,
-        pasteEntries,
-        registerWindowClipboardTarget,
+        handleClipboardChanged: (rawInfo) => handleHostClipboardChanged(runtime, rawInfo),
+        handleClipboardConsumed: (rawEvent) => handleHostClipboardConsumed(runtime, rawEvent),
+        handleSiblingCutSync: (rawPayload) => handleSiblingCutMessage(runtime, rawPayload),
+        pasteEntries: (explicitTargetDir = null, explicitPayload = null) =>
+            executePasteEntries(runtime, explicitTargetDir, explicitPayload),
+        registerWindowClipboardTarget: (windowShell) => registerClipboardWindowTarget(runtime, windowShell),
     };
 }
 
-/**
- * Resolves whether the host exposes `STRAT-PLUGIN-025` `shell.clipboard` and whether `clipboard:read`
- * and `clipboard:write` are approved for this plugin.
- * @param {Partial<ShellPluginContext> | null | undefined} context Plugin activation context.
- * @returns {{ canRead: boolean, canWrite: boolean, hostManaged: boolean }}
- */
-export function resolveClipboardCapabilities(context) {
-    const shellClipboard = context?.shell?.clipboard ?? null;
-    const hasHostClipboard =
-        shellClipboard !== null &&
-        typeof shellClipboard.getInfo === "function" &&
-        typeof shellClipboard.read === "function" &&
-        typeof shellClipboard.write === "function";
-    if (!hasHostClipboard) {
-        return { canRead: true, canWrite: true, hostManaged: false };
-    }
-    const plugin = context?.plugin ?? null;
-    if (plugin?.origin === "external" && Array.isArray(plugin.approvedHostPermissions)) {
-        const declared = Array.isArray(plugin.permissions) ? plugin.permissions : [];
-        const approved = plugin.approvedHostPermissions;
-        return {
-            canRead: declared.includes("clipboard:read") && approved.includes("clipboard:read"),
-            canWrite: declared.includes("clipboard:write") && approved.includes("clipboard:write"),
-            hostManaged: true,
-        };
-    }
-    return { canRead: true, canWrite: true, hostManaged: true };
-}
-
-/**
- * Validates, maps, and stats incoming `ClipboardReadResult` entries in bounded chunks.
- * @param {Pick<import("./fs_adapter.js").ExplorerFsAdapter, "statPath">} adapter Active FS adapter.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Readonly<ClipboardReadResult> | null | undefined} payload Authorized clipboard payload.
- * @param {AbortSignal} lifecycleSignal Window abort signal.
- * @returns {Promise<Array<import("./fs_adapter.js").ExplorerEntry>>}
- */
-export async function resolveClipboardPayloadEntries(adapter, state, payload, lifecycleSignal) {
-    if (!payload || typeof payload !== "object") {
-        return [];
-    }
-    const candidates = collectValidatedClipboardCandidates(payload, state);
-    if (candidates.length === 0) {
-        return [];
-    }
-    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
-    const resolved = [];
-    for (let offset = 0; offset < candidates.length; offset += MAX_STAT_CONCURRENCY) {
-        if (lifecycleSignal.aborted) {
-            return [];
-        }
-        const chunk = candidates.slice(offset, offset + MAX_STAT_CONCURRENCY);
-        const batch = await Promise.all(
-            chunk.map(async (candidate) => {
-                const statted = await adapter.statPath(candidate.path).catch(() => null);
-                if (statted && statted.trashId === null) {
-                    return statted;
-                }
-                const stub = buildStubEntry(candidate.path, candidate.name, candidate.isDir);
-                stub.documentId = candidate.entityId;
-                return stub;
-            })
-        );
-        if (lifecycleSignal.aborted) {
-            return [];
-        }
-        for (const item of batch) {
-            if (item) {
-                resolved.push(item);
-            }
-        }
-    }
-    return resolved;
-}
-
-/**
- * Builds a UTF-8 byte-bounded `samePluginMeta` object holding `{ mode, paths }`.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Validated entries.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @returns {{ mode: "system" | "vault", paths: Array<string> }}
- */
-function buildBoundedSamePluginMeta(entries, mode) {
-    /** @type {Array<string>} */
-    const paths = [];
-    let usedBytes = 32;
-    for (const entry of entries) {
-        const nextBytes = measureUtf8Bytes(entry.path) + 4;
-        if (usedBytes + nextBytes > MAX_SAME_PLUGIN_META_BYTES) {
-            break;
-        }
-        paths.push(entry.path);
-        usedBytes += nextBytes;
-    }
-    return { mode, paths };
-}
-
-/**
- * Builds Desktop System-FS clipboard representations, adding dual `stratomicon/vault-files` when
- * every entry is a non-symlink regular entry contained inside `state.activeVaultPath`.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Validated entries.
- * @returns {{ dataByType: Record<string, unknown>, types: Array<string> }}
- */
-function buildSystemClipboardPayloads(state, entries) {
-    const systemEntries = entries.map((entry) => ({
-        isDir: Boolean(entry.isDir),
-        mimeType: entry.mimeType || null,
-        name: entry.name,
-        path: entry.path,
-    }));
-    /** @type {Record<string, unknown>} */
-    const dataByType = {
-        [CLIPBOARD_TYPE_SYSTEM_FS]: { entries: systemEntries },
+function buildSiblingCutEvent(state, clear, clipboardId, paths) {
+    return {
+        clear,
+        clipboardId,
+        mode: state.capabilities.mode,
+        paths,
+        sourceWindowId: state.windowId ?? null,
     };
-    const types = [CLIPBOARD_TYPE_SYSTEM_FS];
-    const vaultPath = typeof state.activeVaultPath === "string" ? state.activeVaultPath : "";
-    if (vaultPath.length === 0) {
-        return { dataByType, types };
-    }
-    /** @type {Array<{ entityDirective: null, entityId: string | null, isDir: boolean, mimeType: string | null, name: string, relativePath: string }>} */
-    const vaultEntries = [];
-    for (const entry of entries) {
-        if (entry.isSymlink) {
-            return { dataByType, types };
-        }
-        const relativePath = resolveVaultRelativePathFromSystemPath(entry.path, vaultPath);
-        if (relativePath === null) {
-            return { dataByType, types };
-        }
-        vaultEntries.push({
-            entityDirective: null,
-            entityId: entry.documentId || null,
-            isDir: Boolean(entry.isDir),
-            mimeType: entry.mimeType || null,
-            name: entry.name,
-            relativePath,
-        });
-    }
-    if (vaultEntries.length > 0) {
-        dataByType[CLIPBOARD_TYPE_VAULT_FILES] = { entries: vaultEntries };
-        types.push(CLIPBOARD_TYPE_VAULT_FILES);
-    }
-    return { dataByType, types };
-}
-
-/**
- * Builds Vault fallback clipboard representations (`stratomicon/vault-files` + optional `.nom` entities).
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Validated entries.
- * @returns {{ dataByType: Record<string, unknown>, types: Array<string> }}
- */
-function buildVaultClipboardPayloads(entries) {
-    const vaultEntries = entries.map((entry) => ({
-        entityDirective: null,
-        entityId: entry.documentId || null,
-        isDir: Boolean(entry.isDir),
-        mimeType: entry.mimeType || null,
-        name: entry.name,
-        relativePath: entry.path,
-    }));
-    /** @type {Record<string, unknown>} */
-    const dataByType = {
-        [CLIPBOARD_TYPE_VAULT_FILES]: { entries: vaultEntries },
-    };
-    const types = [CLIPBOARD_TYPE_VAULT_FILES];
-    const nomEntities = [];
-    for (const entry of entries) {
-        if (!entry.isDir && typeof entry.documentId === "string" && entry.documentId.length > 0) {
-            nomEntities.push({
-                directive: null,
-                entityId: entry.documentId,
-                relativePath: entry.path,
-                title: entry.name.replace(/\.nom$/i, "") || entry.name,
-            });
-        }
-    }
-    if (nomEntities.length > 0) {
-        dataByType[CLIPBOARD_TYPE_NOM_ENTITIES] = { entities: nomEntities };
-        types.push(CLIPBOARD_TYPE_NOM_ENTITIES);
-    }
-    return { dataByType, types };
 }
 
 /**
@@ -751,97 +178,158 @@ function canExecuteLegacyLocalPaste(state) {
 }
 
 /**
- * Extracts deduplicated, security-validated candidate entry descriptors from an authorized clipboard payload.
- * @param {Readonly<ClipboardReadResult>} payload Clipboard payload.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @returns {Array<{ entityId: string | null, isDir: boolean, name: string, path: string }>}
+ * Commits local cut dimming or copy clearing, sibling broadcasts, and status toast for an effect.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
+ * @param {ClipboardEffect} effect Clipboard effect (`"copy"` or `"cut"`).
+ * @param {string | null} clipboardId Committed host clipboard ID when known.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Affected entries.
+ * @param {ReadonlyArray<string>} cutPaths Entry paths for `"cut"` dimming.
  */
-function collectValidatedClipboardCandidates(payload, state) {
-    const mode = state.capabilities.mode;
-    const dataByType = payload.dataByType && typeof payload.dataByType === "object" ? payload.dataByType : {};
-    const sysEntries = Array.isArray(dataByType[CLIPBOARD_TYPE_SYSTEM_FS]?.entries)
-        ? dataByType[CLIPBOARD_TYPE_SYSTEM_FS].entries
-        : null;
-    const vaultEntries = Array.isArray(dataByType[CLIPBOARD_TYPE_VAULT_FILES]?.entries)
-        ? dataByType[CLIPBOARD_TYPE_VAULT_FILES].entries
-        : null;
-    const useSystemSource = mode === "system" && sysEntries !== null && sysEntries.length > 0;
-    const rawList = useSystemSource ? sysEntries : vaultEntries;
-    if (!Array.isArray(rawList) || rawList.length === 0) {
-        return [];
+function commitClipboardEffectState(runtime, effect, clipboardId, entries, cutPaths) {
+    if (effect === "cut") {
+        runtime.applyCutState(clipboardId, entries, cutPaths, true);
+        runtime.notifyStatus(formatClipboardStatus("Cut", entries.length, false), "info");
+        return;
     }
-    const seen = new Set();
-    /** @type {Array<{ entityId: string | null, isDir: boolean, name: string, path: string }>} */
-    const candidates = [];
-    for (const rawItem of rawList) {
-        if (candidates.length >= MAX_CLIPBOARD_ENTRIES) {
-            break;
-        }
-        if (!rawItem || typeof rawItem !== "object") {
-            continue;
-        }
-        const record = /** @type {Record<string, unknown>} */ (rawItem);
-        const resolvedPath = resolveCandidatePathFromRecord(record, state, useSystemSource);
-        if (!resolvedPath) {
-            continue;
-        }
-        const key = normalizePathCompareKey(resolvedPath, mode);
-        if (seen.has(key)) {
-            continue;
-        }
-        seen.add(key);
-        const name = extractBasename(resolvedPath);
-        if (name.length === 0) {
-            continue;
-        }
-        candidates.push({
-            entityId: typeof record.entityId === "string" && record.entityId.length > 0 ? record.entityId : null,
-            isDir: record.isDir === true || record.kind === "folder",
-            name,
-            path: resolvedPath,
-        });
-    }
-    return candidates;
+    runtime.resetCutState(true);
+    runtime.notifyStatus(formatClipboardStatus("Copied", entries.length, true), "info");
+    runtime.syncSelectionView();
 }
 
 /**
- * Filters entries eligible for Copy or Cut under active adapter capabilities and caps at `MAX_CLIPBOARD_ENTRIES`.
+ * Executes a direct Copy or Cut action via host `shell.clipboard.write` or legacy local state,
+ * guarding against stale write resolutions when a newer clipboard item has already superseded it.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
- * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @param {ClipboardEffect} effect Clipboard effect.
- * @returns {Array<import("./fs_adapter.js").ExplorerEntry>}
+ * @param {ClipboardEffect} effect Clipboard effect (`"copy"` or `"cut"`).
+ * @returns {Promise<boolean>}
  */
-function filterEntriesForEffect(entries, capabilities, effect) {
-    if (effect === "copy" && !capabilities.canCopy) {
-        return [];
+async function executeClipboardWrite(runtime, entries, effect) {
+    const { clipboardCaps, emitSiblingCutEvent, lifecycleSignal, notifyStatus, shell, state, syncSelectionView } =
+        runtime;
+    const expectedEpoch = state.historyEpoch;
+    const isCut = effect === "cut";
+    const allowedByFs = isCut ? state.capabilities.canWrite : state.capabilities.canCopy;
+    if (lifecycleSignal.aborted || !allowedByFs) {
+        return false;
     }
-    if (effect === "cut" && !capabilities.canWrite) {
-        return [];
+    const built = buildClipboardWriteSpec(state, entries, effect);
+    if (!built) {
+        return false;
     }
-    const allowFolders = effect === "cut" ? capabilities.canMoveFolder : supportsFolderCopy(capabilities);
-    const mode = capabilities.mode;
-    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
-    const valid = [];
-    const seen = new Set();
-    for (const entry of entries ?? []) {
-        if (valid.length >= MAX_CLIPBOARD_ENTRIES) {
-            break;
+    const cutPaths = isCut ? built.entries.map((entry) => entry.path) : [];
+    runtime.pendingTargetWrite = null;
+    if (!clipboardCaps.hostManaged) {
+        if (isCut) {
+            runtime.applyCutState(null, built.entries, cutPaths, true);
+            notifyStatus(formatClipboardStatus("Cut", built.entries.length, false), "info");
+            return true;
         }
-        if (!entry || entry.trashId !== null || (entry.isDir && !allowFolders)) {
-            continue;
+        const hadCut = state.clipboard.mode === "cut";
+        state.clipboard = { clipboardId: null, entries: [...built.entries], mode: "copy", paths: [] };
+        if (hadCut) {
+            emitSiblingCutEvent(buildSiblingCutEvent(state, true, null, []));
         }
-        const isSafe = mode === "system" ? isSafeSystemPath(entry.path) : isSafeVaultRelativePath(entry.path);
-        if (!isSafe) {
-            continue;
-        }
-        const key = normalizePathCompareKey(entry.path, mode);
-        if (seen.has(key)) {
-            continue;
-        }
-        seen.add(key);
-        valid.push(entry);
+        notifyStatus(formatClipboardStatus("Copied", built.entries.length, true), "info");
+        syncSelectionView();
+        return true;
     }
-    return valid;
+    const actionLabel = isCut ? "Cutting to clipboard" : "Copying to clipboard";
+    if (!clipboardCaps.canWrite) {
+        notifyStatus(`${actionLabel} requires approving clipboard:write under Settings -> Plugins.`, "error");
+        return false;
+    }
+    try {
+        const written = await shell?.clipboard?.write(built.spec);
+        if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+            return false;
+        }
+        if (!written) {
+            notifyStatus("Clipboard write was rejected. Focus this window and try again.", "warn");
+            return false;
+        }
+        if (!isClipboardWriteStillCurrent(shell, written)) {
+            return false;
+        }
+        commitClipboardEffectState(runtime, effect, written.id ?? null, built.entries, cutPaths);
+        return true;
+    } catch (error) {
+        if (!lifecycleSignal.aborted && state.historyEpoch === expectedEpoch) {
+            notifyClipboardError(notifyStatus, error, "clipboard:write", actionLabel);
+        }
+        return false;
+    }
+}
+
+/**
+ * Executes a Paste action from host `shell.clipboard`, explicit `onPaste` payload, or legacy state.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
+ * @param {string | null} explicitTargetDir Optional target folder override.
+ * @param {Readonly<ClipboardReadResult> | null} explicitPayload Optional authorized `onPaste` payload.
+ * @returns {Promise<Readonly<ClipboardPasteResult>>}
+ */
+async function executePasteEntries(runtime, explicitTargetDir, explicitPayload) {
+    const { adapter, clipboardCaps, fileOps, lifecycleSignal, notifyStatus, resetCutState, shell, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
+    if (lifecycleSignal.aborted) {
+        return REJECTED_PASTE_RESULT;
+    }
+    const targetDir = resolvePasteTargetDirectory(state, explicitTargetDir);
+    if (targetDir === null) {
+        return REJECTED_PASTE_RESULT;
+    }
+    if (!clipboardCaps.hostManaged) {
+        return runLegacyLocalPaste(runtime, targetDir);
+    }
+    if (explicitPayload === null && !clipboardCaps.canRead) {
+        notifyStatus("Pasting from clipboard requires approving clipboard:read under Settings -> Plugins.", "error");
+        return REJECTED_PASTE_RESULT;
+    }
+    /** @type {Readonly<ClipboardReadResult> | null} */
+    let payload = explicitPayload;
+    if (payload === null) {
+        try {
+            payload = (await shell?.clipboard?.read()) ?? null;
+        } catch (error) {
+            if (!lifecycleSignal.aborted && state.historyEpoch === expectedEpoch) {
+                notifyClipboardError(notifyStatus, error, "clipboard:read", "Pasting from clipboard");
+            }
+            return REJECTED_PASTE_RESULT;
+        }
+    }
+    if (!payload || lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+        return REJECTED_PASTE_RESULT;
+    }
+    const resolvedEntries = await resolveClipboardPayloadEntries(adapter, state, payload, lifecycleSignal);
+    if (resolvedEntries.length === 0 || lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+        return REJECTED_PASTE_RESULT;
+    }
+    const transferMode = payload.effect === "cut" ? "move" : "copy";
+    const result = await fileOps.executeTransfer(resolvedEntries, targetDir, transferMode);
+    if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+        return REJECTED_PASTE_RESULT;
+    }
+    const accepted = result.succeeded.length > 0;
+    const shouldConsumeCut =
+        payload.effect === "cut" &&
+        !result.cancelled &&
+        result.succeeded.length > 0 &&
+        result.failed.length === 0 &&
+        result.skipped.length === 0;
+    if (explicitPayload === null && shouldConsumeCut) {
+        try {
+            await Promise.resolve(shell?.clipboard?.consumeCut?.(payload.id)).catch(() => {});
+        } catch {
+            // Ignore isolated test double consumeCut errors.
+        }
+        resetCutState(true);
+    }
+    return Object.freeze({
+        accepted,
+        consumeCut: shouldConsumeCut,
+        effect: accepted ? (transferMode === "move" ? "cut" : "copy") : "none",
+        message: null,
+    });
 }
 
 /**
@@ -857,36 +345,148 @@ function formatClipboardStatus(verb, count, appendSuffix) {
 }
 
 /**
- * Joins entry paths into a bounded NUL-free plain-text fallback string.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Validated entries.
- * @returns {string}
+ * Reconciles host `clipboard:changed` notifications with staged `registerClipboardTarget` writes
+ * and active local `.sf-item-cut` state.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
+ * @param {unknown} rawInfo Incoming `ClipboardInfo` payload.
  */
-function joinBoundedPlainTextPaths(entries) {
-    /** @type {Array<string>} */
-    const lines = [];
-    let length = 0;
-    for (const entry of entries) {
-        if (typeof entry.path !== "string" || entry.path.length === 0 || entry.path.includes("\u0000")) {
-            continue;
-        }
-        const nextLength = lines.length === 0 ? entry.path.length : length + 1 + entry.path.length;
-        if (nextLength > MAX_CLIPBOARD_TEXT_CHARS) {
-            break;
-        }
-        lines.push(entry.path);
-        length = nextLength;
+function handleHostClipboardChanged(runtime, rawInfo) {
+    const { emitSiblingCutEvent, lifecycleSignal, pluginId, resetCutState, state } = runtime;
+    if (lifecycleSignal.aborted) {
+        return;
     }
-    return lines.join("\n");
+    const info = /** @type {Readonly<ClipboardInfo> | null | undefined} */ (rawInfo);
+    if (runtime.pendingTargetWrite !== null) {
+        const pending = runtime.pendingTargetWrite;
+        const isFresh = Date.now() - pending.createdAtMs <= PENDING_TARGET_WRITE_TTL_MS;
+        if (!isFresh) {
+            runtime.pendingTargetWrite = null;
+        } else if (matchesPendingTargetWrite(info, pending, pluginId, state.windowId)) {
+            runtime.pendingTargetWrite = null;
+            commitClipboardEffectState(runtime, pending.effect, info?.id ?? null, pending.entries, pending.paths);
+            return;
+        }
+    }
+    if (state.clipboard.mode !== "cut") {
+        return;
+    }
+    if (!info || !info.hasContent || info.effect !== "cut" || info.sourcePluginId !== pluginId) {
+        resetCutState(false, true);
+        return;
+    }
+    if (state.clipboard.clipboardId === null && info.sourceWindowId === state.windowId && info.id) {
+        state.clipboard.clipboardId = info.id;
+        emitSiblingCutEvent(buildSiblingCutEvent(state, false, info.id, [...state.clipboard.paths]));
+        return;
+    }
+    if (state.clipboard.clipboardId !== null && info.id && info.id !== state.clipboard.clipboardId) {
+        resetCutState(false, true);
+    }
 }
 
 /**
- * Measures UTF-8 serialized byte length of a JSON-safe value.
- * @param {unknown} value Candidate value.
- * @returns {number}
+ * Reconciles host `clipboard:consumed` notifications, clearing cut dimming and refreshing source windows.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
+ * @param {unknown} rawEvent Incoming consumption event payload.
  */
-function measureUtf8Bytes(value) {
-    const encoded = JSON.stringify(value);
-    return UTF8_ENCODER ? UTF8_ENCODER.encode(encoded).byteLength : encoded.length * 3;
+function handleHostClipboardConsumed(runtime, rawEvent) {
+    const { lifecycleSignal, pluginId, resetCutState, scheduleRefresh, state } = runtime;
+    if (lifecycleSignal.aborted) {
+        return;
+    }
+    const event =
+        /** @type {{ id?: string | null, sourcePluginId?: string | null, sourceWindowId?: string | null } | null | undefined} */ (
+            rawEvent
+        );
+    if (event?.sourcePluginId && event.sourcePluginId !== pluginId) {
+        return;
+    }
+    const hadMatchingCut =
+        state.clipboard.mode === "cut" &&
+        (!event?.id || !state.clipboard.clipboardId || state.clipboard.clipboardId === event.id);
+    if (hadMatchingCut) {
+        resetCutState(false);
+        scheduleRefresh();
+    } else if (event?.sourcePluginId === pluginId && event?.sourceWindowId === state.windowId) {
+        scheduleRefresh();
+    }
+}
+
+/**
+ * Synchronizes sibling-window `.sf-item-cut` visual dimming from `${pluginId}:clipboard-cut`.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
+ * @param {unknown} rawPayload Untrusted sibling event payload.
+ */
+function handleSiblingCutMessage(runtime, rawPayload) {
+    const { applyCutState, clipboardCaps, lifecycleSignal, pluginId, resetCutState, shell, state } = runtime;
+    if (lifecycleSignal.aborted || !rawPayload || typeof rawPayload !== "object") {
+        return;
+    }
+    const payload = /** @type {Record<string, unknown>} */ (rawPayload);
+    if (state.windowId !== null && payload.sourceWindowId === state.windowId) {
+        return;
+    }
+    if (payload.mode !== state.capabilities.mode) {
+        return;
+    }
+    const incomingId =
+        typeof payload.clipboardId === "string" && payload.clipboardId.length > 0 ? payload.clipboardId : null;
+    if (payload.clear === true || !Array.isArray(payload.paths) || payload.paths.length === 0) {
+        if (
+            state.clipboard.mode === "cut" &&
+            (incomingId === null || state.clipboard.clipboardId === null || state.clipboard.clipboardId === incomingId)
+        ) {
+            resetCutState(false);
+        }
+        return;
+    }
+    if (clipboardCaps.hostManaged) {
+        const hostInfo = shell?.clipboard?.getInfo?.() ?? null;
+        if (
+            hostInfo &&
+            ((incomingId !== null && !hostInfo.hasContent) ||
+                (hostInfo.hasContent &&
+                    (hostInfo.effect !== "cut" ||
+                        hostInfo.sourcePluginId !== pluginId ||
+                        (incomingId !== null && hostInfo.id !== null && hostInfo.id !== incomingId))))
+        ) {
+            return;
+        }
+    }
+    const validPaths = sanitizeSiblingCutPaths(payload.paths, state.capabilities.mode);
+    if (validPaths.length === 0) {
+        return;
+    }
+    applyCutState(incomingId, [], validPaths, false);
+}
+
+/**
+ * Returns true when `written` has not been superseded by a newer clipboard record in `shell.clipboard`.
+ * @param {Partial<ShellPluginApi> | null | undefined} shell Shell API.
+ * @param {Readonly<ClipboardInfo>} written Resolved write result.
+ * @returns {boolean}
+ */
+function isClipboardWriteStillCurrent(shell, written) {
+    const currentInfo = shell?.clipboard?.getInfo?.() ?? null;
+    return !currentInfo || !currentInfo.id || !written.id || currentInfo.id === written.id;
+}
+
+/**
+ * Returns true when a host `clipboard:changed` snapshot corresponds to a staged `onCopy`/`onCut` spec.
+ * @param {Readonly<ClipboardInfo> | null | undefined} info Host clipboard snapshot.
+ * @param {PendingTargetWrite} pending Staged target write metadata.
+ * @param {string} pluginId Current plugin identifier.
+ * @param {string | null} windowId Current window identifier.
+ * @returns {boolean}
+ */
+function matchesPendingTargetWrite(info, pending, pluginId, windowId) {
+    if (!info || !info.hasContent || info.effect !== pending.effect || info.sourcePluginId !== pluginId) {
+        return false;
+    }
+    if (pending.previousClipboardId !== null && info.id === pending.previousClipboardId) {
+        return false;
+    }
+    return windowId === null || info.sourceWindowId === null || info.sourceWindowId === windowId;
 }
 
 /**
@@ -906,30 +506,37 @@ function notifyClipboardError(notifyStatus, error, permission, actionLabel) {
 }
 
 /**
- * Resolves one validated path in the active backend path space from a clipboard payload entry.
- * @param {Record<string, unknown>} record Raw clipboard entry record.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {boolean} useSystemSource True when reading from `stratomicon/system-fs-entries`.
- * @returns {string | null}
+ * Registers the per-window `windowShell.registerClipboardTarget` handler, staging copy/cut metadata
+ * until host `clipboard:changed` commits when `clipboardCaps.canRead` is true.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
+ * @param {Readonly<WindowShellApi> | null | undefined} windowShell Mounted window shell.
+ * @returns {() => void}
  */
-function resolveCandidatePathFromRecord(record, state, useSystemSource) {
-    if (state.capabilities.mode === "vault") {
-        const candidate = typeof record.relativePath === "string" ? record.relativePath : "";
-        return isSafeVaultRelativePath(candidate) ? candidate : null;
+function registerClipboardWindowTarget(runtime, windowShell) {
+    const { clipboardCaps, isInteractionBlocked, lifecycleSignal, state } = runtime;
+    if (
+        lifecycleSignal.aborted ||
+        !clipboardCaps.hostManaged ||
+        typeof windowShell?.registerClipboardTarget !== "function"
+    ) {
+        return () => {};
     }
-    if (useSystemSource) {
-        const candidate = typeof record.path === "string" ? record.path : "";
-        return isSafeSystemPath(candidate) ? candidate : null;
-    }
-    const relativePath = typeof record.relativePath === "string" ? record.relativePath : "";
-    if (!isSafeVaultRelativePath(relativePath) || typeof state.activeVaultPath !== "string") {
-        return null;
-    }
-    return resolveSystemPathFromVaultRelativePath(
-        relativePath,
-        state.activeVaultPath,
-        state.capabilities.pathSeparator
-    );
+    return windowShell.registerClipboardTarget({
+        accepts: [CLIPBOARD_TYPE_SYSTEM_FS, CLIPBOARD_TYPE_VAULT_FILES],
+        onCopy: () => stageOrCommitTargetWrite(runtime, "copy"),
+        onCut: () => stageOrCommitTargetWrite(runtime, "cut"),
+        onPaste: async (payload) => {
+            if (isInteractionBlocked()) {
+                return REJECTED_PASTE_RESULT;
+            }
+            return executePasteEntries(runtime, null, payload);
+        },
+        onProbe: (info) =>
+            !isInteractionBlocked() &&
+            state.navigation.location.kind === "directory" &&
+            canPasteFromClipboardInfo(state, info),
+        priority: 100,
+    });
 }
 
 /**
@@ -942,23 +549,22 @@ function resolvePasteTargetDirectory(state, explicitTargetDir) {
     if (explicitTargetDir !== null) {
         return explicitTargetDir;
     }
-    return state.navigation.location.kind === "directory"
-        ? getLocationPath(state.navigation.location)
-        : null;
+    return state.navigation.location.kind === "directory" ? getLocationPath(state.navigation.location) : null;
 }
 
 /**
- * Executes legacy per-window clipboard paste on hosts without `STRAT-PLUGIN-025` `shell.clipboard`.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Pick<import("./file_browser_ops.js").FileOperationsApi, "executeTransfer">} fileOps File operations.
+ * Executes legacy per-window clipboard paste on hosts without `STRAT-PLUGIN-025` `shell.clipboard`,
+ * broadcasting narrowed sibling cut paths on partial Cut completion.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
  * @param {string} targetDir Destination directory path.
- * @param {() => void} onCutCleared Callback broadcasting cut clear when all cut items finish.
  * @returns {Promise<Readonly<ClipboardPasteResult>>}
  */
-async function runLegacyLocalPaste(state, fileOps, targetDir, onCutCleared) {
+async function runLegacyLocalPaste(runtime, targetDir) {
+    const { emitSiblingCutEvent, fileOps, lifecycleSignal, resetCutState, state, syncSelectionView } = runtime;
     if (state.clipboard.entries.length === 0) {
         return REJECTED_PASTE_RESULT;
     }
+    const expectedEpoch = state.historyEpoch;
     const entries = [...state.clipboard.entries];
     const mode = state.clipboard.mode;
     const result = await fileOps.executeTransfer(entries, targetDir, mode === "cut" ? "move" : "copy", {
@@ -970,59 +576,94 @@ async function runLegacyLocalPaste(state, fileOps, targetDir, onCutCleared) {
             state.clipboard.entries = state.clipboard.entries.filter((item) => !movedSources.has(item.path));
             state.clipboard.paths = state.clipboard.entries.map((item) => item.path);
             if (state.clipboard.entries.length === 0) {
-                onCutCleared();
+                resetCutState(true);
+                return;
             }
+            emitSiblingCutEvent(buildSiblingCutEvent(state, false, state.clipboard.clipboardId, [...state.clipboard.paths]));
+            syncSelectionView();
         },
     });
+    if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+        return REJECTED_PASTE_RESULT;
+    }
     const accepted = result.succeeded.length > 0;
     return Object.freeze({
         accepted,
-        consumeCut: mode === "cut" && state.clipboard.entries.length === 0,
+        consumeCut: accepted && mode === "cut" && state.clipboard.entries.length === 0,
         effect: accepted ? (mode === "cut" ? "cut" : "copy") : "none",
         message: null,
     });
 }
 
 /**
- * Validates and bounds sibling-window cut path lists for `.sf-item-cut` visual dimming.
- * @param {ReadonlyArray<unknown>} rawPaths Untrusted sibling path array.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @returns {Array<string>}
+ * Prepares a `ClipboardWriteSpec` for a `windowShell.registerClipboardTarget` `onCopy`/`onCut` call,
+ * staging pending state until host `clipboard:changed` when `clipboardCaps.canRead` is true.
+ * @param {ClipboardControllerRuntime} runtime Shared controller runtime.
+ * @param {ClipboardEffect} effect Clipboard effect (`"copy"` or `"cut"`).
+ * @returns {ClipboardWriteSpec | null}
  */
-function sanitizeSiblingCutPaths(rawPaths, mode) {
-    /** @type {Array<string>} */
-    const valid = [];
-    const seen = new Set();
-    for (const candidate of rawPaths) {
-        if (valid.length >= MAX_CLIPBOARD_ENTRIES) {
-            break;
-        }
-        if (typeof candidate !== "string") {
-            continue;
-        }
-        const safe = mode === "system" ? isSafeSystemPath(candidate) : isSafeVaultRelativePath(candidate);
-        if (!safe) {
-            continue;
-        }
-        const key = normalizePathCompareKey(candidate, mode);
-        if (!seen.has(key)) {
-            seen.add(key);
-            valid.push(candidate);
-        }
+function stageOrCommitTargetWrite(runtime, effect) {
+    const { clipboardCaps, getSelectedEntries, isInteractionBlocked, shell, state } = runtime;
+    const allowedByFs = effect === "cut" ? state.capabilities.canWrite : state.capabilities.canCopy;
+    if (isInteractionBlocked() || !allowedByFs || !clipboardCaps.canWrite) {
+        return null;
     }
-    return valid;
+    const built = buildClipboardWriteSpec(state, getSelectedEntries(), effect);
+    if (!built) {
+        return null;
+    }
+    const cutPaths = effect === "cut" ? built.entries.map((entry) => entry.path) : [];
+    if (!clipboardCaps.canRead) {
+        runtime.pendingTargetWrite = null;
+        commitClipboardEffectState(runtime, effect, null, built.entries, cutPaths);
+        return built.spec;
+    }
+    const previousClipboardId = shell?.clipboard?.getInfo?.()?.id ?? state.clipboard.clipboardId ?? null;
+    runtime.pendingTargetWrite = {
+        createdAtMs: Date.now(),
+        effect,
+        entries: [...built.entries],
+        paths: cutPaths,
+        previousClipboardId,
+    };
+    return built.spec;
 }
 
 /**
- * Returns true when `capabilities` supports copying folders (falling back to non-vault default for legacy mocks).
- * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @returns {boolean}
+ * @typedef {{
+ *   createdAtMs: number,
+ *   effect: ClipboardEffect,
+ *   entries: Array<import("./fs_adapter.js").ExplorerEntry>,
+ *   paths: Array<string>,
+ *   previousClipboardId: string | null,
+ * }} PendingTargetWrite
  */
-function supportsFolderCopy(capabilities) {
-    return typeof capabilities.canCopyFolder === "boolean"
-        ? capabilities.canCopyFolder
-        : capabilities.mode !== "vault";
-}
+
+/**
+ * @typedef {{
+ *   adapter: Pick<import("./fs_adapter.js").ExplorerFsAdapter, "statPath">,
+ *   applyCutState: (
+ *       clipboardId: string | null,
+ *       entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
+ *       paths: ReadonlyArray<string>,
+ *       broadcast: boolean
+ *   ) => void,
+ *   clipboardCaps: { canRead: boolean, canWrite: boolean, hostManaged: boolean },
+ *   emitSiblingCutEvent: (payload: Record<string, unknown>) => void,
+ *   fileOps: Pick<import("./file_browser_ops.js").FileOperationsApi, "executeTransfer">,
+ *   getSelectedEntries: () => Array<import("./fs_adapter.js").ExplorerEntry>,
+ *   isInteractionBlocked: () => boolean,
+ *   lifecycleSignal: AbortSignal,
+ *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
+ *   pendingTargetWrite: PendingTargetWrite | null,
+ *   pluginId: string,
+ *   resetCutState: (broadcast?: boolean, preservePending?: boolean) => void,
+ *   scheduleRefresh: () => void,
+ *   shell: Partial<ShellPluginApi> | undefined,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ *   syncSelectionView: () => void,
+ * }} ClipboardControllerRuntime
+ */
 
 /**
  * @typedef {{

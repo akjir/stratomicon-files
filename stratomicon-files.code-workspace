@@ -30,8 +30,7 @@
             "**/__pycache__/**": true,
             "**/build/**": true,
             "**/dist/**": true,
-            "**/node_modules/**": true,
-            "**/target/**": true
+            "**/node_modules/**": true
         },
         "search.exclude": {
             "**/.git/**": true,
@@ -39,7 +38,6 @@
             "**/build/**": true,
             "**/dist/**": true,
             "**/node_modules/**": true,
-            "**/target/**": true,
             "**/*.nomp": true
         },
         "javascript.validate.enable": true,
@@ -187,11 +185,39 @@
                 ]
             },
             {
+                "label": "Bump plugin version (dry-run)",
+                "type": "shell",
+                "command": "python3",
+                "args": [
+                    "-B",
+                    "scripts/bump-versions.py"
+                ],
+                "windows": {
+                    "command": "python",
+                    "args": [
+                        "-B",
+                        "scripts/bump-versions.py"
+                    ]
+                },
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "none",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": []
+            },
+            {
                 "label": "Run Node tests",
                 "type": "shell",
                 "command": "node",
                 "args": [
                     "--test",
+                    "--test-force-exit",
+                    "--test-timeout=60000",
                     "tests/"
                 ],
                 "options": {
@@ -326,6 +352,8 @@
                 "runtimeExecutable": "node",
                 "runtimeArgs": [
                     "--test",
+                    "--test-force-exit",
+                    "--test-timeout=60000",
                     "tests/"
                 ],
                 "cwd": "${workspaceFolder}",

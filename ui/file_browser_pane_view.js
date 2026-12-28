@@ -3,9 +3,9 @@
 
 /**
  * Safe-DOM chrome builders and top-level pane renderer for one `stratomicon-files`
- * Tile Window (path breadcrumb/address bar, inline search strip, Trash and truncation
- * banners, and scroll-container resolution). Delegates item-view rendering and incremental
- * selection sync to `file_browser_pane_content.js`.
+ * Tile Window (memoized path breadcrumb/address bar, inline search strip, Trash and
+ * truncation banners, and scroll-container resolution). Delegates item-view rendering
+ * and incremental selection sync to `file_browser_pane_content.js`.
  */
 
 import { buildBreadcrumbSegments, getLocationPath } from "./file_browser_model.js";
@@ -20,9 +20,11 @@ import {
     scrollPaneCursorIntoView,
     syncPaneSelectionDom,
 } from "./file_browser_pane_content.js";
-import { getExplorerStyleScope } from "./file_browser_ui_helpers.js";
+import { getExplorerStyleScope, getFirstElementChild } from "./file_browser_ui_helpers.js";
 import { createUiIcon } from "./file_icons.js";
 
+/** @type {WeakMap<HTMLElement, BreadcrumbCacheEntry>} */
+const BREADCRUMB_CACHE = new WeakMap();
 const PANE_MARKER = "main";
 const PATHBAR_ACTION_BUTTONS = Object.freeze([
     Object.freeze({ activeTab: true, iconName: "search", markerAttribute: "data-sf-search-toggle", title: "Search folder (/)" }),
@@ -81,8 +83,9 @@ export function buildPaneDom(documentObject, ui) {
 }
 
 /**
- * Renders the complete pane contents (breadcrumbs, search strip, Trash banner, and active view mode).
- * Batches layout reads before DOM writes and defers breadcrumb scroll measurement to the end.
+ * Renders the complete pane contents (memoized breadcrumbs, search strip, Trash banner, and active view mode).
+ * Resets scroll offset on location or search-query changes and defers breadcrumb scroll measurement
+ * to the end only when breadcrumbs actually changed.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {PaneDomRefs} refs Mounted pane DOM refs.
@@ -91,14 +94,16 @@ export function buildPaneDom(documentObject, ui) {
 export function renderPane(documentObject, ui, refs, model) {
     const locationPath = getLocationPath(model.location);
     const locationKey = `${model.location.kind}:${locationPath}`;
-    const sameLocation = refs.root.getAttribute("data-sf-rendered-location") === locationKey;
+    const queryKey = typeof model.searchQuery === "string" ? model.searchQuery.trim() : "";
+    const scrollResetKey = `${locationKey}\0${queryKey}`;
+    const sameScrollScope = refs.root.getAttribute("data-sf-rendered-location") === scrollResetKey;
 
     syncPaneToolbarState(refs, model);
-    renderBreadcrumbs(documentObject, ui.dom, refs, model, locationPath);
+    const breadcrumbsChanged = renderBreadcrumbs(documentObject, ui.dom, refs, model, locationPath);
     renderSearchStrip(refs, model);
 
-    if (!sameLocation) {
-        refs.root.setAttribute("data-sf-rendered-location", locationKey);
+    if (!sameScrollScope) {
+        refs.root.setAttribute("data-sf-rendered-location", scrollResetKey);
         refs.body.scrollTop = 0;
     }
 
@@ -109,7 +114,7 @@ export function renderPane(documentObject, ui, refs, model) {
         renderListView(documentObject, ui, refs.contentHost, model, nowMs, refs.body);
     }
 
-    if (!model.editingAddress && !refs.breadcrumbs.hidden && model.location.kind === "directory") {
+    if (breadcrumbsChanged && !model.editingAddress && !refs.breadcrumbs.hidden && model.location.kind === "directory") {
         scrollBreadcrumbsToEnd(refs);
     }
 }
@@ -161,6 +166,26 @@ function buildBreadcrumbButton(documentObject, uiDom, segment, isLast) {
         textContent: segment.label,
         type: "button",
     });
+}
+
+/**
+ * Computes a deterministic structural signature for memoizing the pane breadcrumb bar.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {string} locationPath Resolved directory path string.
+ * @returns {string}
+ */
+function buildBreadcrumbSignature(model, locationPath) {
+    if (model.location.kind === "recents" || model.location.kind === "trash") {
+        return model.location.kind;
+    }
+    return JSON.stringify([
+        model.location.kind,
+        locationPath,
+        model.capabilities.mode,
+        model.capabilities.homeLabel,
+        model.capabilities.homePath,
+        model.capabilities.pathSeparator,
+    ]);
 }
 
 /**
@@ -359,26 +384,43 @@ function createToolbarIconButton(
 }
 
 /**
- * Renders clickable breadcrumb segments (or special view label like `Recents` / `Trash`).
+ * Renders clickable breadcrumb segments (or special view label like `Recents` / `Trash`),
+ * skipping DOM rebuilds when the cached breadcrumb signature and DOM root are unchanged.
+ * Returns true when breadcrumbs were rebuilt.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {PaneDomRefs} refs Mounted pane DOM refs.
  * @param {PaneRenderModel} model Pane state snapshot.
  * @param {string} locationPath Resolved directory path string.
+ * @returns {boolean}
  */
 function renderBreadcrumbs(documentObject, uiDom, refs, model, locationPath) {
     refs.breadcrumbs.hidden = model.editingAddress;
     refs.addressInput.hidden = !model.editingAddress;
     if (model.editingAddress) {
-        return;
+        return false;
+    }
+
+    const signature = buildBreadcrumbSignature(model, locationPath);
+    const cached = BREADCRUMB_CACHE.get(refs.breadcrumbs);
+    if (
+        cached &&
+        cached.signature === signature &&
+        refs.breadcrumbs.children.length === cached.childCount &&
+        getFirstElementChild(refs.breadcrumbs) === cached.firstChild
+    ) {
+        return false;
     }
 
     if (model.location.kind === "recents" || model.location.kind === "trash") {
         const label = model.location.kind === "trash" ? "Trash" : "Recents";
-        refs.breadcrumbs.replaceChildren(
-            uiDom.createElement(documentObject, "span", { className: "sf-crumb sf-crumb-current", textContent: label })
-        );
-        return;
+        const labelNode = uiDom.createElement(documentObject, "span", {
+            className: "sf-crumb sf-crumb-current",
+            textContent: label,
+        });
+        refs.breadcrumbs.replaceChildren(labelNode);
+        BREADCRUMB_CACHE.set(refs.breadcrumbs, { childCount: 1, firstChild: labelNode, signature });
+        return true;
     }
 
     const fragment = documentObject.createDocumentFragment();
@@ -388,16 +430,29 @@ function renderBreadcrumbs(documentObject, uiDom, refs, model, locationPath) {
         mode: model.capabilities.mode,
         separator: model.capabilities.pathSeparator,
     });
+    /** @type {Element | null} */
+    let firstChild = null;
+    let childCount = 0;
     for (let index = 0; index < segments.length; index += 1) {
         if (index > 0) {
             fragment.appendChild(
-                uiDom.createElement(documentObject, "span", { attrs: { "aria-hidden": "true" }, className: "sf-crumb-sep", textContent: "/" })
+                uiDom.createElement(documentObject, "span", {
+                    attrs: { "aria-hidden": "true" },
+                    className: "sf-crumb-sep",
+                    textContent: "/",
+                })
             );
+            childCount += 1;
         }
         const isLast = index === segments.length - 1;
-        fragment.appendChild(buildBreadcrumbButton(documentObject, uiDom, segments[index], isLast));
+        const button = buildBreadcrumbButton(documentObject, uiDom, segments[index], isLast);
+        firstChild ??= button;
+        fragment.appendChild(button);
+        childCount += 1;
     }
     refs.breadcrumbs.replaceChildren(fragment);
+    BREADCRUMB_CACHE.set(refs.breadcrumbs, { childCount, firstChild, signature });
+    return true;
 }
 
 /**
@@ -445,6 +500,14 @@ function syncPaneToolbarState(refs, model) {
     refs.emptyTrashButton.disabled = !model.capabilities.canTrash || model.visibleRows.length === 0;
     refs.truncatedBanner.hidden = !model.truncated;
 }
+
+/**
+ * @typedef {{
+ *   childCount: number,
+ *   firstChild: Element | null,
+ *   signature: string,
+ * }} BreadcrumbCacheEntry
+ */
 
 /**
  * @typedef {{

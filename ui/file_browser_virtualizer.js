@@ -225,8 +225,12 @@ export function computeVirtualWindow(options) {
     const visibleRowCount = Math.max(1, Math.ceil(safeViewportHeight / rowHeightPx));
     const maxFirstRow = Math.max(0, totalRows - visibleRowCount);
     const firstVisibleRow = Math.min(maxFirstRow, Math.floor(safeScrollTop / rowHeightPx));
+    const lastVisibleRowExclusive = Math.min(
+        totalRows,
+        Math.max(firstVisibleRow + 1, Math.ceil((safeScrollTop + safeViewportHeight) / rowHeightPx))
+    );
     const startRow = Math.max(0, firstVisibleRow - overscan);
-    const endRow = Math.min(totalRows, firstVisibleRow + visibleRowCount + overscan);
+    const endRow = Math.min(totalRows, lastVisibleRowExclusive + overscan);
 
     return {
         bottomSpacerPx: Math.max(0, (totalRows - endRow) * rowHeightPx),
@@ -273,6 +277,8 @@ export function createPaneVirtualizer(options) {
         typeof rawInitialScrollTop === "number" && Number.isFinite(rawInitialScrollTop) && rawInitialScrollTop > 0
             ? rawInitialScrollTop
             : null;
+    /** @type {ResizeObserver | null} */
+    let resizeObserver = null;
     /** @type {number | null} */
     let scheduledFrameId = null;
 
@@ -324,6 +330,9 @@ export function createPaneVirtualizer(options) {
             scrollTop = pendingInitialScrollTop;
         }
         const dimensions = measureContainerDimensions(scrollContainer, readBoundingRect);
+        if (!force && lastWindow !== null && dimensions.width === 0 && dimensions.height === 0) {
+            return false;
+        }
         return applyWindowForMetrics(scrollTop, dimensions, force);
     }
 
@@ -413,9 +422,19 @@ export function createPaneVirtualizer(options) {
         }
     }
 
-    let resizeObserver = virtualized
-        ? attachVirtualizerObservers(scrollContainer, globalObject, abortController.signal, scheduleWindowUpdate)
-        : null;
+    if (virtualized) {
+        const attachedObserver = attachVirtualizerObservers(
+            scrollContainer,
+            globalObject,
+            abortController.signal,
+            scheduleWindowUpdate
+        );
+        if (disposed) {
+            attachedObserver?.disconnect();
+        } else {
+            resizeObserver = attachedObserver;
+        }
+    }
 
     return {
         dispose,

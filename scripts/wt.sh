@@ -47,19 +47,20 @@ resolve_python_cmd() {
     if ((${#PYTHON_CMD[@]} > 0)); then
         return 0
     fi
+    local probe='import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)'
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*)
-            if command -v python >/dev/null 2>&1; then
+            if command -v python >/dev/null 2>&1 && python -c "$probe" >/dev/null 2>&1; then
                 PYTHON_CMD=(python)
                 return 0
             fi
             ;;
     esac
-    if command -v python3 >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c "$probe" >/dev/null 2>&1; then
         PYTHON_CMD=(python3)
-    elif command -v python >/dev/null 2>&1; then
+    elif command -v python >/dev/null 2>&1 && python -c "$probe" >/dev/null 2>&1; then
         PYTHON_CMD=(python)
-    elif command -v py >/dev/null 2>&1; then
+    elif command -v py >/dev/null 2>&1 && py -3 -c "$probe" >/dev/null 2>&1; then
         PYTHON_CMD=(py -3)
     else
         return 1
@@ -235,6 +236,26 @@ worktree_rebase_branch_ref() {
         return 0
     fi
     return 1
+}
+
+worktree_is_rebasing() {
+    local wt_path="$1"
+    if [[ ! -d "$wt_path" ]]; then
+        return 1
+    fi
+    if worktree_rebase_branch_ref "$wt_path" >/dev/null 2>&1; then
+        return 0
+    fi
+    local git_dir
+    git_dir="$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)"
+    git_dir="${git_dir%$'\r'}"
+    if [[ -z "$git_dir" ]]; then
+        return 1
+    fi
+    if [[ "$git_dir" != /* && ! "$git_dir" =~ ^[A-Za-z]:[/\\] ]]; then
+        git_dir="${wt_path}/${git_dir}"
+    fi
+    [[ -d "${git_dir}/rebase-merge" || -d "${git_dir}/rebase-apply" ]]
 }
 
 guard_not_inside_worktree() {
@@ -489,7 +510,7 @@ cmd_status() {
     wt_path="$(find_worktree_for_branch "$branch" || true)"
     [[ -n "$wt_path" && -d "$wt_path" ]] || die "No active worktree directory registered for '$branch'."
 
-    local ahead behind wt_dirty primary_branch primary_dirty upstream_state base_commit
+    local ahead behind wt_dirty wt_head_ref wt_head_state rebase_in_progress primary_branch primary_dirty upstream_state base_commit
     ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
     behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
     base_commit="$(git -C "$PRIMARY_ROOT" merge-base "$base_ref" "$branch" | cut -c1-12 | tr -d '\r')"
@@ -497,6 +518,17 @@ cmd_status() {
         wt_dirty="dirty"
     else
         wt_dirty="clean"
+    fi
+    wt_head_ref="$(git -C "$wt_path" symbolic-ref --quiet HEAD 2>/dev/null | tr -d '\r' || true)"
+    if [[ -n "$wt_head_ref" ]]; then
+        wt_head_state="${wt_head_ref#refs/heads/}"
+    else
+        wt_head_state="DETACHED"
+    fi
+    if worktree_is_rebasing "$wt_path"; then
+        rebase_in_progress="true"
+    else
+        rebase_in_progress="false"
     fi
     primary_branch="$(git -C "$PRIMARY_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null | tr -d '\r' || echo "DETACHED")"
     if is_dir_dirty "$PRIMARY_ROOT"; then
@@ -519,6 +551,8 @@ base_commit=${base_commit}
 ahead=${ahead}
 behind=${behind}
 worktree_dirty=${wt_dirty}
+worktree_head=${wt_head_state}
+rebase_in_progress=${rebase_in_progress}
 primary_branch=${primary_branch}
 primary_dirty=${primary_dirty}
 has_upstream=${upstream_state}
@@ -566,6 +600,16 @@ verify_merge_preflight() {
     fi
     if [[ "$wt_path" == "$PRIMARY_ROOT" ]]; then
         die "Refusing to operate on '$branch' checked out in primary root."
+    fi
+
+    if worktree_is_rebasing "$wt_path"; then
+        die "Worktree '$wt_path' has a rebase in progress. Finish or abort the rebase before merging."
+    fi
+
+    local wt_head_ref
+    wt_head_ref="$(git -C "$wt_path" symbolic-ref --quiet HEAD 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$wt_head_ref" != "refs/heads/${branch}" ]]; then
+        die "Worktree '$wt_path' must have branch '$branch' checked out (currently '${wt_head_ref:-DETACHED}')."
     fi
 
     if is_dir_dirty "$wt_path"; then
@@ -749,6 +793,14 @@ cmd_cleanup() {
         fi
         if [[ -d "$wt_path" ]]; then
             guard_not_inside_worktree "$wt_path"
+            if worktree_is_rebasing "$wt_path"; then
+                die "Worktree '$wt_path' has a rebase in progress. Finish or abort the rebase, or use 'discard --force' if intentional."
+            fi
+            local wt_head_ref
+            wt_head_ref="$(git -C "$wt_path" symbolic-ref --quiet HEAD 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$wt_head_ref" != "refs/heads/${branch}" ]]; then
+                die "Worktree '$wt_path' is not on branch '$branch' (currently '${wt_head_ref:-DETACHED}'). Use 'discard --force' if intentional."
+            fi
             if is_dir_dirty "$wt_path"; then
                 die "Worktree '$wt_path' has uncommitted files. Use 'discard --force' if intentional."
             fi

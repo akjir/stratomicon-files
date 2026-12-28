@@ -7,17 +7,19 @@
  */
 
 import {
+    isEntryTrashed,
+    syncInspectorStageThumbnail,
+    syncTierBPreviewSection,
+} from "./file_browser_inspector_preview.js";
+import {
     computeSelectionByteSummary,
     formatDetailedTimestamp,
     formatFileKindLabel,
     formatFileSize,
     formatFolderItemCount,
 } from "./file_browser_model.js";
-import { isThumbnailEligibleEntry } from "./file_browser_thumbnails.js";
 import { getExplorerStyleScope, getFirstElementChild } from "./file_browser_ui_helpers.js";
 import { createPreviewPlaceholderSvg } from "./file_icons.js";
-
-const DUPLICATE_CHIP_KEYS = Object.freeze(new Set(["extension", "size"]));
 
 /** @type {WeakMap<HTMLElement, InspectorDomCacheEntry>} */
 const INSPECTOR_DOM_CACHE = new WeakMap();
@@ -40,6 +42,8 @@ export function disposeInspectorThumbnails(container) {
 
 /**
  * Renders the Details, Central Thumbnail, and Tier B Preview Inspector into `container`.
+ * Updates Open With `<select>` options, active selection, Tier B preview, and stage thumbnails
+ * in place to prevent focus loss and thumbnail flicker on async refreshes.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} container Destination inspector container.
@@ -62,7 +66,8 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
     const openWithApps = Array.isArray(model.openWithApps) ? model.openWithApps : [];
     const useFileHandling = Boolean(model.useFileHandling) && !entry.isDir;
     const activeApp = resolveSelectedApp(openWithApps, model.selectedAppId ?? null, useFileHandling);
-    const signature = buildInspectorSignature(entry, model, openWithApps, useFileHandling);
+    const signature = buildInspectorSignature(entry, model, useFileHandling);
+    const appsSignature = buildOpenWithAppsSignature(openWithApps);
     const preview = model.preview ?? null;
     const thumbnailService = model.thumbnailService ?? null;
     if (
@@ -72,8 +77,10 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
             scope,
             container,
             signature,
+            appsSignature,
             entry,
             model,
+            openWithApps,
             activeApp,
             useFileHandling,
             preview,
@@ -98,6 +105,7 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
     /** @type {InspectorDomCacheEntry} */
     const cacheEntry = {
         appSelect: built.appSelect,
+        appsSignature,
         lastPreview: undefined,
         placeholderElement: built.placeholderElement,
         previewSection: built.previewSection,
@@ -175,22 +183,13 @@ function buildInspectorMetadataTable(
 
 /**
  * Computes a collision-free structural signature for single-entry inspector DOM reuse.
+ * Intentionally excludes `openWithApps` so async app discovery updates `<select>` in place.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {InspectorRenderModel} model Inspector render context.
- * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
  * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
  * @returns {string}
  */
-function buildInspectorSignature(entry, model, openWithApps, useFileHandling) {
-    const appRows = [];
-    for (const app of openWithApps) {
-        appRows.push([
-            app.id ?? "",
-            app.name ?? "",
-            /** @type {{ label?: string }} */ (app).label ?? "",
-            Boolean(app.isDefault),
-        ]);
-    }
+function buildInspectorSignature(entry, model, useFileHandling) {
     return JSON.stringify([
         entry.path ?? "",
         entry.name ?? "",
@@ -213,8 +212,25 @@ function buildInspectorSignature(entry, model, openWithApps, useFileHandling) {
         Boolean(model.inQuickPreview),
         model.showPrimaryButton !== false,
         useFileHandling,
-        appRows,
     ]);
+}
+
+/**
+ * Computes a deterministic structural signature for the candidate `openWithApps` list.
+ * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
+ * @returns {string}
+ */
+function buildOpenWithAppsSignature(openWithApps) {
+    const appRows = [];
+    for (const app of openWithApps) {
+        appRows.push([
+            app.id ?? "",
+            app.name ?? "",
+            /** @type {{ label?: string }} */ (app).label ?? "",
+            Boolean(app.isDefault),
+        ]);
+    }
+    return JSON.stringify(appRows);
 }
 
 /**
@@ -232,12 +248,7 @@ function buildInspectorSignature(entry, model, openWithApps, useFileHandling) {
 function buildOpenWithRow(documentObject, ui, scope, entry, openWithApps, activeApp, primaryDisabled, useFileHandling) {
     const dt = ui.dom.createElement(documentObject, "dt", { textContent: "Opens with" });
     const dd = ui.dom.createElement(documentObject, "dd");
-    const appOptions = openWithApps.map((app) => ({ label: app.name, value: app.id }));
-    const selectOptions = useFileHandling
-        ? [{ label: "File handling (Stratomicon)", value: "" }, ...appOptions]
-        : openWithApps.length === 0
-          ? [{ label: "System default", value: "" }]
-          : appOptions;
+    const selectOptions = buildOpenWithSelectOptions(openWithApps, useFileHandling);
     const activeValue = activeApp ? activeApp.id : "";
     const select = ui.components.createSelect(documentObject, {
         ariaLabel: "Opens with",
@@ -253,24 +264,20 @@ function buildOpenWithRow(documentObject, ui, scope, entry, openWithApps, active
 }
 
 /**
- * Builds a deterministic structural signature for one Tier B `FilePreview` snapshot.
- * @param {FilePreview | null} preview Active Tier B preview or `null`.
- * @returns {string}
+ * Maps `openWithApps` and `useFileHandling` into `<select>` option descriptors.
+ * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
+ * @param {boolean} useFileHandling True when default option uses Stratomicon File handling.
+ * @returns {Array<{ label: string, value: string }>}
  */
-function buildPreviewSectionSignature(preview) {
-    if (!preview) {
-        return "";
+function buildOpenWithSelectOptions(openWithApps, useFileHandling) {
+    const appOptions = openWithApps.map((app) => ({ label: app.name, value: app.id }));
+    if (useFileHandling) {
+        return [{ label: "File handling (Stratomicon)", value: "" }, ...appOptions];
     }
-    return JSON.stringify([
-        preview.kind,
-        preview.title,
-        preview.coverRelativePath,
-        preview.width,
-        preview.height,
-        preview.animated,
-        preview.metadata,
-        preview.excerptLines,
-    ]);
+    if (openWithApps.length === 0) {
+        return [{ label: "System default", value: "" }];
+    }
+    return appOptions;
 }
 
 /**
@@ -438,15 +445,6 @@ function hasMatchingStaticCache(container, signature) {
 }
 
 /**
- * Returns true when `entry` represents an item currently inside Trash.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Candidate entry.
- * @returns {boolean}
- */
-function isEntryTrashed(entry) {
-    return entry.trashId !== null && entry.trashId !== undefined;
-}
-
-/**
  * Renders and caches the empty-selection Details inspector state.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
@@ -466,6 +464,7 @@ function renderEmptyInspector(documentObject, ui, scope, container) {
     container.replaceChildren(emptyState);
     INSPECTOR_DOM_CACHE.set(container, {
         appSelect: null,
+        appsSignature: "",
         lastPreview: undefined,
         placeholderElement: null,
         previewSection: null,
@@ -508,6 +507,7 @@ function renderMultiSelectionInspector(documentObject, ui, scope, container, ent
     container.replaceChildren(fragment);
     INSPECTOR_DOM_CACHE.set(container, {
         appSelect: null,
+        appsSignature: "",
         lastPreview: undefined,
         placeholderElement: null,
         previewSection: null,
@@ -520,6 +520,31 @@ function renderMultiSelectionInspector(documentObject, ui, scope, container, ent
         thumbnailBindKey: null,
         thumbnailBinding: null,
     });
+}
+
+/**
+ * Replaces the `<option>` children of `selectElement` in place and applies `activeValue`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {HTMLSelectElement} selectElement Mounted select element.
+ * @param {ReadonlyArray<{ label: string, value: string }>} selectOptions Next option descriptors.
+ * @param {string} activeValue Selected option value.
+ */
+function replaceSelectOptions(documentObject, uiDom, selectElement, selectOptions, activeValue) {
+    const fragment = documentObject.createDocumentFragment();
+    for (let index = 0; index < selectOptions.length; index += 1) {
+        const choice = selectOptions[index];
+        const optionElement = /** @type {HTMLOptionElement} */ (
+            uiDom.createElement(documentObject, "option", {
+                textContent: String(choice.label ?? choice.value ?? ""),
+                value: String(choice.value ?? ""),
+            })
+        );
+        optionElement.selected = optionElement.value === activeValue;
+        fragment.appendChild(optionElement);
+    }
+    selectElement.replaceChildren(fragment);
+    selectElement.value = activeValue;
 }
 
 /**
@@ -543,75 +568,6 @@ function resolveSelectedApp(openWithApps, selectedAppId, useFileHandling = false
 }
 
 /**
- * Resolves the desired stage thumbnail binding key and target override for `entry` and `preview`.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
- * @param {InspectorRenderModel} model Inspector render context.
- * @param {FilePreview | null} preview Active Tier B preview.
- * @param {import("./file_browser_thumbnails.js").ExplorerThumbnailService | null} thumbnailService Central thumbnail service.
- * @returns {{ bindKey: string, size: ThumbnailSizeBucket, targetOverride: ThumbnailTarget | null } | null}
- */
-function resolveStageThumbnailBindingSpec(entry, model, preview, thumbnailService) {
-    if (!thumbnailService || !thumbnailService.hasThumbnails || entry.isSymlink || isEntryTrashed(entry)) {
-        return null;
-    }
-    const size = model.inQuickPreview ? "xl" : "lg";
-    if (!entry.isDir && (isThumbnailEligibleEntry(entry) || preview?.thumbnailSupported === true)) {
-        return {
-            bindKey: `entry:${model.capabilities.mode}:${entry.path}:${entry.sizeBytes}:${entry.modifiedAtMs ?? "na"}:${size}`,
-            size,
-            targetOverride: null,
-        };
-    }
-    if (preview?.coverRelativePath) {
-        return {
-            bindKey: `cover:vault:${preview.coverRelativePath}:${size}`,
-            size,
-            targetOverride: { kind: "vault", relativePath: preview.coverRelativePath },
-        };
-    }
-    return null;
-}
-
-/**
- * Binds or updates the stage central thumbnail in place when target eligibility changes.
- * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {InspectorDomCacheEntry} cacheEntry Mounted inspector cache record.
- * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
- * @param {InspectorRenderModel} model Inspector render context.
- * @param {FilePreview | null} preview Active Tier B preview.
- * @param {import("./file_browser_thumbnails.js").ExplorerThumbnailService | null} thumbnailService Central thumbnail service.
- */
-function syncInspectorStageThumbnail(documentObject, ui, cacheEntry, entry, model, preview, thumbnailService) {
-    if (!cacheEntry.stageElement) {
-        return;
-    }
-    const spec = resolveStageThumbnailBindingSpec(entry, model, preview, thumbnailService);
-    const nextKey = spec ? spec.bindKey : null;
-    if (cacheEntry.thumbnailBindKey === nextKey) {
-        return;
-    }
-    if (cacheEntry.thumbnailBinding !== null) {
-        cacheEntry.thumbnailBinding.dispose();
-        cacheEntry.thumbnailBinding = null;
-    }
-    cacheEntry.thumbnailBindKey = nextKey;
-    if (spec && thumbnailService) {
-        cacheEntry.thumbnailBinding = thumbnailService.bindInspectorStage({
-            documentObject,
-            entry,
-            mode: model.capabilities.mode,
-            placeholderElement: cacheEntry.placeholderElement,
-            preserveAnimation: true,
-            size: spec.size,
-            stageElement: cacheEntry.stageElement,
-            targetOverride: spec.targetOverride,
-            ui,
-        });
-    }
-}
-
-/**
  * Synchronizes `<option>.selected` flags inside `selectElement` to match `nextValue`.
  * @param {HTMLSelectElement} selectElement Mounted select element.
  * @param {string} nextValue Target option value.
@@ -624,114 +580,17 @@ function syncSelectOptionsSelection(selectElement, nextValue) {
 }
 
 /**
- * Updates the mounted Tier B preview metadata chips and excerpt/sample block in place.
- * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
- * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {InspectorDomCacheEntry} cacheEntry Mounted inspector cache record.
- * @param {FilePreview | null} preview Active Tier B preview.
- */
-function syncTierBPreviewSection(documentObject, uiDom, scope, cacheEntry, preview) {
-    const section = cacheEntry.previewSection;
-    if (!section) {
-        return;
-    }
-    if (cacheEntry.lastPreview === preview) {
-        return;
-    }
-    cacheEntry.lastPreview = preview;
-    const nextSignature = buildPreviewSectionSignature(preview);
-    if (cacheEntry.previewSignature === nextSignature) {
-        return;
-    }
-    cacheEntry.previewSignature = nextSignature;
-    if (!preview) {
-        section.hidden = true;
-        section.replaceChildren();
-        return;
-    }
-    const chips = preview.metadata.filter((item) => !DUPLICATE_CHIP_KEYS.has(item.key));
-    const lines = preview.excerptLines;
-    if (chips.length === 0 && lines.length === 0) {
-        section.hidden = true;
-        section.replaceChildren();
-        return;
-    }
-
-    const fragment = documentObject.createDocumentFragment();
-    if (chips.length > 0) {
-        const chipList = uiDom.createElement(documentObject, "div", {
-            attrs: { "data-sf-preview-chips": "true" },
-            className: scope.className("preview-chips"),
-        });
-        for (const item of chips) {
-            const chip = uiDom.createElement(documentObject, "span", {
-                attrs: { "data-sf-preview-chip": item.key },
-                className: scope.className("preview-chip"),
-            });
-            chip.append(
-                uiDom.createElement(documentObject, "span", {
-                    className: scope.className("preview-chip-label"),
-                    textContent: item.label,
-                }),
-                uiDom.createElement(documentObject, "span", {
-                    className: uiDom.composeClasses(scope.className("preview-chip-value"), "skit-tabular"),
-                    textContent: item.value,
-                })
-            );
-            chipList.appendChild(chip);
-        }
-        fragment.appendChild(chipList);
-    }
-
-    if (lines.length > 0) {
-        const isSampleList = preview.kind === "archive" || preview.kind === "folder";
-        const headingText =
-            preview.kind === "archive"
-                ? "Archive contents"
-                : preview.kind === "folder"
-                  ? "Folder contents"
-                  : "Preview";
-        fragment.appendChild(
-            uiDom.createElement(documentObject, "div", {
-                className: scope.className("preview-heading"),
-                textContent: headingText,
-            })
-        );
-        if (isSampleList) {
-            const list = uiDom.createElement(documentObject, "ul", {
-                attrs: { "data-sf-preview-list": "true" },
-                className: scope.className("preview-list"),
-            });
-            for (const line of lines) {
-                list.appendChild(uiDom.createElement(documentObject, "li", { textContent: line }));
-            }
-            fragment.appendChild(list);
-        } else {
-            fragment.appendChild(
-                uiDom.createElement(documentObject, "pre", {
-                    attrs: { "data-sf-preview-excerpt": "true" },
-                    className: scope.className("preview-excerpt"),
-                    textContent: lines.join("\n"),
-                })
-            );
-        }
-    }
-
-    section.replaceChildren(fragment);
-    section.hidden = false;
-}
-
-/**
- * Updates cached inspector interactive controls, Tier B preview, and thumbnail binding in place
- * when `signature` matches the mounted DOM.
+ * Updates cached inspector interactive controls, `<select>` options, Tier B preview, and thumbnail
+ * binding in place when `signature` matches the mounted DOM.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {HTMLElement} container Mounted inspector container.
  * @param {string} signature Current structural signature.
+ * @param {string} appsSignature Current `openWithApps` structural signature.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {InspectorRenderModel} model Inspector render context.
+ * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
  * @param {SystemAppInfo | null} activeApp Active Open With app.
  * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
  * @param {FilePreview | null} preview Active Tier B preview.
@@ -744,8 +603,10 @@ function tryUpdateCachedInspector(
     scope,
     container,
     signature,
+    appsSignature,
     entry,
     model,
+    openWithApps,
     activeApp,
     useFileHandling,
     preview,
@@ -762,9 +623,20 @@ function tryUpdateCachedInspector(
         return false;
     }
     const nextSelectValue = activeApp ? activeApp.id : "";
-    if (cached.appSelect !== null && cached.appSelect.value !== nextSelectValue) {
-        cached.appSelect.value = nextSelectValue;
-        syncSelectOptionsSelection(cached.appSelect, nextSelectValue);
+    if (cached.appSelect !== null) {
+        if (cached.appsSignature !== appsSignature) {
+            replaceSelectOptions(
+                documentObject,
+                ui.dom,
+                cached.appSelect,
+                buildOpenWithSelectOptions(openWithApps, useFileHandling),
+                nextSelectValue
+            );
+            cached.appsSignature = appsSignature;
+        } else if (cached.appSelect.value !== nextSelectValue) {
+            cached.appSelect.value = nextSelectValue;
+            syncSelectOptionsSelection(cached.appSelect, nextSelectValue);
+        }
     }
     if (cached.primaryLabelNode !== null) {
         const nextLabel = buildPrimaryCtaLabel(entry, activeApp, useFileHandling);
@@ -780,6 +652,7 @@ function tryUpdateCachedInspector(
 /**
  * @typedef {{
  *   appSelect: HTMLSelectElement | null,
+ *   appsSignature: string,
  *   lastPreview: FilePreview | null | undefined,
  *   placeholderElement: HTMLElement | null,
  *   previewSection: HTMLElement | null,

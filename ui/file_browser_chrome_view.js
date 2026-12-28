@@ -3,12 +3,17 @@
 
 /**
  * Safe-DOM builders and renderers for Left panel places/views (`HOME`, `PINNED`, `DEVICES`, `VIEWS`),
- * Left panel footer (`?`, view-mode cycle, Sort popover), Right panel Inspector,
- * and Settings options card for `stratomicon-files`.
+ * Left panel footer (`?`, view-mode cycle, Sort popover), and Right panel Inspector shell for
+ * `stratomicon-files`. Explicitly re-exports Settings card builders from `file_browser_settings_view.js`.
  */
 
 import { defaultSortDirectionForField } from "./file_browser_model.js";
-import { getLocationPath, normalizePathForCompare } from "./file_browser_paths.js";
+import { getLocationPath, normalizePathCompareKey } from "./file_browser_paths.js";
+import {
+    buildSettingsDom,
+    renderSettingsState,
+    SORT_MENU_OPTIONS,
+} from "./file_browser_settings_view.js";
 import { getExplorerStyleScope, getFirstElementChild } from "./file_browser_ui_helpers.js";
 import { createUiIcon } from "./file_icons.js";
 
@@ -20,22 +25,13 @@ const SIDEBAR_VIEW_ITEMS = Object.freeze([
     Object.freeze({ icon: "clock", kind: "recents", label: "Recents" }),
     Object.freeze({ icon: "trash", kind: "trash", label: "Trash" }),
 ]);
-const SORT_MENU_OPTIONS = Object.freeze([
-    Object.freeze({ label: "Name", value: "name" }),
-    Object.freeze({ label: "Kind", value: "kind" }),
-    Object.freeze({ label: "Newest", value: "newest" }),
-    Object.freeze({ label: "Oldest", value: "oldest" }),
-    Object.freeze({ label: "Size", value: "size" }),
-]);
 const VIEW_MODE_CYCLE_META = Object.freeze({
     grid: Object.freeze({ icon: "grid", nextLabel: "Show as list", nextMode: "list" }),
     list: Object.freeze({ icon: "list", nextLabel: "Show as grid", nextMode: "grid" }),
 });
-const VIEW_MODE_OPTIONS = Object.freeze([
-    Object.freeze({ label: "List", value: "list" }),
-    Object.freeze({ label: "Grid", value: "grid" }),
-]);
 const WINDOWS_DRIVE_START_PATTERN = /^[A-Za-z]:/;
+
+export { buildSettingsDom, renderSettingsState };
 
 /**
  * Builds the Left panel footer (`?` shortcuts, view-mode toggle, Sort popover trigger).
@@ -111,11 +107,24 @@ export function buildLeftPanelDom(documentObject, ui) {
         headingText: "VIEWS",
         listAttrs: { "data-sf-views-list": "true" },
     });
-    root.append(home.heading, home.list, pinned.heading, pinned.list, devices.heading, devices.list, views.heading, views.list);
+    root.append(
+        home.heading,
+        home.list,
+        pinned.heading,
+        pinned.list,
+        devices.heading,
+        devices.list,
+        views.heading,
+        views.list
+    );
     return {
-        devicesHeading: devices.heading, devicesList: devices.list,
-        pinnedHeading: pinned.heading, pinnedList: pinned.list,
-        placesList: home.list, root, viewsList: views.list,
+        devicesHeading: devices.heading,
+        devicesList: devices.list,
+        pinnedHeading: pinned.heading,
+        pinnedList: pinned.list,
+        placesList: home.list,
+        root,
+        viewsList: views.list,
     };
 }
 
@@ -138,63 +147,6 @@ export function buildRightInspectorDom(documentObject, ui) {
     });
     root.appendChild(body);
     return { body, root };
-}
-
-/**
- * Builds the Settings -> Plugin options -> Files card DOM tree using `context.ui.components`.
- * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @returns {SettingsRefs}
- */
-export function buildSettingsDom(documentObject, ui) {
-    const scope = getExplorerStyleScope(ui);
-    const uiDom = ui.dom;
-
-    const heading = uiDom.createElement(documentObject, "div", {
-        className: scope.className("settings-heading"),
-        textContent: "Files options",
-    });
-    const modeNote = uiDom.createElement(documentObject, "p", {
-        attrs: { "data-sf-settings-mode": "true" },
-        className: scope.className("muted"),
-        textContent: "Checking host filesystem capabilities...",
-    });
-
-    const sortRow = buildSelectRow(documentObject, ui, scope, "Default sort order", "data-sf-settings-sort", SORT_MENU_OPTIONS);
-    const viewRow = buildSelectRow(documentObject, ui, scope, "Default view mode", "data-sf-settings-view", VIEW_MODE_OPTIONS);
-    const foldersFirstToggle = buildToggleRow(documentObject, ui, scope, "Folders first", "data-sf-settings-folders-first");
-    const hiddenToggle = buildToggleRow(documentObject, ui, scope, "Show hidden files", "data-sf-settings-hidden");
-    const restoreSessionToggle = buildToggleRow(documentObject, ui, scope, "Restore last session", "data-sf-settings-restore-session");
-    const sessionStateNote = uiDom.createElement(documentObject, "p", {
-        attrs: { "data-sf-settings-session-state": "true" },
-        className: scope.className("muted"),
-        hidden: true,
-    });
-
-    const resetRow = uiDom.createElement(documentObject, "div", {
-        className: scope.className("settings-row"),
-    });
-    const resetLabel = uiDom.createElement(documentObject, "span", { textContent: "Sidebar places" });
-    const resetHiddenButton = ui.components.createButton(documentObject, {
-        attrs: { "data-sf-settings-reset-places": "true" },
-        className: scope.className("btn"),
-        label: "Restore hidden places",
-    });
-    resetRow.append(resetLabel, resetHiddenButton);
-
-    const root = ui.components.createCard(documentObject, {
-        children: [
-            heading, modeNote, sortRow.row, viewRow.row,
-            foldersFirstToggle.root, hiddenToggle.root,
-            restoreSessionToggle.root, sessionStateNote, resetRow,
-        ],
-        className: scope.className("settings-card"),
-    });
-
-    return {
-        foldersFirstToggle, hiddenToggle, modeNote, resetHiddenButton, restoreSessionToggle,
-        root, sessionStateNote, sortSelect: sortRow.select, viewModeSelect: viewRow.select,
-    };
 }
 
 /**
@@ -245,10 +197,12 @@ export function renderLeftFooterState(documentObject, ui, refs, activeViewMode) 
 export function renderLeftSidebar(documentObject, ui, refs, model) {
     const places = Array.isArray(model.places) ? model.places : [];
     const showTrash = model.showTrash !== false;
+    const mode = resolveSidebarPathMode(model, places);
+    const activePath = getLocationPath(model.activeLocation);
     const renderContext = {
+        activeCompareKey: normalizePathCompareKey(activePath, mode),
         activeKind: model.activeLocation?.kind ?? "directory",
-        activePath: getLocationPath(model.activeLocation),
-        mode: resolveSidebarPathMode(model, places),
+        mode,
     };
     const partitioned = partitionSidebarPlaces(places);
     const signature = buildSidebarSignature(places, renderContext, showTrash);
@@ -276,57 +230,26 @@ export function renderLeftSidebar(documentObject, ui, refs, model) {
     let firstDeviceChild = null;
     if (refs.devicesList) {
         refs.devicesList.hidden = devicesHidden;
-        firstDeviceChild = renderSidebarPlaceButtons(documentObject, ui.dom, refs.devicesList, partitioned.devicePlaces, renderContext, false);
+        firstDeviceChild = renderSidebarPlaceButtons(
+            documentObject,
+            ui.dom,
+            refs.devicesList,
+            partitioned.devicePlaces,
+            renderContext,
+            false
+        );
     }
     const firstViewChild = refs.viewsList
         ? renderSidebarViews(documentObject, ui.dom, refs.viewsList, renderContext.activeKind, showTrash)
         : null;
     if (refs.root) {
-        SIDEBAR_STATE_CACHE.set(refs.root, { firstDeviceChild, firstPinnedChild, firstPlaceChild, firstViewChild, signature });
-    }
-}
-
-/**
- * Synchronizes Settings card controls with persisted plugin configuration, backend mode, and host session state.
- * @param {SettingsRefs} refs Mounted Settings card refs.
- * @param {{
- *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
- *   clipboardCapabilities?: { canRead: boolean, canWrite: boolean, hostManaged: boolean } | null,
- *   config: import("./file_browser_model.js").NormalizedPluginConfig,
- *   hostSessionState?: { enabled: boolean } | null,
- * }} state Current settings state.
- */
-export function renderSettingsState(refs, state) {
-    refs.sortSelect.value = state.config.sortBy;
-    refs.viewModeSelect.value = state.config.viewMode;
-    refs.foldersFirstToggle.setChecked(state.config.foldersFirst);
-    refs.hiddenToggle.setChecked(state.config.showHidden);
-    if (state.hostSessionState) {
-        refs.restoreSessionToggle.root.hidden = true;
-        refs.sessionStateNote.hidden = false;
-        const statusWord = state.hostSessionState.enabled ? "enabled" : "disabled";
-        refs.sessionStateNote.textContent =
-            `Session restore is managed by Stratomicon (${statusWord} for this vault) under Settings -> Appearance -> Restore workspace state.`;
-    } else {
-        refs.restoreSessionToggle.root.hidden = false;
-        refs.sessionStateNote.hidden = true;
-        refs.restoreSessionToggle.setChecked(Boolean(state.config.restoreSession));
-    }
-    refs.resetHiddenButton.disabled = state.config.hiddenPlaces.length === 0;
-    const clipboardSuffix = formatClipboardGrantsNote(state.clipboardCapabilities ?? null);
-    if (state.capabilities.mode === "system") {
-        const grants = ["Read"];
-        if (state.capabilities.canWrite) { grants.push("Write"); }
-        if (state.capabilities.canTrash) { grants.push("Trash"); }
-        if (state.capabilities.canOpenWith || state.capabilities.canOpenTerminal) { grants.push("Launch"); }
-        if (state.clipboardCapabilities?.hostManaged) {
-            if (state.clipboardCapabilities.canRead) { grants.push("Clipboard read"); }
-            if (state.clipboardCapabilities.canWrite) { grants.push("Clipboard write"); }
-        }
-        refs.modeNote.textContent = `Backend: Desktop System-FS (${state.capabilities.platform}; ${grants.join(", ")}). Preferences persist in config.nom.`;
-    } else {
-        refs.modeNote.textContent =
-            `Backend: Vault mode.${clipboardSuffix} Approve desktop host permissions in Settings -> Plugins -> Files to enable full OS filesystem browsing.`;
+        SIDEBAR_STATE_CACHE.set(refs.root, {
+            firstDeviceChild,
+            firstPinnedChild,
+            firstPlaceChild,
+            firstViewChild,
+            signature,
+        });
     }
 }
 
@@ -361,51 +284,6 @@ export function renderSortPopoverContent(documentObject, ui, container, options)
         buildSortDirectionButton(documentObject, uiDom, options)
     );
     container.replaceChildren(fragment);
-}
-
-/**
- * Compares two sidebar paths using canonical slash normalization (and Windows drive case folding).
- * @param {string} leftPath Active directory path.
- * @param {string} rightPath Place path.
- * @param {"system" | "vault"} mode Path mode.
- * @returns {boolean}
- */
-function areSidebarPathsEqual(leftPath, rightPath, mode) {
-    const normalizedLeft = normalizePathForCompare(leftPath, mode);
-    const normalizedRight = normalizePathForCompare(rightPath, mode);
-    if (normalizedLeft === normalizedRight) {
-        return true;
-    }
-    return (
-        mode === "system" &&
-        WINDOWS_DRIVE_START_PATTERN.test(normalizedLeft) &&
-        normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
-    );
-}
-
-/**
- * Builds one themed `<select>` setting row using `context.ui.components.createSelect`.
- * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {string} labelText Row label.
- * @param {string} markerAttr Data marker attribute.
- * @param {ReadonlyArray<UiSelectOption>} items Option items.
- * @returns {{ row: HTMLElement, select: HTMLSelectElement }}
- */
-function buildSelectRow(documentObject, ui, scope, labelText, markerAttr, items) {
-    const row = ui.dom.createElement(documentObject, "label", {
-        className: scope.className("settings-row"),
-    });
-    const label = ui.dom.createElement(documentObject, "span", { textContent: labelText });
-    const select = ui.components.createSelect(documentObject, {
-        ariaLabel: labelText,
-        attrs: { [markerAttr]: "true" },
-        className: scope.className("select"),
-        options: items,
-    });
-    row.append(label, select);
-    return { row, select };
 }
 
 /**
@@ -446,7 +324,7 @@ function buildSidebarSignature(places, renderContext, showTrash) {
     for (const place of places) {
         const isActive =
             renderContext.activeKind === "directory" &&
-            areSidebarPathsEqual(renderContext.activePath, place.path, renderContext.mode);
+            normalizePathCompareKey(place.path, renderContext.mode) === renderContext.activeCompareKey;
         placeRows.push([place.kind ?? "", place.path, place.label, place.icon || "folder", isActive]);
     }
     return JSON.stringify([renderContext.mode, showTrash, renderContext.activeKind, placeRows]);
@@ -466,7 +344,11 @@ function buildSortDirectionButton(documentObject, uiDom, options) {
             : defaultSortDirectionForField(options.sortBy);
     const directionLabel = activeDirection === "asc" ? "Ascending" : "Descending";
     const button = uiDom.createElement(documentObject, "button", {
-        attrs: { "aria-label": `Sort order: ${directionLabel}`, "data-sf-sort-direction": activeDirection, role: "menuitem" },
+        attrs: {
+            "aria-label": `Sort order: ${directionLabel}`,
+            "data-sf-sort-direction": activeDirection,
+            role: "menuitem",
+        },
         className: "sf-sort-item",
         type: "button",
     });
@@ -487,7 +369,11 @@ function buildSortDirectionButton(documentObject, uiDom, options) {
  */
 function buildSortFoldersButton(documentObject, uiDom, options) {
     const button = uiDom.createElement(documentObject, "button", {
-        attrs: { "aria-checked": String(Boolean(options.foldersFirst)), "data-sf-sort-folders-first": "true", role: "menuitemcheckbox" },
+        attrs: {
+            "aria-checked": String(Boolean(options.foldersFirst)),
+            "data-sf-sort-folders-first": "true",
+            role: "menuitemcheckbox",
+        },
         className: "sf-sort-item",
         type: "button",
     });
@@ -497,44 +383,6 @@ function buildSortFoldersButton(documentObject, uiDom, options) {
     }
     button.addEventListener("click", () => options.onToggleFoldersFirst());
     return button;
-}
-
-/**
- * Builds one accessible `role="switch"` toggle setting row using `context.ui.components.createToggle`.
- * @param {Document} documentObject DOM document factory.
- * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
- * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
- * @param {string} labelText Row label.
- * @param {string} markerAttr Data marker attribute placed on the interactive switch button.
- * @returns {UiToggleHandle}
- */
-function buildToggleRow(documentObject, ui, scope, labelText, markerAttr) {
-    const toggle = ui.components.createToggle(documentObject, {
-        ariaLabel: labelText,
-        className: scope.className("settings-row"),
-        label: labelText,
-    });
-    toggle.button.setAttribute(markerAttr, "true");
-    return toggle;
-}
-
-/**
- * Formats approved clipboard permission status for Vault mode settings copy.
- * @param {{ canRead: boolean, canWrite: boolean, hostManaged: boolean } | null} clipboardCapabilities Clipboard approval summary.
- * @returns {string}
- */
-function formatClipboardGrantsNote(clipboardCapabilities) {
-    if (!clipboardCapabilities?.hostManaged) {
-        return "";
-    }
-    const grants = [];
-    if (clipboardCapabilities.canRead) {
-        grants.push("Clipboard read");
-    }
-    if (clipboardCapabilities.canWrite) {
-        grants.push("Clipboard write");
-    }
-    return grants.length > 0 ? ` Clipboard: ${grants.join(", ")}.` : "";
 }
 
 /**
@@ -652,7 +500,7 @@ function renderSidebarPlaceButtons(documentObject, uiDom, listElement, places, r
     for (const place of places) {
         const isActive =
             renderContext.activeKind === "directory" &&
-            areSidebarPathsEqual(renderContext.activePath, place.path, renderContext.mode);
+            normalizePathCompareKey(place.path, renderContext.mode) === renderContext.activeCompareKey;
         /** @type {Record<string, string>} */
         const attrs = { "data-sf-drop-dir": place.path, "data-sf-place-path": place.path };
         if (markPinned) {
@@ -769,18 +617,8 @@ function resolveViewModeCycleMeta(rawMode) {
  *   places: ReadonlyArray<SystemPlaceEntry>,
  *   showTrash?: boolean,
  * }} LeftSidebarModel
- * @typedef {{
- *   foldersFirstToggle: UiToggleHandle,
- *   hiddenToggle: UiToggleHandle,
- *   modeNote: HTMLElement,
- *   resetHiddenButton: HTMLButtonElement,
- *   restoreSessionToggle: UiToggleHandle,
- *   root: HTMLElement,
- *   sessionStateNote: HTMLElement,
- *   sortSelect: HTMLSelectElement,
- *   viewModeSelect: HTMLSelectElement,
- * }} SettingsRefs
- * @typedef {{ activeKind: string, activePath: string, mode: "system" | "vault" }} SidebarRenderContext
+ * @typedef {import("./file_browser_settings_view.js").SettingsRefs} SettingsRefs
+ * @typedef {{ activeCompareKey: string, activeKind: string, mode: "system" | "vault" }} SidebarRenderContext
  * @typedef {{
  *   extraListClass?: string,
  *   headingAttrs?: Readonly<Record<string, string>>,

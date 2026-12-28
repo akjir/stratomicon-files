@@ -283,20 +283,6 @@ const UI_ICON_SHAPES = new Map([
         ],
     ],
     [
-        "split",
-        [
-            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
-            ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
-        ],
-    ],
-    [
-        "split-vertical",
-        [
-            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
-            ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
-        ],
-    ],
-    [
         "terminal",
         [
             ["polyline", { points: "4 17 10 11 4 5" }],

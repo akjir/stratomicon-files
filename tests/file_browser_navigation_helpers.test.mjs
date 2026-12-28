@@ -292,6 +292,30 @@ test("computeAddressCompletionSeed handles Vault, POSIX, tilde, Windows paths an
         separator: "/",
         useTildePrefix: false,
     });
+    assert.deepEqual(computeAddressCompletionSeed("docs/a..b/c", { mode: "vault" }), {
+        parentDir: "docs/a..b",
+        prefix: "c",
+        separator: "/",
+        useTildePrefix: false,
+    });
+    assert.deepEqual(computeAddressCompletionSeed("docs/a..b/", { mode: "vault" }), {
+        parentDir: "docs/a..b",
+        prefix: "",
+        separator: "/",
+        useTildePrefix: false,
+    });
+    assert.deepEqual(
+        completeAddressPath(
+            computeAddressCompletionSeed("docs/a..b/c", { mode: "vault" }),
+            [{ isDir: true, name: "child" }],
+            { appendSeparatorOnSingle: true, mode: "vault" }
+        ),
+        {
+            candidates: ["docs/a..b/child"],
+            completedValue: "docs/a..b/child/",
+            index: 0,
+        }
+    );
 
     // Vault mode rejections.
     const unsafeVaultInputs = [
@@ -300,6 +324,7 @@ test("computeAddressCompletionSeed handles Vault, POSIX, tilde, Windows paths an
         "..",
         "../escape",
         "docs/..",
+        "docs/.. ",
         "docs/../other",
         "docs\\back",
         "C:drive",

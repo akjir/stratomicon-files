@@ -6,7 +6,10 @@
  * config-scope filtering, and vault-transition tracking for `stratomicon-files`.
  */
 
-import { broadcastWindowStateSnapshot } from "./file_browser_workspace_state.js";
+import {
+    broadcastWindowStateSnapshot,
+    sanitizeSerializedWindowSnapshot,
+} from "./file_browser_workspace_state.js";
 
 const CORE_REFRESH_TOPICS = Object.freeze([
     "core:document:created",
@@ -31,6 +34,7 @@ const CORE_REFRESH_TOPICS = Object.freeze([
 ]);
 const FORBIDDEN_KEYS = Object.freeze(new Set(["__proto__", "constructor", "prototype"]));
 const MAX_SIBLING_STATES = 16;
+const MAX_WINDOW_ID_LENGTH = 128;
 
 /**
  * Returns true when a `core:config:changed` envelope could affect `pluginId` (matching plugin
@@ -246,13 +250,18 @@ function subscribeConfigAndSessionEvents(deps) {
  */
 function subscribeCoreTopics(deps) {
     const { controller, disposers, lifecycleSignal, shell, state } = deps;
+    let vaultTransitionEpoch = 0;
+    let vaultClosedSinceLastOpen = false;
     for (const topic of CORE_REFRESH_TOPICS) {
         if (topic === "core:vault:closed") {
             disposers.push(
                 shell.on(topic, () => {
+                    vaultTransitionEpoch += 1;
+                    vaultClosedSinceLastOpen = true;
                     state.activeVaultPath = null;
                     state.activeVaultEpoch = null;
                     if (state.capabilities.mode !== "vault") {
+                        deps.renderChromeOnly();
                         return;
                     }
                     controller.resetForVaultChange({ clearPlaces: true, resetToRoot: true });
@@ -262,28 +271,47 @@ function subscribeCoreTopics(deps) {
         } else if (topic === "core:vault:opened") {
             disposers.push(
                 shell.on(topic, (rawPayload) => {
+                    vaultTransitionEpoch += 1;
+                    const transitionEpoch = vaultTransitionEpoch;
+                    const previousVaultPath = state.activeVaultPath;
+                    const reopenedAfterClose = vaultClosedSinceLastOpen;
+                    vaultClosedSinceLastOpen = false;
                     const syncPath = readIncomingVaultPath(rawPayload, shell);
-                    const vaultChanged = resolveVaultTransition(state, shell, rawPayload);
-                    if (syncPath === null && typeof shell?.getVaultSnapshot === "function") {
-                        void Promise.resolve(shell.getVaultSnapshot())
-                            .then((snapshot) => {
-                                if (!lifecycleSignal.aborted && typeof snapshot?.vaultPath === "string") {
-                                    state.activeVaultPath = snapshot.vaultPath || null;
-                                    deps.renderChromeOnly();
-                                }
-                            })
-                            .catch(() => {});
+                    const vaultChanged = resolveVaultTransition(state, shell, rawPayload) || reopenedAfterClose;
+                    if (vaultChanged && syncPath === null) {
+                        state.activeVaultPath = null;
                     }
-                    if (vaultChanged) {
+                    const applyVaultChangedReload = () => {
                         if (state.capabilities.mode === "vault") {
                             controller.resetForVaultChange({ clearPlaces: false, resetToRoot: true });
                             controller.syncAllViews();
                         }
                         void controller.loadConfigOptions().then(() => {
-                            if (!lifecycleSignal.aborted) {
+                            if (!lifecycleSignal.aborted && transitionEpoch === vaultTransitionEpoch) {
                                 controller.scheduleRefresh();
                             }
                         });
+                    };
+                    if (syncPath === null && typeof shell?.getVaultSnapshot === "function") {
+                        void Promise.resolve(shell.getVaultSnapshot())
+                            .then((snapshot) => {
+                                if (lifecycleSignal.aborted || transitionEpoch !== vaultTransitionEpoch) {
+                                    return;
+                                }
+                                const resolvedPath =
+                                    typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0
+                                        ? snapshot.vaultPath
+                                        : null;
+                                state.activeVaultPath = resolvedPath;
+                                deps.renderChromeOnly();
+                                if (!vaultChanged && resolvedPath !== null && resolvedPath !== previousVaultPath) {
+                                    applyVaultChangedReload();
+                                }
+                            })
+                            .catch(() => {});
+                    }
+                    if (vaultChanged) {
+                        applyVaultChangedReload();
                         return;
                     }
                     controller.scheduleRefresh();
@@ -329,16 +357,22 @@ function subscribeSiblingWindowEvents(deps) {
             if (
                 typeof siblingId !== "string" ||
                 siblingId.length === 0 ||
+                siblingId.length > MAX_WINDOW_ID_LENGTH ||
                 FORBIDDEN_KEYS.has(siblingId) ||
                 siblingId === state.windowId ||
                 payload?.mode !== state.capabilities.mode ||
                 !payload?.snapshot ||
-                typeof payload.snapshot !== "object"
+                typeof payload.snapshot !== "object" ||
+                Array.isArray(payload.snapshot)
             ) {
                 return;
             }
+            const sanitized = sanitizeSerializedWindowSnapshot(payload.snapshot, state.capabilities.mode);
+            if (sanitized === null) {
+                return;
+            }
             if (state.siblingWindowStates.has(siblingId) || state.siblingWindowStates.size < MAX_SIBLING_STATES) {
-                state.siblingWindowStates.set(siblingId, payload.snapshot);
+                state.siblingWindowStates.set(siblingId, sanitized);
             }
         })
     );
@@ -363,7 +397,7 @@ function subscribeSiblingWindowEvents(deps) {
             const closedId = payload?.windowId;
             if (typeof closedId === "string" && closedId !== state.windowId) {
                 const removed = state.siblingWindowStates.delete(closedId);
-                onSiblingWindowClosed?.();
+                onSiblingWindowClosed?.(closedId);
                 if (removed && state.hasHostSessionState) {
                     controller.markSessionStateDirty();
                 }
@@ -389,7 +423,7 @@ function subscribeSiblingWindowEvents(deps) {
  *   disposers: Array<() => void>,
  *   lifecycleSignal: AbortSignal,
  *   onRunForwardedCommand?: (commandId: string) => void,
- *   onSiblingWindowClosed?: () => void,
+ *   onSiblingWindowClosed?: (closedWindowId?: string | null) => void,
  *   pluginId: string,
  *   renderChromeOnly: () => void,
  *   shell: ShellPluginApi,

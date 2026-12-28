@@ -175,6 +175,12 @@
     background: var(--surface-alt);
 }
 
+.sf-search-bar:focus-within {
+    border-bottom-color: var(--accent);
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .sf-search-icon {
     color: var(--text-muted);
 }
@@ -333,7 +339,7 @@
     cursor: default;
 }
 
-.sf-list-row:hover {
+.sf-list-row:hover:not(.sf-item-selected) {
     background: var(--surface-hover);
 }
 
@@ -509,13 +515,16 @@
 }
 
 .sf-grid-tile {
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
-    padding: 10px 8px;
+    gap: 4px;
+    height: 174px;
+    padding: 6px 8px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
+    overflow: hidden;
     text-align: center;
     cursor: default;
 }
@@ -534,8 +543,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    flex: 0 0 auto;
     width: 120px;
-    height: 92px;
+    height: 88px;
     border-radius: var(--radius-sm);
     overflow: hidden;
 }
@@ -593,9 +603,10 @@
 }
 
 .sf-grid-name {
+    flex: 0 0 auto;
     width: 100%;
     font-size: 12px;
-    line-height: 1.35;
+    line-height: 1.3;
     overflow: hidden;
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -604,21 +615,30 @@
 }
 
 .sf-grid-meta {
+    flex: 0 0 auto;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 11px;
+    line-height: 1.25;
     font-variant-numeric: tabular-nums;
     color: var(--text-muted);
 }
 
 .sf-grid-subpath {
+    flex: 0 0 auto;
     width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 10.5px;
+    line-height: 1.25;
     color: var(--text-muted);
 }
 
 .sf-grid-flags {
+    flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -699,6 +719,7 @@
 
 .sf-inspector-stage {
     position: relative;
+    flex: 0 0 auto;
     flex-direction: column;
     align-items: center;
     justify-content: center;
@@ -1191,6 +1212,8 @@
     z-index: 1150;
     min-width: 184px;
     max-width: 280px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 4px;
     border: 1px solid var(--border);
     border-radius: var(--radius);

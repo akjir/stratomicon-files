@@ -35,6 +35,7 @@ import {
 } from "./file_browser_workspace_state.js";
 import { createFsAdapter } from "./fs_adapter.js";
 
+const MAX_VAULT_SNAPSHOT_ATTEMPTS = 3;
 const STATUS_BANNER_TIMEOUT_MS = 6_000;
 const STATUS_UNDO_TIMEOUT_MS = 10_000;
 
@@ -138,14 +139,28 @@ export function createFileExplorerController(options) {
 
     const getSelected = () => getSelectedEntries(state);
     const resolveViewMode = () => resolvePaneViewMode(state);
+    /** @type {CommittedPaneTracker} */
+    const committedPane = {
+        entriesRef: null,
+        locationKey: null,
+        snapshot: null,
+    };
+    const handleLoaderPaneRendered = () => {
+        committedPane.locationKey = buildLoadedLocationKey(state.navigation, state.capabilities.mode);
+        committedPane.entriesRef = state.pane.entries;
+        committedPane.snapshot = snapshotNavigationAndSelection(state.navigation, state.pane);
+        renderPaneOnly();
+    };
     const loader = createPaneLoader({
         adapter, getSelected, isActiveOwner, isInitialized: () => initialized, lifecycleSignal,
-        logWarning, notifyStatus, renderPaneOnly, resolveViewMode, state, syncSelectionView,
+        logWarning, notifyStatus, renderChromeOnly, renderPaneOnly: handleLoaderPaneRendered,
+        resolveViewMode, state, syncSelectionView, syncShellHeader,
     });
 
     /** @type {ControllerRuntime} */
     const runtime = {
         clearSelection,
+        committedPane,
         isActiveOwner, lifecycleSignal, loader,
         markHostStateDirty: () => {
             broadcastWindowStateSnapshot(shell, pluginId, state);
@@ -226,24 +241,19 @@ export function createFileExplorerController(options) {
         clipboard,
         disposeWatches, handleFsChangedEvent,
         initialize: (initOptions = {}) =>
-            initializeExplorer(
-                runtime,
-                context,
-                adapter,
-                loadConfigOptions,
-                () => {
-                    initialized = true;
-                    state.initialized = true;
-                },
-                initOptions
-            ),
+            initializeExplorer(runtime, context, adapter, loadConfigOptions, () => {
+                initialized = true;
+                state.initialized = true;
+            }, initOptions),
         isActiveOwner, isInteractionBlocked, loadConfigOptions,
         markSessionStateDirty: () => scheduleSessionPersist(runtime),
-        refreshAllPanes, refreshInspectorApps, refreshPane,
+        refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane,
         registerSessionStateProvider: () =>
             state.hasHostSessionState ? registerExplorerWorkspaceStateProvider(context, runtime, adapter) : () => {},
         resetForVaultChange: (resetOptions = {}) =>
-            applyResetForVaultChange(state, loader, clearSelection, resetTypeahead, resetOptions),
+            applyResetForVaultChange(
+                state, loader, clearSelection, clearStatusFeedback, committedPane, resetTypeahead, resetOptions
+            ),
         scheduleRefresh,
         syncAllViews, syncSelectionView, syncShellHeader,
         trimMemory: () => trimExplorerMemory(runtime, documentObject),
@@ -251,22 +261,87 @@ export function createFileExplorerController(options) {
 }
 
 /**
- * Resets explorer runtime state, undo/redo stacks, clipboard, watches, and navigation across vault switches.
- * @param {ExplorerRuntimeState} state Mutable explorer state.
- * @param {import("./file_browser_loader.js").PaneLoaderApi} loader Pane loader coordinator.
- * @param {StratomiconUiSelectionApi["clearSelection"]} clearSelection Host selection helper.
- * @param {() => void} resetTypeahead Type-ahead reset callback.
- * @param {{ clearPlaces?: boolean, resetToRoot?: boolean }} resetOptions Reset options.
+ * Applies validated `launchParams` (`path` or fallback `initialPath`, `kind`, `viewMode`) when spawned.
+ * @param {ControllerRuntime} runtime Controller runtime context.
+ * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
+ * @param {Record<string, unknown> | null} launchParams Spawn launch parameters.
+ * @returns {Promise<boolean>}
  */
-function applyResetForVaultChange(state, loader, clearSelection, resetTypeahead, resetOptions) {
+async function applyLaunchParamsLocation(runtime, adapter, launchParams) {
+    const { lifecycleSignal, state } = runtime;
+    if (!launchParams || typeof launchParams !== "object") {
+        return false;
+    }
+    const { canRecents, canTrash, homeLabel, mode } = state.capabilities;
+    const candidatePath =
+        typeof launchParams.path === "string"
+            ? launchParams.path
+            : typeof launchParams.initialPath === "string"
+              ? launchParams.initialPath
+              : null;
+    let applied = false;
+    if (launchParams.kind === "recents" && canRecents) {
+        navigateLocation(
+            state.navigation,
+            createExplorerLocation({ kind: "recents", title: "Recents" }, homeLabel),
+            { replaceHistory: true }
+        );
+        applied = true;
+    } else if (launchParams.kind === "trash" && canTrash) {
+        navigateLocation(
+            state.navigation,
+            createExplorerLocation({ kind: "trash", title: "Trash" }, homeLabel),
+            { replaceHistory: true }
+        );
+        applied = true;
+    } else if (candidatePath !== null) {
+        if (mode === "vault" && candidatePath === "") {
+            navigateLocation(state.navigation, state.navigation.defaultLocation, { replaceHistory: true });
+            applied = true;
+        } else if (isPathCompatibleWithMode(candidatePath, mode)) {
+            const startRestoreEpoch = state.sessionRestoreEpoch;
+            const startHistoryEpoch = state.historyEpoch;
+            const exists = await verifyDirectoryExists(adapter, candidatePath, mode, lifecycleSignal);
+            if (
+                lifecycleSignal.aborted ||
+                state.sessionRestoreEpoch !== startRestoreEpoch ||
+                state.historyEpoch !== startHistoryEpoch
+            ) {
+                return false;
+            }
+            if (exists) {
+                navigateLocation(
+                    state.navigation,
+                    createExplorerLocation({ kind: "directory", path: candidatePath }, homeLabel),
+                    { replaceHistory: true }
+                );
+                applied = true;
+            }
+        }
+    }
+    if (applied && typeof launchParams.viewMode === "string") {
+        getExplorerViewState(state.navigation).viewMode = normalizeViewMode(launchParams.viewMode);
+    }
+    return applied;
+}
+
+function applyResetForVaultChange(
+    state, loader, clearSelection, clearStatusFeedback, committedPane, resetTypeahead, resetOptions
+) {
     const { clearPlaces = true, resetToRoot = true } = resetOptions;
     clearRefreshTimer(state);
+    clearStatusFeedback();
     invalidateSessionPersistEpoch(state);
     resetTypeahead();
+    committedPane.entriesRef = null;
+    committedPane.locationKey = null;
+    committedPane.snapshot = null;
     state.historyEpoch += 1;
     state.placesEpoch += 1;
     state.entryMenuEpoch += 1;
     state.sessionRestoreEpoch += 1;
+    state.launchLocationApplied = false;
+    state.siblingWindowStates.clear();
     state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
     state.undoStack.length = 0;
     state.redoStack.length = 0;
@@ -274,26 +349,60 @@ function applyResetForVaultChange(state, loader, clearSelection, resetTypeahead,
     if (clearPlaces) {
         state.places = [];
     }
-    loader.cancelPaneSearchJob();
+    void loader.disposeWatches();
     resetPaneRuntimeState(state.pane, clearSelection);
     if (resetToRoot) {
         resetWindowNavigation(state.navigation, state.navigation.defaultLocation);
     }
 }
 
-/**
- * Returns true when two workspace locations point to the same kind and normalized path.
- * @param {UiWorkspaceLocation | null} previousLocation Previous location.
- * @param {UiWorkspaceLocation} targetLocation Candidate target location.
- * @param {"system" | "vault"} mode Path comparison mode.
- * @returns {boolean}
- */
 function areLocationsEqual(previousLocation, targetLocation, mode) {
     return Boolean(
         previousLocation?.kind === targetLocation.kind &&
             normalizePathForCompare(getLocationPath(previousLocation), mode) ===
                 normalizePathForCompare(getLocationPath(targetLocation), mode)
     );
+}
+
+function buildLoadedLocationKey(navigation, mode) {
+    const loc = navigation?.location;
+    if (!loc) {
+        return null;
+    }
+    const query = getExplorerViewState(navigation).searchQuery.trim();
+    const pathKey = loc.kind === "directory" ? normalizePathForCompare(getLocationPath(loc), mode) : "";
+    return `${mode}|${loc.kind}|${pathKey}|${query}`;
+}
+
+/**
+ * Captures the initial vault snapshot without overwriting `state.activeVaultPath` with a stale
+ * Vault A snapshot when a vault switch or history reset happens while awaiting `getVaultSnapshot()`.
+ * @param {ExplorerRuntimeState} state Explorer runtime state.
+ * @param {ShellPluginApi} shell Host Shell API.
+ * @param {AbortSignal} lifecycleSignal Lifecycle abort signal.
+ */
+async function captureInitialVaultIdentity(state, shell, lifecycleSignal) {
+    const readVaultEpoch = () => {
+        if (typeof shell.getVaultEpoch !== "function") {
+            return null;
+        }
+        const epoch = shell.getVaultEpoch();
+        return typeof epoch === "number" && Number.isFinite(epoch) ? epoch : null;
+    };
+    for (let attempt = 0; attempt < MAX_VAULT_SNAPSHOT_ATTEMPTS; attempt += 1) {
+        const startHistoryEpoch = state.historyEpoch;
+        const startVaultEpoch = readVaultEpoch();
+        const vaultSnapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        const currentVaultEpoch = readVaultEpoch();
+        if (state.historyEpoch === startHistoryEpoch && currentVaultEpoch === startVaultEpoch) {
+            state.activeVaultPath = vaultSnapshot?.vaultPath ?? null;
+            state.activeVaultEpoch = currentVaultEpoch;
+            return;
+        }
+    }
 }
 
 /**
@@ -312,12 +421,10 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
     state.isHostSessionStateEnabled = state.hasHostSessionState
         ? () => Boolean(context.state?.isEnabled?.())
         : () => false;
-    const vaultSnapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
+    await captureInitialVaultIdentity(state, shell, lifecycleSignal);
     if (lifecycleSignal.aborted) {
         return;
     }
-    state.activeVaultPath = vaultSnapshot?.vaultPath ?? null;
-    state.activeVaultEpoch = typeof shell.getVaultEpoch === "function" ? shell.getVaultEpoch() : null;
     state.capabilities = await adapter.getCapabilities();
     if (lifecycleSignal.aborted) {
         return;
@@ -335,8 +442,13 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
     navigateLocation(state.navigation, homeLocation, { replaceHistory: true });
     markInitialized();
 
+    const preLaunchRestoreEpoch = state.sessionRestoreEpoch;
+    const preLaunchHistoryEpoch = state.historyEpoch;
     const appliedLaunch = await applyLaunchParamsLocation(runtime, adapter, initOptions?.launchParams ?? null);
     if (lifecycleSignal.aborted) {
+        return;
+    }
+    if (state.sessionRestoreEpoch !== preLaunchRestoreEpoch || state.historyEpoch !== preLaunchHistoryEpoch) {
         return;
     }
     if (appliedLaunch) {
@@ -357,6 +469,8 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
             return;
         }
         if (appliedCloseState === true) {
+            state.sessionRestoreApplied = true;
+            broadcastWindowStateSnapshot(shell, pluginId, state);
             return;
         }
     }
@@ -370,57 +484,6 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
     runtime.syncShellHeader();
     broadcastWindowStateSnapshot(shell, pluginId, state);
     await loader.refreshAllPanes();
-}
-
-/**
- * Applies validated `launchParams` (`path`, `kind`, `viewMode`) when spawned via `"Open in new window"`.
- * @param {ControllerRuntime} runtime Controller runtime context.
- * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
- * @param {Record<string, unknown> | null} launchParams Spawn launch parameters.
- * @returns {Promise<boolean>}
- */
-async function applyLaunchParamsLocation(runtime, adapter, launchParams) {
-    const { lifecycleSignal, state } = runtime;
-    if (!launchParams || typeof launchParams !== "object") {
-        return false;
-    }
-    const { canRecents, canTrash, homeLabel, mode } = state.capabilities;
-    let applied = false;
-    if (launchParams.kind === "recents" && canRecents) {
-        navigateLocation(
-            state.navigation,
-            createExplorerLocation({ kind: "recents", title: "Recents" }, homeLabel),
-            { replaceHistory: true }
-        );
-        applied = true;
-    } else if (launchParams.kind === "trash" && canTrash) {
-        navigateLocation(
-            state.navigation,
-            createExplorerLocation({ kind: "trash", title: "Trash" }, homeLabel),
-            { replaceHistory: true }
-        );
-        applied = true;
-    } else if (typeof launchParams.path === "string") {
-        const candidatePath = launchParams.path;
-        if (mode === "vault" && candidatePath === "") {
-            navigateLocation(state.navigation, state.navigation.defaultLocation, { replaceHistory: true });
-            applied = true;
-        } else if (isPathCompatibleWithMode(candidatePath, mode)) {
-            const exists = await verifyDirectoryExists(adapter, candidatePath, mode, lifecycleSignal);
-            if (!lifecycleSignal.aborted && exists) {
-                navigateLocation(
-                    state.navigation,
-                    createExplorerLocation({ kind: "directory", path: candidatePath }, homeLabel),
-                    { replaceHistory: true }
-                );
-                applied = true;
-            }
-        }
-    }
-    if (applied && typeof launchParams.viewMode === "string") {
-        getExplorerViewState(state.navigation).viewMode = normalizeViewMode(launchParams.viewMode);
-    }
-    return applied;
 }
 
 /**
@@ -482,19 +545,38 @@ async function runNavigatePane(runtime, nextLocation, options = {}) {
 }
 
 /**
- * Captures a navigation rollback snapshot, runs `mutateNavigation`, refreshes, and rolls back on error.
+ * Captures a committed navigation rollback snapshot, runs `mutateNavigation`, refreshes, and
+ * rolls back to the last committed directory on error (re-refreshing if rows or watch desynced).
  * @param {ControllerRuntime} runtime Controller runtime context.
  * @param {(previousLocation: UiWorkspaceLocation | null) => { pendingFocusPath: string | null, proceed: boolean }} mutateNavigation Mutation callback.
  * @returns {Promise<"aborted" | "error" | "ok">}
  */
 async function runNavigationWithRollback(runtime, mutateNavigation) {
-    const { clearSelection, lifecycleSignal, loader, renderPaneOnly, resetTypeahead, state } = runtime;
-    const snapshot = snapshotNavigationAndSelection(state.navigation, state.pane);
+    const {
+        clearSelection, committedPane, lifecycleSignal, loader, renderPaneOnly, resetTypeahead, state,
+    } = runtime;
+    if (!state.initialized || lifecycleSignal.aborted) {
+        return "aborted";
+    }
+    const currentKey = buildLoadedLocationKey(state.navigation, state.capabilities.mode);
+    const isAtCommittedLocation =
+        currentKey !== null &&
+        currentKey === committedPane.locationKey &&
+        state.pane.entries === committedPane.entriesRef;
+    const liveSnapshot = snapshotNavigationAndSelection(state.navigation, state.pane);
+    const rollbackSnapshot = isAtCommittedLocation ? liveSnapshot : (committedPane.snapshot ?? liveSnapshot);
+    if (isAtCommittedLocation) {
+        committedPane.snapshot = liveSnapshot;
+    }
     const previousLocation = state.navigation.location;
     setFocusPath(state.navigation, resolveCurrentFocusPath(state.pane.selection));
     const mutation = mutateNavigation(previousLocation);
     if (!mutation.proceed) {
         return "aborted";
+    }
+    if (state.refreshTimerId !== null) {
+        clearTimeout(state.refreshTimerId);
+        state.refreshTimerId = null;
     }
     state.entryMenuEpoch += 1;
     state.sessionRestoreEpoch += 1;
@@ -505,8 +587,17 @@ async function runNavigationWithRollback(runtime, mutateNavigation) {
     clearSelection(state.pane.selection);
     const outcome = await loader.refreshPane();
     if (outcome === "error" && !lifecycleSignal.aborted) {
-        restoreNavigationAndSelection(state.navigation, state.pane, snapshot);
-        renderPaneOnly();
+        restoreNavigationAndSelection(state.navigation, state.pane, rollbackSnapshot);
+        const restoredKey = buildLoadedLocationKey(state.navigation, state.capabilities.mode);
+        const watchDesynced =
+            state.capabilities.canWatch &&
+            state.navigation.location.kind === "directory" &&
+            state.pane.watchedPath !== getLocationPath(state.navigation.location);
+        if (restoredKey !== committedPane.locationKey || state.pane.entries !== committedPane.entriesRef || watchDesynced) {
+            await loader.refreshPane();
+        } else {
+            renderPaneOnly();
+        }
     }
     return outcome;
 }
@@ -564,18 +655,31 @@ function trimExplorerMemory(runtime, documentObject) {
     const visibleWindow = isActiveOwner() && documentObject?.visibilityState !== "hidden";
     const paneState = state.pane;
     const hadAppsCache = paneState.openWithApps.length > 0 || paneState.openWithAppsPath !== null;
+    const hadPreviewCache =
+        paneState.inspectorPreview !== null ||
+        paneState.inspectorPreviewPath !== null ||
+        paneState.inspectorPreviewKey !== null;
     const hadExpandedCache = paneState.expandedChildren.size > 0;
     state.thumbnailService?.trimMemory();
     trimPaneRuntimeCaches(paneState, state.navigation, visibleWindow);
     const clearedInactiveCache =
         (hadExpandedCache && paneState.expandedChildren.size === 0) ||
-        (hadAppsCache && paneState.openWithAppsPath === null);
+        (hadAppsCache && paneState.openWithAppsPath === null) ||
+        (hadPreviewCache && paneState.inspectorPreview === null && paneState.inspectorPreviewPath === null);
     if (!visibleWindow && clearedInactiveCache) {
         state.dirtyWhileInactive = true;
     }
 }
 
 /** @typedef {import("./file_browser_state.js").ExplorerRuntimeState} ExplorerRuntimeState */
+
+/**
+ * @typedef {{
+ *   entriesRef: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry> | null,
+ *   locationKey: string | null,
+ *   snapshot: import("./file_browser_state.js").NavigationSnapshot | null,
+ * }} CommittedPaneTracker
+ */
 
 /**
  * @typedef {{
@@ -598,6 +702,7 @@ function trimExplorerMemory(runtime, documentObject) {
 /**
  * @typedef {import("./file_browser_session.js").SessionRuntime & {
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
+ *   committedPane: CommittedPaneTracker,
  *   isActiveOwner: () => boolean,
  *   pluginId: string,
  *   renderPaneOnly: () => void,
@@ -627,6 +732,7 @@ function trimExplorerMemory(runtime, documentObject) {
  *   markSessionStateDirty: () => void,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshInspectorApps: () => Promise<boolean>,
+ *   refreshInspectorPreview: () => Promise<boolean>,
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
  *   registerSessionStateProvider: () => () => void,
  *   resetForVaultChange: (resetOptions?: { clearPlaces?: boolean, resetToRoot?: boolean }) => void,

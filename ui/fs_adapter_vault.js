@@ -43,36 +43,56 @@ export function createVaultFallbackAdapter(context) {
     const recentEntriesByVault = new Map();
     /** @type {Promise<{ files: Array<VaultFileEntry>, folders: Array<string> }> | null} */
     let pendingSnapshotPromise = null;
+    /** @type {number | null} */
+    let pendingSnapshotEpoch = null;
     let lastKnownVaultPath = "";
 
-    const resolveActiveVaultKeySync = () => {
-        const maybeSnapshot = shell.getVaultSnapshot?.();
-        if (maybeSnapshot && typeof maybeSnapshot === "object" && !("then" in maybeSnapshot)) {
-            const syncPath = /** @type {VaultSnapshot} */ (maybeSnapshot).vaultPath;
-            if (typeof syncPath === "string" && syncPath.length > 0) {
-                lastKnownVaultPath = syncPath;
-                return syncPath;
+    const readVaultEpoch = () => {
+        if (typeof shell.getVaultEpoch !== "function") {
+            return null;
+        }
+        const epoch = shell.getVaultEpoch();
+        return typeof epoch === "number" && Number.isFinite(epoch) ? epoch : null;
+    };
+
+    /** @type {number | null} */
+    let lastKnownVaultEpoch = readVaultEpoch();
+
+    const resolveActiveVaultKeyAsync = async () => {
+        const epochBefore = readVaultEpoch();
+        if (epochBefore !== lastKnownVaultEpoch) {
+            lastKnownVaultPath = "";
+            lastKnownVaultEpoch = epochBefore;
+        }
+        if (typeof shell.getVaultSnapshot === "function") {
+            try {
+                const snapshot = await Promise.resolve(shell.getVaultSnapshot());
+                const epochAfter = readVaultEpoch();
+                if (epochAfter !== epochBefore) {
+                    lastKnownVaultPath = "";
+                    lastKnownVaultEpoch = epochAfter;
+                    return epochAfter !== null ? `epoch:${epochAfter}` : "";
+                }
+                if (typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0) {
+                    lastKnownVaultPath = snapshot.vaultPath;
+                    lastKnownVaultEpoch = epochAfter;
+                    return snapshot.vaultPath;
+                }
+                lastKnownVaultPath = "";
+                lastKnownVaultEpoch = epochAfter;
+                return epochAfter !== null ? `epoch:${epochAfter}` : "";
+            } catch {
+                const epochAfter = readVaultEpoch();
+                if (epochAfter !== lastKnownVaultEpoch) {
+                    lastKnownVaultPath = "";
+                    lastKnownVaultEpoch = epochAfter;
+                }
             }
         }
         if (lastKnownVaultPath.length > 0) {
             return lastKnownVaultPath;
         }
-        if (typeof shell.getVaultEpoch === "function") {
-            const epoch = shell.getVaultEpoch();
-            if (Number.isFinite(epoch)) {
-                return `epoch:${epoch}`;
-            }
-        }
-        return "";
-    };
-
-    const resolveActiveVaultKeyAsync = async () => {
-        const snapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
-        if (typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0) {
-            lastKnownVaultPath = snapshot.vaultPath;
-            return snapshot.vaultPath;
-        }
-        return resolveActiveVaultKeySync();
+        return lastKnownVaultEpoch !== null ? `epoch:${lastKnownVaultEpoch}` : "";
     };
 
     const recordRecent = async (entry) => {
@@ -80,15 +100,23 @@ export function createVaultFallbackAdapter(context) {
         recordVaultRecentEntry(recentEntriesByVault, vaultKey, entry);
     };
 
-    const pruneRecentPath = (targetPath, isDir = false) => {
-        pruneVaultRecentPath(recentEntriesByVault, resolveActiveVaultKeySync(), targetPath, isDir);
+    const pruneRecentPath = async (targetPath, isDir = false) => {
+        const vaultKey = await resolveActiveVaultKeyAsync();
+        pruneVaultRecentPath(recentEntriesByVault, vaultKey, targetPath, isDir);
     };
 
     const loadVaultProjection = async (includeHidden) => {
-        if (pendingSnapshotPromise === null) {
-            pendingSnapshotPromise = loadRawVaultSnapshot(transport, shell).finally(() => {
-                pendingSnapshotPromise = null;
+        const currentEpoch = readVaultEpoch();
+        if (pendingSnapshotPromise === null || pendingSnapshotEpoch !== currentEpoch) {
+            const requestEpoch = currentEpoch;
+            const activePromise = loadRawVaultSnapshot(transport, shell).finally(() => {
+                if (pendingSnapshotPromise === activePromise) {
+                    pendingSnapshotPromise = null;
+                    pendingSnapshotEpoch = null;
+                }
             });
+            pendingSnapshotPromise = activePromise;
+            pendingSnapshotEpoch = requestEpoch;
         }
         const snapshot = await pendingSnapshotPromise;
         return buildVaultDirectoryProjection(snapshot.files, snapshot.folders, includeHidden);
@@ -150,7 +178,7 @@ export function createVaultFallbackAdapter(context) {
         async deletePermanently(entries) {
             for (const entry of entries) {
                 await deleteSingleVaultEntry(entry, files, transport);
-                pruneRecentPath(entry.path, Boolean(entry.isDir));
+                await pruneRecentPath(entry.path, Boolean(entry.isDir));
             }
         },
         async emptyTrash() {
@@ -214,15 +242,19 @@ export function createVaultFallbackAdapter(context) {
             if (typeof shell?.openVaultFile === "function") {
                 const mimeType = typeof entry?.mimeType === "string" ? entry.mimeType.trim() : "";
                 const openOptions = mimeType.length > 0 ? { mimeType } : undefined;
-                await Promise.resolve(
+                const opened = await Promise.resolve(
                     openOptions ? shell.openVaultFile(entry.path, openOptions) : shell.openVaultFile(entry.path)
                 );
-                await recordRecent(entry);
+                if (opened !== false) {
+                    await recordRecent(entry);
+                }
                 return;
             }
             if (typeof transport?.openFileExternally === "function") {
-                await transport.openFileExternally(entry.path);
-                await recordRecent(entry);
+                const opened = await Promise.resolve(transport.openFileExternally(entry.path));
+                if (opened !== false) {
+                    await recordRecent(entry);
+                }
                 return;
             }
             throw new Error("Opening files is unavailable in this host.");
@@ -257,7 +289,7 @@ export function createVaultFallbackAdapter(context) {
                     throw new Error("Folder renaming is unavailable in this host.");
                 }
                 await files.renameFolder(entry.path, newName);
-                pruneRecentPath(entry.path, true);
+                await pruneRecentPath(entry.path, true);
                 return null;
             }
             if (typeof files?.moveVaultFile !== "function") {
@@ -265,7 +297,7 @@ export function createVaultFallbackAdapter(context) {
             }
             if (nextPath !== entry.path) {
                 await files.moveVaultFile(entry.path, nextPath);
-                pruneRecentPath(entry.path, false);
+                await pruneRecentPath(entry.path, false);
             }
             return null;
         },

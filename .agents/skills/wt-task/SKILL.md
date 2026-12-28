@@ -10,7 +10,7 @@ Trigger: `/wt-task [<slug>] <task>` or `/wt-task continue <slug> <follow-up>`.
 Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively** on the `wt/<slug>` branch inside its sibling worktree (`../stratomicon-files-wt/<slug>`).
 - Never commit on `main` or any non-`wt/` branch.
 - Never run `git push` on `wt/<slug>` and never set an upstream tracking branch.
-- Keep `plugin.nom` and `rulesets/config.nom` pinned at `0.1.0` unless the user explicitly instructs a version bump (`AGENTS.md` Sec 1).
+- Never apply commit-time architectural minor version bumps (`0.X.0` -> `0.(X+1).0`) inside `/wt-task` unless the user explicitly instructs a target version jump; version bumps happen strictly when landing into `main` via `/wt-merge` (or `/commit`). Keep `rulesets/config.nom` independent schema version (`0.1.0`) untouched unless the schema changes (`AGENTS.md` Sec 1).
 - **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, `WT: MERGE: RUN: <Title>` while `/wt-merge` runs, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
 - Run verification and test commands inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds`.
 
@@ -39,8 +39,8 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 ## 4. Auto-Commit 1 (Implementation)
 1. Verify current branch in `<worktree>` equals `wt/<slug>`: `git -C "<worktree>" branch --show-current`. Abort if not `wt/<slug>`.
 2. Stage with `git -C "<worktree>" add -A`, then inspect `git -C "<worktree>" status --short` and `git -C "<worktree>" diff --cached --stat`.
-3. Enforce the staging guard from `.agents/skills/commit/SKILL.md` Step 3: abort immediately if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `wasm/target/`, `__pycache__/`, `*.py[cod]`, `Cargo.lock`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
-4. Commit with a concise factual imperative English subject (`P-LANG-RULES`): `git -C "<worktree>" commit -m "<subject>"`.
+3. Enforce the staging guard from `.agents/skills/commit/SKILL.md` Step 4: abort immediately if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
+4. Commit with a concise factual imperative English subject (`P-LANG-RULES`, no version-bump body): `git -C "<worktree>" commit -m "<subject>"`.
 
 ## 5. Audit Implementation for Verifiable Defects and Optimize
 1. Inspect `git -C "<worktree>" diff main...HEAD` strictly scoped to files and hunks touched by the task (using three-dot merge-base syntax so concurrent commits on `main` do not pollute the diff; never run an unbounded repo-wide scan).
@@ -61,4 +61,4 @@ Confirm `git -C "<worktree>" status --short` is empty, run `scripts/wt.sh title 
 - Changed files (`git -C "<worktree>" diff --stat main...HEAD`)
 - Verifiable defects/optimizations addressed in Step 5 (or `none`)
 - Verification commands passed
-- Next steps: `/wt-merge <slug>` to squash-merge, verify, commit on `main`, and clean up; `/wt-task continue <slug> <adjustment>` for follow-up edits; or `/wt-merge discard <slug>` to abort cleanly.
+- Next steps: `/wt-merge <slug>` to squash-merge, version-bump, verify, commit on `main`, and clean up; `/wt-task continue <slug> <adjustment>` for follow-up edits; or `/wt-merge discard <slug>` to abort cleanly.

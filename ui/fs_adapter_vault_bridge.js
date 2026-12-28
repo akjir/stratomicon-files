@@ -10,13 +10,20 @@
 import {
     buildUniqueCopyName,
     extractBasename,
+    isSafeSingleSegment,
     isSafeSystemPath,
     isSafeVaultRelativePath,
     joinDirectoryPath,
+    normalizePathCompareKey,
     resolveSystemPathFromVaultRelativePath,
     resolveVaultDirRelativePathFromSystemPath,
     resolveVaultRelativePathFromSystemPath,
 } from "./file_browser_model.js";
+import {
+    appendBatchOutcome,
+    buildErrorBatchOutcome,
+    createCodedError,
+} from "./fs_adapter_outcome_helpers.js";
 import { normalizeTransferOutcomes, sanitizeTransferOptions } from "./fs_adapter_system_codec.js";
 
 /**
@@ -49,20 +56,127 @@ export async function tryRunSystemVaultBridgedTransfer(params) {
 }
 
 /**
- * Classifies one batch outcome into `succeeded`, `skipped`, or `failed`.
- * @param {SystemFsBatchOutcome} outcome Batch outcome item.
- * @param {Array<SystemFsBatchOutcome>} succeeded Succeeded bucket.
- * @param {Array<SystemFsBatchOutcome>} skipped Skipped bucket.
- * @param {Array<SystemFsBatchOutcome>} failed Failed bucket.
+ * Deletes an existing in-vault destination entry via `context.files` before an `"overwrite"` transfer.
+ * @param {{ isDir: boolean, path: string }} existing Existing destination metadata.
+ * @param {string} vaultPath Active vault root path.
+ * @param {Readonly<PluginFilesApi>} filesApi Plugin files API.
  */
-function appendOutcome(outcome, succeeded, skipped, failed) {
-    if (outcome.status === "ok") {
-        succeeded.push(outcome);
-    } else if (outcome.status === "skipped") {
-        skipped.push(outcome);
-    } else {
-        failed.push(outcome);
+async function deleteVaultDestination(existing, vaultPath, filesApi) {
+    const existingRel = resolveVaultRelativePathFromSystemPath(existing.path, vaultPath);
+    if (!existingRel) {
+        throw createCodedError("Cannot overwrite target outside vault.", "operation_failed");
     }
+    if (existing.isDir) {
+        if (typeof filesApi.deleteFolder !== "function") {
+            throw createCodedError("Folder overwrite is unavailable.", "capability_unavailable");
+        }
+        await filesApi.deleteFolder(existingRel, { recursive: true });
+        return;
+    }
+    if (typeof filesApi.deleteVaultFile !== "function") {
+        throw createCodedError("File overwrite is unavailable.", "capability_unavailable");
+    }
+    await filesApi.deleteVaultFile(existingRel);
+}
+
+/**
+ * Executes a single in-vault file/folder move or file copy via `context.files` with conflict policy handling.
+ * @param {{
+ *   conflictPolicy: string,
+ *   entry: import("./fs_adapter.js").ExplorerEntry,
+ *   existingByLower: Map<string, { isDir: boolean, name: string, path: string }>,
+ *   filesApi: Readonly<PluginFilesApi>,
+ *   mode: "copy" | "move",
+ *   separator: "/" | "\\",
+ *   siblingNames: Set<string>,
+ *   sourceRel: string,
+ *   targetDir: string,
+ *   targetVaultDir: string,
+ *   vaultPath: string,
+ * }} args Operation inputs.
+ * @returns {Promise<SystemFsBatchOutcome>}
+ */
+async function executeInVaultSingleEntry(args) {
+    const {
+        conflictPolicy, entry, existingByLower, filesApi, mode,
+        separator, siblingNames, sourceRel, targetDir, targetVaultDir, vaultPath,
+    } = args;
+    const baseName =
+        typeof entry.name === "string" && entry.name.length > 0 ? entry.name : extractBasename(sourceRel);
+    if (!isSafeSingleSegment(baseName)) {
+        return { destinationPath: null, errorCode: "invalid_path", sourcePath: entry.path, status: "error" };
+    }
+    const lowerSourceRel = sourceRel.toLowerCase();
+    const lowerTargetDir = targetVaultDir.toLowerCase();
+    if (entry.isDir && (lowerTargetDir === lowerSourceRel || lowerTargetDir.startsWith(`${lowerSourceRel}/`))) {
+        return { destinationPath: null, errorCode: "self_target", sourcePath: entry.path, status: "error" };
+    }
+
+    const directDestRel = joinDirectoryPath(targetVaultDir, baseName, "vault");
+    const isSameRel = directDestRel.toLowerCase() === lowerSourceRel;
+    const existing = existingByLower.get(baseName.toLowerCase()) ?? null;
+    const isSamePath =
+        existing !== null &&
+        normalizePathCompareKey(existing.path, "system") === normalizePathCompareKey(entry.path, "system");
+    let targetName = baseName;
+
+    if (mode === "move" && (isSamePath || isSameRel)) {
+        if (!isSafeVaultRelativePath(directDestRel)) {
+            return { destinationPath: null, errorCode: "invalid_path", sourcePath: entry.path, status: "error" };
+        }
+        const destSystemPath =
+            resolveSystemPathFromVaultRelativePath(directDestRel, vaultPath, separator) ??
+            joinDirectoryPath(targetDir, baseName, "system", separator);
+        return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+    }
+    if (conflictPolicy === "overwrite" && (isSamePath || isSameRel)) {
+        return { destinationPath: entry.path, errorCode: null, sourcePath: entry.path, status: "ok" };
+    }
+    if (existing !== null) {
+        if (conflictPolicy === "skip") {
+            return { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
+        }
+        if (conflictPolicy === "fail") {
+            return { destinationPath: null, errorCode: "system_fs_conflict", sourcePath: entry.path, status: "error" };
+        }
+        if (conflictPolicy === "rename") {
+            targetName = buildUniqueCopyName(baseName, siblingNames, { alreadyLowercaseSet: true });
+        } else if (conflictPolicy === "overwrite") {
+            await deleteVaultDestination(existing, vaultPath, filesApi);
+            const lowerExisting = baseName.toLowerCase();
+            existingByLower.delete(lowerExisting);
+            siblingNames.delete(lowerExisting);
+        }
+    }
+
+    const destRel = joinDirectoryPath(targetVaultDir, targetName, "vault");
+    if (!isSafeVaultRelativePath(destRel)) {
+        return { destinationPath: null, errorCode: "invalid_path", sourcePath: entry.path, status: "error" };
+    }
+    const destSystemPath =
+        resolveSystemPathFromVaultRelativePath(destRel, vaultPath, separator) ??
+        joinDirectoryPath(targetDir, targetName, "system", separator);
+    if (mode === "move" && destRel.toLowerCase() === lowerSourceRel) {
+        return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+    }
+    if (mode === "copy") {
+        if (entry.isDir) {
+            await filesApi.copyFolder?.(sourceRel, destRel);
+        } else {
+            await filesApi.copyVaultFile?.(sourceRel, destRel);
+        }
+    } else if (entry.isDir) {
+        await filesApi.moveFolder?.(sourceRel, destRel);
+    } else {
+        await filesApi.moveVaultFile(sourceRel, destRel);
+    }
+    siblingNames.add(targetName.toLowerCase());
+    existingByLower.set(targetName.toLowerCase(), {
+        isDir: entry.isDir,
+        name: targetName,
+        path: destSystemPath,
+    });
+    return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
 }
 
 /**
@@ -93,52 +207,14 @@ async function loadTargetSiblingIndex(systemFs, targetDir) {
 }
 
 /**
- * Deletes an existing in-vault destination entry via `context.files` before an `"overwrite"` transfer.
- * @param {{ isDir: boolean, path: string }} existing Existing destination metadata.
- * @param {string} vaultPath Active vault root path.
- * @param {Readonly<PluginFilesApi>} filesApi Plugin files API.
+ * Resolves the active vault root directory path asynchronously from `shell.getVaultSnapshot`.
+ * @param {ShellPluginApi} shell Host Shell API.
+ * @returns {Promise<string | null>}
  */
-async function deleteVaultDestination(existing, vaultPath, filesApi) {
-    const existingRel = resolveVaultRelativePathFromSystemPath(existing.path, vaultPath);
-    if (!existingRel) {
-        throw createCodedError("Cannot overwrite target outside vault.", "operation_failed");
-    }
-    if (existing.isDir) {
-        if (typeof filesApi.deleteFolder !== "function") {
-            throw createCodedError("Folder overwrite is unavailable.", "capability_unavailable");
-        }
-        await filesApi.deleteFolder(existingRel, { recursive: true });
-        return;
-    }
-    if (typeof filesApi.deleteVaultFile !== "function") {
-        throw createCodedError("File overwrite is unavailable.", "capability_unavailable");
-    }
-    await filesApi.deleteVaultFile(existingRel);
-}
-
-/**
- * Creates a standard `Error` annotated with a structured `code` string.
- * @param {string} message Human-readable error message.
- * @param {string} code Structured error code.
- * @returns {Error & { code: string }}
- */
-function createCodedError(message, code) {
-    return Object.assign(new Error(message), { code });
-}
-
-/**
- * Extracts a structured string error code from an unknown thrown value.
- * @param {unknown} error Caught exception.
- * @returns {string}
- */
-function extractErrorCode(error) {
-    if (error && typeof error === "object") {
-        const rawCode = /** @type {{ code?: unknown }} */ (error).code;
-        if (typeof rawCode === "string" && rawCode.length > 0) {
-            return rawCode;
-        }
-    }
-    return "operation_failed";
+async function resolveActiveVaultPath(shell) {
+    const snapshot = await Promise.resolve(shell?.getVaultSnapshot?.()).catch(() => null);
+    const vaultPath = typeof snapshot?.vaultPath === "string" ? snapshot.vaultPath.trim() : "";
+    return vaultPath.length > 0 && isSafeSystemPath(vaultPath) ? vaultPath : null;
 }
 
 /**
@@ -167,96 +243,6 @@ function resolveBridgeableInVaultSource(entry, mode, vaultPath, filesApi) {
         return typeof filesApi.moveFolder === "function" ? sourceRel : null;
     }
     return typeof filesApi.moveVaultFile === "function" ? sourceRel : null;
-}
-
-/**
- * Resolves the active vault root directory path asynchronously from `shell.getVaultSnapshot`.
- * @param {ShellPluginApi} shell Host Shell API.
- * @returns {Promise<string | null>}
- */
-async function resolveActiveVaultPath(shell) {
-    const snapshot = await Promise.resolve(shell?.getVaultSnapshot?.()).catch(() => null);
-    const vaultPath = typeof snapshot?.vaultPath === "string" ? snapshot.vaultPath.trim() : "";
-    return vaultPath.length > 0 && isSafeSystemPath(vaultPath) ? vaultPath : null;
-}
-
-/**
- * Executes a single in-vault file/folder move or file copy via `context.files` with conflict policy handling.
- * @param {{
- *   conflictPolicy: string,
- *   entry: import("./fs_adapter.js").ExplorerEntry,
- *   existingByLower: Map<string, { isDir: boolean, name: string, path: string }>,
- *   filesApi: Readonly<PluginFilesApi>,
- *   mode: "copy" | "move",
- *   separator: "/" | "\\",
- *   siblingNames: Set<string>,
- *   sourceRel: string,
- *   targetDir: string,
- *   targetVaultDir: string,
- *   vaultPath: string,
- * }} args Operation inputs.
- * @returns {Promise<SystemFsBatchOutcome>}
- */
-async function executeInVaultSingleEntry(args) {
-    const {
-        conflictPolicy, entry, existingByLower, filesApi, mode,
-        separator, siblingNames, sourceRel, targetDir, targetVaultDir, vaultPath,
-    } = args;
-    const baseName = entry.name || extractBasename(entry.path);
-    const lowerSourceRel = sourceRel.toLowerCase();
-    const lowerTargetDir = targetVaultDir.toLowerCase();
-    if (entry.isDir && (lowerTargetDir === lowerSourceRel || lowerTargetDir.startsWith(`${lowerSourceRel}/`))) {
-        return { destinationPath: null, errorCode: "self_target", sourcePath: entry.path, status: "error" };
-    }
-    const existing = existingByLower.get(baseName.toLowerCase()) ?? null;
-    let targetName = baseName;
-
-    const isSamePath = existing !== null && existing.path === entry.path;
-    if (existing !== null && (mode === "copy" || !isSamePath)) {
-        if (conflictPolicy === "skip") {
-            return { destinationPath: null, errorCode: null, sourcePath: entry.path, status: "skipped" };
-        }
-        if (conflictPolicy === "fail") {
-            return { destinationPath: null, errorCode: "already_exists", sourcePath: entry.path, status: "error" };
-        }
-        if (conflictPolicy === "rename") {
-            targetName = buildUniqueCopyName(baseName, siblingNames, { alreadyLowercaseSet: true });
-        } else if (conflictPolicy === "overwrite") {
-            if (isSamePath) {
-                return { destinationPath: entry.path, errorCode: null, sourcePath: entry.path, status: "ok" };
-            }
-            await deleteVaultDestination(existing, vaultPath, filesApi);
-        }
-    }
-
-    const destRel = joinDirectoryPath(targetVaultDir, targetName, "vault");
-    if (!isSafeVaultRelativePath(destRel)) {
-        return { destinationPath: null, errorCode: "invalid_path", sourcePath: entry.path, status: "error" };
-    }
-    const destSystemPath =
-        resolveSystemPathFromVaultRelativePath(destRel, vaultPath, separator) ??
-        joinDirectoryPath(targetDir, targetName, "system", separator);
-    if (mode === "move" && destRel === sourceRel) {
-        return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
-    }
-    if (mode === "copy") {
-        if (entry.isDir) {
-            await filesApi.copyFolder?.(sourceRel, destRel);
-        } else {
-            await filesApi.copyVaultFile?.(sourceRel, destRel);
-        }
-    } else if (entry.isDir) {
-        await filesApi.moveFolder?.(sourceRel, destRel);
-    } else {
-        await filesApi.moveVaultFile(sourceRel, destRel);
-    }
-    siblingNames.add(targetName.toLowerCase());
-    existingByLower.set(targetName.toLowerCase(), {
-        isDir: entry.isDir,
-        name: targetName,
-        path: destSystemPath,
-    });
-    return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
 }
 
 /**
@@ -312,17 +298,15 @@ async function runInVaultTargetTransfer(args) {
                 conflictPolicy, entry: item.entry, existingByLower, filesApi, mode,
                 separator, siblingNames, sourceRel: item.sourceRel, targetDir, targetVaultDir, vaultPath,
             });
-            outcomes.push(outcome);
-            appendOutcome(outcome, succeeded, skipped, failed);
+            appendBatchOutcome(outcome, outcomes, succeeded, skipped, failed);
         } catch (error) {
-            const failedOutcome = {
-                destinationPath: null,
-                errorCode: extractErrorCode(error),
-                sourcePath: item.entry.path,
-                status: "error",
-            };
-            outcomes.push(failedOutcome);
-            failed.push(failedOutcome);
+            appendBatchOutcome(
+                buildErrorBatchOutcome(item.entry.path, error),
+                outcomes,
+                succeeded,
+                skipped,
+                failed
+            );
         }
     }
 
@@ -395,7 +379,9 @@ async function runVaultToExternalMove(args) {
         targetDir,
         separator
     );
-    const sourceMetaByPath = new Map(vaultSources.map((item) => [item.entry.path, item]));
+    const sourceMetaByPath = new Map(
+        vaultSources.map((item) => [normalizePathCompareKey(item.entry.path, "system"), item])
+    );
     /** @type {Array<SystemFsBatchOutcome>} */
     const outcomes = [];
     /** @type {Array<SystemFsBatchOutcome>} */
@@ -407,14 +393,23 @@ async function runVaultToExternalMove(args) {
 
     for (const outcome of copyResult.outcomes) {
         if (outcome.status !== "ok") {
-            outcomes.push(outcome);
-            appendOutcome(outcome, succeeded, skipped, failed);
+            appendBatchOutcome(outcome, outcomes, succeeded, skipped, failed);
             continue;
         }
-        const sourceMeta = sourceMetaByPath.get(outcome.sourcePath);
+        const sourceMeta = sourceMetaByPath.get(normalizePathCompareKey(outcome.sourcePath, "system"));
         if (!sourceMeta) {
-            outcomes.push(outcome);
-            succeeded.push(outcome);
+            appendBatchOutcome(
+                {
+                    destinationPath: outcome.destinationPath,
+                    errorCode: "operation_failed",
+                    sourcePath: outcome.sourcePath,
+                    status: "error",
+                },
+                outcomes,
+                succeeded,
+                skipped,
+                failed
+            );
             continue;
         }
         try {
@@ -423,17 +418,15 @@ async function runVaultToExternalMove(args) {
             } else {
                 await filesApi.deleteVaultFile?.(sourceMeta.sourceRel);
             }
-            outcomes.push(outcome);
-            succeeded.push(outcome);
+            appendBatchOutcome(outcome, outcomes, succeeded, skipped, failed);
         } catch (error) {
-            const failedOutcome = {
-                destinationPath: outcome.destinationPath,
-                errorCode: extractErrorCode(error),
-                sourcePath: outcome.sourcePath,
-                status: "error",
-            };
-            outcomes.push(failedOutcome);
-            failed.push(failedOutcome);
+            appendBatchOutcome(
+                buildErrorBatchOutcome(outcome.sourcePath, error, outcome.destinationPath),
+                outcomes,
+                succeeded,
+                skipped,
+                failed
+            );
         }
     }
 

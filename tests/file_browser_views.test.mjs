@@ -341,17 +341,20 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     });
     assert.ok(container.querySelector("[data-sf-opens-with]") === originalSelect);
 
-    // Changing openWithApps list must rebuild DOM with the new options.
+    // Changing openWithApps list updates <select> options and CTA in place without rebuilding inspector DOM.
     renderDetailsInspector(documentObject, UI_KIT, container, {
         capabilities,
         openWithApps: [...apps, { id: "gedit", isDefault: false, name: "Text Editor" }],
         selectedAppId: "gedit",
         selectedEntries: [fileEntry],
     });
-    const rebuiltSelect = container.querySelector("[data-sf-opens-with]");
-    assert.ok(rebuiltSelect && rebuiltSelect !== originalSelect, "changed openWithApps must rebuild <select>");
-    assert.equal(rebuiltSelect.value, "gedit");
-    assert.equal(rebuiltSelect.children.length, 3);
+    const updatedSelect = container.querySelector("[data-sf-opens-with]");
+    assert.equal(updatedSelect === originalSelect, true, "changed openWithApps must preserve <select> in place");
+    assert.equal(documentObject.activeElement === originalSelect, true, "changed openWithApps must preserve focus on <select>");
+    assert.equal(container.querySelector("[data-sf-inspector-open]") === originalButton, true, "changed openWithApps must preserve CTA button");
+    assert.equal(updatedSelect.value, "gedit");
+    assert.equal(updatedSelect.children.length, 3);
+    assert.equal(originalButton.textContent.includes("Open with Text Editor"), true);
 
     // Changing entry metadata (sizeBytes) must rebuild DOM.
     renderDetailsInspector(documentObject, UI_KIT, container, {
@@ -361,7 +364,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
         selectedEntries: [{ ...fileEntry, sizeBytes: 4096 }],
     });
     const metadataRebuiltSelect = container.querySelector("[data-sf-opens-with]");
-    assert.ok(metadataRebuiltSelect && metadataRebuiltSelect !== rebuiltSelect);
+    assert.equal(Boolean(metadataRebuiltSelect && metadataRebuiltSelect !== updatedSelect), true);
     assert.ok(container.textContent.includes("4.0 KB"));
 
     // Detaching cached CTA or select inside non-empty container invalidates cache cleanly.
@@ -1167,10 +1170,17 @@ function assertListHeaderSortCase(documentObject, refs, sortCase) {
     );
     const header = refs.contentHost.querySelector(".sf-list-header");
     assert.ok(header, `list header must render for sortBy=${sortCase.sortBy}`);
+    assert.equal(header.getAttribute("role"), "row", "list header container must expose role=row");
     const nameHeader = header.querySelector('[data-sf-sort-column="name"]');
     const sizeHeader = header.querySelector('[data-sf-sort-column="size"]');
     const modifiedHeader = header.querySelector('[data-sf-sort-column="modified"]');
     assert.ok(nameHeader && sizeHeader && modifiedHeader, "all three sortable column headers must exist");
+    for (const columnHeader of [nameHeader, sizeHeader, modifiedHeader]) {
+        assert.equal(columnHeader.getAttribute("role"), "columnheader", "column wrapper must expose role=columnheader");
+        const innerButton = columnHeader.querySelector("button");
+        assert.ok(innerButton, "columnheader must wrap a sort button");
+        assert.equal(innerButton.getAttribute("aria-sort"), null, "aria-sort must live on columnheader, not bare <button>");
+    }
 
     const activeButtons = header.querySelectorAll(".sf-list-header-btn-active");
     if (sortCase.activeColumn === null) {
@@ -1181,9 +1191,10 @@ function assertListHeaderSortCase(documentObject, refs, sortCase) {
         return;
     }
     assert.equal(activeButtons.length, 1, `exactly one column must be active for sortBy=${sortCase.sortBy}`);
-    const activeButton = header.querySelector(`[data-sf-sort-column="${sortCase.activeColumn}"]`);
-    assert.ok(activeButton?.classList.contains("sf-list-header-btn-active"));
-    assert.equal(activeButton?.getAttribute("aria-sort"), sortCase.expectedAriaSort);
+    const activeHeader = header.querySelector(`[data-sf-sort-column="${sortCase.activeColumn}"]`);
+    const activeButton = activeHeader?.querySelector("button");
+    assert.equal(activeButton?.classList.contains("sf-list-header-btn-active"), true);
+    assert.equal(activeHeader?.getAttribute("aria-sort"), sortCase.expectedAriaSort);
     assert.equal(activeButton?.querySelector("polyline")?.getAttribute("points"), sortCase.expectedChevron);
     if (sortCase.activeColumn !== "name") {
         assert.equal(nameHeader.getAttribute("aria-sort"), "none");
@@ -3004,4 +3015,561 @@ test("Details Inspector renders Tier B excerpts, archive/folder samples, .nom co
 
     disposeInspectorThumbnails(container);
     thumbnailService.dispose();
+});
+
+test("pane view resets scrollTop when searchQuery changes and memoizes unchanged breadcrumbs to avoid scrollWidth reflow", () => {
+    const documentObject = new MockDocument();
+    const refs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(refs.root);
+
+    let scrollWidthReadCount = 0;
+    Object.defineProperty(refs.breadcrumbs, "scrollWidth", {
+        configurable: true,
+        get() {
+            scrollWidthReadCount += 1;
+            return 420;
+        },
+    });
+
+    const baseLocation = { kind: "directory", path: "/home/stefan/Documents", title: "Documents" };
+    renderPane(documentObject, UI_KIT, refs, createPaneModel({ location: baseLocation, searchQuery: "" }));
+    const initialCrumb = refs.breadcrumbs.querySelector('[data-sf-crumb-path="/home/stefan/Documents"]');
+    assert.ok(initialCrumb, "initial breadcrumb button must render");
+    assert.equal(scrollWidthReadCount, 1, "first directory render must measure scrollWidth once");
+
+    // Re-render same location with deeply scrolled body and whitespace-only query -> preserves scrollTop and skips breadcrumb rebuild/reflow.
+    refs.body.scrollTop = 260;
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ location: baseLocation, searchOpen: true, searchQuery: "   ", sortBy: "size" })
+    );
+    assert.equal(refs.body.scrollTop, 260, "whitespace-only searchQuery must not reset scrollTop");
+    assert.equal(scrollWidthReadCount, 1, "unchanged breadcrumbs must skip scrollWidth layout read");
+    assert.equal(
+        refs.breadcrumbs.querySelector('[data-sf-crumb-path="/home/stefan/Documents"]') === initialCrumb,
+        true,
+        "unchanged breadcrumbs must preserve DOM node identity"
+    );
+
+    // Typing a non-empty searchQuery resets body.scrollTop to 0 without rebuilding breadcrumbs.
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ location: baseLocation, searchOpen: true, searchQuery: "report" })
+    );
+    assert.equal(refs.body.scrollTop, 0, "entering searchQuery must reset scrollTop to 0");
+    assert.equal(scrollWidthReadCount, 1, "searchQuery change in same folder must not trigger breadcrumb reflow");
+
+    // Changing searchQuery again resets scrollTop to 0.
+    refs.body.scrollTop = 180;
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ location: baseLocation, searchOpen: true, searchQuery: "report final" })
+    );
+    assert.equal(refs.body.scrollTop, 0, "modifying searchQuery must reset scrollTop to 0");
+
+    // Clearing searchQuery back to empty resets scrollTop to 0.
+    refs.body.scrollTop = 140;
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ location: baseLocation, searchOpen: false, searchQuery: "" })
+    );
+    assert.equal(refs.body.scrollTop, 0, "clearing searchQuery must reset scrollTop to 0");
+
+    // Navigating to a different folder invalidates breadcrumb cache and reads scrollWidth once.
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ location: { kind: "directory", path: "/home/stefan/Downloads", title: "Downloads" } })
+    );
+    assert.equal(scrollWidthReadCount, 2, "navigating to new directory must rebuild breadcrumbs and read scrollWidth");
+    assert.ok(refs.breadcrumbs.querySelector('[data-sf-crumb-path="/home/stefan/Downloads"]'));
+
+    // External DOM tamper on breadcrumbs invalidates cache and rebuilds.
+    refs.breadcrumbs.replaceChildren(documentObject.createElement("span"));
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ location: { kind: "directory", path: "/home/stefan/Downloads", title: "Downloads" } })
+    );
+    assert.equal(scrollWidthReadCount, 3, "tampered breadcrumbs must rebuild and re-measure scrollWidth");
+    assert.ok(refs.breadcrumbs.querySelector('[data-sf-crumb-path="/home/stefan/Downloads"]'));
+});
+
+test("List and Grid views expose multiselectable listbox ARIA labels and non-tabbable chevron buttons inside options", () => {
+    const documentObject = new MockDocument();
+    const refs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(refs.root);
+
+    const folder = createEntry({ isDir: true, name: "docs", path: "/home/stefan/docs" });
+    const file = createEntry({ name: "readme.md", path: "/home/stefan/readme.md" });
+
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ entries: [folder, file], viewMode: "list" })
+    );
+    const listBox = refs.contentHost.querySelector('[role="listbox"]');
+    assert.ok(listBox, "list view must expose role=listbox");
+    assert.equal(listBox.getAttribute("aria-multiselectable"), "true");
+    assert.equal(listBox.getAttribute("aria-label"), "File list");
+
+    const folderRow = refs.contentHost.querySelector(`[data-sf-entry-path="${folder.path}"]`);
+    assert.equal(folderRow?.getAttribute("role"), "option");
+    assert.equal(folderRow?.getAttribute("aria-label"), "docs");
+    const chevron = folderRow?.querySelector(".sf-chevron-btn");
+    assert.ok(chevron, "folder row must keep .sf-chevron-btn");
+    assert.equal(chevron.getAttribute("data-sf-expand-dir"), folder.path);
+    assert.equal(chevron.getAttribute("aria-expanded"), "false");
+    assert.equal(chevron.getAttribute("tabindex"), "-1", "inline chevron button must not add tab stops inside role=option");
+
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ entries: [folder, file], viewMode: "grid" })
+    );
+    const gridBox = refs.contentHost.querySelector('[role="listbox"]');
+    assert.ok(gridBox, "grid view must expose role=listbox");
+    assert.equal(gridBox.getAttribute("aria-multiselectable"), "true");
+    assert.equal(gridBox.getAttribute("aria-label"), "File grid");
+});
+
+test("virtualized window slice diffing reuses surviving DOM nodes, preserves focus and thumbnails, calls unregisterSlot, and respects trimMemory", async () => {
+    const documentObject = new MockDocument();
+    const refs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(refs.root);
+    refs.body.clientWidth = 680;
+    refs.body.clientHeight = 360;
+
+    /** @type {Array<{ callback: Function, disconnected: boolean, observed: Set<Element> }>} */
+    const intersectionObservers = [];
+    /** @type {Array<Function>} */
+    const resizeCallbacks = [];
+    class MockIntersectionObserver {
+        constructor(callback) {
+            this.callback = callback;
+            this.disconnected = false;
+            this.observed = new Set();
+            intersectionObservers.push(this);
+        }
+        observe(target) {
+            this.observed.add(target);
+        }
+        unobserve(target) {
+            this.observed.delete(target);
+        }
+        disconnect() {
+            this.disconnected = true;
+            this.observed.clear();
+        }
+    }
+    class MockResizeObserver {
+        constructor(callback) {
+            resizeCallbacks.push(callback);
+        }
+        observe() {}
+        disconnect() {}
+    }
+
+    const requests = [];
+    const lifecycle = new AbortController();
+    const thumbnailService = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: {
+                async request(options) {
+                    requests.push(options.target.path);
+                    return {
+                        animated: false,
+                        cacheHit: false,
+                        contentType: "image/png",
+                        etag: `"${requests.length}"`,
+                        height: 64,
+                        providerId: "os:linux:glycin",
+                        release() {},
+                        sourceHeight: 128,
+                        sourceWidth: 128,
+                        status: "ready",
+                        url: `blob:virt-${requests.length}`,
+                        width: 64,
+                    };
+                },
+            },
+        }),
+        globalObject: { IntersectionObserver: MockIntersectionObserver },
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    const rows = [];
+    for (let index = 0; index < VIRTUALIZE_THRESHOLD + 120; index += 1) {
+        const padded = String(index).padStart(3, "0");
+        const isDir = index === 8;
+        const entry = createEntry({
+            extension: isDir ? "" : "png",
+            isDir,
+            name: isDir ? `folder-${padded}` : `photo-${padded}.png`,
+            path: isDir ? `/home/stefan/folder-${padded}` : `/home/stefan/photo-${padded}.png`,
+            sizeBytes: isDir ? 0 : 1024 + index,
+        });
+        rows.push({ depth: 0, entry, expanded: false });
+    }
+
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({
+            globalObject: {
+                IntersectionObserver: MockIntersectionObserver,
+                ResizeObserver: MockResizeObserver,
+            },
+            thumbnailService,
+            viewMode: "list",
+            visibleRows: rows,
+        })
+    );
+
+    const itemsContainer = refs.contentHost.querySelector('[data-sf-items-container="main"]');
+    assert.ok(itemsContainer, "virtualized items container must exist");
+
+    // Equip itemsContainer with real DOM insertBefore / firstChild to verify zero replaceChildren on incremental scroll.
+    let replaceChildrenCalls = 0;
+    const originalReplaceChildren = itemsContainer.replaceChildren.bind(itemsContainer);
+    itemsContainer.replaceChildren = (...nodes) => {
+        replaceChildrenCalls += 1;
+        return originalReplaceChildren(...nodes);
+    };
+    Object.defineProperty(itemsContainer, "firstChild", {
+        configurable: true,
+        get() {
+            return itemsContainer.childNodes[0] ?? null;
+        },
+    });
+    itemsContainer.insertBefore = (node, referenceNode) => {
+        if (node.nodeType === 11) {
+            for (const nested of [...node.childNodes]) {
+                itemsContainer.insertBefore(nested, referenceNode);
+            }
+            return node;
+        }
+        if (node.parentNode) {
+            node.parentNode.removeChild(node);
+        }
+        if (referenceNode === null || referenceNode === undefined) {
+            node.parentNode = itemsContainer;
+            itemsContainer.childNodes.push(node);
+            return node;
+        }
+        const refIndex = itemsContainer.childNodes.indexOf(referenceNode);
+        node.parentNode = itemsContainer;
+        if (refIndex < 0) {
+            itemsContainer.childNodes.push(node);
+        } else {
+            itemsContainer.childNodes.splice(refIndex, 0, node);
+        }
+        return node;
+    };
+
+    assert.equal(intersectionObservers.length, 1, "initial virtualized mount must create one persistent IntersectionObserver");
+    const survivingFolderNode = refs.contentHost.querySelector(`[data-sf-entry-path="${rows[8].entry.path}"]`);
+    const survivingPhotoNode = refs.contentHost.querySelector(`[data-sf-entry-path="${rows[10].entry.path}"]`);
+    const bottomSpacerBefore = refs.contentHost.querySelector("[data-sf-virtual-bottom]");
+    assert.ok(survivingFolderNode && survivingPhotoNode && bottomSpacerBefore);
+
+    // Focus inline chevron button and add dragging class on surviving nodes.
+    const chevronButton = survivingFolderNode.querySelector(".sf-chevron-btn");
+    assert.ok(chevronButton);
+    chevronButton.focus();
+    survivingPhotoNode.classList.add("sf-item-dragging");
+
+    // Trigger intersection on row 10 thumbnail so it reaches ready state before scrolling.
+    const row10Thumb = survivingPhotoNode.querySelector(".sf-row-thumb-slot");
+    assert.ok(row10Thumb);
+    intersectionObservers[0].callback([{ isIntersecting: true, target: row10Thumb }]);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(row10Thumb.getAttribute("data-sf-thumb-state"), "ready");
+    const requestCountBeforeScroll = requests.length;
+
+    // Scroll down by 4 rows (overlapping window).
+    refs.body.scrollTop = LIST_HEADER_HEIGHT_PX + 10 * LIST_ROW_HEIGHT_PX;
+    refs.body.dispatchEvent({ type: "scroll" });
+
+    assert.equal(replaceChildrenCalls, 0, "incremental virtualized scroll with insertBefore must never call replaceChildren");
+    assert.equal(intersectionObservers.length, 1, "overlapping scroll must reuse persistent IntersectionObserver");
+    assert.equal(intersectionObservers[0].disconnected, false, "persistent IntersectionObserver must stay connected");
+    assert.equal(
+        refs.contentHost.querySelector(`[data-sf-entry-path="${rows[8].entry.path}"]`) === survivingFolderNode,
+        true,
+        "surviving folder row DOM node must be reused in place"
+    );
+    assert.equal(
+        documentObject.activeElement === chevronButton,
+        true,
+        "inline chevron button focus must survive overlapping virtualized scroll"
+    );
+    assert.equal(
+        refs.contentHost.querySelector(`[data-sf-entry-path="${rows[10].entry.path}"]`) === survivingPhotoNode,
+        true,
+        "surviving photo row DOM node must be reused in place"
+    );
+    assert.equal(survivingPhotoNode.classList.contains("sf-item-dragging"), true, "surviving row dragging class must remain intact");
+    assert.equal(row10Thumb.getAttribute("data-sf-thumb-state"), "ready", "surviving thumbnail must not flash back to placeholder");
+    assert.equal(requests.length, requestCountBeforeScroll, "surviving thumbnail must not be re-requested on scroll");
+    assert.equal(
+        refs.contentHost.querySelector("[data-sf-virtual-bottom]") === bottomSpacerBefore,
+        true,
+        "bottom spacer element must be reused and updated in place"
+    );
+    assert.equal(refs.contentHost.querySelector(`[data-sf-entry-path="${rows[0].entry.path}"]`) === null, true, "exited row 0 must unmount");
+
+    // Scroll back up slightly (overlapping leading insert) without replaceChildren.
+    refs.body.scrollTop = LIST_HEADER_HEIGHT_PX + 6 * LIST_ROW_HEIGHT_PX;
+    refs.body.dispatchEvent({ type: "scroll" });
+    assert.equal(replaceChildrenCalls, 0, "scrolling up with insertBefore must insert leading rows without replaceChildren");
+    assert.equal(
+        refs.contentHost.querySelector(`[data-sf-entry-path="${rows[8].entry.path}"]`) === survivingFolderNode,
+        true,
+        "scrolling up must keep surviving folder row intact"
+    );
+
+    // Trimming memory while hidden + ResizeObserver firing must NOT trigger thumbnail loads until restoreTrimmed.
+    thumbnailService.trimMemory();
+    const requestCountAfterTrim = requests.length;
+    refs.body.clientHeight = 520;
+    for (const notifyResize of resizeCallbacks) {
+        notifyResize();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(requests.length, requestCountAfterTrim, "ResizeObserver firing while trimmed must not fetch thumbnails");
+
+    disposePaneVirtualizer(refs.contentHost);
+    thumbnailService.dispose();
+
+    // Verify unregisterSlot forwarding when PaneThumbnailScope exposes unregisterSlot(target).
+    const unregisteredTargets = [];
+    const registeredTargets = [];
+    const stubScope = {
+        dispose() {},
+        observeAll() {},
+        registerSlot(spec) {
+            registeredTargets.push(spec.tileElement ?? spec.imageElement);
+        },
+        restoreIfTrimmed() {},
+        trimMemory() {},
+        unregisterSlot(target) {
+            unregisteredTargets.push(target);
+        },
+    };
+    const stubRefs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(stubRefs.root);
+    stubRefs.body.clientWidth = 680;
+    stubRefs.body.clientHeight = 360;
+    renderPane(
+        documentObject,
+        UI_KIT,
+        stubRefs,
+        createPaneModel({
+            thumbnailService: /** @type {any} */ ({
+                createPaneScope: () => stubScope,
+                hasThumbnails: true,
+            }),
+            viewMode: "grid",
+            visibleRows: rows,
+        })
+    );
+    const initialRegisteredCount = registeredTargets.length;
+    assert.ok(initialRegisteredCount > 0);
+    stubRefs.body.scrollTop = 18 + 8 * 192;
+    stubRefs.body.dispatchEvent({ type: "scroll" });
+    assert.ok(unregisteredTargets.length > 0, "exited virtualized tiles must invoke thumbnailScope.unregisterSlot");
+    disposePaneVirtualizer(stubRefs.contentHost);
+});
+
+test("inspector blocks 0-byte and .nom stage thumbnails even when preview.thumbnailSupported is true and updates openWithApps in place without thumbnail flicker", async () => {
+    const documentObject = new MockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    const requestedTargets = [];
+    const lifecycle = new AbortController();
+    const thumbnailService = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: {
+                async request(options) {
+                    requestedTargets.push(options.target);
+                    return {
+                        animated: false,
+                        cacheHit: false,
+                        contentType: "image/png",
+                        etag: `"${requestedTargets.length}"`,
+                        height: 256,
+                        providerId: "os:linux:glycin",
+                        release() {},
+                        sourceHeight: 512,
+                        sourceWidth: 512,
+                        status: "ready",
+                        url: `blob:insp-${requestedTargets.length}`,
+                        width: 256,
+                    };
+                },
+            },
+        }),
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    // 1. 0-byte image with preview.thumbnailSupported: true must NOT request a thumbnail.
+    const zeroByteImage = createEntry({ extension: "png", name: "empty.png", path: "/home/stefan/empty.png", sizeBytes: 0 });
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: createCapabilities(),
+        openWithApps: [],
+        preview: {
+            animated: false,
+            coverRelativePath: null,
+            excerptLines: [],
+            fileName: "empty.png",
+            height: null,
+            kind: "image",
+            metadata: [],
+            mimeType: "image/png",
+            sizeBytes: 0,
+            thumbnailSupported: true,
+            title: "empty",
+            width: null,
+        },
+        selectedEntries: [zeroByteImage],
+        thumbnailService,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(requestedTargets.length, 0, "0-byte file must not trigger stage thumbnail even when preview.thumbnailSupported is true");
+
+    // 2. .nom file with preview.thumbnailSupported: true must NOT request an entry thumbnail, and must still use coverRelativePath when present.
+    const nomEntry = createEntry({ extension: "nom", isNom: true, name: "doc.nom", path: "docs/doc.nom", sizeBytes: 512 });
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: createCapabilities({ homeLabel: "Vault", homePath: "", mode: "vault" }),
+        openWithApps: [],
+        preview: {
+            animated: false,
+            coverRelativePath: null,
+            excerptLines: ["Hello"],
+            fileName: "doc.nom",
+            height: null,
+            kind: "document",
+            metadata: [],
+            mimeType: "text/plain",
+            sizeBytes: 512,
+            thumbnailSupported: true,
+            title: "doc",
+            width: null,
+        },
+        selectedEntries: [nomEntry],
+        thumbnailService,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(requestedTargets.length, 0, ".nom entry must not trigger entry thumbnail even when preview.thumbnailSupported is true");
+
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: createCapabilities({ homeLabel: "Vault", homePath: "", mode: "vault" }),
+        openWithApps: [],
+        preview: {
+            animated: false,
+            coverRelativePath: "assets/cover.png",
+            excerptLines: ["Hello"],
+            fileName: "doc.nom",
+            height: null,
+            kind: "document",
+            metadata: [],
+            mimeType: "text/plain",
+            sizeBytes: 512,
+            thumbnailSupported: true,
+            title: "doc",
+            width: null,
+        },
+        selectedEntries: [nomEntry],
+        thumbnailService,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(requestedTargets, [{ kind: "vault", relativePath: "assets/cover.png" }]);
+
+    // 3. Updating openWithApps for a normal image updates <select> and CTA in place with zero stage thumbnail teardown.
+    requestedTargets.length = 0;
+    const photoEntry = createEntry({ extension: "png", name: "hero.png", path: "/home/stefan/hero.png", sizeBytes: 4096 });
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: createCapabilities({ canOpenWith: true }),
+        openWithApps: [],
+        selectedAppId: null,
+        selectedEntries: [photoEntry],
+        thumbnailService,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(requestedTargets.length, 1);
+    const stageBefore = container.querySelector("[data-sf-inspector-stage]");
+    const imgBefore = container.querySelector(".sf-inspector-thumb-img");
+    const selectBefore = container.querySelector("[data-sf-opens-with]");
+    const ctaBefore = container.querySelector("[data-sf-inspector-open]");
+    assert.ok(stageBefore && imgBefore && selectBefore && ctaBefore);
+    assert.equal(stageBefore.getAttribute("data-sf-thumb-state"), "ready");
+    selectBefore.focus();
+
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: createCapabilities({ canOpenWith: true }),
+        openWithApps: [
+            { id: "loupe", isDefault: true, name: "Image Viewer" },
+            { id: "gimp", isDefault: false, name: "GIMP" },
+        ],
+        selectedAppId: "gimp",
+        selectedEntries: [photoEntry],
+        thumbnailService,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(container.querySelector("[data-sf-inspector-stage]") === stageBefore, true, "openWithApps update must keep previewStage DOM node");
+    assert.equal(container.querySelector(".sf-inspector-thumb-img") === imgBefore, true, "openWithApps update must keep thumbnail <img> without flicker");
+    assert.equal(container.querySelector("[data-sf-opens-with]") === selectBefore, true, "openWithApps update must keep <select> DOM node");
+    assert.equal(container.querySelector("[data-sf-inspector-open]") === ctaBefore, true, "openWithApps update must keep CTA button");
+    assert.equal(documentObject.activeElement === selectBefore, true, "openWithApps update must preserve focus on <select>");
+    assert.equal(requestedTargets.length, 1, "openWithApps update must not re-request stage thumbnail");
+    assert.equal(selectBefore.children.length, 2);
+    assert.equal(selectBefore.value, "gimp");
+    assert.equal(ctaBefore.textContent.includes("Open with GIMP"), true);
+
+    // Removing the previously selected app falls back to default app in place.
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: createCapabilities({ canOpenWith: true }),
+        openWithApps: [{ id: "loupe", isDefault: true, name: "Image Viewer" }],
+        selectedAppId: "gimp",
+        selectedEntries: [photoEntry],
+        thumbnailService,
+    });
+    assert.equal(selectBefore.children.length, 1);
+    assert.equal(selectBefore.value, "loupe");
+    assert.equal(ctaBefore.textContent.includes("Open with Image Viewer"), true);
+
+    disposeInspectorThumbnails(container);
+    thumbnailService.dispose();
+});
+
+test("cohesive view split modules expose expected exports and keep chrome re-exports identical", async () => {
+    const [paneItems, inspectorPreview, settingsView] = await Promise.all([
+        import("../ui/file_browser_pane_items.js"),
+        import("../ui/file_browser_inspector_preview.js"),
+        import("../ui/file_browser_settings_view.js"),
+    ]);
+    assert.equal(typeof paneItems.buildGridTile, "function");
+    assert.equal(typeof paneItems.buildListColumnHeader, "function");
+    assert.equal(typeof paneItems.buildListRow, "function");
+    assert.equal(typeof inspectorPreview.buildPreviewSectionSignature, "function");
+    assert.equal(typeof inspectorPreview.resolveStageThumbnailBindingSpec, "function");
+    assert.equal(typeof inspectorPreview.syncInspectorStageThumbnail, "function");
+    assert.equal(typeof inspectorPreview.syncTierBPreviewSection, "function");
+    assert.equal(settingsView.buildSettingsDom === buildSettingsDom, true, "chrome view must explicitly re-export buildSettingsDom");
+    assert.equal(settingsView.renderSettingsState === renderSettingsState, true, "chrome view must explicitly re-export renderSettingsState");
 });

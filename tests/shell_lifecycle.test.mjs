@@ -3236,3 +3236,80 @@ test("central thumbnails and Tier B previews work across List, Grid, Right Inspe
     handle.dispose();
     assert.equal(releasedUrls.length, blobSeq, "dispose must revoke every allocated thumbnail blob URL");
 });
+
+test("navigation clears pending refreshTimerId, spawn supports launchParams.initialPath, and command dispatch verifies target via getOpenWindows", async () => {
+    const directories = new Map([
+        [
+            "/home/stefan",
+            [
+                createShellEntry("/home/stefan", "docs", { isDir: true }),
+                createShellEntry("/home/stefan", "alpha.txt", { sizeBytes: 120 }),
+            ],
+        ],
+        [
+            "/home/stefan/docs",
+            [createShellEntry("/home/stefan/docs", "guide.md", { sizeBytes: 240 })],
+        ],
+    ]);
+    let listDirDelayMs = 0;
+    const mock = createDesktopFsMock({ directories });
+    const origListDir = mock.systemFs.listDirectory;
+    mock.systemFs.listDirectory = async (dirPath, opts) => {
+        if (listDirDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, listDirDelayMs));
+        }
+        return await origListDir(dirPath, opts);
+    };
+    const harness = createMockPluginContext({
+        enableHostState: true,
+        systemFs: mock.systemFs,
+    });
+    const handle = await activate(harness.context);
+
+    // 1. Mount Window 1 at Home, queue debounced refreshTimerId via core:document:updated,
+    // then immediately navigate into docs with slow listDirectory (> 60ms) -> navigation must NOT abort!
+    const win1 = harness.mountWindow({ windowId: "win-1" });
+    await flushMicrotasks();
+    const dirtyBeforeNav = harness.getHostStateDirtyCount();
+    listDirDelayMs = 95;
+    harness.emitEvent("core:document:updated", {});
+    win1.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/docs"]').dispatchEvent({ type: "dblclick" });
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(harness, "win-1"), "docs");
+    assert.ok(
+        harness.getHostStateDirtyCount() > dirtyBeforeNav,
+        "clearing pending refreshTimerId before navigation must allow navigation to succeed and mark host state dirty"
+    );
+    listDirDelayMs = 0;
+
+    // 2. Mount Window 2 via launchParams.initialPath while blocking window-state broadcast so siblingWindowStates is empty,
+    // then focus Window 2 and run Command Palette toggle-hidden -> must still forward via shell.getOpenWindows()!
+    const origEmit = harness.context.shell.emit;
+    const forwardedCommands = [];
+    harness.context.shell.emit = (eventName, payload) => {
+        if (eventName === "stratomicon-files:window-state") {
+            return;
+        }
+        if (eventName === "stratomicon-files:run-command") {
+            forwardedCommands.push(payload);
+        }
+        return origEmit(eventName, payload);
+    };
+    const win2 = harness.mountWindow({
+        launchParams: { initialPath: "/home/stefan/docs" },
+        windowId: "win-2",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(harness, "win-2"), "docs", "launchParams.initialPath must open Window 2 in docs");
+
+    harness.focusWindow("win-2");
+    const toggleHiddenCmd = harness.registered.commands.find((cmd) => cmd.id === "toggle-hidden");
+    assert.ok(toggleHiddenCmd);
+    toggleHiddenCmd.run();
+    await flushMicrotasks();
+    assert.equal(forwardedCommands.length, 1, "command dispatch must verify focused sibling via shell.getOpenWindows()");
+    assert.equal(forwardedCommands[0]?.targetWindowId, "win-2");
+
+    handle.dispose();
+});

@@ -12,17 +12,15 @@ import {
     formatPluginError,
     getParentPath,
     isSafeSingleSegment,
-    isSafeSystemPath,
-    normalizePathForCompare,
+    normalizePathCompareKey,
     stripControlCharacters,
 } from "./file_browser_model.js";
-import { buildStubEntry } from "./file_browser_transfer.js";
+import { hydrateTransferCandidates, isStrictAbsoluteSystemPath } from "./file_browser_transfer_codec.js";
 import { getFirstElementChild } from "./file_browser_ui_helpers.js";
 
 const MAX_COPIED_STATUS_CHARS = 240;
 const MAX_STAT_CONCURRENCY = 16;
 const MAX_UNDO_HISTORY = 30;
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 
 /**
  * Appends a self-target skip warning suffix and escalates non-error notices to `"warn"` when needed.
@@ -54,13 +52,13 @@ export function appendSelfTargetWarning(notice, selfTargetCount) {
  * @returns {Set<string>}
  */
 export function buildDirectSiblingNameSet(entries, targetDir, mode, caseInsensitive) {
-    const normalizedTarget = normalizeCompareKey(targetDir, mode);
+    const normalizedTarget = normalizePathCompareKey(targetDir, mode);
     const directChildren = entries.filter((item) => {
         if (typeof item?.path !== "string") {
             return false;
         }
         const itemParent = getParentPath(item.path, mode) ?? "";
-        return normalizeCompareKey(itemParent, mode) === normalizedTarget;
+        return normalizePathCompareKey(itemParent, mode) === normalizedTarget;
     });
     return buildSiblingNameSet(directChildren, caseInsensitive);
 }
@@ -290,7 +288,8 @@ export function createUndoHistoryController(deps) {
 }
 
 /**
- * Validates and deduplicates external desktop drop paths using normalized path comparison keys.
+ * Validates and deduplicates external desktop drop paths using strict absolute paths (rejecting
+ * `~` shorthands) and canonical path comparison keys.
  * @param {ReadonlyArray<string>} rawPaths Raw dropped paths.
  * @returns {Array<string>}
  */
@@ -298,10 +297,10 @@ export function deduplicateValidSystemPaths(rawPaths) {
     const seen = new Set();
     const unique = [];
     for (const candidate of rawPaths) {
-        if (!isSafeSystemPath(candidate)) {
+        if (!isStrictAbsoluteSystemPath(candidate)) {
             continue;
         }
-        const compareKey = normalizeCompareKey(candidate, "system");
+        const compareKey = normalizePathCompareKey(candidate, "system");
         if (!seen.has(compareKey)) {
             seen.add(compareKey);
             unique.push(candidate);
@@ -357,22 +356,17 @@ export function openEntryPreviewModal(options) {
  * @returns {Promise<Array<import("./fs_adapter.js").ExplorerEntry> | null>}
  */
 export async function statPathsInChunks(adapter, paths, lifecycleSignal) {
-    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
-    const dropEntries = [];
-    for (let offset = 0; offset < paths.length; offset += MAX_STAT_CONCURRENCY) {
-        if (lifecycleSignal.aborted) {
-            return null;
-        }
-        const chunk = paths.slice(offset, offset + MAX_STAT_CONCURRENCY);
-        const resolvedChunk = await Promise.all(
-            chunk.map((sourcePath) => statSingleDropPath(adapter, sourcePath))
-        );
-        if (lifecycleSignal.aborted) {
-            return null;
-        }
-        dropEntries.push(...resolvedChunk);
-    }
-    return dropEntries;
+    const candidates = paths.map((sourcePath) => ({
+        entityId: null,
+        isDir: false,
+        name: extractBasename(sourcePath) || sourcePath,
+        path: sourcePath,
+    }));
+    return hydrateTransferCandidates(adapter, candidates, lifecycleSignal, {
+        chunkSize: MAX_STAT_CONCURRENCY,
+        rejectTrashed: false,
+        returnNullOnAbort: true,
+    });
 }
 
 /**
@@ -415,14 +409,16 @@ function assertTransferBatchSucceeded(result, actionLabel) {
 }
 
 /**
- * Wires the Open With selector and primary open button inside the Quick Preview modal.
+ * Wires the Open With selector and primary open button inside the Quick Preview modal using a
+ * per-render abort signal so inspector DOM reuse never attaches duplicate listeners.
  * @param {PreviewModalOptions} options Quick Preview dependencies.
  * @param {HTMLElement} container Modal body container.
  * @param {ReadonlyArray<SystemAppInfo>} apps Available Open With apps.
- * @param {AbortSignal} previewSignal Modal-scoped abort signal.
+ * @param {AbortSignal} controlsSignal Per-render abort signal.
  * @param {() => void} closeModal Callback closing the active modal.
+ * @param {(nextAppId: string | null) => void} onSelectApp Callback persisting user-selected app ID across re-renders.
  */
-function bindPreviewModalControls(options, container, apps, previewSignal, closeModal) {
+function bindPreviewModalControls(options, container, apps, controlsSignal, closeModal, onSelectApp) {
     const { entry, onOpenEntry } = options;
     const selectElement = /** @type {HTMLSelectElement | null} */ (
         container.querySelector("[data-sf-opens-with]")
@@ -435,13 +431,16 @@ function bindPreviewModalControls(options, container, apps, previewSignal, close
     }
     selectElement?.addEventListener(
         "change",
-        () => syncPreviewOpenButtonLabel(openButton, apps, selectElement.value, Boolean(options.useFileHandling)),
-        { signal: previewSignal }
+        () => {
+            onSelectApp(selectElement.value.length > 0 ? selectElement.value : null);
+            syncPreviewOpenButtonLabel(openButton, apps, selectElement.value, Boolean(options.useFileHandling));
+        },
+        { signal: controlsSignal }
     );
     openButton?.addEventListener(
         "click",
         () => handlePreviewOpenClick(entry, selectElement, closeModal, onOpenEntry),
-        { signal: previewSignal }
+        { signal: controlsSignal }
     );
 }
 
@@ -499,7 +498,8 @@ async function loadPreviewOpenWithApps(adapter, entryPath, previewSignal, lifecy
 }
 
 /**
- * Mounts the Quick Preview inspector body, binds Open With controls, and lazily loads desktop apps.
+ * Mounts the Quick Preview inspector body, binds Open With controls with per-render listener cleanup,
+ * preserves `selectedAppId` across async preview updates, and lazily loads desktop apps/previews.
  * @param {PreviewModalOptions} options Quick Preview dependencies.
  * @param {HTMLElement} container Modal body container.
  * @param {() => void} closeModal Callback closing the active modal.
@@ -508,24 +508,45 @@ async function loadPreviewOpenWithApps(adapter, entryPath, previewSignal, lifecy
 function mountPreviewModalBody(options, container, closeModal) {
     const { adapter, documentObject, entry, lifecycleSignal, state } = options;
     const previewAbort = new AbortController();
+    /** @type {AbortController | null} */
+    let controlsAbort = null;
     let currentApps =
         state.pane.openWithAppsPath === entry.path ? state.pane.openWithApps : [];
     let currentPreview =
         state.pane.inspectorPreviewPath === entry.path ? state.pane.inspectorPreview : null;
+    let selectedAppId =
+        state.pane.openWithAppsPath === entry.path ? state.pane.selectedOpenWithAppId : null;
+
     const renderBody = (apps, preview) => {
+        if (previewAbort.signal.aborted) {
+            return;
+        }
         currentApps = apps;
         currentPreview = preview;
+        controlsAbort?.abort();
+        controlsAbort = new AbortController();
         renderDetailsInspector(documentObject, state.ui, container, {
             capabilities: state.capabilities,
             inQuickPreview: true,
             openWithApps: apps,
             preview,
+            selectedAppId,
             selectedEntries: [entry],
             thumbnailService: state.thumbnailService ?? null,
             useFileHandling: Boolean(options.useFileHandling),
         });
-        bindPreviewModalControls(options, container, apps, previewAbort.signal, closeModal);
+        bindPreviewModalControls(
+            options,
+            container,
+            apps,
+            controlsAbort.signal,
+            closeModal,
+            (nextAppId) => {
+                selectedAppId = nextAppId;
+            }
+        );
     };
+
     renderBody(currentApps, currentPreview);
     if (shouldFetchPreviewApps(currentApps, entry, state.capabilities)) {
         void loadPreviewOpenWithApps(adapter, entry.path, previewAbort.signal, lifecycleSignal, (loadedApps) => {
@@ -539,25 +560,15 @@ function mountPreviewModalBody(options, container, closeModal) {
                 if (!previewAbort.signal.aborted && !lifecycleSignal.aborted && loadedPreview !== null) {
                     renderBody(currentApps, loadedPreview);
                 }
-            });
+            })
+            .catch(() => {});
     }
     return () => {
+        controlsAbort?.abort();
+        controlsAbort = null;
         previewAbort.abort();
         disposeInspectorThumbnails(container);
     };
-}
-
-/**
- * Normalizes a path for equality checks, folding Windows drive paths case-insensitively.
- * @param {string} rawPath Candidate path.
- * @param {"system" | "vault"} mode Path mode.
- * @returns {string}
- */
-function normalizeCompareKey(rawPath, mode) {
-    const normalized = normalizePathForCompare(rawPath, mode);
-    return mode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(normalized)
-        ? normalized.toLowerCase()
-        : normalized;
 }
 
 /**
@@ -636,20 +647,6 @@ function resolveEntryCopyPath(entry, homeLabel, maxPathChars) {
  */
 function shouldFetchPreviewApps(initialApps, entry, capabilities) {
     return initialApps.length === 0 && !entry.isDir && entry.trashId === null && capabilities.canOpenWith;
-}
-
-/**
- * Stats a single dropped system path or constructs a safe fallback stub entry.
- * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active adapter.
- * @param {string} sourcePath Validated system path.
- * @returns {Promise<import("./fs_adapter.js").ExplorerEntry>}
- */
-async function statSingleDropPath(adapter, sourcePath) {
-    const statted = await adapter.statPath(sourcePath).catch(() => null);
-    if (statted) {
-        return statted;
-    }
-    return buildStubEntry(sourcePath, extractBasename(sourcePath) || sourcePath, false);
 }
 
 /**

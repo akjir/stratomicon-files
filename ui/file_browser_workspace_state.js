@@ -8,31 +8,25 @@
  */
 
 import {
-    createExplorerLocation,
-    createExplorerViewState,
-    getLocationPath,
-    isSafeSystemPath,
-    isSafeVaultRelativePath,
-    isWithinScalarLimit,
-    normalizePathCompareKey,
-    VALID_VIEW_MODES,
+    createExplorerLocation, createExplorerViewState, extractLocationTitle, getLocationPath,
+    normalizePathCompareKey, stripControlCharacters, VALID_VIEW_MODES,
 } from "./file_browser_model.js";
+import { isPathCompatibleWithMode } from "./file_browser_navigation_helpers.js";
 import { verifyDirectoryExists } from "./file_browser_session.js";
 import { createExplorerNavigationOptions, resetPaneRuntimeState } from "./file_browser_state.js";
-import {
-    createWindowNavigation,
-    hydrateWindowNavigation,
-    serializeWindowNavigation,
-} from "./file_browser_workspace.js";
+import { createWindowNavigation, hydrateWindowNavigation, serializeWindowNavigation } from "./file_browser_workspace.js";
 
 const COMPACT_HISTORY_LIMIT = 4;
 const DEFAULT_HISTORY_LIMIT = 16;
+const DEFAULT_MAX_HISTORY = 64;
 const DEFAULT_WINDOW_KEY = "default";
 const FORBIDDEN_KEYS = Object.freeze(new Set(["__proto__", "constructor", "prototype"]));
-const MAX_PATH_SCALARS = 512;
+const MAX_LOCATION_ICON_CHARS = 64;
+const MAX_LOCATION_TEXT_CHARS = 512;
 const MAX_TRACKED_WINDOWS = 16;
-const MAX_VERIFIED_PATHS = 256;
 const MAX_VERIFY_CONCURRENCY = 6;
+/** @type {WeakMap<ExplorerRuntimeState, number>} */
+const RESTORING_SESSION_DEPTHS = new WeakMap();
 const UTF8_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
 export const EXPLORER_WORKSPACE_STATE_VERSION = 2;
@@ -69,30 +63,25 @@ export function broadcastWindowStateSnapshot(shell, pluginId, state) {
  * @returns {ExplorerWorkspaceStateData}
  */
 export function captureExplorerWorkspaceState(state) {
+    const mode = state.capabilities.mode;
     const ownSnapshot = serializeSingleWindow(state);
     /** @type {Record<string, UiSerializedWindowNavigation>} */
     const windows = {};
     let count = 0;
     for (const [siblingId, siblingSnapshot] of state.siblingWindowStates.entries()) {
-        if (
-            count >= MAX_TRACKED_WINDOWS - 1 ||
-            !isSafeWindowId(siblingId) ||
-            siblingId === state.windowId ||
-            !isPlainRecord(siblingSnapshot)
-        ) {
+        if (count >= MAX_TRACKED_WINDOWS - 1 || !isSafeWindowId(siblingId) || siblingId === state.windowId) {
             continue;
         }
-        windows[siblingId] = sliceSerializedHistory(siblingSnapshot, DEFAULT_HISTORY_LIMIT);
+        const sanitized = sanitizeSerializedWindowSnapshot(siblingSnapshot, mode);
+        if (sanitized === null) {
+            continue;
+        }
+        windows[siblingId] = sliceSerializedHistory(sanitized, DEFAULT_HISTORY_LIMIT);
         count += 1;
     }
     const ownKey = isSafeWindowId(state.windowId) ? state.windowId : DEFAULT_WINDOW_KEY;
     windows[ownKey] = ownSnapshot;
-    const payload = {
-        defaultWindow: ownSnapshot,
-        mode: state.capabilities.mode,
-        windows,
-    };
-    return compactPayloadToByteBudget(payload, ownKey);
+    return compactPayloadToByteBudget({ defaultWindow: ownSnapshot, mode, windows }, ownKey);
 }
 
 /**
@@ -123,18 +112,25 @@ export function hasHostWorkspaceStateApi(context) {
 
 /**
  * Registers the explorer `context.state` provider and returns its idempotent unregister callback.
+ * Suppresses `autoRestore` when `launchParams` or close-undo `restoredState` already navigated this window.
  * @param {ShellPluginContext} context Plugin activation context.
  * @param {WorkspaceStateRuntime} runtime Controller workspace-state runtime bindings.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
+ * @param {{ autoRestore?: boolean } | null} [options] Optional provider overrides.
  * @returns {() => void}
  */
-export function registerExplorerWorkspaceStateProvider(context, runtime, adapter) {
+export function registerExplorerWorkspaceStateProvider(context, runtime, adapter, options = null) {
     if (!hasHostWorkspaceStateApi(context) || !context.state) {
         return () => {};
     }
+    const { state } = runtime;
+    const autoRestore =
+        typeof options?.autoRestore === "boolean"
+            ? options.autoRestore
+            : !state.launchLocationApplied && !state.sessionRestoreApplied;
     return context.state.registerProvider({
-        autoRestore: true,
-        capture: () => captureExplorerWorkspaceState(runtime.state),
+        autoRestore,
+        capture: () => captureExplorerWorkspaceState(state),
         resetToDefault: () => resetExplorerWorkspaceState(runtime),
         restore: (saved) => restoreExplorerWorkspaceState(runtime, adapter, saved),
         version: EXPLORER_WORKSPACE_STATE_VERSION,
@@ -147,35 +143,22 @@ export function registerExplorerWorkspaceStateProvider(context, runtime, adapter
  * @returns {Promise<void>}
  */
 export async function resetExplorerWorkspaceState(runtime) {
-    const { clearSelection, isActiveOwner, lifecycleSignal, loader, renderChromeOnly, state, syncShellHeader } = runtime;
+    const { isActiveOwner, lifecycleSignal, state } = runtime;
     if (lifecycleSignal.aborted) {
         return;
     }
     state.sessionRestoreEpoch += 1;
+    state.launchLocationApplied = false;
     state.siblingWindowStates.clear();
     if (!isActiveOwner() && isNavigationAlreadyDefault(state)) {
         state.sessionRestoreApplied = false;
         return;
     }
-    state.restoringSession = true;
-    try {
-        state.sessionRestoreApplied = false;
-        loader.cancelPaneSearchJob();
-        resetPaneRuntimeState(state.pane, clearSelection);
-        state.navigation = createWindowNavigation(
-            state.navigation.defaultLocation,
-            createExplorerNavigationOptions()
-        );
-        syncShellHeader?.();
-        if (isActiveOwner()) {
-            await loader.refreshAllPanes();
-        } else {
-            state.dirtyWhileInactive = true;
-            renderChromeOnly();
-        }
-    } finally {
-        state.restoringSession = false;
-    }
+    const nextNavigation = createWindowNavigation(
+        state.navigation.defaultLocation,
+        createExplorerNavigationOptions()
+    );
+    await commitSessionNavigation(runtime, nextNavigation, false, null);
 }
 
 /**
@@ -189,7 +172,7 @@ export async function resetExplorerWorkspaceState(runtime) {
  * @returns {Promise<boolean | undefined>}
  */
 export async function restoreExplorerWorkspaceState(runtime, adapter, saved) {
-    const { clearSelection, isActiveOwner, lifecycleSignal, loader, renderChromeOnly, state, syncShellHeader } = runtime;
+    const { lifecycleSignal, state } = runtime;
     if (lifecycleSignal.aborted) {
         return undefined;
     }
@@ -198,10 +181,7 @@ export async function restoreExplorerWorkspaceState(runtime, adapter, saved) {
         return false;
     }
     seedSiblingWindowStates(state, parsed.siblingEntries);
-    if (state.launchLocationApplied) {
-        return undefined;
-    }
-    if (!parsed.targetWindow) {
+    if (state.launchLocationApplied || !parsed.targetWindow) {
         return undefined;
     }
     state.sessionRestoreEpoch += 1;
@@ -226,13 +206,89 @@ export async function restoreExplorerWorkspaceState(runtime, adapter, saved) {
     if (hydrated === null) {
         return false;
     }
-    state.restoringSession = true;
+    return commitSessionNavigation(runtime, hydrated, true, expectedEpoch);
+}
+
+/**
+ * Strictly validates and projects a serialized single-window snapshot onto
+ * `{ history, historyIndex, location, state, version: 1 }` with mode-compatible paths,
+ * non-empty bounded history (`<= 64`), and fresh prototype-safe plain objects.
+ * @param {unknown} raw Candidate persisted or sibling window snapshot.
+ * @param {"system" | "vault"} mode Active filesystem mode.
+ * @returns {UiSerializedWindowNavigation | null}
+ */
+export function sanitizeSerializedWindowSnapshot(raw, mode) {
+    if ((mode !== "system" && mode !== "vault") || !isPlainRecord(raw)) {
+        return null;
+    }
+    const rawVersion = readOwnValue(raw, "version");
+    if (rawVersion !== undefined && rawVersion !== 1) {
+        return null;
+    }
+    const location = sanitizeSerializedLocation(readOwnValue(raw, "location"), mode);
+    if (location === null) {
+        return null;
+    }
+    const { history, historyIndex } = sanitizeSerializedHistory(
+        readOwnValue(raw, "history"),
+        readOwnValue(raw, "historyIndex"),
+        location,
+        mode
+    );
+    return {
+        history,
+        historyIndex,
+        location,
+        state: serializeViewState(readOwnValue(raw, "state")),
+        version: 1,
+    };
+}
+
+function clampHistoryIndex(rawIndex, length, fallbackIndex) {
+    const candidate = typeof rawIndex === "number" && Number.isInteger(rawIndex) ? rawIndex : fallbackIndex;
+    return Math.max(0, Math.min(length - 1, candidate));
+}
+
+/**
+ * Collects unique safe directory paths from a serialized window or legacy v1 workspace,
+ * bounding history scans to `DEFAULT_MAX_HISTORY` and inferring missing v1 tab `.location`.
+ * @param {Record<string, any>} rawWindow Serialized window or legacy v1 workspace record.
+ * @param {"system" | "vault"} mode Active filesystem mode.
+ * @returns {Map<string, string>}
+ */
+function collectWindowDirectoryPaths(rawWindow, mode) {
+    /** @type {Map<string, string>} */
+    const pathByKey = new Map();
+    const candidate = extractLegacyV1Candidate(rawWindow);
+    recordDirectoryLocationPath(candidate.location, mode, pathByKey);
+    if (Array.isArray(candidate.history) && candidate.history.length > 0) {
+        const clampedIndex = clampHistoryIndex(candidate.historyIndex, candidate.history.length, candidate.history.length - 1);
+        const windowStart = computeHistoryWindowStart(candidate.history.length, clampedIndex, DEFAULT_MAX_HISTORY);
+        const windowLength = Math.min(candidate.history.length - windowStart, DEFAULT_MAX_HISTORY);
+        for (let offset = 0; offset < windowLength; offset += 1) {
+            recordDirectoryLocationPath(candidate.history[windowStart + offset], mode, pathByKey);
+        }
+    }
+    return pathByKey;
+}
+
+/**
+ * Commits a reset or restored navigation state while maintaining nested `restoringSession` depth.
+ * @param {WorkspaceStateRuntime} runtime Controller workspace-state runtime bindings.
+ * @param {UiWindowNavigationState} nextNavigation Next navigation state to commit.
+ * @param {boolean} sessionRestoreApplied Target `state.sessionRestoreApplied` value.
+ * @param {number | null} expectedEpoch Optional staleness epoch guard for async restores.
+ * @returns {Promise<boolean | undefined>}
+ */
+async function commitSessionNavigation(runtime, nextNavigation, sessionRestoreApplied, expectedEpoch) {
+    const { clearSelection, isActiveOwner, lifecycleSignal, loader, renderChromeOnly, state, syncShellHeader } = runtime;
+    enterRestoringSession(state);
     try {
         loader.cancelPaneSearchJob();
         resetPaneRuntimeState(state.pane, clearSelection);
-        state.navigation = hydrated;
-        state.sessionRestoreApplied = true;
-        if (lifecycleSignal.aborted || state.sessionRestoreEpoch !== expectedEpoch) {
+        state.navigation = nextNavigation;
+        state.sessionRestoreApplied = sessionRestoreApplied;
+        if (lifecycleSignal.aborted || (expectedEpoch !== null && state.sessionRestoreEpoch !== expectedEpoch)) {
             return undefined;
         }
         syncShellHeader?.();
@@ -244,7 +300,7 @@ export async function restoreExplorerWorkspaceState(runtime, adapter, saved) {
         }
         return true;
     } finally {
-        state.restoringSession = false;
+        leaveRestoringSession(state);
     }
 }
 
@@ -278,6 +334,29 @@ function compactPayloadToByteBudget(payload, ownKey) {
     };
 }
 
+function computeHistoryWindowStart(length, clampedIndex, maxEntries) {
+    return length > maxEntries ? Math.min(clampedIndex, length - maxEntries) : 0;
+}
+
+function enterRestoringSession(state) {
+    const nextDepth = (RESTORING_SESSION_DEPTHS.get(state) ?? 0) + 1;
+    RESTORING_SESSION_DEPTHS.set(state, nextDepth);
+    state.restoringSession = true;
+}
+
+function extractLegacyV1Candidate(rawWindow) {
+    if (isPlainRecord(rawWindow.location) || !isPlainRecord(rawWindow.panes)) {
+        return rawWindow;
+    }
+    const preferredPane =
+        rawWindow.focusedPaneId === "right" && isPlainRecord(rawWindow.panes.right)
+            ? rawWindow.panes.right
+            : rawWindow.panes.left;
+    const fallbackPane =
+        preferredPane === rawWindow.panes.right ? rawWindow.panes.left : rawWindow.panes.right;
+    return selectLegacyV1PaneTab(preferredPane) ?? selectLegacyV1PaneTab(fallbackPane) ?? {};
+}
+
 /**
  * Hydrates persisted per-window view state, preserving only a valid `viewMode` override.
  * @param {Record<string, unknown>} rawState Persisted view state object.
@@ -285,17 +364,13 @@ function compactPayloadToByteBudget(payload, ownKey) {
  */
 function hydrateViewState(rawState) {
     const viewState = createExplorerViewState();
-    if (typeof rawState?.viewMode === "string" && VALID_VIEW_MODES.has(rawState.viewMode)) {
-        viewState.viewMode = /** @type {"grid" | "list"} */ (rawState.viewMode);
+    const viewMode = isPlainRecord(rawState) ? readOwnValue(rawState, "viewMode") : undefined;
+    if (typeof viewMode === "string" && VALID_VIEW_MODES.has(viewMode)) {
+        viewState.viewMode = /** @type {"grid" | "list"} */ (viewMode);
     }
     return viewState;
 }
 
-/**
- * Returns true when `state.navigation` is already a clean default Home view.
- * @param {ExplorerRuntimeState} state Explorer state.
- * @returns {boolean}
- */
 function isNavigationAlreadyDefault(state) {
     const nav = state.navigation;
     const defaultPath = getLocationPath(nav.defaultLocation);
@@ -310,7 +385,6 @@ function isNavigationAlreadyDefault(state) {
 }
 
 /**
- * Returns true when `value` is a non-null, non-array object record.
  * @param {unknown} value Candidate value.
  * @returns {value is Record<string, any>}
  */
@@ -319,41 +393,48 @@ function isPlainRecord(value) {
 }
 
 /**
- * Returns true when `candidatePath` is a non-empty bounded path valid for `mode`.
- * @param {unknown} candidatePath Candidate path string.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @returns {candidatePath is string}
- */
-function isSafeDirectoryPathForMode(candidatePath, mode) {
-    if (
-        typeof candidatePath !== "string" ||
-        candidatePath.length === 0 ||
-        !isWithinScalarLimit(candidatePath, MAX_PATH_SCALARS)
-    ) {
-        return false;
-    }
-    return mode === "system" ? isSafeSystemPath(candidatePath) : isSafeVaultRelativePath(candidatePath);
-}
-
-/**
- * Returns true when `rawId` is a safe non-empty, prototype-safe window identifier string.
  * @param {unknown} rawId Candidate window ID.
  * @returns {rawId is string}
  */
 function isSafeWindowId(rawId) {
-    return (
-        typeof rawId === "string" &&
-        rawId.length > 0 &&
-        rawId.length <= 128 &&
-        !FORBIDDEN_KEYS.has(rawId)
-    );
+    return typeof rawId === "string" && rawId.length > 0 && rawId.length <= 128 && !FORBIDDEN_KEYS.has(rawId);
 }
 
-/**
- * Measures the UTF-8 byte length of `JSON.stringify(value)`.
- * @param {unknown} value JSON-serializable payload.
- * @returns {number}
- */
+function isValidSnapshotDirectoryPath(candidatePath, mode) {
+    if (typeof candidatePath !== "string") {
+        return false;
+    }
+    if (mode === "vault" && candidatePath === "") {
+        return true;
+    }
+    return isPathCompatibleWithMode(candidatePath, mode);
+}
+
+function leaveRestoringSession(state) {
+    const nextDepth = Math.max(0, (RESTORING_SESSION_DEPTHS.get(state) ?? 0) - 1);
+    if (nextDepth === 0) {
+        RESTORING_SESSION_DEPTHS.delete(state);
+    } else {
+        RESTORING_SESSION_DEPTHS.set(state, nextDepth);
+    }
+    state.restoringSession = nextDepth > 0;
+}
+
+function mapPayloadWindows(payload, transform) {
+    /** @type {Record<string, UiSerializedWindowNavigation>} */
+    const nextWindows = {};
+    for (const [key, win] of Object.entries(payload.windows)) {
+        if (isSafeWindowId(key)) {
+            nextWindows[key] = transform(win);
+        }
+    }
+    return {
+        defaultWindow: transform(payload.defaultWindow),
+        mode: payload.mode,
+        windows: nextWindows,
+    };
+}
+
 function measureJsonUtf8Bytes(value) {
     const encoded = JSON.stringify(value);
     return UTF8_ENCODER ? UTF8_ENCODER.encode(encoded).byteLength : encoded.length * 3;
@@ -368,31 +449,37 @@ function measureJsonUtf8Bytes(value) {
  * @returns {{ siblingEntries: Array<[string, Record<string, any>]>, targetWindow: Record<string, any> | null } | null}
  */
 function parseSavedStatePayload(saved, activeMode, windowId) {
-    if (!isPlainRecord(saved) || !isPlainRecord(saved.data) || saved.data.mode !== activeMode) {
+    if (!isPlainRecord(saved)) {
         return null;
     }
-    const data = saved.data;
-    if (saved.version === 1) {
-        if (!isPlainRecord(data.workspace) || data.workspace.version !== 1) {
-            return null;
-        }
-        return { siblingEntries: [], targetWindow: data.workspace };
-    }
-    if (saved.version !== EXPLORER_WORKSPACE_STATE_VERSION) {
+    const data = readOwnValue(saved, "data");
+    const version = readOwnValue(saved, "version");
+    if (!isPlainRecord(data) || readOwnValue(data, "mode") !== activeMode) {
         return null;
     }
-    if (isPlainRecord(data.window) && isPlainRecord(data.window.location)) {
-        return { siblingEntries: [], targetWindow: data.window };
+    if (version === 1) {
+        const workspace = readOwnValue(data, "workspace");
+        return isPlainRecord(workspace) && readOwnValue(workspace, "version") === 1
+            ? { siblingEntries: [], targetWindow: workspace }
+            : null;
     }
-    if (!isPlainRecord(data.windows)) {
+    if (version !== EXPLORER_WORKSPACE_STATE_VERSION) {
+        return null;
+    }
+    const singleWindow = readOwnValue(data, "window");
+    if (isPlainRecord(singleWindow) && isPlainRecord(readOwnValue(singleWindow, "location"))) {
+        return { siblingEntries: [], targetWindow: singleWindow };
+    }
+    const rawWindows = readOwnValue(data, "windows");
+    if (!isPlainRecord(rawWindows)) {
         return null;
     }
     /** @type {Array<[string, Record<string, any>]>} */
     const siblingEntries = [];
     /** @type {Record<string, any> | null} */
     let matchedOwn = null;
-    for (const [key, value] of Object.entries(data.windows)) {
-        if (!isSafeWindowId(key) || !isPlainRecord(value) || !isPlainRecord(value.location)) {
+    for (const [key, value] of Object.entries(rawWindows)) {
+        if (!isSafeWindowId(key) || !isPlainRecord(value) || !isPlainRecord(readOwnValue(value, "location"))) {
             continue;
         }
         if (windowId && key === windowId) {
@@ -401,15 +488,31 @@ function parseSavedStatePayload(saved, activeMode, windowId) {
             siblingEntries.push([key, value]);
         }
     }
+    const rawDefault = readOwnValue(data, "defaultWindow");
     const fallbackWindow =
-        isPlainRecord(data.defaultWindow) && isPlainRecord(data.defaultWindow.location)
-            ? data.defaultWindow
+        isPlainRecord(rawDefault) && isPlainRecord(readOwnValue(rawDefault, "location"))
+            ? rawDefault
             : siblingEntries[0]?.[1] ?? null;
     const targetWindow = matchedOwn ?? (siblingEntries.length === 0 || !windowId ? fallbackWindow : null);
-    if (!matchedOwn && !fallbackWindow) {
-        return null;
+    return !matchedOwn && !fallbackWindow ? null : { siblingEntries, targetWindow };
+}
+
+function readOwnLocationPath(rawLocation) {
+    const rawData = readOwnValue(rawLocation, "data");
+    if (isPlainRecord(rawData) && Object.hasOwn(rawData, "path")) {
+        return typeof rawData.path === "string" ? rawData.path : null;
     }
-    return { siblingEntries, targetWindow };
+    if (Object.hasOwn(rawLocation, "path")) {
+        return typeof rawLocation.path === "string" ? rawLocation.path : null;
+    }
+    if (Object.hasOwn(rawLocation, "key")) {
+        return typeof rawLocation.key === "string" ? rawLocation.key : null;
+    }
+    return null;
+}
+
+function readOwnValue(record, key) {
+    return Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
 /**
@@ -438,7 +541,7 @@ function reconcileRestoredLocation(location, homeLocation, capabilities, verifie
     if (capabilities.mode === "vault" && locationPath === "") {
         return homeLocation;
     }
-    if (!isSafeDirectoryPathForMode(locationPath, capabilities.mode)) {
+    if (!isPathCompatibleWithMode(locationPath, capabilities.mode)) {
         return null;
     }
     const compareKey = normalizePathCompareKey(locationPath, capabilities.mode);
@@ -446,27 +549,18 @@ function reconcileRestoredLocation(location, homeLocation, capabilities, verifie
         return null;
     }
     const homePath = getLocationPath(homeLocation);
-    if (
-        homePath.length > 0 &&
-        compareKey === normalizePathCompareKey(homePath, capabilities.mode)
-    ) {
+    if (homePath.length > 0 && compareKey === normalizePathCompareKey(homePath, capabilities.mode)) {
         return homeLocation;
     }
     return createExplorerLocation({ kind: "directory", path: locationPath }, capabilities.homeLabel);
 }
 
-/**
- * Records one safe directory location path into `pathByKey`, ignoring root `""` in vault mode.
- * @param {unknown} rawLocation Candidate location record.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @param {Map<string, string>} pathByKey Deduplicated compare-key to raw-path map.
- */
 function recordDirectoryLocationPath(rawLocation, mode, pathByKey) {
     if (!isPlainRecord(rawLocation) || rawLocation.kind !== "directory") {
         return;
     }
     const candidatePath = getLocationPath(rawLocation);
-    if (!isSafeDirectoryPathForMode(candidatePath, mode)) {
+    if (!isPathCompatibleWithMode(candidatePath, mode)) {
         return;
     }
     const compareKey = normalizePathCompareKey(candidatePath, mode);
@@ -475,165 +569,156 @@ function recordDirectoryLocationPath(rawLocation, mode, pathByKey) {
     }
 }
 
-/**
- * Seeds `state.siblingWindowStates` with persisted sibling entries without overwriting live snapshots.
- * @param {ExplorerRuntimeState} state Explorer runtime state.
- * @param {ReadonlyArray<[string, Record<string, any>]>} siblingEntries Saved sibling entries.
- */
+function sanitizeSerializedHistory(rawHistory, rawHistoryIndex, fallbackLocation, mode) {
+    if (!Array.isArray(rawHistory) || rawHistory.length === 0) {
+        return { history: [fallbackLocation], historyIndex: 0 };
+    }
+    const clampedRawIndex = clampHistoryIndex(rawHistoryIndex, rawHistory.length, rawHistory.length - 1);
+    const windowStart = computeHistoryWindowStart(rawHistory.length, clampedRawIndex, DEFAULT_MAX_HISTORY);
+    const windowLength = Math.min(rawHistory.length - windowStart, DEFAULT_MAX_HISTORY);
+    const adjustedRawIndex = clampedRawIndex - windowStart;
+    /** @type {Array<UiWorkspaceLocation>} */
+    const history = [];
+    let resolvedIndex = -1;
+    for (let offset = 0; offset < windowLength; offset += 1) {
+        const sanitized = sanitizeSerializedLocation(rawHistory[windowStart + offset], mode);
+        if (sanitized === null) {
+            continue;
+        }
+        history.push(sanitized);
+        if (offset <= adjustedRawIndex) {
+            resolvedIndex = history.length - 1;
+        }
+    }
+    if (history.length === 0) {
+        return { history: [fallbackLocation], historyIndex: 0 };
+    }
+    return { history, historyIndex: clampHistoryIndex(resolvedIndex, history.length, 0) };
+}
+
+function sanitizeSerializedLocation(rawLocation, mode) {
+    if (!isPlainRecord(rawLocation)) {
+        return null;
+    }
+    const rawKind = readOwnValue(rawLocation, "kind");
+    if (rawKind !== "directory" && rawKind !== "recents" && rawKind !== "trash") {
+        return null;
+    }
+    let pathValue = "";
+    if (rawKind === "directory") {
+        const candidatePath = readOwnLocationPath(rawLocation);
+        if (candidatePath === null || !isValidSnapshotDirectoryPath(candidatePath, mode)) {
+            return null;
+        }
+        pathValue = candidatePath;
+    }
+    const defaultTitle =
+        rawKind === "recents"
+            ? "Recents"
+            : rawKind === "trash"
+              ? "Trash"
+              : extractLocationTitle({ kind: "directory", path: pathValue }, mode === "system" ? "~" : "Vault");
+    const rawTitle = readOwnValue(rawLocation, "title");
+    const cleanTitle =
+        typeof rawTitle === "string" ? stripControlCharacters(rawTitle, MAX_LOCATION_TEXT_CHARS).trim() : "";
+    const title = cleanTitle.length > 0 ? cleanTitle : defaultTitle;
+    const rawTooltip = readOwnValue(rawLocation, "tooltip");
+    const tooltip =
+        typeof rawTooltip === "string" ? stripControlCharacters(rawTooltip, MAX_LOCATION_TEXT_CHARS) : pathValue || title;
+    const rawIcon = readOwnValue(rawLocation, "icon");
+    const cleanIcon =
+        typeof rawIcon === "string" ? stripControlCharacters(rawIcon, MAX_LOCATION_ICON_CHARS).trim() : "";
+    return {
+        data: { path: pathValue },
+        icon: cleanIcon.length > 0 ? cleanIcon : null,
+        key: rawKind === "directory" ? pathValue : rawKind,
+        kind: rawKind,
+        title,
+        tooltip,
+    };
+}
+
 function seedSiblingWindowStates(state, siblingEntries) {
-    for (const [siblingId, snapshot] of siblingEntries) {
-        if (!state.siblingWindowStates.has(siblingId) && state.siblingWindowStates.size < MAX_TRACKED_WINDOWS) {
-            state.siblingWindowStates.set(siblingId, /** @type {UiSerializedWindowNavigation} */ (snapshot));
+    const mode = state.capabilities.mode;
+    for (const [siblingId, rawSnapshot] of siblingEntries) {
+        if (
+            !isSafeWindowId(siblingId) ||
+            siblingId === state.windowId ||
+            state.siblingWindowStates.has(siblingId) ||
+            state.siblingWindowStates.size >= MAX_TRACKED_WINDOWS
+        ) {
+            continue;
+        }
+        const sanitized = sanitizeSerializedWindowSnapshot(rawSnapshot, mode);
+        if (sanitized !== null) {
+            state.siblingWindowStates.set(siblingId, sanitized);
         }
     }
 }
 
-/**
- * Serializes location `data` strictly to `{ path }` for directories and `{ path: "" }` otherwise.
- * @param {Record<string, unknown>} data Source location data bag.
- * @param {UiWorkspaceLocation} location Owning location.
- * @returns {Record<string, unknown>}
- */
-function serializeLocationData(data, location) {
-    const pathValue = location.kind === "directory" && typeof data?.path === "string" ? data.path : "";
-    return { path: pathValue };
-}
-
-/**
- * Serializes this window's navigation state bounded to `DEFAULT_HISTORY_LIMIT` entries.
- * @param {ExplorerRuntimeState} state Explorer runtime state.
- * @returns {UiSerializedWindowNavigation}
- */
-function serializeSingleWindow(state) {
-    const serialized = serializeWindowNavigation(state.navigation, {
-        serializeLocationData,
-        serializeViewState,
-    });
-    return sliceSerializedHistory(serialized, DEFAULT_HISTORY_LIMIT);
-}
-
-/**
- * Serializes per-window view state strictly to `{ viewMode }` when set, stripping transient UI state.
- * @param {Record<string, unknown>} viewState Source view state.
- * @returns {Record<string, unknown>}
- */
-function serializeViewState(viewState) {
-    if (typeof viewState?.viewMode === "string" && VALID_VIEW_MODES.has(viewState.viewMode)) {
-        return { viewMode: viewState.viewMode };
+function selectLegacyV1PaneTab(pane) {
+    if (!isPlainRecord(pane) || !Array.isArray(pane.tabs) || pane.tabs.length === 0) {
+        return null;
     }
-    return {};
+    const activeTab = pane.tabs[clampHistoryIndex(pane.activeTabIndex, pane.tabs.length, 0)];
+    if (!isPlainRecord(activeTab)) {
+        return null;
+    }
+    if (isPlainRecord(activeTab.location)) {
+        return activeTab;
+    }
+    if (Array.isArray(activeTab.history) && activeTab.history.length > 0) {
+        const inferredLocation = activeTab.history[clampHistoryIndex(activeTab.historyIndex, activeTab.history.length, activeTab.history.length - 1)];
+        if (isPlainRecord(inferredLocation)) {
+            return { ...activeTab, location: inferredLocation };
+        }
+    }
+    return null;
 }
 
-/**
- * Slices a serialized window navigation history to at most `maxEntries` centered on `historyIndex`.
- * @param {UiSerializedWindowNavigation} windowState Serialized window navigation record.
- * @param {number} maxEntries Positive history entry limit.
- * @returns {UiSerializedWindowNavigation}
- */
+function serializeLocationData(data, location) {
+    return { path: location.kind === "directory" && typeof data?.path === "string" ? data.path : "" };
+}
+
+function serializeSingleWindow(state) {
+    return sliceSerializedHistory(
+        serializeWindowNavigation(state.navigation, { serializeLocationData, serializeViewState }),
+        DEFAULT_HISTORY_LIMIT
+    );
+}
+
+function serializeViewState(viewState) {
+    const viewMode = isPlainRecord(viewState) ? readOwnValue(viewState, "viewMode") : undefined;
+    return typeof viewMode === "string" && VALID_VIEW_MODES.has(viewMode) ? { viewMode } : {};
+}
+
 function sliceSerializedHistory(windowState, maxEntries) {
     if (maxEntries <= 1) {
         return { ...windowState, history: [windowState.location], historyIndex: 0 };
     }
     const entries = Array.isArray(windowState.history) ? windowState.history : [windowState.location];
     if (entries.length <= maxEntries) {
-        const clamped = Math.max(
-            0,
-            Math.min(entries.length - 1, Number.isInteger(windowState.historyIndex) ? windowState.historyIndex : 0)
-        );
-        return { ...windowState, history: entries, historyIndex: clamped };
+        return { ...windowState, history: entries, historyIndex: clampHistoryIndex(windowState.historyIndex, entries.length, 0) };
     }
-    const clampedIndex = Math.max(
-        0,
-        Math.min(entries.length - 1, Number.isInteger(windowState.historyIndex) ? windowState.historyIndex : entries.length - 1)
-    );
+    const clampedIndex = clampHistoryIndex(windowState.historyIndex, entries.length, entries.length - 1);
     let start = Math.max(0, clampedIndex - Math.floor(maxEntries / 2));
     if (start + maxEntries > entries.length) {
         start = entries.length - maxEntries;
     }
-    return {
-        ...windowState,
-        history: entries.slice(start, start + maxEntries),
-        historyIndex: clampedIndex - start,
-    };
+    return { ...windowState, history: entries.slice(start, start + maxEntries), historyIndex: clampedIndex - start };
 }
 
-/**
- * Strips redundant `tooltip` fields across all serialized windows as a final size-compaction step.
- * @param {ExplorerWorkspaceStateData} payload Serialized multi-window payload.
- * @returns {ExplorerWorkspaceStateData}
- */
 function stripAllTooltips(payload) {
     const stripLoc = (loc) => ({ ...loc, tooltip: "" });
-    const stripWin = (win) => ({
+    return mapPayloadWindows(payload, (win) => ({
         ...win,
         history: win.history.map(stripLoc),
         location: stripLoc(win.location),
-    });
-    /** @type {Record<string, UiSerializedWindowNavigation>} */
-    const nextWindows = {};
-    for (const [key, win] of Object.entries(payload.windows)) {
-        nextWindows[key] = stripWin(win);
-    }
-    return {
-        defaultWindow: stripWin(payload.defaultWindow),
-        mode: payload.mode,
-        windows: nextWindows,
-    };
+    }));
 }
 
-/**
- * Bounds every serialized window's history in `payload` to `maxHistory` entries.
- * @param {ExplorerWorkspaceStateData} payload Serialized multi-window payload.
- * @param {number} maxHistory Maximum history entries per window.
- * @returns {ExplorerWorkspaceStateData}
- */
 function trimAllWindowsHistory(payload, maxHistory) {
-    /** @type {Record<string, UiSerializedWindowNavigation>} */
-    const nextWindows = {};
-    for (const [key, win] of Object.entries(payload.windows)) {
-        nextWindows[key] = sliceSerializedHistory(win, maxHistory);
-    }
-    return {
-        defaultWindow: sliceSerializedHistory(payload.defaultWindow, maxHistory),
-        mode: payload.mode,
-        windows: nextWindows,
-    };
-}
-
-/**
- * Collects unique safe directory paths from a single serialized window (or legacy v1 workspace) record.
- * @param {Record<string, any>} rawWindow Serialized window or legacy v1 workspace record.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @returns {Map<string, string>}
- */
-function collectWindowDirectoryPaths(rawWindow, mode) {
-    /** @type {Map<string, string>} */
-    const pathByKey = new Map();
-    let candidate = rawWindow;
-    if (!isPlainRecord(candidate.location) && isPlainRecord(candidate.panes)) {
-        const preferredPane =
-            candidate.focusedPaneId === "right" && isPlainRecord(candidate.panes.right)
-                ? candidate.panes.right
-                : candidate.panes.left;
-        const activePane =
-            isPlainRecord(preferredPane) && Array.isArray(preferredPane.tabs) && preferredPane.tabs.length > 0
-                ? preferredPane
-                : candidate.panes.left;
-        if (isPlainRecord(activePane) && Array.isArray(activePane.tabs) && activePane.tabs.length > 0) {
-            const idx = Number.isInteger(activePane.activeTabIndex) ? activePane.activeTabIndex : 0;
-            candidate = activePane.tabs[Math.max(0, Math.min(activePane.tabs.length - 1, idx))] ?? {};
-        }
-    }
-    recordDirectoryLocationPath(candidate.location, mode, pathByKey);
-    if (Array.isArray(candidate.history)) {
-        for (const entry of candidate.history) {
-            if (pathByKey.size >= MAX_VERIFIED_PATHS) {
-                break;
-            }
-            recordDirectoryLocationPath(entry, mode, pathByKey);
-        }
-    }
-    return pathByKey;
+    return mapPayloadWindows(payload, (win) => sliceSerializedHistory(win, maxHistory));
 }
 
 /**

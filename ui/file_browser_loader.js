@@ -8,12 +8,12 @@
 
 import {
     extractLocationTitle, formatPluginError, getExplorerViewState,
-    getLocationPath, getParentPath, matchesSearchFilter, normalizePathForCompare,
+    getLocationPath, getParentPath, matchesSearchFilter, normalizePathCompareKey,
     parseSearchQuery, resolveImmediateChildPath, setFocusPath, sortEntries,
 } from "./file_browser_model.js";
 import { isPathCompatibleWithMode } from "./file_browser_navigation_helpers.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
-import { findVisibleEntry, indexVisibleRows } from "./file_browser_state.js";
+import { clearPaneTimers, findVisibleEntry, indexVisibleRows } from "./file_browser_state.js";
 import { isPreviewInspectableEntry } from "./file_browser_thumbnails.js";
 
 const FS_EVENT_DEBOUNCE_MS = 50;
@@ -21,7 +21,6 @@ const MAX_SUBTREE_CONCURRENCY = 6;
 const MAX_TREE_DEPTH = 8;
 const REFRESH_DEBOUNCE_MS = 60;
 const SEARCH_DEBOUNCE_MS = 80;
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 
 /**
  * Creates the async loading and watch coordinator bound to explorer state and FS adapter.
@@ -30,17 +29,9 @@ const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
  */
 export function createPaneLoader(deps) {
     const {
-        adapter,
-        getSelected,
-        isActiveOwner,
-        isInitialized,
-        lifecycleSignal,
-        logWarning,
-        notifyStatus,
-        renderPaneOnly,
-        resolveViewMode,
-        state,
-        syncSelectionView,
+        adapter, getSelected, isActiveOwner, isInitialized, lifecycleSignal, logWarning,
+        notifyStatus, renderChromeOnly, renderPaneOnly, resolveViewMode, state,
+        syncSelectionView, syncShellHeader,
     } = deps;
     const { reconcileSelection, selectSingle } = state.ui.selection;
 
@@ -55,12 +46,28 @@ export function createPaneLoader(deps) {
         state,
     };
 
+    let paneRenderSeq = 0;
+    let placesCommitSeq = 0;
+    let placesRenderedSeq = 0;
+
     const isPaneStale = (expectedEpoch) =>
         isPaneOperationStale(state, lifecycleSignal, expectedEpoch);
     const cancelPaneSearchJob = () => cancelSearchJobForPane(adapter, state.pane);
     const syncDirectoryWatch = (location, expectedEpoch = null) =>
         syncDirectoryWatchForPane(runtime, location, expectedEpoch);
-    const refreshPlaces = () => refreshPlacesList(runtime);
+    const syncPlacesChrome = () => {
+        if (typeof renderChromeOnly === "function" || typeof syncShellHeader === "function") {
+            syncShellHeader?.();
+            renderChromeOnly?.();
+            return;
+        }
+        renderPaneOnly();
+    };
+    const refreshPlaces = async () => {
+        if (await refreshPlacesList(runtime)) {
+            placesCommitSeq += 1;
+        }
+    };
     const refreshInspectorApps = () => refreshPaneInspectorApps(runtime);
     const refreshInspectorPreview = () => refreshPaneInspectorPreview(runtime);
     const rebuildVisibleRows = () => rebuildPaneVisibleRows(runtime);
@@ -75,7 +82,7 @@ export function createPaneLoader(deps) {
         }
         const navigation = state.navigation;
         const paneState = state.pane;
-        clearPaneSearchTimer(paneState);
+        clearPaneTimers(paneState);
         const epoch = paneState.refreshEpoch + 1;
         paneState.refreshEpoch = epoch;
         state.thumbnailService?.clearErrorCache();
@@ -99,6 +106,8 @@ export function createPaneLoader(deps) {
             if (focusedTarget !== null) {
                 setFocusPath(state.navigation, focusedTarget);
             }
+            placesRenderedSeq = placesCommitSeq;
+            paneRenderSeq += 1;
             renderPaneOnly();
             if (focusedTarget !== null) {
                 scrollPaneCursorIntoView(paneState.refs, focusedTarget);
@@ -132,11 +141,25 @@ export function createPaneLoader(deps) {
         if (lifecycleSignal.aborted) {
             return;
         }
-        await refreshPlaces();
-        if (lifecycleSignal.aborted) {
-            return;
+        if (state.refreshTimerId !== null) {
+            clearTimeout(state.refreshTimerId);
+            state.refreshTimerId = null;
         }
-        await refreshPane();
+        const placesBefore = placesCommitSeq;
+        const rendersBefore = paneRenderSeq;
+        const syncIfPlacesUpdated = () => {
+            if (!lifecycleSignal.aborted && placesCommitSeq > placesBefore && placesRenderedSeq < placesCommitSeq) {
+                placesRenderedSeq = placesCommitSeq;
+                syncPlacesChrome();
+            }
+        };
+        const placesTask = refreshPlaces().then(() => {
+            if (paneRenderSeq > rendersBefore) {
+                syncIfPlacesUpdated();
+            }
+        });
+        await Promise.all([placesTask, refreshPane()]);
+        syncIfPlacesUpdated();
     };
 
     const schedulePaneSearch = () => {
@@ -304,16 +327,16 @@ function areAppListsEqual(first, second) {
  * @returns {Array<SystemPlaceEntry>}
  */
 function buildVisiblePlaces(rawPlaces, config, capabilities) {
-    const hiddenSet = new Set(config.hiddenPlaces.map((item) => normalizeCompareKey(item, capabilities.mode)));
+    const hiddenSet = new Set(config.hiddenPlaces.map((item) => normalizePathCompareKey(item, capabilities.mode)));
     const visible = rawPlaces.filter(
-        (place) => place.kind === "home" || !hiddenSet.has(normalizeCompareKey(place.path, capabilities.mode))
+        (place) => place.kind === "home" || !hiddenSet.has(normalizePathCompareKey(place.path, capabilities.mode))
     );
     const seenPinnedPaths = new Set();
     for (const pinnedPath of config.pinnedPaths) {
         if (!isPathCompatibleWithMode(pinnedPath, capabilities.mode)) {
             continue;
         }
-        const normalizedPin = normalizeCompareKey(pinnedPath, capabilities.mode);
+        const normalizedPin = normalizePathCompareKey(pinnedPath, capabilities.mode);
         if (!seenPinnedPaths.has(normalizedPin)) {
             seenPinnedPaths.add(normalizedPin);
             visible.push({
@@ -334,22 +357,14 @@ function buildVisiblePlaces(rawPlaces, config, capabilities) {
  * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane runtime state.
  */
 function cancelSearchJobForPane(adapter, paneState) {
-    clearPaneSearchTimer(paneState);
+    if (paneState.searchTimerId !== null) {
+        clearTimeout(paneState.searchTimerId);
+        paneState.searchTimerId = null;
+    }
     if (paneState.activeSearchJobId !== null) {
         const jobId = paneState.activeSearchJobId;
         paneState.activeSearchJobId = null;
         void adapter.cancelJob(jobId).catch(() => {});
-    }
-}
-
-/**
- * Clears any pending search debounce timer on `paneState`.
- * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Mutable pane runtime state.
- */
-function clearPaneSearchTimer(paneState) {
-    if (paneState.searchTimerId !== null) {
-        clearTimeout(paneState.searchTimerId);
-        paneState.searchTimerId = null;
     }
 }
 
@@ -362,7 +377,7 @@ function clearPaneSearchTimer(paneState) {
 function collectReachableExpandedDirs(navigation, capabilities) {
     const viewState = getExplorerViewState(navigation);
     const locationPath = getLocationPath(navigation.location);
-    const rootNorm = normalizeCompareKey(locationPath, capabilities.mode);
+    const rootNorm = normalizePathCompareKey(locationPath, capabilities.mode);
     const expandedNormSet = new Set();
     const validCandidates = [];
     for (const dirPath of [...viewState.expandedDirs]) {
@@ -372,7 +387,7 @@ function collectReachableExpandedDirs(navigation, capabilities) {
             viewState.expandedDirs.delete(dirPath);
             continue;
         }
-        expandedNormSet.add(normalizeCompareKey(dirPath, capabilities.mode));
+        expandedNormSet.add(normalizePathCompareKey(dirPath, capabilities.mode));
         validCandidates.push(dirPath);
     }
     return validCandidates.filter((dirPath) => isAncestryExpanded(dirPath, rootNorm, expandedNormSet, capabilities.mode));
@@ -430,7 +445,7 @@ function isAncestryExpanded(dirPath, rootNorm, expandedNormSet, mode) {
     let current = getParentPath(dirPath, mode);
     let steps = 0;
     while (current !== null && steps < MAX_TREE_DEPTH) {
-        const currentNorm = normalizeCompareKey(current, mode);
+        const currentNorm = normalizePathCompareKey(current, mode);
         if (currentNorm === rootNorm) {
             return true;
         }
@@ -523,19 +538,6 @@ async function loadSingleSubtree(runtime, paneState, viewState, dirPath, expecte
             viewState.expandedDirs.delete(dirPath);
         }
     }
-}
-
-/**
- * Normalizes a path for equality checks, folding Windows drive paths case-insensitively.
- * @param {string} rawPath Candidate path.
- * @param {"system" | "vault"} mode Path mode.
- * @returns {string}
- */
-function normalizeCompareKey(rawPath, mode) {
-    const normalized = normalizePathForCompare(rawPath, mode);
-    return mode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(normalized)
-        ? normalized.toLowerCase()
-        : normalized;
 }
 
 /**
@@ -669,24 +671,27 @@ async function refreshPaneInspectorPreview(runtime) {
 }
 
 /**
- * Refreshes sidebar places guarded by `state.placesEpoch`.
+ * Refreshes sidebar places guarded by `state.placesEpoch`, returning true when `state.places` updated.
  * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ * @returns {Promise<boolean>}
  */
 async function refreshPlacesList(runtime) {
     const { adapter, lifecycleSignal, logWarning, state } = runtime;
     if (lifecycleSignal.aborted) {
-        return;
+        return false;
     }
     const epoch = state.placesEpoch + 1;
     state.placesEpoch = epoch;
     try {
         const rawPlaces = await adapter.listPlaces();
         if (lifecycleSignal.aborted || state.placesEpoch !== epoch) {
-            return;
+            return false;
         }
         state.places = buildVisiblePlaces(rawPlaces, state.config, state.capabilities);
+        return true;
     } catch (error) {
         logWarning("files.places_failed", error);
+        return false;
     }
 }
 
@@ -766,10 +771,12 @@ async function syncDirectoryWatchForPane(runtime, location, expectedEpoch) {
  *   lifecycleSignal: AbortSignal,
  *   logWarning: (eventName: string, error: unknown) => void,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
+ *   renderChromeOnly?: () => void,
  *   renderPaneOnly: () => void,
  *   resolveViewMode: () => "grid" | "list",
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  *   syncSelectionView: () => void,
+ *   syncShellHeader?: () => void,
  * }} PaneLoaderDeps
  */
 

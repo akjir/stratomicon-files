@@ -2522,3 +2522,747 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
     assert.ok(roLeftDrawer.querySelector('[data-sf-pinned-path="/home/stefan/projects"]'));
     roHandle.dispose();
 });
+
+test("controller vault reset, startup snapshot epoch race, launchParams initialPath/epoch guard, and close-undo state sync", async () => {
+    // 1. Startup snapshot race: Vault A snapshot resolves after Vault B opened -> must NOT clobber with Vault A.
+    const snapshotGate = makeDeferred();
+    let snapshotCalls = 0;
+    const raceHarness = createMockPluginContext({
+        files: [{ documentId: "d1", fileName: "a.nom", isNom: true, relativePath: "a.nom", sizeBytes: 10 }],
+        folders: ["sub"],
+        initialVaultEpoch: 1,
+        vaultPath: "/vault-a",
+    });
+    const origGetSnapshot = raceHarness.context.shell.getVaultSnapshot;
+    raceHarness.context.shell.getVaultSnapshot = async () => {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+            return await snapshotGate.promise;
+        }
+        return await origGetSnapshot();
+    };
+    const raceHandle = await activate(raceHarness.context);
+    raceHarness.mountWindow({ windowId: "win-race" });
+    await flushImmediate();
+
+    // Switch to Vault B while initial getVaultSnapshot() is still pending.
+    raceHarness.setVaultContext({ vaultEpoch: 2, vaultPath: "/vault-b" });
+    raceHarness.emitEvent("core:vault:opened", { vaultEpoch: 2, vaultPath: "/vault-b" });
+    snapshotGate.resolve({ fileCount: 1, files: [], folders: [], vaultName: "VaultA", vaultPath: "/vault-a" });
+    await flushMicrotasks();
+    await flushImmediate();
+    assert.ok(snapshotCalls >= 2, "stale startup getVaultSnapshot must trigger fresh re-fetch when vaultEpoch changed");
+    raceHandle.dispose();
+
+    // 2. launchParams.initialPath fallback + launchParams verify epoch guard + close-undo broadcast & autoRestore=false.
+    const verifyGate = makeDeferred();
+    let holdProjectsStat = true;
+    const sys = createSystemHarness();
+    sys.entriesByDir.set("/", [makeSystemEntry("/", "home", { isDir: true })]);
+    const origStatPath = sys.systemFs.statPath;
+    sys.systemFs.statPath = async (targetPath) => {
+        if (holdProjectsStat && targetPath === "/home/stefan/projects") {
+            holdProjectsStat = false;
+            return await verifyGate.promise;
+        }
+        return await origStatPath(targetPath);
+    };
+    const emittedEvents = [];
+    const origEmit = sys.harness.context.shell.emit;
+    sys.harness.context.shell.emit = (eventName, payload) => {
+        emittedEvents.push({ eventName, payload });
+        return origEmit(eventName, payload);
+    };
+
+    const sysHandle = await activate(sys.harness.context);
+    // Spawn with launchParams.initialPath fallback (no launchParams.path).
+    holdProjectsStat = false;
+    const initialPathWin = sys.harness.mountWindow({
+        launchParams: { initialPath: "/home/stefan/projects" },
+        windowId: "win-initpath",
+    });
+    await flushMicrotasks();
+    assert.equal(
+        getCurrentTitle(sys.harness, "win-initpath"),
+        "projects",
+        "launchParams.initialPath must open spawned window in the requested folder"
+    );
+
+    // Close-undo restoredState must broadcast window-state to siblings AND register provider with autoRestore: false.
+    const closeSnapshot = initialPathWin.captureCloseState();
+    initialPathWin.close();
+    await flushMicrotasks();
+
+    const restoredHarness = createMockPluginContext({
+        enableHostState: true,
+        systemFs: sys.systemFs,
+    });
+    const restoredEvents = [];
+    const origRestoredEmit = restoredHarness.context.shell.emit;
+    restoredHarness.context.shell.emit = (eventName, payload) => {
+        restoredEvents.push({ eventName, payload });
+        return origRestoredEmit(eventName, payload);
+    };
+    let capturedAutoRestore = null;
+    const origRegisterProvider = restoredHarness.context.state.registerProvider;
+    restoredHarness.context.state = Object.freeze({
+        ...restoredHarness.context.state,
+        registerProvider(provider) {
+            capturedAutoRestore = provider.autoRestore;
+            return origRegisterProvider(provider);
+        },
+    });
+    const restoredHandle = await activate(restoredHarness.context);
+    restoredHarness.mountWindow({ restoredState: closeSnapshot, windowId: "win-undone" });
+    await flushMicrotasks();
+    assert.equal(
+        capturedAutoRestore,
+        false,
+        "close-undo restoredState must set sessionRestoreApplied so context.state autoRestore stays false"
+    );
+    assert.equal(
+        restoredEvents.some(
+            (item) => item.eventName === "stratomicon-files:window-state" && item.payload?.windowId === "win-undone"
+        ),
+        true,
+        "close-undo restoredState must broadcast restored window state to siblings"
+    );
+    restoredHandle.dispose();
+
+    // LaunchParams async verifyDirectoryExists race: user navigates before verify finishes -> must NOT clobber!
+    holdProjectsStat = true;
+    const launchRaceWin = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan/projects" },
+        windowId: "win-launch-race",
+    });
+    await flushImmediate();
+    // Simulate user navigating to "/" via Ctrl+L while /home/stefan/projects statPath is still pending.
+    const raceAddress = launchRaceWin.getPaneRoot().querySelector('[data-sf-address-input="main"]');
+    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
+    raceAddress.value = "/";
+    raceAddress.dispatchEvent({ key: "Enter", type: "keydown" });
+    await flushMicrotasks();
+    verifyGate.resolve({ isDir: true, path: "/home/stefan/projects" });
+    await flushMicrotasks();
+    assert.equal(
+        getCurrentTitle(sys.harness, "win-launch-race"),
+        "/",
+        "late launchParams verifyDirectoryExists resolution must not clobber concurrent navigation"
+    );
+    sysHandle.dispose();
+
+    // 3. Vault reset clears status feedback (banner + undo), sibling states, launchLocationApplied, and watches.
+    const vaultHarness = createMockPluginContext({
+        enableHostState: true,
+        files: [{ documentId: "d1", fileName: "a.nom", isNom: true, relativePath: "sub/a.nom", sizeBytes: 10 }],
+        folders: ["sub"],
+        vaultPath: "/vault-one",
+    });
+    const vaultHandle = await activate(vaultHarness.context);
+    const vWin = vaultHarness.mountWindow({ launchParams: { path: "sub" }, windowId: "win-v1" });
+    await flushMicrotasks();
+    vaultHarness.emitEvent("stratomicon-files:window-state", {
+        mode: "vault",
+        snapshot: {
+            history: [{ data: { path: "sub" }, key: "sub", kind: "directory", title: "sub", tooltip: "sub" }],
+            historyIndex: 0,
+            location: { data: { path: "sub" }, key: "sub", kind: "directory", title: "sub", tooltip: "sub" },
+            state: {},
+            version: 1,
+        },
+        windowId: "win-v2",
+    });
+    // Trigger status feedback via invalid Ctrl+L path.
+    vaultHarness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
+    const vAddr = vWin.getPaneRoot().querySelector('[data-sf-address-input="main"]');
+    vAddr.value = "../escape";
+    vAddr.dispatchEvent({ key: "Enter", type: "keydown" });
+    await flushImmediate();
+    const feedbackNode = vWin.windowContainer.querySelector('[data-sf-status-feedback="true"]');
+    assert.equal(feedbackNode?.hidden, false, "status feedback should be visible before vault close");
+
+    vaultHarness.emitEvent("core:vault:closed", {});
+    await flushImmediate();
+    assert.equal(feedbackNode?.hidden, true, "vault reset must clear status feedback banner");
+    const stateAfterClose = vaultHarness.getRegisteredStateProvider()?.capture?.();
+    assert.equal(
+        Object.hasOwn(stateAfterClose?.windows ?? {}, "win-v2"),
+        false,
+        "vault reset must clear stale siblingWindowStates"
+    );
+    vaultHandle.dispose();
+});
+
+test("overlapping navigation rollback never desyncs rows from breadcrumbs, clears pending refreshTimerId, and trimMemory marks preview cache dirty", async () => {
+    const slowProjects = makeDeferred();
+    let holdProjectsOnce = false;
+    const sys = createSystemHarness({
+        async listDirectoryHook(dirPath) {
+            if (holdProjectsOnce && dirPath === "/home/stefan/projects") {
+                holdProjectsOnce = false;
+                return await slowProjects.promise;
+            }
+            if (dirPath === "/home/stefan/missing") {
+                throw new Error("Missing directory");
+            }
+            return {
+                entries: [
+                    ...(dirPath === "/home/stefan"
+                        ? [
+                              makeSystemEntry("/home/stefan", "projects", { isDir: true }),
+                              makeSystemEntry("/home/stefan", "alpha.txt"),
+                          ]
+                        : [makeSystemEntry("/home/stefan/projects", "zebra.txt")]),
+                ],
+                parentPath: "/",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+    });
+    const previewCalls = [];
+    sys.harness.context.previews = {
+        async inspect({ target }) {
+            previewCalls.push(target.path);
+            return {
+                animated: false,
+                coverRelativePath: null,
+                excerptLines: ["preview-line"],
+                fileName: "alpha.txt",
+                height: null,
+                kind: "text",
+                metadata: [{ key: "lines", label: "Lines", value: "1" }],
+                mimeType: "text/plain",
+                sizeBytes: 120,
+                thumbnailSupported: false,
+                title: "alpha.txt",
+                width: null,
+            };
+        },
+    };
+
+    const handle = await activate(sys.harness.context);
+    const win = sys.harness.mountWindow({ windowId: "win-nav" });
+    await flushMicrotasks();
+    assert.ok(win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]'));
+
+    // 1. Overlapping navigation: Home -> slow /projects (uncommitted) -> failing /missing must roll back to Home (committed)!
+    holdProjectsOnce = true;
+    win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/projects"]').dispatchEvent({ type: "dblclick" });
+    await flushImmediate();
+    // While /projects is still loading, navigate to /home/stefan/missing via Ctrl+L.
+    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
+    const addr = win.getPaneRoot().querySelector('[data-sf-address-input="main"]');
+    addr.value = "/home/stefan/missing";
+    addr.dispatchEvent({ key: "Enter", type: "keydown" });
+    await flushMicrotasks();
+    slowProjects.resolve({
+        entries: [makeSystemEntry("/home/stefan/projects", "zebra.txt")],
+        parentPath: "/home/stefan",
+        path: "/home/stefan/projects",
+        truncated: false,
+    });
+    await flushMicrotasks();
+
+    const crumbsAfterRollback = [...win.getPaneRoot().querySelectorAll("[data-sf-crumb-path]")].map((el) =>
+        el.getAttribute("data-sf-crumb-path")
+    );
+    assert.deepEqual(
+        crumbsAfterRollback,
+        ["/home/stefan"],
+        "overlapping failed navigation must roll back to last committed directory (/home/stefan), not uncommitted /projects"
+    );
+    assert.ok(
+        win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]'),
+        "rolled-back rows must match restored breadcrumbs"
+    );
+
+    // 2. trimMemory while hidden when inspectorPreview is cached sets dirtyWhileInactive so returning visible refreshes preview.
+    win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
+    await flushMicrotasks();
+    assert.equal(previewCalls.length, 1, "selecting alpha.txt loads Tier B preview");
+
+    sys.harness.context.documentObject.visibilityState = "hidden";
+    handle.trimMemory();
+    const listCallsAfterTrim = sys.listDirCalls.length;
+    sys.harness.context.documentObject.visibilityState = "visible";
+    sys.harness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.ok(
+        sys.listDirCalls.length > listCallsAfterTrim,
+        "trimMemory dropping inspectorPreview while hidden must mark dirtyWhileInactive and refresh on return"
+    );
+    assert.ok(previewCalls.length >= 2, "returning visible must re-hydrate trimmed inspectorPreview");
+
+    handle.dispose();
+});
+
+test("shell events reload config after close->stripped open, guard async snapshot races, sanitize sibling window-state, and guard Settings probeEpoch", async () => {
+    // 1. Vault close -> stripped core:vault:opened ({} with no vaultPath) still reloads config, and stale snapshot is ignored.
+    const staleOpenSnapshot = makeDeferred();
+    let configGetCalls = 0;
+    let snapshotCallIndex = 0;
+    const vaultHarness = createMockPluginContext({
+        enableHostState: true,
+        files: [{ documentId: "d1", fileName: "a.nom", isNom: true, relativePath: "a.nom", sizeBytes: 10 }],
+        folders: [],
+        initialVaultEpoch: 1,
+        vaultPath: "/vault-a",
+    });
+    const origConfigGet = vaultHarness.context.config.get;
+    vaultHarness.context.config.get = async (scope, key = null) => {
+        configGetCalls += 1;
+        return await origConfigGet(scope, key);
+    };
+    const origGetSnapshot = vaultHarness.context.shell.getVaultSnapshot;
+    vaultHarness.context.shell.getVaultSnapshot = async () => {
+        snapshotCallIndex += 1;
+        if (snapshotCallIndex === 2) {
+            return await staleOpenSnapshot.promise;
+        }
+        return await origGetSnapshot();
+    };
+    const handle = await activate(vaultHarness.context);
+    vaultHarness.mountWindow({ windowId: "win-ev" });
+    await flushMicrotasks();
+
+    const configCallsBeforeSwitch = configGetCalls;
+    vaultHarness.emitEvent("core:vault:closed", {});
+    // Stripped core:vault:opened payload (plugin-bridge/1 omits vaultPath; vaultEpoch unchanged here).
+    vaultHarness.setVaultContext({ vaultPath: "/vault-b" });
+    vaultHarness.emitEvent("core:vault:opened", {});
+    await flushMicrotasks();
+    assert.ok(
+        configGetCalls > configCallsBeforeSwitch,
+        "core:vault:opened after core:vault:closed must reload config even when payload omits vaultPath"
+    );
+
+    // Close again BEFORE snapshot #2 resolves -> stale snapshot #2 must be ignored.
+    vaultHarness.emitEvent("core:vault:closed", {});
+    staleOpenSnapshot.resolve({ fileCount: 0, files: [], folders: [], vaultName: "StaleB", vaultPath: "/vault-b" });
+    await flushMicrotasks();
+
+    // 2. Strict window-state validation rejects >128-char IDs, arrays, and traversal paths; sanitizes valid snapshots.
+    vaultHarness.emitEvent("stratomicon-files:window-state", {
+        mode: "vault",
+        snapshot: {
+            history: [{ data: { path: "notes" }, key: "notes", kind: "directory", title: "notes", tooltip: "notes" }],
+            historyIndex: 0,
+            location: { data: { path: "notes" }, key: "notes", kind: "directory", title: "notes", tooltip: "notes" },
+            state: {},
+            version: 1,
+        },
+        windowId: "w".repeat(129),
+    });
+    vaultHarness.emitEvent("stratomicon-files:window-state", {
+        mode: "vault",
+        snapshot: [],
+        windowId: "win-arr",
+    });
+    vaultHarness.emitEvent("stratomicon-files:window-state", {
+        mode: "vault",
+        snapshot: {
+            history: [{ data: { path: "../escape" }, key: "../escape", kind: "directory", title: "bad", tooltip: "bad" }],
+            historyIndex: 0,
+            location: { data: { path: "../escape" }, key: "../escape", kind: "directory", title: "bad", tooltip: "bad" },
+            state: {},
+            version: 1,
+        },
+        windowId: "win-bad-path",
+    });
+    vaultHarness.emitEvent("stratomicon-files:window-state", {
+        mode: "vault",
+        snapshot: {
+            extraUntrustedField: "strip-me",
+            history: [{ data: { path: "" }, key: "", kind: "directory", title: "Vault\u0007", tooltip: "" }],
+            historyIndex: 0,
+            location: { data: { path: "" }, key: "", kind: "directory", title: "Vault\u0007", tooltip: "" },
+            state: { bogus: true, viewMode: "grid" },
+            version: 1,
+        },
+        windowId: "win-clean",
+    });
+    const capturedSiblings = vaultHarness.getRegisteredStateProvider()?.capture?.()?.windows ?? {};
+    assert.equal(Object.hasOwn(capturedSiblings, "w".repeat(129)), false, "windowId > 128 chars must be rejected");
+    assert.equal(Object.hasOwn(capturedSiblings, "win-arr"), false, "array snapshot must be rejected");
+    assert.equal(Object.hasOwn(capturedSiblings, "win-bad-path"), false, "traversal snapshot must be rejected");
+    assert.equal(Object.hasOwn(capturedSiblings, "win-clean"), true, "valid sanitized snapshot must be retained");
+    assert.equal(Object.hasOwn(capturedSiblings["win-clean"], "extraUntrustedField"), false);
+    assert.equal(capturedSiblings["win-clean"].location.title, "Vault");
+    assert.deepEqual(capturedSiblings["win-clean"].state, { viewMode: "grid" });
+    handle.dispose();
+
+    // 3. Settings standalone surface probeEpoch prevents slow initial Vault probe from overwriting newer System-FS probe.
+    const slowCaps = makeDeferred();
+    let capCall = 0;
+    const settingsHarness = createMockPluginContext({
+        systemFs: {
+            async getCapabilities() {
+                capCall += 1;
+                if (capCall === 1) {
+                    return await slowCaps.promise;
+                }
+                return {
+                    canChmod: false,
+                    canCompress: false,
+                    canOpenTerminal: false,
+                    canOpenWith: false,
+                    canRead: true,
+                    canRecents: false,
+                    canTrash: false,
+                    canWatch: false,
+                    canWrite: true,
+                    pathSeparator: "/",
+                    platform: "linux",
+                };
+            },
+            async listDirectory() {
+                return { entries: [], parentPath: null, path: "/", truncated: false };
+            },
+            async listPlaces() {
+                return [];
+            },
+        },
+    });
+    const settingsHandle = await activate(settingsHarness.context);
+    const unmountSettings = settingsHarness.mountSettings();
+    await flushImmediate();
+    // Trigger second faster probe via core:plugins:changed.
+    settingsHarness.emitEvent("core:plugins:changed", {});
+    await flushMicrotasks();
+    const modeNote = settingsHarness.settingsHost.querySelector('[data-sf-settings-mode="true"]');
+    assert.match(modeNote?.textContent ?? "", /Desktop System-FS/, "second probe must display Desktop System-FS");
+
+    // Now resolve the stale first probe as unreadable (falling back to Vault) -> must NOT overwrite Desktop System-FS!
+    slowCaps.resolve({ canRead: false, pathSeparator: "/", platform: "linux" });
+    await flushMicrotasks();
+    assert.match(
+        modeNote?.textContent ?? "",
+        /Desktop System-FS/,
+        "stale slower Settings capability probe must not overwrite newer probe result"
+    );
+    unmountSettings();
+    settingsHandle.dispose();
+});
+
+test("interactions, menu actions, and sort persistence harden marquee capture/visibility, Vault v3 folder copy drop, right-click preview/menu races, and sort config echo", async () => {
+    // 1. Vault v3 folder copy drop target is allowed when capabilities.canCopyFolder is true.
+    const vaultV3 = createMockPluginContext({
+        enableVaultFilesV3: true,
+        files: [{ documentId: "d1", fileName: "a.nom", isNom: true, relativePath: "src/a.nom", sizeBytes: 10 }],
+        folders: ["src", "dest"],
+    });
+    const v3Handle = await activate(vaultV3.context);
+    v3Handle.dispose();
+    const mockState = {
+        capabilities: {
+            canCopy: true,
+            canCopyFolder: true,
+            canMoveFolder: true,
+            canTrash: false,
+            canWrite: true,
+            mode: "vault",
+            pathSeparator: "/",
+        },
+        config: { pinnedPaths: [] },
+        leftRefs: null,
+        pane: {
+            refs: {
+                body: {
+                    clientHeight: 400,
+                    clientWidth: 400,
+                    contains: () => true,
+                    scrollHeight: 400,
+                    scrollWidth: 400,
+                },
+                root: {
+                    querySelectorAll(selector) {
+                        if (selector !== "[data-sf-drop-dir]") {
+                            return [];
+                        }
+                        return [
+                            {
+                                getAttribute: (name) => (name === "data-sf-drop-dir" ? "dest" : null),
+                                getBoundingClientRect: () => ({ bottom: 80, height: 40, left: 0, right: 200, top: 40, width: 200 }),
+                            },
+                        ];
+                    },
+                },
+            },
+            visibleRows: [
+                { depth: 0, entry: { isDir: true, path: "src", trashId: null }, expanded: false },
+                { depth: 0, entry: { isDir: true, path: "dest", trashId: null }, expanded: false },
+            ],
+            visibleRowsIndexSource: null,
+        },
+        ui: STRATOMICON_UI,
+    };
+    const dropMatch = resolveExplorerDropTarget(mockState, 50, 60, {
+        items: ["src"],
+        mode: "copy",
+        sourceZone: "main",
+    });
+    assert.equal(dropMatch?.target?.kind, "directory", "Vault v3 canCopyFolder=true must accept folder copy drops");
+    assert.equal(dropMatch?.target?.path, "dest");
+
+    // 2. Marquee pointer capture, visibilitychange cancel, Inspector preview refresh, right-click preview/multi-select/close-before-async, toggleSearch/drag epoch bump, and sort race.
+    const appsGate = makeDeferred();
+    let holdAppsForNotes = false;
+    const previewPaths = [];
+    const sys = createSystemHarness({
+        async listOpenWithAppsHook(filePath) {
+            if (holdAppsForNotes && filePath.endsWith("notes.md")) {
+                return await appsGate.promise;
+            }
+            return [{ id: "code.desktop", isDefault: true, name: "VS Code" }];
+        },
+    });
+    sys.harness.context.previews = {
+        async inspect({ target }) {
+            previewPaths.push(target.path);
+            return {
+                animated: false,
+                coverRelativePath: null,
+                excerptLines: [target.path],
+                fileName: target.path.split("/").pop(),
+                height: null,
+                kind: "text",
+                metadata: [],
+                mimeType: "text/plain",
+                sizeBytes: 120,
+                thumbnailSupported: false,
+                title: target.path.split("/").pop(),
+                width: null,
+            };
+        },
+    };
+    const handle = await activate(sys.harness.context);
+    const win = sys.harness.mountWindow({ windowId: "win-int" });
+    await flushMicrotasks();
+
+    const paneRoot = win.getPaneRoot();
+    const body = paneRoot.querySelector(".sf-pane-body");
+    const contentHost = paneRoot.querySelector(".sf-content-host");
+    const marqueeBox = paneRoot.querySelector(".sf-marquee-box");
+    body._rect = { bottom: 300, height: 300, left: 0, right: 400, top: 0, width: 400 };
+    const projRow = paneRoot.querySelector('[data-sf-entry-path="/home/stefan/projects"]');
+    const alphaRow = paneRoot.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    const notesRow = paneRoot.querySelector('[data-sf-entry-path="/home/stefan/notes.md"]');
+    projRow._rect = { bottom: 40, height: 30, left: 10, right: 380, top: 10, width: 370 };
+    alphaRow._rect = { bottom: 80, height: 30, left: 10, right: 380, top: 50, width: 370 };
+    notesRow._rect = { bottom: 120, height: 30, left: 10, right: 380, top: 90, width: 370 };
+
+    const capturedPointers = [];
+    const releasedPointers = [];
+    contentHost.setPointerCapture = (id) => capturedPointers.push(id);
+    contentHost.releasePointerCapture = (id) => releasedPointers.push(id);
+
+    // Marquee acquires pointer capture, cancels cleanly on visibilitychange=hidden, and releases capture.
+    contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 45, pointerId: 11, type: "pointerdown" });
+    sys.harness.context.documentObject.dispatchEvent({ clientX: 100, clientY: 75, pointerId: 11, type: "pointermove" });
+    assert.deepEqual(capturedPointers, [11], "marquee must capture active pointerId");
+    assert.equal(marqueeBox.hidden, false);
+    sys.harness.context.documentObject.visibilityState = "hidden";
+    sys.harness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
+    assert.equal(marqueeBox.hidden, true, "visibilitychange=hidden must cancel active marquee");
+    assert.deepEqual(releasedPointers, [11], "marquee cleanup must release captured pointerId");
+    sys.harness.context.documentObject.visibilityState = "visible";
+
+    // Marquee selection ending on a single file triggers refreshInspectorPreview alongside refreshInspectorApps.
+    const previewsBeforeMarquee = previewPaths.length;
+    contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 45, pointerId: 12, type: "pointerdown" });
+    sys.harness.context.documentObject.dispatchEvent({ clientX: 100, clientY: 75, pointerId: 12, type: "pointermove" });
+    sys.harness.context.documentObject.dispatchEvent({ clientX: 100, clientY: 75, pointerId: 12, type: "pointerup" });
+    await flushMicrotasks();
+    assert.ok(
+        previewPaths.length > previewsBeforeMarquee && previewPaths.at(-1) === "/home/stefan/alpha.txt",
+        "marquee completion must refresh Inspector preview"
+    );
+
+    // A second pointerdown cancels any lingering active marquee immediately and releases its capture.
+    contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 45, pointerId: 13, type: "pointerdown" });
+    sys.harness.context.documentObject.dispatchEvent({ clientX: 100, clientY: 75, pointerId: 13, type: "pointermove" });
+    assert.equal(marqueeBox.hidden, false);
+    contentHost.dispatchEvent({ button: 2, clientX: 5, clientY: 45, pointerId: 14, type: "pointerdown" });
+    assert.equal(marqueeBox.hidden, true, "new pointerdown must cancel lingering active marquee");
+    assert.equal(releasedPointers.includes(13), true, "cancelled marquee must release pointer capture");
+
+    // Right-clicking unselected notes.md refreshes Inspector preview, and closes prior open menu before slow async apps fetch!
+    alphaRow.dispatchEvent({ clientX: 20, clientY: 20, type: "contextmenu" });
+    await flushMicrotasks();
+    assert.ok(sys.harness.getContextMenuRoot(), "alpha.txt context menu should be open");
+
+    holdAppsForNotes = true;
+    const previewsBeforeRightClick = previewPaths.length;
+    notesRow.dispatchEvent({ clientX: 30, clientY: 60, type: "contextmenu" });
+    assert.equal(
+        sys.harness.getContextMenuRoot() === null,
+        true,
+        "right-clicking another file needing async apps fetch must immediately close previous context menu"
+    );
+    await flushImmediate();
+    assert.ok(
+        previewPaths.length > previewsBeforeRightClick && previewPaths.at(-1) === "/home/stefan/notes.md",
+        "right-clicking an unselected entry must trigger refreshInspectorPreview"
+    );
+
+    // Toggling search while notes.md listOpenWithApps is pending bumps entryMenuEpoch so late apps never pop open stale menu!
+    sys.harness.context.documentObject.dispatchEvent({ key: "/", type: "keydown" });
+    appsGate.resolve([{ id: "gedit.desktop", isDefault: true, name: "Text Editor" }]);
+    await flushMicrotasks();
+    assert.equal(
+        sys.harness.getContextMenuRoot() === null,
+        true,
+        "toggleSearch must bump entryMenuEpoch to block late async context menu popup"
+    );
+    sys.harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    await flushMicrotasks();
+
+    // Starting an entry pointer drag while listOpenWithApps is pending also bumps entryMenuEpoch!
+    const dragAppsGate = makeDeferred();
+    sys.systemFs.listOpenWithApps = async (filePath) => {
+        if (filePath.endsWith("notes.md")) {
+            return await dragAppsGate.promise;
+        }
+        return [];
+    };
+    paneRoot.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
+    await flushMicrotasks();
+    paneRoot.querySelector('[data-sf-entry-path="/home/stefan/notes.md"]').dispatchEvent({
+        clientX: 30,
+        clientY: 60,
+        type: "contextmenu",
+    });
+    paneRoot.querySelector('[data-sf-entry-path="/home/stefan/notes.md"]').dispatchEvent({
+        button: 0,
+        clientX: 30,
+        clientY: 60,
+        pointerId: 15,
+        type: "pointerdown",
+    });
+    dragAppsGate.resolve([{ id: "gedit.desktop", isDefault: true, name: "Text Editor" }]);
+    await flushMicrotasks();
+    assert.equal(
+        sys.harness.getContextMenuRoot() === null,
+        true,
+        "startEntryPointerDrag must bump entryMenuEpoch to block late async context menu popup"
+    );
+    sys.harness.cancelTransfer();
+
+    // Multi-selection right-click opens context menu synchronously without waiting on listOpenWithApps!
+    let multiAppsCalls = 0;
+    sys.systemFs.listOpenWithApps = async () => {
+        multiAppsCalls += 1;
+        return await makeDeferred().promise;
+    };
+    paneRoot.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]').click();
+    paneRoot.querySelector('[data-sf-entry-path="/home/stefan/notes.md"]').dispatchEvent({
+        button: 0,
+        ctrlKey: true,
+        type: "click",
+    });
+    await flushMicrotasks();
+    const appsCallsBeforeMultiRightClick = multiAppsCalls;
+    paneRoot.querySelector('[data-sf-entry-path="/home/stefan/notes.md"]').dispatchEvent({
+        clientX: 40,
+        clientY: 60,
+        type: "contextmenu",
+    });
+    assert.ok(
+        sys.harness.getContextMenuRoot(),
+        "right-click with multi-selection must open context menu immediately without awaiting Open With apps"
+    );
+    assert.equal(multiAppsCalls, appsCallsBeforeMultiRightClick);
+    sys.harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+
+    // Sort persistence survives mid-write core:config:changed reload carrying stale sort_direction.
+    const origSetOpt = sys.harness.context.config.setOption;
+    sys.harness.context.config.setOption = async (key, value) => {
+        const res = await origSetOpt(key, value);
+        if (key === "sort_by") {
+            // Simulate host config reload with stale sort_direction before sort_direction write completes.
+            sys.harness.configStore.set("sort_direction", "asc");
+            sys.harness.emitEvent("core:config:changed", {
+                event: { keys: ["sort_by"], scope: { kind: "plugin", name: "stratomicon-files" } },
+            });
+            await flushImmediate();
+        }
+        return res;
+    };
+    paneRoot.querySelector('[data-sf-sort-column="size"]').click();
+    await flushMicrotasks();
+    assert.equal(
+        paneRoot.querySelector('[data-sf-sort-column="size"]')?.getAttribute("aria-sort"),
+        "descending",
+        "persistSortStateAction must re-apply nextSortBy and nextSortDirection after intermediate config reload"
+    );
+
+    handle.dispose();
+});
+
+test("Step 5 vault switch clears stale activeVaultPath during async snapshot and core:vault:closed refreshes System-FS chrome", async () => {
+    const { subscribeToShellEvents } = await import("../ui/file_browser_shell_events.js");
+    const { createInitialExplorerState } = await import("../ui/file_browser_state.js");
+    const eventState = createInitialExplorerState(STRATOMICON_UI, "win-ev");
+    eventState.capabilities = { ...eventState.capabilities, mode: "system" };
+    eventState.activeVaultPath = "/home/stefan/VaultA";
+    eventState.activeVaultEpoch = 1;
+    let eventEpoch = 1;
+    const snapshotGate = makeDeferred();
+    let chromeCalls = 0;
+    const listeners = new Map();
+    const disposers = [];
+    const evAbort = new AbortController();
+    subscribeToShellEvents({
+        controller: {
+            handleFsChangedEvent() {},
+            async loadConfigOptions() {},
+            resetForVaultChange() {},
+            scheduleRefresh() {},
+            syncAllViews() {},
+        },
+        disposers,
+        lifecycleSignal: evAbort.signal,
+        onRunForwardedCommand() {},
+        onSiblingWindowClosed() {},
+        pluginId: "stratomicon-files",
+        renderChromeOnly() {
+            chromeCalls += 1;
+        },
+        shell: {
+            getVaultEpoch: () => eventEpoch,
+            getVaultSnapshot: () => snapshotGate.promise,
+            on(topic, fn) {
+                if (!listeners.has(topic)) listeners.set(topic, new Set());
+                listeners.get(topic).add(fn);
+                return () => listeners.get(topic)?.delete(fn);
+            },
+        },
+        state: eventState,
+    });
+
+    // 1. Direct vault switch (epoch 1 -> 2, stripped payload): activeVaultPath clears immediately before snapshot resolves.
+    eventEpoch = 2;
+    for (const fn of listeners.get("core:vault:opened") ?? []) {
+        fn({});
+    }
+    assert.equal(
+        eventState.activeVaultPath,
+        null,
+        "direct vault switch with stripped payload must clear stale activeVaultPath while snapshot is in flight"
+    );
+    snapshotGate.resolve({ files: [], folders: [], vaultPath: "/home/stefan/VaultB" });
+    await flushMicrotasks();
+    assert.equal(eventState.activeVaultPath, "/home/stefan/VaultB");
+
+    // 2. core:vault:closed in System mode must call renderChromeOnly so Inspector File handling UI refreshes.
+    const beforeCloseChromeCalls = chromeCalls;
+    for (const fn of listeners.get("core:vault:closed") ?? []) {
+        fn({});
+    }
+    assert.equal(eventState.activeVaultPath, null);
+    assert.ok(chromeCalls > beforeCloseChromeCalls, "core:vault:closed in System mode must call renderChromeOnly()");
+
+    evAbort.abort();
+    for (const d of disposers) d();
+});

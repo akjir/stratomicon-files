@@ -12,9 +12,13 @@ import {
     getParentPath,
     isSameOrDescendantPath,
     joinDirectoryPath,
+    normalizePathCompareKey,
     normalizePathForCompare,
 } from "./file_browser_model.js";
 
+const CONFLICT_ERROR_CODES = Object.freeze(
+    new Set(["already_exists", "folder_already_exists", "system_fs_conflict", "target_path_exists"])
+);
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 
 /**
@@ -93,48 +97,21 @@ export function buildUndoMoveRecords(
  * @returns {{ message: string, tone: string }}
  */
 export function formatTransferStatus(verb, result) {
-    const okCount = result.succeeded.length;
-    const failCount = result.failed.length;
-    const skipCount = result.skipped.length;
-    const actionLabel = verb === "Copied" ? "Copy" : "Move";
-    if (result.cancelled && okCount === 0 && failCount === 0) {
-        if (skipCount > 0) {
-            return {
-                message: `Skipped ${skipCount} item${skipCount === 1 ? "" : "s"} (remaining cancelled).`,
-                tone: "info",
-            };
-        }
-        return { message: `${actionLabel} cancelled.`, tone: "info" };
+    const baseNotice = formatBaseTransferStatus(verb, result);
+    const trashedCount =
+        typeof result.trashedBeforeFailureCount === "number" && result.trashedBeforeFailureCount > 0
+            ? result.trashedBeforeFailureCount
+            : 0;
+    if (trashedCount === 0) {
+        return baseNotice;
     }
-    if (okCount === 0 && failCount === 0 && skipCount > 0) {
-        return { message: `Skipped ${skipCount} item${skipCount === 1 ? "" : "s"}.`, tone: "info" };
-    }
-    if (okCount === 0 && failCount > 0) {
-        const reason = result.failed[0].errorCode ?? "operation_failed";
-        return { message: `${actionLabel} failed (${reason}).`, tone: "error" };
-    }
-    if (okCount === 0) {
-        return { message: "No items transferred.", tone: "info" };
-    }
-    if (failCount > 0 || skipCount > 0 || result.cancelled) {
-        const details = [];
-        if (failCount > 0) {
-            details.push(`${failCount} failed`);
-        }
-        if (skipCount > 0) {
-            details.push(`${skipCount} skipped`);
-        }
-        if (result.cancelled) {
-            details.push("remaining cancelled");
-        }
-        return {
-            message: `${verb} ${okCount} item${okCount === 1 ? "" : "s"} (${details.join(", ")}).`,
-            tone: failCount > 0 ? "error" : "info",
-        };
-    }
+    const trashNote =
+        trashedCount === 1
+            ? "Previous target was moved to Trash."
+            : `Previous ${trashedCount} targets were moved to Trash.`;
     return {
-        message: `${verb} ${okCount} item${okCount === 1 ? "" : "s"}.`,
-        tone: "success",
+        message: `${baseNotice.message} ${trashNote}`,
+        tone: "error",
     };
 }
 
@@ -153,7 +130,7 @@ export function formatTransferStatus(verb, result) {
 export function partitionTransferEntries(entries, targetDir, mode, capabilities) {
     const sameParentEntries = [];
     const crossDirEntries = [];
-    const normalizedTarget = normalizePathForCompare(targetDir, capabilities.mode);
+    const normalizedTarget = normalizePathCompareKey(targetDir, capabilities.mode);
     let selfTargetCount = 0;
 
     for (const entry of entries) {
@@ -162,7 +139,7 @@ export function partitionTransferEntries(entries, targetDir, mode, capabilities)
             continue;
         }
         const parentPath = getParentPath(entry.path, capabilities.mode) ?? "";
-        const isSameParent = normalizePathForCompare(parentPath, capabilities.mode) === normalizedTarget;
+        const isSameParent = normalizePathCompareKey(parentPath, capabilities.mode) === normalizedTarget;
         if (isSameParent) {
             if (mode === "copy") {
                 sameParentEntries.push(entry);
@@ -208,6 +185,7 @@ export async function runTransferBatch(options) {
             { kind: "directory", path: options.targetDir },
             options.capabilities.homeLabel
         ),
+        trashedBeforeFailureCount: 0,
     };
     let cancelled = false;
 
@@ -286,14 +264,36 @@ async function applyConflictAction(
         mode,
         capabilities
     );
-    if (replaced.succeeded.length > 0) {
+    if (replaced.trashedBeforeFailure) {
+        batchContext.trashedBeforeFailureCount += 1;
+    }
+    if (replaced.result.succeeded.length > 0) {
         replacedSourcePaths.add(entry.path);
         recordReplacedDestination(replacedDestinationPaths, destinationPath, capabilities.mode);
         if (existingTarget?.path) {
             recordReplacedDestination(replacedDestinationPaths, existingTarget.path, capabilities.mode);
         }
     }
-    return replaced;
+    return replaced.result;
+}
+
+/**
+ * Constructs a failed replacement result wrapping one single-item error outcome.
+ * @param {string} sourcePath Source entry path.
+ * @param {string} errorCode Structured error code.
+ * @param {boolean} [trashedBeforeFailure] True when an existing target was trashed before failing.
+ * @returns {{ result: import("./fs_adapter.js").TransferBatchResult, trashedBeforeFailure: boolean }}
+ */
+function buildFailedReplaceOutcome(sourcePath, errorCode, trashedBeforeFailure = false) {
+    return {
+        result: createSingleOutcomeResult("failed", {
+            destinationPath: null,
+            errorCode,
+            sourcePath,
+            status: "error",
+        }),
+        trashedBeforeFailure,
+    };
 }
 
 /**
@@ -311,6 +311,7 @@ function buildTransferSummary(cancelled, batchContext) {
         replacedSourcePaths: batchContext.replacedSourcePaths,
         skipped: batchContext.skipped,
         succeeded: batchContext.succeeded,
+        trashedBeforeFailureCount: batchContext.trashedBeforeFailureCount,
     };
 }
 
@@ -346,6 +347,58 @@ function extractErrorCode(error, fallbackCode) {
 }
 
 /**
+ * Formats the primary transfer outcome message and tone prior to post-trash recovery notes.
+ * @param {"Copied" | "Moved"} verb Past-tense transfer verb.
+ * @param {TransferExecutionSummary} result Normalized transfer outcomes.
+ * @returns {{ message: string, tone: string }}
+ */
+function formatBaseTransferStatus(verb, result) {
+    const okCount = result.succeeded.length;
+    const failCount = result.failed.length;
+    const skipCount = result.skipped.length;
+    const actionLabel = verb === "Copied" ? "Copy" : "Move";
+    if (result.cancelled && okCount === 0 && failCount === 0) {
+        if (skipCount > 0) {
+            return {
+                message: `Skipped ${skipCount} item${skipCount === 1 ? "" : "s"} (remaining cancelled).`,
+                tone: "info",
+            };
+        }
+        return { message: `${actionLabel} cancelled.`, tone: "info" };
+    }
+    if (okCount === 0 && failCount === 0 && skipCount > 0) {
+        return { message: `Skipped ${skipCount} item${skipCount === 1 ? "" : "s"}.`, tone: "info" };
+    }
+    if (okCount === 0 && failCount > 0) {
+        const reason = result.failed[0].errorCode ?? "operation_failed";
+        return { message: `${actionLabel} failed (${reason}).`, tone: "error" };
+    }
+    if (okCount === 0) {
+        return { message: "No items transferred.", tone: "info" };
+    }
+    if (failCount > 0 || skipCount > 0 || result.cancelled) {
+        const details = [];
+        if (failCount > 0) {
+            details.push(`${failCount} failed`);
+        }
+        if (skipCount > 0) {
+            details.push(`${skipCount} skipped`);
+        }
+        if (result.cancelled) {
+            details.push("remaining cancelled");
+        }
+        return {
+            message: `${verb} ${okCount} item${okCount === 1 ? "" : "s"} (${details.join(", ")}).`,
+            tone: failCount > 0 ? "error" : "info",
+        };
+    }
+    return {
+        message: `${verb} ${okCount} item${okCount === 1 ? "" : "s"}.`,
+        tone: "success",
+    };
+}
+
+/**
  * Calls `adapter.copyEntries` or `adapter.moveEntries` with the requested `conflictPolicy`.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active adapter.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Source entries.
@@ -358,6 +411,15 @@ function invokeAdapterTransfer(adapter, entries, targetDir, mode, conflictPolicy
     return mode === "copy"
         ? adapter.copyEntries(entries, targetDir, { conflictPolicy })
         : adapter.moveEntries(entries, targetDir, { conflictPolicy });
+}
+
+/**
+ * Returns true when `errorCode` represents a destination-exists conflict across host backends.
+ * @param {unknown} errorCode Outcome error code.
+ * @returns {boolean}
+ */
+function isConflictErrorCode(errorCode) {
+    return typeof errorCode === "string" && CONFLICT_ERROR_CODES.has(errorCode);
 }
 
 /**
@@ -423,8 +485,9 @@ function recordReplacedDestination(targetSet, rawPath, mode) {
 }
 
 /**
- * Replaces an existing colliding target cleanly: moves the existing target to OS Trash when supported
- * (supporting both files and folders safely), or falls back to host overwrite / permanent replacement.
+ * Replaces an existing colliding target cleanly: guards against self-replacement (including Windows
+ * case-variants), pre-stats the source before any destructive Trash/delete, moves existing targets
+ * to OS Trash when supported, and flags post-trash follow-up transfer failures for recovery feedback.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Source entry.
  * @param {import("./fs_adapter.js").ExplorerEntry | null} existingTarget Existing target entry metadata when known.
@@ -432,7 +495,7 @@ function recordReplacedDestination(targetSet, rawPath, mode) {
  * @param {string} destinationPath Full colliding destination path.
  * @param {"copy" | "move"} mode Transfer mode.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @returns {Promise<import("./fs_adapter.js").TransferBatchResult>}
+ * @returns {Promise<{ result: import("./fs_adapter.js").TransferBatchResult, trashedBeforeFailure: boolean }>}
  */
 async function replaceConflictingEntry(
     adapter,
@@ -443,34 +506,56 @@ async function replaceConflictingEntry(
     mode,
     capabilities
 ) {
+    const entryCompareKey = normalizePathCompareKey(entry.path, capabilities.mode);
+    const targetPath = existingTarget?.path || destinationPath;
+    if (
+        normalizePathCompareKey(targetPath, capabilities.mode) === entryCompareKey ||
+        normalizePathCompareKey(destinationPath, capabilities.mode) === entryCompareKey
+    ) {
+        return buildFailedReplaceOutcome(entry.path, "self_replace_blocked");
+    }
+
+    let trashedExistingTarget = false;
     try {
         if (capabilities.mode === "system" && capabilities.canTrash) {
+            const sourceCheck = await verifySourceExistsBeforeDestroy(adapter, entry.path);
+            if (!sourceCheck.exists) {
+                return buildFailedReplaceOutcome(entry.path, sourceCheck.errorCode ?? "source_not_found");
+            }
             const targetIsDir = existingTarget?.isDir ?? entry.isDir;
-            const targetPath = existingTarget?.path || destinationPath;
             const targetName = existingTarget?.name || entry.name;
             await adapter.trashEntries([buildStubEntry(targetPath, targetName, targetIsDir)]);
-            return invokeAdapterTransfer(adapter, [entry], targetDir, mode, "fail");
+            trashedExistingTarget = true;
+            const followUpResult = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "fail");
+            return { result: followUpResult, trashedBeforeFailure: followUpResult.succeeded.length === 0 };
         }
 
         const overwriteResult = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "overwrite");
         const stillConflicted =
             overwriteResult.succeeded.length === 0 &&
-            overwriteResult.failed.some((item) => item.errorCode === "system_fs_conflict");
+            overwriteResult.failed.some((item) => isConflictErrorCode(item.errorCode));
         if (stillConflicted && capabilities.mode === "system" && capabilities.canDeleteNonNom) {
             const resolvedTarget = existingTarget ?? (await adapter.statPath(destinationPath).catch(() => null));
             if (resolvedTarget && (resolvedTarget.isDir || entry.isDir !== resolvedTarget.isDir)) {
+                if (normalizePathCompareKey(resolvedTarget.path, capabilities.mode) === entryCompareKey) {
+                    return buildFailedReplaceOutcome(entry.path, "self_replace_blocked");
+                }
+                const sourceCheck = await verifySourceExistsBeforeDestroy(adapter, entry.path);
+                if (!sourceCheck.exists) {
+                    return buildFailedReplaceOutcome(entry.path, sourceCheck.errorCode ?? "source_not_found");
+                }
                 await adapter.deletePermanently([resolvedTarget]);
-                return invokeAdapterTransfer(adapter, [entry], targetDir, mode, "overwrite");
+                const retryResult = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "overwrite");
+                return { result: retryResult, trashedBeforeFailure: false };
             }
         }
-        return overwriteResult;
+        return { result: overwriteResult, trashedBeforeFailure: false };
     } catch (error) {
-        return createSingleOutcomeResult("failed", {
-            destinationPath: null,
-            errorCode: extractErrorCode(error, "replace_failed"),
-            sourcePath: entry.path,
-            status: "error",
-        });
+        return buildFailedReplaceOutcome(
+            entry.path,
+            extractErrorCode(error, "replace_failed"),
+            trashedExistingTarget
+        );
     }
 }
 
@@ -632,7 +717,7 @@ async function runCrossDirTransfer(batchContext, crossDirEntries) {
 
     const conflicts = [];
     for (const item of initialResult.failed) {
-        if (item.errorCode === "system_fs_conflict") {
+        if (isConflictErrorCode(item.errorCode)) {
             conflicts.push(item);
         } else {
             batchContext.failed.push(item);
@@ -645,6 +730,27 @@ async function runCrossDirTransfer(batchContext, crossDirEntries) {
         return true;
     }
     return resolveConflictsSequentially(batchContext, conflicts);
+}
+
+/**
+ * Pre-stats `entryPath` before destructive target removal so vanished sources fail without data loss.
+ * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
+ * @param {string} entryPath Source entry path.
+ * @returns {Promise<{ errorCode: string | null, exists: boolean }>}
+ */
+async function verifySourceExistsBeforeDestroy(adapter, entryPath) {
+    if (typeof adapter.statPath !== "function") {
+        return { errorCode: null, exists: true };
+    }
+    try {
+        const sourceEntry = await adapter.statPath(entryPath);
+        if (!sourceEntry || sourceEntry.trashId !== null) {
+            return { errorCode: "source_not_found", exists: false };
+        }
+        return { errorCode: null, exists: true };
+    } catch (error) {
+        return { errorCode: extractErrorCode(error, "source_not_found"), exists: false };
+    }
 }
 
 /**
@@ -662,6 +768,7 @@ async function runCrossDirTransfer(batchContext, crossDirEntries) {
  *   succeeded: Array<SystemFsBatchOutcome>,
  *   targetDir: string,
  *   targetFolderLabel: string,
+ *   trashedBeforeFailureCount: number,
  * }} TransferBatchContext
  */
 
@@ -674,5 +781,6 @@ async function runCrossDirTransfer(batchContext, crossDirEntries) {
  *   replacedSourcePaths: Set<string>,
  *   skipped: Array<SystemFsBatchOutcome>,
  *   succeeded: Array<SystemFsBatchOutcome>,
+ *   trashedBeforeFailureCount?: number,
  * }} TransferExecutionSummary
  */

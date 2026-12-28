@@ -122,12 +122,6 @@ export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
     );
 }
 
-/**
- * Applies the `"before"` or `"after"` pin-reorder indicator class to `targetElement`, clearing any prior marker.
- * @param {import("./file_browser_chrome_view.js").LeftPanelRefs | null | undefined} leftRefs Sidebar DOM refs.
- * @param {HTMLElement} targetElement Hovered pinned-folder button.
- * @param {"after" | "before"} position Insertion side relative to `targetElement`.
- */
 function applyPinnedReorderIndicator(leftRefs, targetElement, position) {
     const scopeKey = leftRefs?.root ?? leftRefs?.pinnedList ?? null;
     if (!scopeKey) {
@@ -142,12 +136,6 @@ function applyPinnedReorderIndicator(leftRefs, targetElement, position) {
     PIN_REORDER_INDICATORS.set(scopeKey, targetElement);
 }
 
-/**
- * Binds breadcrumb clicks and `Ctrl+L` editable path input listeners.
- * @param {import("./file_browser_pane_view.js").PaneDomRefs} refs Pane DOM refs.
- * @param {Record<string, any>} actions Controller actions.
- * @param {AbortSignal} signal Cleanup abort signal.
- */
 function bindBreadcrumbAndAddressListeners(refs, actions, signal) {
     refs.breadcrumbs.addEventListener("click", (event) => {
         const target = resolveEventElement(event.target);
@@ -185,6 +173,28 @@ function bindContentDelegationListeners(options) {
     const { controller, documentObject, dragController, globalObject, refs, signal, state, transferDrag = null } = options;
     const { actions } = controller;
     let suppressEmptyClickUntil = 0;
+    /** @type {(() => void) | null} */
+    let activeMarqueeCleanup = null;
+
+    const clearActiveMarquee = () => {
+        if (activeMarqueeCleanup !== null) {
+            const cleanup = activeMarqueeCleanup;
+            activeMarqueeCleanup = null;
+            cleanup();
+        }
+    };
+
+    if (typeof documentObject?.addEventListener === "function") {
+        documentObject.addEventListener(
+            "visibilitychange",
+            () => {
+                if (documentObject.visibilityState === "hidden") {
+                    clearActiveMarquee();
+                }
+            },
+            { signal }
+        );
+    }
 
     const isClickSuppressed = () =>
         dragController.shouldSuppressClick() || Boolean(transferDrag?.shouldSuppressClick());
@@ -254,6 +264,7 @@ function bindContentDelegationListeners(options) {
     }, { signal });
 
     refs.contentHost.addEventListener("pointerdown", (event) => {
+        clearActiveMarquee();
         const pointerEvent = /** @type {PointerEvent} */ (event);
         if (controller.isInteractionBlocked() || pointerEvent.button !== 0) {
             return;
@@ -267,31 +278,28 @@ function bindContentDelegationListeners(options) {
             startEntryPointerDrag(pointerEvent, itemElement, state, dragController, transferDrag);
             return;
         }
-        startMarqueeSelection(pointerEvent, {
-            controller, documentObject, globalObject,
+        activeMarqueeCleanup = startMarqueeSelection(pointerEvent, {
+            controller,
+            documentObject,
+            globalObject,
+            onCleanup: (cleanupFn) => {
+                if (activeMarqueeCleanup === cleanupFn) {
+                    activeMarqueeCleanup = null;
+                }
+            },
             onMarqueeEnd: () => { suppressEmptyClickUntil = Date.now() + 250; },
-            refs, signal, state,
+            refs,
+            signal,
+            state,
         });
     }, { signal });
 }
 
-/**
- * Binds inline search input and clear button listeners.
- * @param {import("./file_browser_pane_view.js").PaneDomRefs} refs Pane DOM refs.
- * @param {Record<string, any>} actions Controller actions.
- * @param {AbortSignal} signal Cleanup abort signal.
- */
 function bindSearchBarListeners(refs, actions, signal) {
     refs.searchInput.addEventListener("input", () => actions.setSearchQuery(refs.searchInput.value), { signal });
     refs.searchClearButton.addEventListener("click", () => actions.toggleSearch(false), { signal });
 }
 
-/**
- * Checks whether a local fallback drag session can legally drop into a directory target.
- * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {UiPointerDragSnapshot} session Active drag session.
- * @returns {boolean}
- */
 function canDropSessionIntoDirectory(state, session) {
     const canDropBase = session.mode === "copy" ? state.capabilities.canCopy : state.capabilities.canWrite;
     if (!canDropBase) {
@@ -309,7 +317,7 @@ function canDropSessionIntoDirectory(state, session) {
         return true;
     }
     if (session.mode === "copy") {
-        return state.capabilities.mode !== "vault" && state.capabilities.canCopy;
+        return state.capabilities.canCopy && supportsFolderCopy(state.capabilities);
     }
     return state.capabilities.canMoveFolder;
 }
@@ -343,30 +351,14 @@ function canSessionPinFolders(state, session) {
     return hasUnpinnedFolder;
 }
 
-/**
- * Clamps `rect` to the visible bounds of `clipRect`, returning null when outside.
- * @param {{ bottom: number, left: number, right: number, top: number }} rect Candidate rect.
- * @param {{ bottom: number, left: number, right: number, top: number }} clipRect Visible scroll rect.
- * @returns {{ bottom: number, height: number, left: number, right: number, top: number, width: number } | null}
- */
 function clampRectToViewport(rect, clipRect) {
     const left = Math.max(rect.left, clipRect.left);
     const top = Math.max(rect.top, clipRect.top);
     const right = Math.min(rect.right, clipRect.right);
     const bottom = Math.min(rect.bottom, clipRect.bottom);
-    if (right <= left || bottom <= top) {
-        return null;
-    }
-    return { bottom, height: bottom - top, left, right, top, width: right - left };
+    return right <= left || bottom <= top ? null : { bottom, height: bottom - top, left, right, top, width: right - left };
 }
 
-/**
- * Collects visible bounding rectangles for `[data-sf-entry-path]` elements clipped to `clipRect`.
- * @param {HTMLElement} container Pane content host.
- * @param {{ bottom: number, left: number, right: number, top: number } | null} clipRect Visible viewport rect.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
- * @returns {Array<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>}
- */
 function collectVisibleItemRects(container, clipRect, readBoundingRect) {
     const rects = [];
     for (const node of container.querySelectorAll("[data-sf-entry-path]")) {
@@ -424,14 +416,6 @@ function findDropDirectoryInRoot(root, pointerX, pointerY, session, capabilities
     return null;
 }
 
-/**
- * Returns true when `leftRefs.root` vertically overflows and `(pointerX, pointerY)` lies outside its visible rect.
- * @param {import("./file_browser_chrome_view.js").LeftPanelRefs | null | undefined} leftRefs Sidebar DOM refs.
- * @param {number} pointerX Pointer viewport X coordinate.
- * @param {number} pointerY Pointer viewport Y coordinate.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
- * @returns {boolean}
- */
 function isPointerOutsideOverflowingSidebar(leftRefs, pointerX, pointerY, readBoundingRect) {
     const root = leftRefs?.root;
     if (!root || !(root.scrollHeight > root.clientHeight)) {
@@ -440,14 +424,6 @@ function isPointerOutsideOverflowingSidebar(leftRefs, pointerX, pointerY, readBo
     return !isPointInPositiveRect(readBoundingRect(root), pointerX, pointerY);
 }
 
-/**
- * Returns true when `(pointerX, pointerY)` hits an existing pinned button inside `pinnedList`.
- * @param {HTMLElement | null | undefined} pinnedList Mounted sidebar pinned list container.
- * @param {number} pointerX Pointer viewport X coordinate.
- * @param {number} pointerY Pointer viewport Y coordinate.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
- * @returns {boolean}
- */
 function isPointOverPinnedItem(pinnedList, pointerX, pointerY, readBoundingRect) {
     if (!pinnedList || pinnedList.hidden) {
         return false;
@@ -599,6 +575,7 @@ function startEntryPointerDrag(pointerEvent, itemElement, state, dragController,
     if (entries.length === 0) {
         return;
     }
+    state.entryMenuEpoch += 1;
     if (transferDrag && transferDrag.startEntryDrag(pointerEvent, entries, itemElement)) {
         return;
     }
@@ -613,11 +590,13 @@ function startEntryPointerDrag(pointerEvent, itemElement, state, dragController,
 
 /**
  * Runs an empty-space marquee rectangle drag selecting intersecting rows or tiles live.
+ * Returns its idempotent cleanup callback or `null` when layout geometry is unavailable.
  * @param {PointerEvent} startEvent Starting pointerdown event.
  * @param {MarqueeSelectionOptions} options Marquee session dependencies.
+ * @returns {(() => void) | null}
  */
 function startMarqueeSelection(startEvent, options) {
-    const { controller, documentObject, globalObject, onMarqueeEnd, refs, signal, state } = options;
+    const { controller, documentObject, globalObject, onCleanup, onMarqueeEnd, refs, signal, state } = options;
     const { readBoundingRect } = state.ui.dom;
     const { computeNormalizedRect, selectByMarqueeRect } = state.ui.selection;
     const startX = Number.isFinite(startEvent.clientX) ? startEvent.clientX : 0;
@@ -626,7 +605,17 @@ function startMarqueeSelection(startEvent, options) {
     const additive = Boolean(startEvent.ctrlKey || startEvent.shiftKey);
     const bodyRect = readBoundingRect(refs.body);
     if (!bodyRect) {
-        return;
+        return null;
+    }
+
+    let pointerCaptured = false;
+    if (activePointerId !== undefined && typeof refs.contentHost.setPointerCapture === "function") {
+        try {
+            refs.contentHost.setPointerCapture(activePointerId);
+            pointerCaptured = true;
+        } catch {
+            pointerCaptured = false;
+        }
     }
 
     const scrollContainer = getPaneScrollContainer(refs);
@@ -634,20 +623,39 @@ function startMarqueeSelection(startEvent, options) {
     const baseSelectedIds = additive ? new Set(state.pane.selection.selectedIds) : null;
     const marqueeAbort = new AbortController();
     let active = false;
+    let cleanedUp = false;
     let cachedScrollTop = NaN;
     let cachedScrollLeft = NaN;
     /** @type {Array<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>} */
     let cachedItemRects = [];
 
     const cleanup = () => {
+        if (cleanedUp) {
+            return;
+        }
+        cleanedUp = true;
         const wasActive = active;
         active = false;
         marqueeAbort.abort();
+        if (pointerCaptured && activePointerId !== undefined) {
+            pointerCaptured = false;
+            try {
+                refs.contentHost.releasePointerCapture?.(activePointerId);
+            } catch {
+                // Ignore capture release failures after detachment.
+            }
+        }
         refs.marqueeBox.hidden = true;
-        if (wasActive && !signal.aborted) {
+        onCleanup?.(cleanup);
+        if (wasActive && !signal.aborted && documentObject?.visibilityState !== "hidden") {
             onMarqueeEnd?.();
-            void controller.refreshInspectorApps().then((changed) => {
-                if (changed && !signal.aborted) {
+            void Promise.all([
+                controller.refreshInspectorApps(),
+                typeof controller.refreshInspectorPreview === "function"
+                    ? controller.refreshInspectorPreview()
+                    : Promise.resolve(false),
+            ]).then(([appsChanged, previewChanged]) => {
+                if ((appsChanged || previewChanged) && !signal.aborted) {
                     controller.syncSelectionView();
                 }
             });
@@ -717,6 +725,13 @@ function startMarqueeSelection(startEvent, options) {
     if (typeof windowTarget?.addEventListener === "function") {
         windowTarget.addEventListener("blur", cleanup, { signal: marqueeAbort.signal });
     }
+    return cleanup;
+}
+
+function supportsFolderCopy(capabilities) {
+    return typeof capabilities.canCopyFolder === "boolean"
+        ? capabilities.canCopyFolder
+        : capabilities.mode !== "vault";
 }
 
 /**
@@ -724,6 +739,7 @@ function startMarqueeSelection(startEvent, options) {
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   documentObject: Document,
  *   globalObject: Record<string, any>,
+ *   onCleanup?: (cleanupFn: () => void) => void,
  *   onMarqueeEnd?: () => void,
  *   refs: import("./file_browser_pane_view.js").PaneDomRefs,
  *   signal: AbortSignal,

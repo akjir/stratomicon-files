@@ -1,11 +1,11 @@
-# Stratomicon Files Plugin Contract (v0.1.0)
+# Stratomicon Files Plugin Contract (v0.10.0)
 
-This specification defines the `0.1.0` manifest, configuration ruleset, path validation rules, dual-mode filesystem adapter contract, and Tile App Shell UI behavior of `stratomicon-files`. Upstream host contracts live in Stratomicon's `STRAT-PLUGIN 0.4.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.8.0`, `STRAT-UI 0.1.0-draft`, `STRAT-UIKIT 0.1.0-draft`, and `UI Framework 0.3.0-draft`; desktop host capabilities live in [`docs/specs/stratomicon-host-api-extensions.md`](stratomicon-host-api-extensions.md).
+This specification defines the `0.10.0` manifest, configuration ruleset, path validation rules, dual-mode filesystem adapter contract, and Tile App Shell UI behavior of `stratomicon-files`. Upstream host contracts live in Stratomicon's `STRAT-PLUGIN 0.4.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.8.0`, `STRAT-UI 0.1.0-draft`, `STRAT-UIKIT 0.1.0-draft`, and `UI Framework 0.3.0-draft`; desktop host capabilities live in [`docs/specs/stratomicon-host-api-extensions.md`](stratomicon-host-api-extensions.md).
 
 ## 1. Manifest Contract (`plugin.nom`)
 
 - Base framing: `NOM 1.0.0`, root entity `plugin`, `plugin_spec 0.4.0`.
-- Identity and provenance: `id stratomicon-files`, `name "Files"`, `version 0.1.0`, `origin external`.
+- Identity and provenance: `id stratomicon-files`, `name "Files"`, `version 0.10.0`, `origin external`.
 - Forbidden Core-only declarations: MUST NOT declare `required true`, `ribbon_bottom`, `log:read`, or `log:manage`.
 - Zero WASM: Omits any `wasm` block and `wasm:execute` permission (`RiskLevel::High`, `host_access`, `"High (Host access)"` because of desktop host permissions; each desktop permission requires explicit hash-pinned approval in Stratomicon Settings -> Plugins).
 - Permissions: `clipboard:read`, `clipboard:write`, `config:read`, `config:write`, `file:read`, `file:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`.
@@ -17,7 +17,7 @@ This specification defines the `0.1.0` manifest, configuration ruleset, path val
 
 ## 2. Configuration Schema (`rulesets/config.nom`)
 
-`stratomicon-files::config` (applying to `config` with `unknown_fields reject`) defines:
+`rulesets/config.nom` declares an independent `STRAT-RULESET 0.5.0` schema version (currently `0.1.0`, incremented only when configuration schema fields change, independent of `plugin.nom`'s release version). `stratomicon-files::config` (applying to `config` with `unknown_fields reject`) defines:
 
 | Field | Type | Allowed Values / Bounds | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |

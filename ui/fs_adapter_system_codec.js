@@ -10,11 +10,17 @@ import {
     expandHomeShorthand,
     extractBasename,
     extractLowercaseExtension,
+    getParentPath,
     isSafeSingleSegment,
     isSafeSystemPath,
     joinDirectoryPath,
     stripControlCharacters,
 } from "./file_browser_model.js";
+import { isTildeShorthand } from "./file_browser_paths.js";
+import {
+    appendBatchOutcome,
+    normalizeTransferErrorCode,
+} from "./fs_adapter_outcome_helpers.js";
 import { resolvePlaceIconName } from "./fs_adapter_vault.js";
 
 const MAX_JOB_ID_LENGTH = 128;
@@ -23,14 +29,7 @@ const MAX_PERMISSIONS_LENGTH = 64;
 const VALID_CONFLICT_POLICIES = Object.freeze(new Set(["fail", "overwrite", "rename", "skip"]));
 const WINDOWS_ABSOLUTE_PATTERN = /^[A-Za-z]:[\\/]/;
 
-/**
- * Returns true when `rawPath` uses a leading tilde home shorthand (`~`, `~/...`, `~\...`).
- * @param {string} rawPath Candidate path.
- * @returns {boolean}
- */
-export function isTildeShorthand(rawPath) {
-    return rawPath === "~" || rawPath.startsWith("~/") || rawPath.startsWith("~\\");
-}
+export { isTildeShorthand };
 
 /**
  * Filters and sanitizes host `SystemAppInfo[]` entries returned by `listOpenWithApps`.
@@ -122,7 +121,13 @@ export function normalizeSystemEntries(rawEntries) {
  * @returns {import("./fs_adapter.js").ExplorerEntry | null}
  */
 export function normalizeSystemEntry(raw) {
-    if (!raw || typeof raw !== "object" || typeof raw.path !== "string" || !isSafeSystemPath(raw.path)) {
+    if (
+        !raw ||
+        typeof raw !== "object" ||
+        typeof raw.path !== "string" ||
+        isTildeShorthand(raw.path) ||
+        !isSafeSystemPath(raw.path)
+    ) {
         return null;
     }
     const fallbackName = extractBasename(raw.path) || raw.path;
@@ -210,20 +215,14 @@ export function normalizeTransferOutcomes(rawOutcomes, entries, targetDir, separ
         if (!raw || typeof raw !== "object" || typeof raw.sourcePath !== "string") {
             continue;
         }
+        const rawErrorCode = typeof raw.errorCode === "string" ? raw.errorCode.trim() : "";
         const item = {
             destinationPath: typeof raw.destinationPath === "string" ? raw.destinationPath : null,
-            errorCode: typeof raw.errorCode === "string" ? raw.errorCode : null,
+            errorCode: rawErrorCode.length > 0 ? normalizeTransferErrorCode(rawErrorCode) : null,
             sourcePath: raw.sourcePath,
             status: typeof raw.status === "string" ? raw.status : "error",
         };
-        outcomes.push(item);
-        if (item.status === "ok") {
-            succeeded.push(item);
-        } else if (item.status === "skipped") {
-            skipped.push(item);
-        } else {
-            failed.push(item);
-        }
+        appendBatchOutcome(item, outcomes, succeeded, skipped, failed);
     }
     return { failed, outcomes, skipped, succeeded };
 }
@@ -309,19 +308,44 @@ export function resolveArchiveTargetPath(archiveName, parentDir, homePath, separ
     if (typeof archiveName !== "string" || archiveName.length === 0) {
         throw new Error("Enter a valid archive filename.");
     }
-    const isAbsolute =
-        archiveName.startsWith("/") ||
-        isTildeShorthand(archiveName) ||
-        WINDOWS_ABSOLUTE_PATTERN.test(archiveName);
-    if (isAbsolute) {
-        return resolveValidatedSystemPath(archiveName, homePath, separator);
+    const hasExplicitParent = parentDir !== undefined && parentDir !== null && parentDir !== "";
+    if (hasExplicitParent) {
+        if (!isSafeSingleSegment(archiveName)) {
+            throw new Error("Enter a valid archive filename without path separators or traversal.");
+        }
+        const validParent = resolveValidatedSystemPath(parentDir, homePath, separator);
+        const joined = joinDirectoryPath(validParent, archiveName, "system", separator);
+        return resolveValidatedSystemPath(joined, homePath, separator);
     }
-    if (!isSafeSingleSegment(archiveName)) {
+    const trimmed = archiveName.trim();
+    const isAbsolute =
+        trimmed.startsWith("/") ||
+        isTildeShorthand(trimmed) ||
+        WINDOWS_ABSOLUTE_PATTERN.test(trimmed);
+    if (!isAbsolute) {
+        if (!isSafeSingleSegment(archiveName)) {
+            throw new Error("Enter a valid archive filename without path separators or traversal.");
+        }
+        throw new Error("Invalid system path.");
+    }
+    if (
+        trimmed === "~" ||
+        trimmed.endsWith("/") ||
+        trimmed.endsWith("\\") ||
+        (isTildeShorthand(trimmed) && trimmed.slice(1).replace(/^[/\\]+/, "").length === 0)
+    ) {
         throw new Error("Enter a valid archive filename without path separators or traversal.");
     }
-    const validParent = resolveValidatedSystemPath(parentDir, homePath, separator);
-    const joined = joinDirectoryPath(validParent, archiveName, "system", separator);
-    return resolveValidatedSystemPath(joined, homePath, separator);
+    const resolved = resolveValidatedSystemPath(trimmed, homePath, separator);
+    if (
+        resolved.endsWith("/") ||
+        resolved.endsWith("\\") ||
+        getParentPath(resolved, "system") === null ||
+        !isSafeSingleSegment(extractBasename(resolved))
+    ) {
+        throw new Error("Enter a valid archive filename without path separators or traversal.");
+    }
+    return resolved;
 }
 
 /**

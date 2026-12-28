@@ -512,6 +512,17 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertIn("rebase-case\twt/rebase-case", listed.stdout)
         self.assertIn("\trebasing\t", listed.stdout)
 
+        status_meta = parse_kv(self.run_wt("status", "rebase-case").stdout)
+        self.assertEqual(status_meta["rebase_in_progress"], "true")
+        self.assertEqual(status_meta["worktree_head"], "DETACHED")
+
+        # Mid-rebase worktree must be rejected by preflight-merge, merge-squash, and cleanup.
+        for command in ("preflight-merge", "merge-squash", "cleanup"):
+            blocked = self.run_wt(command, "rebase-case", check=False)
+            self.assertNotEqual(blocked.returncode, 0, f"Expected {command} to reject mid-rebase worktree")
+            self.assertIn("rebase", (blocked.stderr + blocked.stdout).lower())
+            self.assertTrue(wt_path.is_dir())
+
         # Running discard from inside the worktree itself must fail closed with a clear message.
         inside_discard = self.run_wt("discard", "rebase-case", "--force", cwd=wt_path, check=False)
         self.assertNotEqual(inside_discard.returncode, 0)
@@ -522,6 +533,67 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertEqual(discarded.returncode, 0)
         self.assertFalse(wt_path.exists())
         self.assertIn("No active wt/* worktrees.", self.run_wt("list").stdout)
+
+    def test_clean_paused_rebase_and_detached_head_rejected_by_merge_and_cleanup(self) -> None:
+        """Clean mid-rebase and detached-HEAD worktrees are rejected by preflight-merge, merge-squash, and cleanup."""
+        created = parse_kv(self.run_wt("create", "detach-guard").stdout)
+        wt_path = pathlib.Path(created["worktree"])
+
+        (wt_path / "feature.txt").write_text("v1\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=wt_path)
+        run_cmd(["git", "commit", "-m", "Add feature"], cwd=wt_path)
+
+        # Case 1: Clean detached HEAD (not rebasing).
+        run_cmd(["git", "checkout", "--detach", "HEAD"], cwd=wt_path)
+        detached_status = parse_kv(self.run_wt("status", "detach-guard").stdout)
+        self.assertEqual(detached_status["rebase_in_progress"], "false")
+        self.assertEqual(detached_status["worktree_head"], "DETACHED")
+        self.assertEqual(detached_status["worktree_dirty"], "clean")
+
+        for command in ("preflight-merge", "merge-squash", "cleanup"):
+            blocked = self.run_wt(command, "detach-guard", check=False)
+            self.assertNotEqual(blocked.returncode, 0, f"Expected {command} to reject detached HEAD")
+            self.assertIn("DETACHED", blocked.stderr + blocked.stdout)
+            self.assertTrue(wt_path.is_dir())
+
+        # Re-attach branch and start a clean interactive rebase paused at an edit stop.
+        run_cmd(["git", "checkout", "wt/detach-guard"], cwd=wt_path)
+        seq_editor = self.base_dir / "edit_todo.py"
+        seq_editor.write_text(
+            "import pathlib, sys\n"
+            "todo = pathlib.Path(sys.argv[1])\n"
+            "text = todo.read_text(encoding='utf-8')\n"
+            "todo.write_text(text.replace('pick ', 'edit ', 1), encoding='utf-8', newline='\\n')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        python_posix = pathlib.Path(sys.executable).as_posix()
+        run_cmd(
+            ["git", "rebase", "-i", "main"],
+            cwd=wt_path,
+            env={"GIT_SEQUENCE_EDITOR": f'"{python_posix}" -B "{seq_editor.as_posix()}"'},
+        )
+        paused_status = parse_kv(self.run_wt("status", "detach-guard").stdout)
+        self.assertEqual(paused_status["rebase_in_progress"], "true")
+        self.assertEqual(paused_status["worktree_dirty"], "clean")
+
+        for command in ("preflight-merge", "merge-squash", "cleanup"):
+            blocked = self.run_wt(command, "detach-guard", check=False)
+            self.assertNotEqual(blocked.returncode, 0, f"Expected {command} to reject clean paused rebase")
+            self.assertIn("rebase", (blocked.stderr + blocked.stdout).lower())
+            self.assertTrue(wt_path.is_dir())
+
+        # Finish rebase -> preflight-merge, merge-squash, commit, and cleanup all succeed.
+        run_cmd(["git", "rebase", "--continue"], cwd=wt_path)
+        reattached_status = parse_kv(self.run_wt("status", "detach-guard").stdout)
+        self.assertEqual(reattached_status["rebase_in_progress"], "false")
+        self.assertEqual(reattached_status["worktree_head"], "wt/detach-guard")
+
+        self.assertEqual(self.run_wt("preflight-merge", "detach-guard").returncode, 0)
+        self.assertEqual(self.run_wt("merge-squash", "detach-guard").returncode, 0)
+        run_cmd(["git", "commit", "-m", "Land detach-guard"], cwd=self.repo_dir)
+        self.assertEqual(self.run_wt("cleanup", "detach-guard").returncode, 0)
+        self.assertFalse(wt_path.exists())
 
     def test_title_command_transitions_without_worktree_and_idempotency(self) -> None:
         """title active/ready/clear works without any worktree, handles fallbacks, UTF-8, and idempotency."""
