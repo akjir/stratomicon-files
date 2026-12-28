@@ -517,6 +517,7 @@ function syncPaneToolbarState(refs, model) {
  *   selectedIds: ReadonlySet<string>,
  *   sortBy?: "kind" | "name" | "newest" | "oldest" | "size",
  *   sortDirection?: "asc" | "desc",
+ *   thumbnailService?: import("./file_browser_thumbnails.js").ExplorerThumbnailService | null,
  *   truncated: boolean,
  *   viewMode: "grid" | "list",
  *   visibleRows: ReadonlyArray<VisiblePaneRow>,

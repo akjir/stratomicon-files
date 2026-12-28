@@ -6,7 +6,7 @@
  * and pure validation/grouping helpers shared by `file_browser_ops.js`.
  */
 
-import { renderDetailsInspector } from "./file_browser_inspector_view.js";
+import { disposeInspectorThumbnails, renderDetailsInspector } from "./file_browser_inspector_view.js";
 import {
     extractBasename,
     formatPluginError,
@@ -345,7 +345,7 @@ export function openEntryPreviewModal(options) {
     modalHandle = options.overlays.showCustomModal({
         body: (container) => mountPreviewModalBody(options, container, () => modalHandle?.close()),
         title: options.entry.name,
-        width: "md",
+        width: "lg",
     });
 }
 
@@ -508,22 +508,43 @@ async function loadPreviewOpenWithApps(adapter, entryPath, previewSignal, lifecy
 function mountPreviewModalBody(options, container, closeModal) {
     const { adapter, documentObject, entry, lifecycleSignal, state } = options;
     const previewAbort = new AbortController();
-    const initialApps =
+    let currentApps =
         state.pane.openWithAppsPath === entry.path ? state.pane.openWithApps : [];
-    const renderBody = (apps) => {
+    let currentPreview =
+        state.pane.inspectorPreviewPath === entry.path ? state.pane.inspectorPreview : null;
+    const renderBody = (apps, preview) => {
+        currentApps = apps;
+        currentPreview = preview;
         renderDetailsInspector(documentObject, state.ui, container, {
             capabilities: state.capabilities,
+            inQuickPreview: true,
             openWithApps: apps,
+            preview,
             selectedEntries: [entry],
+            thumbnailService: state.thumbnailService ?? null,
             useFileHandling: Boolean(options.useFileHandling),
         });
         bindPreviewModalControls(options, container, apps, previewAbort.signal, closeModal);
     };
-    renderBody(initialApps);
-    if (shouldFetchPreviewApps(initialApps, entry, state.capabilities)) {
-        void loadPreviewOpenWithApps(adapter, entry.path, previewAbort.signal, lifecycleSignal, renderBody);
+    renderBody(currentApps, currentPreview);
+    if (shouldFetchPreviewApps(currentApps, entry, state.capabilities)) {
+        void loadPreviewOpenWithApps(adapter, entry.path, previewAbort.signal, lifecycleSignal, (loadedApps) => {
+            renderBody(loadedApps, currentPreview);
+        });
     }
-    return () => previewAbort.abort();
+    if (currentPreview === null && state.thumbnailService?.hasPreviews) {
+        void state.thumbnailService
+            .inspectEntryPreview(entry, state.capabilities.mode, { signal: previewAbort.signal })
+            .then((loadedPreview) => {
+                if (!previewAbort.signal.aborted && !lifecycleSignal.aborted && loadedPreview !== null) {
+                    renderBody(currentApps, loadedPreview);
+                }
+            });
+    }
+    return () => {
+        previewAbort.abort();
+        disposeInspectorThumbnails(container);
+    };
 }
 
 /**

@@ -18,7 +18,7 @@ import {
     renderSettingsState,
     renderSortPopoverContent,
 } from "../ui/file_browser_chrome_view.js";
-import { renderDetailsInspector } from "../ui/file_browser_inspector_view.js";
+import { disposeInspectorThumbnails, renderDetailsInspector } from "../ui/file_browser_inspector_view.js";
 import {
     bindPaneInteractions,
     clearPinnedReorderIndicator,
@@ -40,6 +40,7 @@ import {
 } from "../ui/file_browser_pane_view.js";
 import { createExplorerShortcutManager } from "../ui/file_browser_shortcuts.js";
 import { createInitialExplorerState, indexVisibleRows } from "../ui/file_browser_state.js";
+import { createExplorerThumbnailService } from "../ui/file_browser_thumbnails.js";
 import {
     EMPTY_STRING_SET,
     getExplorerStyleScope,
@@ -2716,4 +2717,291 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
     documentObject.dispatchEvent({ clientX: 60, clientY: 90, pointerId: 7, type: "pointermove" });
     assert.equal(paneRefs.marqueeBox.hidden, true, "blocked interaction during marquee must clean up and hide marqueeBox");
     abortController.abort();
+});
+
+test("List and Grid views render central thumbnails for eligible files and clean SVG fallbacks otherwise", async () => {
+    const documentObject = new MockDocument();
+    const refs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(refs.root);
+
+    const requests = [];
+    const released = [];
+    const lifecycle = new AbortController();
+    const thumbnailService = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: {
+                async request(options) {
+                    requests.push({
+                        path: options.target.path,
+                        preserveAnimation: options.preserveAnimation,
+                        size: options.size,
+                    });
+                    if (options.target.path.endsWith("broken.pdf")) {
+                        const err = new Error("Backend failed");
+                        err.code = "thumbnail_os_backend_failed";
+                        throw err;
+                    }
+                    if (options.target.path.endsWith("track.mp3")) {
+                        return { animated: false, mimeType: "audio/mpeg", status: "unsupported" };
+                    }
+                    const url = `blob:view-${requests.length}`;
+                    return {
+                        animated: options.target.path.endsWith(".gif"),
+                        cacheHit: false,
+                        contentType: "image/png",
+                        etag: `"${requests.length}"`,
+                        height: 128,
+                        providerId: "os:linux:glycin",
+                        release() {
+                            released.push(url);
+                        },
+                        sourceHeight: 400,
+                        sourceWidth: 600,
+                        status: "ready",
+                        url,
+                        width: 192,
+                    };
+                },
+            },
+        }),
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    const entries = [
+        createEntry({ isDir: true, name: "Photos", path: "/home/stefan/Photos" }),
+        createEntry({ extension: "txt", name: "notes.txt", path: "/home/stefan/notes.txt", sizeBytes: 120 }),
+        createEntry({ extension: "gif", name: "anim.gif", path: "/home/stefan/anim.gif", sizeBytes: 2048 }),
+        createEntry({ extension: "pdf", name: "broken.pdf", path: "/home/stefan/broken.pdf", sizeBytes: 4096 }),
+        createEntry({ extension: "mp3", name: "track.mp3", path: "/home/stefan/track.mp3", sizeBytes: 8192 }),
+        createEntry({ extension: "png", isSymlink: true, name: "link.png", path: "/home/stefan/link.png", sizeBytes: 1024 }),
+    ];
+
+    // 1. List view requests static sm thumbnails strictly for eligible files (not folder, txt, symlink).
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ entries, thumbnailService, viewMode: "list" })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const gifRow = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/anim.gif"]');
+    const txtRow = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]');
+    const folderRow = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/Photos"]');
+    const symlinkRow = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/link.png"]');
+    const gifImg = gifRow?.querySelector(".sf-row-thumb-img");
+    assert.equal(gifImg?.tagName, "IMG");
+    assert.ok(gifImg?.src.startsWith("blob:view-"));
+    assert.equal(gifImg?.hidden, false);
+    assert.equal(txtRow?.querySelector("img") === null, true, "text file must not mount row thumbnail");
+    assert.equal(folderRow?.querySelector("img") === null, true, "folder must not mount row thumbnail");
+    assert.equal(symlinkRow?.querySelector("img") === null, true, "symlink must not mount row thumbnail");
+    assert.equal(
+        requests.every((req) => req.size === "sm" && req.preserveAnimation === false),
+        true,
+        "List rows must request static sm thumbnails"
+    );
+
+    // 2. Grid view requests md thumbnails with preserveAnimation: true, shows ANIM and strict error badges.
+    requests.length = 0;
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({ entries, thumbnailService, viewMode: "grid" })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const gifTile = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/anim.gif"]');
+    const pdfTile = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/broken.pdf"]');
+    const mp3Tile = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/track.mp3"]');
+    const gifTileImg = gifTile?.querySelector(".sf-grid-thumb-img");
+    const pdfTileImg = pdfTile?.querySelector(".sf-grid-thumb-img");
+    assert.equal(gifTileImg?.tagName, "IMG");
+    assert.ok(gifTileImg?.src.startsWith("blob:view-"));
+    assert.ok(gifTile?.querySelector('[data-sf-thumb-animated-badge="true"]'), "animated Grid tile must display ANIM badge");
+    assert.equal(
+        pdfTile?.querySelector('[data-sf-thumb-error-badge="thumbnail_os_backend_failed"]')?.textContent,
+        "!",
+        "operational Grid error must show diagnostic error badge without raw-byte fallback"
+    );
+    assert.equal(pdfTileImg?.hidden, true);
+    assert.equal(mp3Tile?.querySelector("[data-sf-thumb-error-badge]") === null, true, "unsupported file must not show error badge");
+    assert.equal(
+        requests.every((req) => req.size === "md" && req.preserveAnimation === true),
+        true,
+        "Grid tiles must request md thumbnails with preserveAnimation: true"
+    );
+
+    // Trimming memory clears Grid ANIM and diagnostic error badges; restoreTrimmed brings them back.
+    thumbnailService.trimMemory();
+    assert.equal(gifTile?.querySelector("[data-sf-thumb-animated-badge]") === null, true, "trimMemory must clear ANIM badge");
+    assert.equal(pdfTile?.querySelector("[data-sf-thumb-error-badge]") === null, true, "trimMemory must clear error badge");
+    thumbnailService.restoreTrimmed();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.ok(gifTile?.querySelector('[data-sf-thumb-animated-badge="true"]'), "restoreTrimmed must restore ANIM badge");
+    assert.equal(pdfTile?.querySelector('[data-sf-thumb-error-badge="thumbnail_os_backend_failed"]')?.textContent, "!");
+
+    // 3. Right Details Inspector renders lg animated thumbnail + Tier B preview while filtering duplicate chips.
+    requests.length = 0;
+    const inspectorHost = documentObject.createElement("div");
+    documentObject.body.appendChild(inspectorHost);
+    const samplePreview = {
+        animated: true,
+        coverRelativePath: null,
+        excerptLines: [],
+        fileName: "anim.gif",
+        height: 400,
+        kind: "image",
+        metadata: [
+            { key: "extension", label: "Extension", value: ".GIF" },
+            { key: "size", label: "Size", value: "2.0 KiB" },
+            { key: "dimensions", label: "Dimensions", value: "600 × 400" },
+            { key: "playback", label: "Playback", value: "Animated" },
+        ],
+        mimeType: "image/gif",
+        sizeBytes: 2048,
+        thumbnailSupported: true,
+        title: "anim",
+        width: 600,
+    };
+    renderDetailsInspector(documentObject, UI_KIT, inspectorHost, {
+        capabilities: createCapabilities(),
+        openWithApps: [],
+        preview: samplePreview,
+        selectedEntries: [entries[2]],
+        thumbnailService,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const detailImg = inspectorHost.querySelector(".sf-inspector-thumb-img");
+    assert.equal(detailImg?.tagName, "IMG");
+    assert.ok(detailImg?.src.startsWith("blob:view-"));
+    assert.ok(inspectorHost.querySelector('[data-sf-preview-chip="dimensions"]')?.textContent.includes("600 × 400"));
+    assert.equal(inspectorHost.querySelector('[data-sf-preview-chip="size"]') === null, true, "duplicate size chip must be filtered");
+    assert.equal(inspectorHost.querySelector('[data-sf-preview-chip="extension"]') === null, true, "duplicate extension chip must be filtered");
+    assert.ok(requests.some((req) => req.size === "lg" && req.preserveAnimation === true));
+
+    disposeInspectorThumbnails(inspectorHost);
+    disposePaneVirtualizer(refs.contentHost);
+    thumbnailService.dispose();
+    assert.ok(released.length >= 2, "disposing pane and thumbnail service must revoke all blob URLs");
+});
+
+test("Details Inspector renders Tier B excerpts, archive/folder samples, .nom cover thumbnails, preserves <select> focus, and keeps XSS inert", async () => {
+    const documentObject = new MockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    const requestedTargets = [];
+    const lifecycle = new AbortController();
+    const thumbnailService = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: {
+                async request(options) {
+                    requestedTargets.push({ size: options.size, target: options.target });
+                    return {
+                        animated: false,
+                        cacheHit: false,
+                        contentType: "image/png",
+                        etag: '"cover"',
+                        height: 256,
+                        providerId: "os:linux:glycin",
+                        release() {},
+                        sourceHeight: 512,
+                        sourceWidth: 512,
+                        status: "ready",
+                        url: "blob:cover-thumb",
+                        width: 256,
+                    };
+                },
+            },
+        }),
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    const nomEntry = createEntry({
+        isNom: true,
+        name: "guide.nom",
+        path: "docs/guide.nom",
+        sizeBytes: 512,
+    });
+    const apps = [
+        { id: "nvim", isDefault: true, name: "Neovim" },
+        { id: "code", isDefault: false, name: "VS Code" },
+    ];
+    const vaultCaps = createCapabilities({ homeLabel: "Vault", homePath: "", mode: "vault" });
+
+    // Initial render without Tier B preview yet.
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: vaultCaps,
+        openWithApps: apps,
+        preview: null,
+        selectedEntries: [nomEntry],
+        thumbnailService,
+    });
+    const originalSelect = container.querySelector("[data-sf-opens-with]");
+    assert.ok(originalSelect);
+    originalSelect.focus();
+
+    // Async Tier B preview arrives with coverRelativePath + XSS-like excerpt lines -> updates in place without stealing focus!
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: vaultCaps,
+        openWithApps: apps,
+        preview: {
+            animated: false,
+            coverRelativePath: "assets/banner.png",
+            excerptLines: ["First paragraph", "<script>alert(1)</script>"],
+            fileName: "guide.nom",
+            height: null,
+            kind: "document",
+            metadata: [{ key: "blocks", label: "Blocks", value: "5" }],
+            mimeType: "text/plain",
+            sizeBytes: 512,
+            thumbnailSupported: false,
+            title: "Guide",
+            width: null,
+        },
+        selectedEntries: [nomEntry],
+        thumbnailService,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.ok(container.querySelector("[data-sf-opens-with]") === originalSelect, "async Tier B preview must preserve <select> DOM node");
+    assert.ok(documentObject.activeElement === originalSelect, "async Tier B preview must preserve focus on <select>");
+    assert.equal(container.querySelector("script") === null, true, "excerpt must remain XSS-inert");
+    assert.ok(container.querySelector("[data-sf-preview-excerpt]")?.textContent.includes("<script>alert(1)</script>"));
+    assert.deepEqual(requestedTargets, [{ size: "lg", target: { kind: "vault", relativePath: "assets/banner.png" } }]);
+    const coverImg = container.querySelector(".sf-inspector-thumb-img");
+    assert.equal(coverImg?.tagName, "IMG");
+    assert.equal(coverImg?.src, "blob:cover-thumb");
+
+    // Archive and folder previews render <ul> sample lists.
+    const zipEntry = createEntry({ name: "bundle.zip", path: "/home/stefan/bundle.zip", sizeBytes: 4096 });
+    renderDetailsInspector(documentObject, UI_KIT, container, {
+        capabilities: createCapabilities(),
+        inQuickPreview: true,
+        openWithApps: [],
+        preview: {
+            animated: false,
+            coverRelativePath: null,
+            excerptLines: ["README.md", "src/main.rs"],
+            fileName: "bundle.zip",
+            height: null,
+            kind: "archive",
+            metadata: [{ key: "entries", label: "Entries", value: "2" }],
+            mimeType: "application/zip",
+            sizeBytes: 4096,
+            thumbnailSupported: false,
+            title: "bundle",
+            width: null,
+        },
+        selectedEntries: [zipEntry],
+        thumbnailService,
+    });
+    assert.ok(container.querySelector(".sf-inspector-stage-quick-preview"));
+    assert.equal(container.querySelector("[data-sf-preview-list]")?.querySelectorAll("li").length, 2);
+
+    disposeInspectorThumbnails(container);
+    thumbnailService.dispose();
 });

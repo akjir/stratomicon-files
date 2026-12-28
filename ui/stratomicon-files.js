@@ -184,9 +184,12 @@ function bindVisibilityMemoryTrim(documentObject, state, trimMemory, onVisibleRe
                     state.trimMemoryTimerId = null;
                     trimMemory();
                 }, VISIBILITY_TRIM_DELAY_MS);
-            } else if (state.dirtyWhileInactive) {
-                state.dirtyWhileInactive = false;
-                onVisibleReturn();
+            } else {
+                state.thumbnailService?.restoreTrimmed();
+                if (state.dirtyWhileInactive) {
+                    state.dirtyWhileInactive = false;
+                    onVisibleReturn();
+                }
             }
         },
         { signal }
@@ -305,6 +308,8 @@ function bootExplorerWindowRuntime(deps) {
         dragController.dispose();
         transferDrag?.dispose();
         overlays.dispose();
+        state.thumbnailService?.dispose();
+        state.thumbnailService = null;
         void controller?.disposeWatches();
         for (const cleanup of [...state.mountCleanups]) {
             cleanup();

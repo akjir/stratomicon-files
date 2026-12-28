@@ -25,6 +25,7 @@ import {
     resetPaneRuntimeState, resolveCurrentFocusPath, resolvePaneViewMode, resolveReturnFocusPath,
     restoreNavigationAndSelection, snapshotNavigationAndSelection, trimPaneRuntimeCaches,
 } from "./file_browser_state.js";
+import { createExplorerThumbnailService } from "./file_browser_thumbnails.js";
 import {
     canGoBack, canGoForward, goBack, goForward, navigateLocation, resetWindowNavigation,
 } from "./file_browser_workspace.js";
@@ -96,6 +97,12 @@ export function createFileExplorerController(options) {
             void log.warn(eventName, { reason: formatPluginError(error) }).catch(() => {});
         }
     };
+    state.thumbnailService = createExplorerThumbnailService({
+        context,
+        globalObject,
+        lifecycleSignal,
+        logWarning,
+    });
 
     const syncShellHeader = () => {
         if (lifecycleSignal.aborted || !state.windowMounted) {
@@ -174,7 +181,7 @@ export function createFileExplorerController(options) {
 
     const {
         cancelPaneSearchJob, disposeWatches, handleFsChangedEvent, rebuildAllRows,
-        refreshAllPanes, refreshInspectorApps, refreshPane, refreshPlaces,
+        refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane, refreshPlaces,
         schedulePaneSearch, scheduleRefresh,
     } = loader;
     const fileOps = createFileOperations({
@@ -198,8 +205,8 @@ export function createFileExplorerController(options) {
         isActiveOwner, lifecycleSignal, markSessionStateDirty: () => scheduleSessionPersist(runtime),
         navigateHistory, navigatePane, notifyStatus, overlays,
         persistOption: runtime.persistOption, rebuildAllRows, refreshAllPanes, refreshInspectorApps,
-        refreshPane, refreshPlaces, renderPaneOnly, resolveViewMode, schedulePaneSearch, shell, state,
-        syncAllViews, syncSelectionView,
+        refreshInspectorPreview, refreshPane, refreshPlaces, renderPaneOnly, resolveViewMode, schedulePaneSearch,
+        shell, state, syncAllViews, syncSelectionView,
     });
 
     return {
@@ -263,6 +270,7 @@ function applyResetForVaultChange(state, loader, clearSelection, resetTypeahead,
     state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
     state.undoStack.length = 0;
     state.redoStack.length = 0;
+    state.thumbnailService?.clearCache();
     if (clearPlaces) {
         state.places = [];
     }
@@ -557,6 +565,7 @@ function trimExplorerMemory(runtime, documentObject) {
     const paneState = state.pane;
     const hadAppsCache = paneState.openWithApps.length > 0 || paneState.openWithAppsPath !== null;
     const hadExpandedCache = paneState.expandedChildren.size > 0;
+    state.thumbnailService?.trimMemory();
     trimPaneRuntimeCaches(paneState, state.navigation, visibleWindow);
     const clearedInactiveCache =
         (hadExpandedCache && paneState.expandedChildren.size === 0) ||

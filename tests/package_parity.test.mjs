@@ -49,6 +49,8 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_shortcuts.js",
     "ui/file_browser_sort.js",
     "ui/file_browser_state.js",
+    "ui/file_browser_thumbnail_bindings.js",
+    "ui/file_browser_thumbnails.js",
     "ui/file_browser_transfer.js",
     "ui/file_browser_transfer_drag.js",
     "ui/file_browser_ui_helpers.js",

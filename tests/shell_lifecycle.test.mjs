@@ -3047,3 +3047,192 @@ test("unified Shell clipboard dims cut items across sibling and newly opened win
 
     handle.dispose();
 });
+
+test("central thumbnails and Tier B previews work across List, Grid, Right Inspector, Quick Preview xl, Ctrl+R retry, vault switch, and trimPluginMemory", async () => {
+    const requestedThumbs = [];
+    const previewCalls = [];
+    const releasedUrls = [];
+    let failFirstPdf = true;
+    let blobSeq = 0;
+
+    const harness = createMockPluginContext({
+        files: [
+            {
+                documentId: null,
+                fileName: "photo.png",
+                isNom: false,
+                mimeType: "image/png",
+                modifiedAtMs: 1796551000000,
+                relativePath: "photo.png",
+                sizeBytes: 2048,
+            },
+            {
+                documentId: null,
+                fileName: "report.pdf",
+                isNom: false,
+                mimeType: "application/pdf",
+                modifiedAtMs: 1796551000000,
+                relativePath: "report.pdf",
+                sizeBytes: 4096,
+            },
+            {
+                documentId: "ent-1",
+                fileName: "notes.nom",
+                isNom: true,
+                mimeType: "text/plain",
+                modifiedAtMs: 1796551000000,
+                relativePath: "notes.nom",
+                sizeBytes: 512,
+            },
+        ],
+        folders: [],
+        previews: {
+            async inspect({ target }) {
+                previewCalls.push(target);
+                if (target.relativePath === "photo.png") {
+                    return {
+                        animated: false,
+                        coverRelativePath: null,
+                        excerptLines: [],
+                        fileName: "photo.png",
+                        height: 600,
+                        kind: "image",
+                        metadata: [{ key: "dimensions", label: "Dimensions", value: "800 × 600" }],
+                        mimeType: "image/png",
+                        sizeBytes: 2048,
+                        thumbnailSupported: true,
+                        title: "photo",
+                        width: 800,
+                    };
+                }
+                return {
+                    animated: false,
+                    coverRelativePath: "photo.png",
+                    excerptLines: ["Hello from notes"],
+                    fileName: "notes.nom",
+                    height: null,
+                    kind: "document",
+                    metadata: [{ key: "blocks", label: "Blocks", value: "2" }],
+                    mimeType: "text/plain",
+                    sizeBytes: 512,
+                    thumbnailSupported: false,
+                    title: "Notes",
+                    width: null,
+                };
+            },
+        },
+        thumbnails: {
+            async request(options) {
+                requestedThumbs.push({
+                    preserveAnimation: Boolean(options.preserveAnimation),
+                    relativePath: options.target.relativePath,
+                    size: options.size,
+                });
+                if (options.target.relativePath === "report.pdf" && failFirstPdf) {
+                    const err = new Error("PDF thumbnailer timeout");
+                    err.code = "thumbnail_timeout";
+                    throw err;
+                }
+                blobSeq += 1;
+                const url = `blob:lifecycle-thumb-${blobSeq}`;
+                return {
+                    animated: false,
+                    cacheHit: false,
+                    contentType: "image/png",
+                    etag: `"${blobSeq}"`,
+                    height: 128,
+                    providerId: "os:linux:glycin",
+                    release() {
+                        releasedUrls.push(url);
+                    },
+                    sourceHeight: 600,
+                    sourceWidth: 800,
+                    status: "ready",
+                    url,
+                    width: 192,
+                };
+            },
+        },
+    });
+
+    const handle = await activate(harness.context);
+    const { windowId } = harness.mountWindow();
+    await flushMicrotasks(20);
+
+    // 1. List view loads sm thumbnail for photo.png and surfaces timeout error on report.pdf.
+    const photoRow = getPane(harness, windowId).querySelector('[data-sf-entry-path="photo.png"]');
+    const photoRowImg = photoRow?.querySelector(".sf-row-thumb-img");
+    assert.equal(photoRowImg?.tagName, "IMG");
+    assert.ok(photoRowImg?.src.startsWith("blob:lifecycle-thumb-"));
+    const pdfRow = getPane(harness, windowId).querySelector('[data-sf-entry-path="report.pdf"]');
+    assert.equal(pdfRow?.querySelector(".sf-row-thumb-slot")?.getAttribute("data-sf-thumb-error-code"), "thumbnail_timeout");
+
+    // 2. Select photo.png -> Right drawer Inspector loads lg thumbnail and Tier B dimensions chip.
+    photoRow.click();
+    await flushMicrotasks(20);
+    const rightDrawer = harness.getDrawerHost("right", windowId);
+    const inspectorImg = rightDrawer.querySelector(".sf-inspector-thumb-img");
+    assert.equal(inspectorImg?.tagName, "IMG");
+    assert.ok(inspectorImg?.src.startsWith("blob:lifecycle-thumb-"));
+    assert.ok(rightDrawer.querySelector('[data-sf-preview-chip="dimensions"]')?.textContent.includes("800 × 600"));
+    assert.ok(requestedThumbs.some((req) => req.relativePath === "photo.png" && req.size === "lg" && req.preserveAnimation));
+
+    // 3. Space opens Quick Preview modal requesting xl thumbnail and cleans up on Escape.
+    harness.context.documentObject.dispatchEvent({ bubbles: true, key: " ", type: "keydown" });
+    await flushMicrotasks(20);
+    assert.ok(requestedThumbs.some((req) => req.relativePath === "photo.png" && req.size === "xl" && req.preserveAnimation));
+    const quickPreviewStage = harness.context.documentObject.body.querySelector(".sf-inspector-stage-quick-preview");
+    assert.ok(quickPreviewStage?.querySelector(".sf-inspector-thumb-img"));
+    harness.context.documentObject.dispatchEvent({ bubbles: true, key: "Escape", type: "keydown" });
+    await flushMicrotasks(10);
+
+    // 4. Switch to Grid view and verify Ctrl+R clears cached PDF error and retries successfully.
+    harness.getDrawerHost("left", windowId).querySelector('[data-sf-footer-view-mode="true"]').click();
+    await flushMicrotasks(20);
+    const pdfTileBefore = getPane(harness, windowId).querySelector('[data-sf-entry-path="report.pdf"]');
+    assert.ok(pdfTileBefore?.querySelector('[data-sf-thumb-error-badge="thumbnail_timeout"]'));
+
+    failFirstPdf = false;
+    harness.context.documentObject.dispatchEvent({ bubbles: true, ctrlKey: true, key: "r", type: "keydown" });
+    await flushMicrotasks(20);
+    const pdfTileAfter = getPane(harness, windowId).querySelector('[data-sf-entry-path="report.pdf"]');
+    assert.equal(pdfTileAfter?.querySelector("[data-sf-thumb-error-badge]") === null, true);
+    assert.ok(pdfTileAfter?.querySelector(".sf-grid-thumb-img")?.src.startsWith("blob:lifecycle-thumb-"));
+
+    // 5. trimPluginMemory() detaches thumbnails and revokes blob URLs; returning visible restores them.
+    const releasedBeforeTrim = releasedUrls.length;
+    handle.trimMemory();
+    assert.ok(releasedUrls.length > releasedBeforeTrim, "trimMemory must revoke active thumbnail blob URLs");
+    assert.equal(
+        getPane(harness, windowId)
+            .querySelector('[data-sf-entry-path="photo.png"]')
+            ?.querySelector(".sf-grid-thumb-img")?.hidden,
+        true
+    );
+
+    harness.context.documentObject.visibilityState = "visible";
+    harness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks(20);
+    assert.equal(
+        getPane(harness, windowId)
+            .querySelector('[data-sf-entry-path="photo.png"]')
+            ?.querySelector(".sf-grid-thumb-img")?.hidden,
+        false,
+        "returning to visible must restore trimmed thumbnails"
+    );
+
+    // 6. Vault switch clears cached previews and revokes previous vault thumbnails.
+    const previewCountBeforeSwitch = previewCalls.length;
+    harness.setVaultContext({ vaultEpoch: 2, vaultPath: "/home/stefan/OtherVault" });
+    harness.emitEvent("core:vault:opened", { vaultEpoch: 2, vaultPath: "/home/stefan/OtherVault" });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    await flushMicrotasks(20);
+    const nextPhotoTile = getPane(harness, windowId).querySelector('[data-sf-entry-path="photo.png"]');
+    assert.ok(nextPhotoTile, "vault switch refresh must repopulate photo.png");
+    nextPhotoTile.click();
+    await flushMicrotasks(20);
+    assert.ok(previewCalls.length > previewCountBeforeSwitch, "vault switch must flush preview cache");
+
+    handle.dispose();
+    assert.equal(releasedUrls.length, blobSeq, "dispose must revoke every allocated thumbnail blob URL");
+});

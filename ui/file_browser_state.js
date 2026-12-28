@@ -158,6 +158,7 @@ export function createInitialExplorerState(ui, windowId = null) {
         statusMessageTimerId: null,
         statusNode: null,
         statusUndoHandler: null,
+        thumbnailService: null,
         trimMemoryTimerId: null,
         ui,
         undoStack: [],
@@ -181,6 +182,10 @@ export function createPaneRuntimeState(ui) {
         entries: [],
         expandedChildren: new Map(),
         fsRefreshTimerId: null,
+        inspectorPreview: null,
+        inspectorPreviewEpoch: 0,
+        inspectorPreviewKey: null,
+        inspectorPreviewPath: null,
         openWithApps: [],
         openWithAppsEpoch: 0,
         openWithAppsPath: null,
@@ -317,6 +322,7 @@ export function resetPaneRuntimeState(paneState, clearSelection) {
     clearPaneTimers(paneState);
     paneState.refreshEpoch += 1;
     paneState.openWithAppsEpoch += 1;
+    paneState.inspectorPreviewEpoch += 1;
     paneState.editingAddress = false;
     paneState.entries = [];
     paneState.visibleRows = [];
@@ -324,6 +330,9 @@ export function resetPaneRuntimeState(paneState, clearSelection) {
     paneState.visibleEntryByPath.clear();
     paneState.visibleRowsIndexSource = paneState.visibleRows;
     paneState.expandedChildren.clear();
+    paneState.inspectorPreview = null;
+    paneState.inspectorPreviewKey = null;
+    paneState.inspectorPreviewPath = null;
     paneState.openWithApps = [];
     paneState.openWithAppsPath = null;
     paneState.pendingFocusPath = null;
@@ -439,9 +448,10 @@ export function trimPaneRuntimeCaches(paneState, navigation, isActiveWindow) {
     resetAddressCompletionState(paneState);
     if (!isActiveWindow) {
         const hadAppsCache = clearOpenWithAppsCache(paneState);
+        const hadPreviewCache = clearInspectorPreviewCache(paneState);
         const hadExpandedCache = paneState.expandedChildren.size > 0;
         paneState.expandedChildren.clear();
-        return cleared || hadAppsCache || hadExpandedCache;
+        return cleared || hadAppsCache || hadPreviewCache || hadExpandedCache;
     }
     const expandedDirs = getExplorerViewState(navigation).expandedDirs;
     for (const dirPath of paneState.expandedChildren.keys()) {
@@ -455,6 +465,13 @@ export function trimPaneRuntimeCaches(paneState, navigation, isActiveWindow) {
         (paneState.openWithAppsPath !== null &&
             !paneState.selection.selectedIds.has(paneState.openWithAppsPath));
     if (selectionMismatch && clearOpenWithAppsCache(paneState)) {
+        cleared = true;
+    }
+    const previewMismatch =
+        paneState.selection.selectedIds.size !== 1 ||
+        (paneState.inspectorPreviewPath !== null &&
+            !paneState.selection.selectedIds.has(paneState.inspectorPreviewPath));
+    if (previewMismatch && clearInspectorPreviewCache(paneState)) {
         cleared = true;
     }
     return cleared;
@@ -490,6 +507,23 @@ export function usesStratomiconFileHandling(entry, state, shell = null) {
         return false;
     }
     return resolveVaultRelativePathFromSystemPath(entry.path, state.activeVaultPath) !== null;
+}
+
+/**
+ * Clears cached Tier B inspector preview data on `paneState`, bumping its async epoch.
+ * @param {PaneRuntimeState} paneState Mutable pane runtime state.
+ * @returns {boolean}
+ */
+function clearInspectorPreviewCache(paneState) {
+    const hadPreview =
+        paneState.inspectorPreview !== null ||
+        paneState.inspectorPreviewPath !== null ||
+        paneState.inspectorPreviewKey !== null;
+    paneState.inspectorPreviewEpoch += 1;
+    paneState.inspectorPreview = null;
+    paneState.inspectorPreviewPath = null;
+    paneState.inspectorPreviewKey = null;
+    return hadPreview;
 }
 
 /**
@@ -566,6 +600,10 @@ function isVisibleRowIndexCurrent(paneState) {
  *   entries: Array<import("./fs_adapter.js").ExplorerEntry>,
  *   expandedChildren: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>,
  *   fsRefreshTimerId: ReturnType<typeof setTimeout> | null,
+ *   inspectorPreview: FilePreview | null,
+ *   inspectorPreviewEpoch: number,
+ *   inspectorPreviewKey: string | null,
+ *   inspectorPreviewPath: string | null,
  *   openWithApps: Array<SystemAppInfo>,
  *   openWithAppsEpoch: number,
  *   openWithAppsPath: string | null,
@@ -624,6 +662,7 @@ function isVisibleRowIndexCurrent(paneState) {
  *   statusMessageTimerId: ReturnType<typeof setTimeout> | null,
  *   statusNode: HTMLElement | null,
  *   statusUndoHandler: (() => void) | null,
+ *   thumbnailService: import("./file_browser_thumbnails.js").ExplorerThumbnailService | null,
  *   trimMemoryTimerId: ReturnType<typeof setTimeout> | null,
  *   ui: Readonly<StratomiconUiApi>,
  *   undoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,

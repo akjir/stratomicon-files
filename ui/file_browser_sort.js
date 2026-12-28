@@ -25,9 +25,17 @@ const CODE_EXTENSIONS = Object.freeze(
         "kt", "mjs", "py", "qml", "rs", "sh", "sql", "toml", "ts", "tsx", "xml", "yaml", "yml",
     ])
 );
-const DOCUMENT_EXTENSIONS = Object.freeze(new Set(["csv", "doc", "docx", "md", "odt", "rtf", "txt"]));
+const DOCUMENT_EXTENSIONS = Object.freeze(
+    new Set([
+        "csv", "doc", "docx", "epub", "md", "odp", "ods", "odt", "ppt", "pptx", "rtf", "txt",
+        "xls", "xlsx",
+    ])
+);
 const IMAGE_EXTENSIONS = Object.freeze(
-    new Set(["avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "svg", "webp"])
+    new Set([
+        "avif", "bmp", "gif", "heic", "heif", "ico", "jpeg", "jpg", "jxl", "kra", "png", "psd",
+        "svg", "tif", "tiff", "webp", "xcf",
+    ])
 );
 const INTERNAL_SORT_DIRECTIONS = new Set(["asc", "desc"]);
 const INTERNAL_SORT_FIELDS = new Set(["name", "kind", "newest", "oldest", "size"]);
@@ -35,7 +43,9 @@ const MAX_HIGHLIGHT_RANGES_PER_TOKEN = 256;
 const MAX_HIGHLIGHT_SPANS = 64;
 const MAX_QUERY_LENGTH = 160;
 const NATURAL_NAME_COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
-const VIDEO_EXTENSIONS = Object.freeze(new Set(["avi", "mkv", "mov", "mp4", "webm"]));
+const VIDEO_EXTENSIONS = Object.freeze(
+    new Set(["3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ogv", "webm", "wmv"])
+);
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 const WINDOWS_SYSTEM_ROOT_PATTERN = /^[A-Za-z]:[\\/]/;
 

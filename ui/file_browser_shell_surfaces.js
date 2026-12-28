@@ -12,7 +12,7 @@ import {
     renderLeftFooterState, renderLeftSidebar, renderSettingsState,
 } from "./file_browser_chrome_view.js";
 import { resolveClipboardCapabilities } from "./file_browser_clipboard.js";
-import { renderDetailsInspector } from "./file_browser_inspector_view.js";
+import { disposeInspectorThumbnails, renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { bindPaneInteractions } from "./file_browser_interactions.js";
 import {
     computeSelectionByteSummary, formatFileSize, getExplorerViewState, normalizeConfigOptions,
@@ -379,8 +379,10 @@ export function renderChromeViews(documentObject, state) {
         renderDetailsInspector(documentObject, ui, state.rightInspectorRefs.body, {
             capabilities: state.capabilities,
             openWithApps: resolveMatchedOpenWithApps(paneState, selected),
+            preview: resolveMatchedInspectorPreview(paneState, selected),
             selectedAppId: paneState.selectedOpenWithAppId,
             selectedEntries: selected,
+            thumbnailService: state.thumbnailService ?? null,
             useFileHandling: selected.length === 1 && usesStratomiconFileHandling(selected[0], state),
         });
     }
@@ -414,6 +416,7 @@ export function renderMountedPane(documentObject, state, controller, globalObjec
         selectedIds: paneState.selection.selectedIds,
         sortBy: state.config.sortBy,
         sortDirection: state.config.sortDirection,
+        thumbnailService: state.thumbnailService ?? null,
         truncated: paneState.truncated,
         viewMode: resolvePaneViewMode(state),
         visibleRows: paneState.visibleRows,
@@ -813,6 +816,7 @@ function mountRightInspectorSurface(container, documentObject, state, controller
     onMounted();
     return trackMountCleanup(state, () => {
         viewController.abort();
+        disposeInspectorThumbnails(refs.body);
         if (state.rightInspectorRefs === refs) {
             state.rightInspectorRefs = null;
         }
@@ -964,6 +968,19 @@ function renderStatusBar(state) {
         refs.statusFeedback.removeAttribute("data-sf-tone");
     }
     refs.statusUndoButton.hidden = typeof state.statusUndoHandler !== "function";
+}
+
+/**
+ * Returns `paneState.inspectorPreview` strictly when it matches the single currently selected entry path.
+ * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Pane state.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
+ * @returns {FilePreview | null}
+ */
+function resolveMatchedInspectorPreview(paneState, selectedEntries) {
+    if (selectedEntries.length !== 1 || paneState.inspectorPreviewPath !== selectedEntries[0].path) {
+        return null;
+    }
+    return paneState.inspectorPreview;
 }
 
 /**

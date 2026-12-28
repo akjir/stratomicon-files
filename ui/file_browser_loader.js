@@ -14,6 +14,7 @@ import {
 import { isPathCompatibleWithMode } from "./file_browser_navigation_helpers.js";
 import { scrollPaneCursorIntoView } from "./file_browser_pane_view.js";
 import { findVisibleEntry, indexVisibleRows } from "./file_browser_state.js";
+import { isPreviewInspectableEntry } from "./file_browser_thumbnails.js";
 
 const FS_EVENT_DEBOUNCE_MS = 50;
 const MAX_SUBTREE_CONCURRENCY = 6;
@@ -61,6 +62,7 @@ export function createPaneLoader(deps) {
         syncDirectoryWatchForPane(runtime, location, expectedEpoch);
     const refreshPlaces = () => refreshPlacesList(runtime);
     const refreshInspectorApps = () => refreshPaneInspectorApps(runtime);
+    const refreshInspectorPreview = () => refreshPaneInspectorPreview(runtime);
     const rebuildVisibleRows = () => rebuildPaneVisibleRows(runtime);
 
     /**
@@ -76,6 +78,7 @@ export function createPaneLoader(deps) {
         clearPaneSearchTimer(paneState);
         const epoch = paneState.refreshEpoch + 1;
         paneState.refreshEpoch = epoch;
+        state.thumbnailService?.clearErrorCache();
         const viewState = getExplorerViewState(navigation);
         const isSearch = navigation.location.kind === "directory" && viewState.searchQuery.trim().length > 0;
         const searchJobId = isSearch ? `sf-search-${state.windowId ?? "main"}-${epoch}` : null;
@@ -100,14 +103,15 @@ export function createPaneLoader(deps) {
             if (focusedTarget !== null) {
                 scrollPaneCursorIntoView(paneState.refs, focusedTarget);
             }
-            const [appsChanged] = await Promise.all([
+            const [appsChanged, previewChanged] = await Promise.all([
                 refreshInspectorApps(),
+                refreshInspectorPreview(),
                 syncDirectoryWatch(navigation.location, epoch),
             ]);
             if (isPaneStale(epoch)) {
                 return "aborted";
             }
-            if (appsChanged) {
+            if (appsChanged || previewChanged) {
                 syncSelectionView();
             }
             return "ok";
@@ -198,6 +202,7 @@ export function createPaneLoader(deps) {
         const paneState = state.pane;
         paneState.refreshEpoch += 1;
         paneState.openWithAppsEpoch += 1;
+        paneState.inspectorPreviewEpoch += 1;
         if (paneState.watchId !== null) {
             const watchId = paneState.watchId;
             paneState.watchId = null;
@@ -214,6 +219,7 @@ export function createPaneLoader(deps) {
         rebuildVisibleRows,
         refreshAllPanes,
         refreshInspectorApps,
+        refreshInspectorPreview,
         refreshPane,
         refreshPlaces,
         schedulePaneSearch,
@@ -608,6 +614,61 @@ async function refreshPaneInspectorApps(runtime) {
 }
 
 /**
+ * Loads Tier B `context.previews.inspect` metadata/excerpts for the single selected entry.
+ * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
+ * @returns {Promise<boolean>}
+ */
+async function refreshPaneInspectorPreview(runtime) {
+    const { getSelected, lifecycleSignal, state } = runtime;
+    const paneState = state.pane;
+    const thumbnailService = state.thumbnailService;
+    const selected = getSelected();
+    if (
+        !thumbnailService?.hasPreviews ||
+        selected.length !== 1 ||
+        !isPreviewInspectableEntry(selected[0], state.capabilities.mode)
+    ) {
+        const hadPreview =
+            paneState.inspectorPreview !== null ||
+            paneState.inspectorPreviewPath !== null ||
+            paneState.inspectorPreviewKey !== null;
+        paneState.inspectorPreviewEpoch += 1;
+        paneState.inspectorPreview = null;
+        paneState.inspectorPreviewPath = null;
+        paneState.inspectorPreviewKey = null;
+        return hadPreview;
+    }
+    const entry = selected[0];
+    const previewKey = `${state.capabilities.mode}|${entry.path}|${entry.sizeBytes}|${entry.modifiedAtMs ?? "na"}`;
+    if (paneState.inspectorPreviewKey === previewKey && paneState.inspectorPreview !== null) {
+        return false;
+    }
+    const previousPreview = paneState.inspectorPreview;
+    const previousKey = paneState.inspectorPreviewKey;
+    const epoch = paneState.inspectorPreviewEpoch + 1;
+    paneState.inspectorPreviewEpoch = epoch;
+    paneState.inspectorPreview = null;
+    paneState.inspectorPreviewKey = null;
+    paneState.inspectorPreviewPath = null;
+    const loadedPreview = await thumbnailService.inspectEntryPreview(entry, state.capabilities.mode, {
+        signal: lifecycleSignal,
+    });
+    const currentSelected = getSelected();
+    if (
+        lifecycleSignal.aborted ||
+        paneState.inspectorPreviewEpoch !== epoch ||
+        currentSelected.length !== 1 ||
+        currentSelected[0].path !== entry.path
+    ) {
+        return false;
+    }
+    paneState.inspectorPreview = loadedPreview;
+    paneState.inspectorPreviewKey = previewKey;
+    paneState.inspectorPreviewPath = entry.path;
+    return previousKey !== previewKey || previousPreview !== loadedPreview;
+}
+
+/**
  * Refreshes sidebar places guarded by `state.placesEpoch`.
  * @param {PaneLoaderRuntime} runtime Shared loader runtime context.
  */
@@ -721,6 +782,7 @@ async function syncDirectoryWatchForPane(runtime, location, expectedEpoch) {
  *   rebuildVisibleRows: () => void,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshInspectorApps: () => Promise<boolean>,
+ *   refreshInspectorPreview: () => Promise<boolean>,
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
  *   refreshPlaces: () => Promise<void>,
  *   schedulePaneSearch: () => void,

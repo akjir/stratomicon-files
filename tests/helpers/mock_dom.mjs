@@ -190,9 +190,31 @@ export class MockElement extends MockNode {
         this.scrollHeight = 400;
         this.clientWidth = 0;
         this.clientHeight = 400;
+        this.alt = "";
+        this.decoding = "auto";
+        this.draggable = true;
         this.selectionStart = 0;
         this.selectionEnd = 0;
         this._rect = { bottom: 40, height: 40, left: 0, right: 200, top: 0, width: 200 };
+    }
+
+    get isConnected() {
+        let current = this;
+        while (current) {
+            if (current === this.ownerDocument?.documentElement) {
+                return true;
+            }
+            current = current.parentNode;
+        }
+        return false;
+    }
+
+    get src() {
+        return this.attributes.get("src") ?? "";
+    }
+
+    set src(nextValue) {
+        this.attributes.set("src", String(nextValue ?? ""));
     }
 
     get className() {
@@ -1817,6 +1839,7 @@ export function createMockPluginContext(options = {}) {
             },
         },
         removeEventListener: documentObject.removeEventListener.bind(documentObject),
+        ...(options.globalObject ?? {}),
     };
 
     function emitEvent(eventName, payload) {
@@ -1843,8 +1866,14 @@ export function createMockPluginContext(options = {}) {
     if (options.signal) {
         contextObject.signal = options.signal;
     }
+    if (options.previews) {
+        contextObject.previews = options.previews;
+    }
     if (options.systemFs) {
         contextObject.systemFs = options.systemFs;
+    }
+    if (options.thumbnails) {
+        contextObject.thumbnails = options.thumbnails;
     }
     if (options.state) {
         contextObject.state = options.state;

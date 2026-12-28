@@ -139,6 +139,22 @@ interface SystemFsCapabilities {
 - `context.transport.kind === "plugin-bridge/1"` delivers Core reactive events over the bridge (`canWatch: true`), while `revealFileInExplorer` is omitted in the external bridge (`canReveal` is gated strictly on `typeof transport?.revealFileInExplorer === "function"`).
 - Reactive Core events include `core:file:*`, `core:folder:*`, `core:entity:*`, `core:document:*`, `core:fs:changed`, `core:index:rebuilt`, `core:vault:opened`, `core:vault:closed`, `core:config:changed`, `core:plugins:changed`, and `core:resync`.
 
+### 3.4 Central Thumbnails (`context.thumbnails`) and Tier B Previews (`context.previews`)
+
+Stratomicon provides a host-mediated central thumbnail and non-visual preview pipeline (`plugin-bridge/1` RPCs `thumbnails.request` and `previews.inspect`; zero additional manifest permissions beyond `file:read` for vault targets and approved `system_fs:read` for desktop targets):
+
+- **`context.thumbnails.request({ target, size, preserveAnimation?, signal?, cacheBustToken? })` and `context.thumbnails.trimMemory()`:**
+  - `target`: `{ kind: "vault", relativePath }` or `{ kind: "system", path }`.
+  - `size`: `"sm"` (`64px`), `"md"` (`256px`), `"lg"` (`512px`), or `"xl"` (`1024px`).
+  - `preserveAnimation`: Requests bounded native animated raster passthrough (`GIF`/`WebP`/`APNG`, `<= 8 MiB`) when `true`; `false` renders a static first frame.
+  - `cacheBustToken`: Optional finite number or bounded string forwarded across both direct and sandboxed `plugin-bridge/1` requests.
+  - `trimMemory()`: Per-context host helper that trims active managed `bindImage` handles for the calling plugin without affecting sibling plugins; called defensively alongside `ui/file_browser_thumbnails.js` cache/scope trimming.
+  - Returns `{ status: "ready", url, width, height, sourceWidth, sourceHeight, contentType, animated, cacheHit, etag, providerId, release() }` (sandbox materializes a local `blob:` or `data:` URL; caller MUST invoke `release()` to revoke `blob:` URLs) or `{ status: "unsupported", animated, mimeType }`.
+  - Operational errors reject with a structured `error.code` (`thumbnail_timeout`, `thumbnail_os_backend_failed`, `thumbnail_not_found`, `thumbnail_permission_denied`, `thumbnail_invalid_path`, `thumbnail_file_too_large`, etc.); teardown errors (`aborted`, `plugin_unloaded`) stay non-diagnostic. Plugins MUST NOT silently fall back to reading raw file bytes.
+- **`context.previews.inspect({ target })`:**
+  - Returns `FilePreview`: `{ animated, coverRelativePath, excerptLines, fileName, height, kind, metadata: [{ key, label, value }], mimeType, sizeBytes, thumbnailSupported, title, width }`, where `kind` is `"archive" | "audio" | "binary" | "document" | "folder" | "image" | "pdf" | "text" | "video"` and `excerptLines` carries up to `16` text/document lines or up to `20` sorted sample names for `archive`/`folder` previews.
+  - `ui/file_browser_thumbnails.js` coordinates bounded concurrency (`max 4`, high priority for Inspector/Quick Preview), singleflight deduplication, ref-counted LRU caching (`96` thumbnails, `64` previews) with `result.release()` revocation, shared post-mount `IntersectionObserver` scheduling, error-cache invalidation on refresh, and memory trimming on `trimMemory()` / hidden visibility.
+
 ## 4. Tile App Shell APIs (`STRAT-PLUGIN 0.4.0`)
 
 ### 4.1 Window, Settings, and Command Registrations (`context.shell`)

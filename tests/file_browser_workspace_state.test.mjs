@@ -1755,3 +1755,237 @@ test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges
         { sourcePaths: ["/home/stefan/Downloads/os-file.txt"], targetDir: "/home/stefan/Vault/archive" },
     ]);
 });
+
+test("real Stratomicon Tile Shell IframeSandbox delivers plugin-bridge/1 central thumbnails and Tier B previews end-to-end", async (t) => {
+    const shellHostPath = path.join(STRATOMICON_REPO_ROOT, "frontend", "shell", "host.js");
+    const mockDomPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "mock_dom.mjs");
+    const shellHarnessPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "shell_harness.mjs");
+    const sandboxBridgePath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "sandbox_bridge.mjs");
+    if (
+        !fs.existsSync(shellHostPath) ||
+        !fs.existsSync(mockDomPath) ||
+        !fs.existsSync(shellHarnessPath) ||
+        !fs.existsSync(sandboxBridgePath)
+    ) {
+        t.skip("Sibling Stratomicon Tile Shell sandbox test harness is not present.");
+        return;
+    }
+
+    const [
+        { createShellHost },
+        { createMockDocumentFromIndexHtml },
+        { createSkeletonTransport },
+        { createSandboxTestHarness, settleSandboxMessages },
+    ] = await Promise.all([
+        import(pathToFileURL(shellHostPath).href),
+        import(pathToFileURL(mockDomPath).href),
+        import(pathToFileURL(shellHarnessPath).href),
+        import(pathToFileURL(sandboxBridgePath).href),
+    ]);
+    const pluginModule = await import("../ui/stratomicon-files.js");
+    const PNG_1X1_BASE64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8l8AAAAASUVORK5CYII=";
+    const documentObject = createMockDocumentFromIndexHtml();
+    const stageElement = documentObject.getElementById("tile-stage");
+    if (stageElement) {
+        stageElement.clientWidth = 1156;
+        stageElement.clientHeight = 762;
+        attachRect(stageElement, makeRect(44, 38, 1156, 762));
+    }
+
+    const sandbox = createSandboxTestHarness({
+        baseGlobal: {
+            addEventListener: documentObject.addEventListener.bind(documentObject),
+            innerHeight: 900,
+            innerWidth: 1400,
+            localStorage: new Map(),
+            navigator: { clipboard: { writeText: async () => {} } },
+            removeEventListener: documentObject.removeEventListener.bind(documentObject),
+        },
+        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        testContext: t,
+    });
+
+    const thumbnailRpcCalls = [];
+    const previewRpcCalls = [];
+    const baseTransport = createSkeletonTransport({
+        async getConfigSection() {
+            return {};
+        },
+        async listFolders() {
+            return ["assets"];
+        },
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    approvedHostPermissions: [],
+                    enabled: true,
+                    id: PLUGIN_ID,
+                    name: "Files",
+                    origin: "external",
+                    packageSha256: "test-sha-files-thumbs",
+                    permissions: [
+                        "config:read",
+                        "config:write",
+                        "file:read",
+                        "file:write",
+                        "system_fs:read",
+                        "system_fs:write",
+                        "system_fs:trash",
+                        "os:launch",
+                    ],
+                    required: false,
+                    riskLevel: "high",
+                    status: "active",
+                    ui: { entry: "ui/stratomicon-files.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            capabilities: [],
+                            default: false,
+                            icon: "folder",
+                            id: WINDOW_SLOT_ID,
+                            minHeight: 260,
+                            minWidth: 360,
+                            order: 35,
+                            placement: "top",
+                            region: "window",
+                            tagName: null,
+                            title: "Files",
+                            windowMode: "multi",
+                        },
+                    ],
+                    version: "0.1.0",
+                    wasmDeclared: false,
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async listVaultFiles() {
+            return [
+                {
+                    documentId: null,
+                    fileName: "hero.png",
+                    isNom: false,
+                    mimeType: "image/png",
+                    modifiedAtMs: 1796551000000,
+                    relativePath: "hero.png",
+                    sizeBytes: 2048,
+                },
+            ];
+        },
+        async openVault(rawPath) {
+            return {
+                entities: [],
+                files: [
+                    {
+                        documentId: null,
+                        fileName: "hero.png",
+                        isNom: false,
+                        mimeType: "image/png",
+                        modifiedAtMs: 1796551000000,
+                        relativePath: "hero.png",
+                        sizeBytes: 2048,
+                    },
+                ],
+                folders: ["assets"],
+                stats: { blockCount: 0, brokenLinkCount: 0, entityCount: 0, entityCountsByDirective: {}, linkCount: 0 },
+                vaultPath: rawPath ?? "/tmp/thumb-vault",
+            };
+        },
+        async pluginGetVaultThumbnail(_callerPluginId, relativePath, size) {
+            thumbnailRpcCalls.push({ relativePath, size });
+            return {
+                animated: false,
+                bytesBase64: PNG_1X1_BASE64,
+                cacheHit: false,
+                contentType: "image/png",
+                etag: '"real-thumb"',
+                height: 64,
+                providerId: "os:linux:glycin",
+                sourceHeight: 480,
+                sourceWidth: 640,
+                status: "ready",
+                width: 64,
+            };
+        },
+        async pluginInspectVaultFilePreview(_callerPluginId, relativePath) {
+            previewRpcCalls.push(relativePath);
+            return {
+                animated: false,
+                coverRelativePath: null,
+                excerptLines: [],
+                fileName: "hero.png",
+                height: 480,
+                kind: "image",
+                metadata: [{ key: "dimensions", label: "Dimensions", value: "640 × 480" }],
+                mimeType: "image/png",
+                sizeBytes: 2048,
+                thumbnailSupported: true,
+                title: "hero",
+                width: 640,
+            };
+        },
+    });
+
+    const waitForCondition = async (predicate, maxRounds = 120) => {
+        for (let round = 0; round < maxRounds; round += 1) {
+            const value = predicate();
+            if (value) {
+                return value;
+            }
+            await settleSandboxMessages(2);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return predicate();
+    };
+
+    const shell = createShellHost({
+        documentObject,
+        fetchPluginAssetText: sandbox.fetchPluginAssetText,
+        globalObject: sandbox.globalObject,
+        importPluginModule: async () => pluginModule,
+        onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
+        sessionStateDebounceMs: 0,
+    });
+    t.after(async () => {
+        shell.dispose();
+        await settleSandboxMessages(8);
+        sandbox.dispose();
+    });
+
+    await shell.bootstrap(baseTransport);
+    await settleSandboxMessages(10);
+
+    const spawned = shell.workspaceStore.spawnWindow(WINDOW_TYPE_ID);
+    assert.ok(spawned);
+    const frame = await waitForCondition(() =>
+        sandbox.frames.find((entry) => entry.initPayload.windowId === spawned.windowId)
+    );
+    assert.ok(frame);
+
+    // 1. List row loads sm thumbnail over plugin-bridge/1 and materializes a real sandbox blob: URL.
+    const rowImg = await waitForCondition(() => {
+        const row = frame.frameDocument.querySelector('[data-sf-entry-path="hero.png"]');
+        const img = row?.querySelector(".sf-row-thumb-img");
+        return img && typeof img.src === "string" && img.src.startsWith("blob:") ? img : null;
+    });
+    assert.ok(rowImg, "real sandbox iframe must load sm row thumbnail over plugin-bridge/1");
+    assert.equal(rowImg.tagName, "IMG");
+    assert.ok(thumbnailRpcCalls.some((call) => call.relativePath === "hero.png" && call.size === "sm"));
+
+    // 2. Selecting hero.png triggers previews.inspect RPC and renders Tier B dimensions in Right drawer.
+    frame.frameDocument.querySelector('[data-sf-entry-path="hero.png"]')?.click();
+    await waitForCondition(() => previewRpcCalls.includes("hero.png"), 120);
+    assert.deepEqual(previewRpcCalls, ["hero.png"]);
+
+    // 3. Disposing the window revokes all real sandbox FrameUrl thumbnail blob: URLs without leaks.
+    assert.ok(frame.createdBlobUrls.length >= 1, "sandbox FrameUrl must materialize at least one blob URL");
+    shell.workspaceStore.closeWindow(spawned.windowId);
+    await waitForCondition(() => frame.revokedBlobUrls.length >= frame.createdBlobUrls.length, 120);
+    assert.equal(
+        frame.revokedBlobUrls.length,
+        frame.createdBlobUrls.length,
+        "sandbox teardown must revoke all thumbnail blob URLs"
+    );
+});

@@ -15,6 +15,10 @@ import {
     formatFolderItemCount,
     splitHighlightSegments,
 } from "./file_browser_model.js";
+import {
+    formatThumbnailErrorSummary,
+    isThumbnailEligibleEntry,
+} from "./file_browser_thumbnails.js";
 import { EMPTY_STRING_SET } from "./file_browser_ui_helpers.js";
 import {
     computeGridColumnCount,
@@ -47,6 +51,8 @@ export function disposePaneVirtualizer(host) {
     }
     existing.virtualizer?.dispose();
     existing.virtualizer = null;
+    existing.thumbnailScope?.dispose();
+    existing.thumbnailScope = null;
     PANE_CONTENT_INDEX.delete(host);
 }
 
@@ -268,11 +274,16 @@ function buildEntryFlags(documentObject, uiDom, entry, className = "sf-entry-fla
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
  * @returns {HTMLElement}
  */
-function buildGridTile(documentObject, uiDom, row, model, nowMs) {
+function buildGridTile(documentObject, uiDom, row, model, nowMs, thumbnailScope) {
     const { entry } = row;
     const tile = buildItemElement(documentObject, uiDom, "sf-grid-tile", entry, model);
     const thumb = uiDom.createElement(documentObject, "div", { className: "sf-grid-thumb" });
-    thumb.appendChild(createPreviewPlaceholderSvg(documentObject, uiDom, entry, "tile"));
+    const placeholder = uiDom.createElement(documentObject, "div", {
+        children: createPreviewPlaceholderSvg(documentObject, uiDom, entry, "tile"),
+        className: "sf-grid-thumb-placeholder",
+    });
+    thumb.appendChild(placeholder);
+    bindGridTileThumbnail(documentObject, thumb, placeholder, entry, model, thumbnailScope);
     const nameElement = uiDom.createElement(documentObject, "div", { className: "sf-grid-name", title: entry.name });
     appendHighlightedText(documentObject, uiDom, nameElement, entry.name, model.searchQuery);
     tile.append(thumb, nameElement);
@@ -353,7 +364,7 @@ function buildListColumnHeader(documentObject, uiDom, model) {
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
  * @returns {HTMLElement}
  */
-function buildListRow(documentObject, uiDom, row, model, nowMs) {
+function buildListRow(documentObject, uiDom, row, model, nowMs, thumbnailScope) {
     const { depth, entry, expanded } = row;
     const rowElement = buildItemElement(documentObject, uiDom, "sf-list-row", entry, model);
     if (depth > 0) {
@@ -362,12 +373,123 @@ function buildListRow(documentObject, uiDom, row, model, nowMs) {
     const sizeText = entry.isDir ? formatFolderItemCount(entry.childCount) : formatFileSize(entry.sizeBytes);
     rowElement.append(
         buildListRowChevron(documentObject, uiDom, entry, expanded, model),
-        createEntryRowIcon(documentObject, uiDom, entry, "sf-row-icon"),
+        buildRowLeadingVisual(documentObject, uiDom, entry, model, thumbnailScope),
         buildNameWrap(documentObject, uiDom, entry, "sf-row-name", entry.path, model),
         uiDom.createElement(documentObject, "span", { className: "sf-row-size skit-tabular", textContent: sizeText }),
         uiDom.createElement(documentObject, "span", { className: "sf-row-date skit-tabular", textContent: formatEntryTimestamp(entry.modifiedAtMs, nowMs) })
     );
     return rowElement;
+}
+
+/**
+ * Registers a lazy `md` thumbnail slot on a Grid tile when the host provides `context.thumbnails`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} thumb Grid thumbnail container element.
+ * @param {HTMLElement} placeholder SVG placeholder wrapper element.
+ * @param {ExplorerEntry} entry Explorer entry.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {PaneThumbnailScope | null} thumbnailScope Active pane thumbnail scope.
+ */
+function bindGridTileThumbnail(documentObject, thumb, placeholder, entry, model, thumbnailScope) {
+    if (!thumbnailScope || !isThumbnailEligibleEntry(entry)) {
+        return;
+    }
+    const imageElement = /** @type {HTMLImageElement} */ (documentObject.createElement("img"));
+    imageElement.className = "sf-grid-thumb-img";
+    imageElement.alt = "";
+    thumb.appendChild(imageElement);
+    /** @type {HTMLElement | null} */
+    let statusBadge = null;
+    const clearStatusBadge = () => {
+        statusBadge?.remove();
+        statusBadge = null;
+    };
+    thumbnailScope.registerSlot({
+        entry,
+        imageElement,
+        mode: model.capabilities.mode,
+        onDetach: clearStatusBadge,
+        onError(error, code) {
+            clearStatusBadge();
+            const message = formatThumbnailErrorSummary(
+                code,
+                typeof (/** @type {{ message?: unknown }} */ (error)?.message) === "string"
+                    ? /** @type {{ message: string }} */ (error).message
+                    : ""
+            );
+            const badge = documentObject.createElement("span");
+            badge.className = "sf-thumb-badge sf-thumb-badge-error";
+            badge.setAttribute("data-sf-thumb-error-badge", code);
+            badge.title = message;
+            badge.textContent = "!";
+            statusBadge = badge;
+            thumb.appendChild(badge);
+        },
+        onReady(result) {
+            clearStatusBadge();
+            if (result.animated) {
+                const badge = documentObject.createElement("span");
+                badge.className = "sf-thumb-badge sf-thumb-badge-anim";
+                badge.setAttribute("data-sf-thumb-animated-badge", "true");
+                badge.textContent = "ANIM";
+                statusBadge = badge;
+                thumb.appendChild(badge);
+            }
+        },
+        onUnsupported() {
+            clearStatusBadge();
+        },
+        placeholderElement: placeholder,
+        preserveAnimation: true,
+        size: "md",
+        tileElement: thumb,
+    });
+}
+
+/**
+ * Builds the leading `20x20` icon or lazy `sm` thumbnail slot for List rows.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {ExplorerEntry} entry Explorer entry.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {PaneThumbnailScope | null} thumbnailScope Active pane thumbnail scope.
+ * @returns {Element}
+ */
+function buildRowLeadingVisual(documentObject, uiDom, entry, model, thumbnailScope) {
+    const icon = createEntryRowIcon(documentObject, uiDom, entry, "sf-row-icon");
+    if (!thumbnailScope || !isThumbnailEligibleEntry(entry)) {
+        return icon;
+    }
+    const slot = uiDom.createElement(documentObject, "span", { className: "sf-row-thumb-slot" });
+    const placeholder = uiDom.createElement(documentObject, "span", {
+        children: icon,
+        className: "sf-row-thumb-placeholder",
+    });
+    const imageElement = /** @type {HTMLImageElement} */ (documentObject.createElement("img"));
+    imageElement.className = "sf-row-thumb-img";
+    imageElement.alt = "";
+    slot.append(placeholder, imageElement);
+    const clearSlotTitle = () => slot.removeAttribute("title");
+    thumbnailScope.registerSlot({
+        entry,
+        imageElement,
+        mode: model.capabilities.mode,
+        onDetach: clearSlotTitle,
+        onError(error, code) {
+            const fallback =
+                typeof (/** @type {{ message?: unknown }} */ (error)?.message) === "string"
+                    ? /** @type {{ message: string }} */ (error).message
+                    : "";
+            slot.title = formatThumbnailErrorSummary(code, fallback);
+        },
+        onReady: clearSlotTitle,
+        onUnsupported: clearSlotTitle,
+        placeholderElement: placeholder,
+        preserveAnimation: false,
+        size: "sm",
+        tileElement: slot,
+    });
+    return slot;
 }
 
 /**
@@ -439,7 +561,8 @@ function createContentDomIndex(rootChild, viewMode, model) {
     return {
         cursorNode: null, cutNodes: new Set(),
         liveSelection: { cursorId: model.cursorId ?? null, cutPaths: model.cutPaths ?? EMPTY_STRING_SET, selectedIds: model.selectedIds ?? EMPTY_STRING_SET },
-        rootChild, rowIndexByPath: new Map(), rowNodesByPath: new Map(), selectedNodes: new Set(), viewMode, virtualizer: null,
+        rootChild, rowIndexByPath: new Map(), rowNodesByPath: new Map(), selectedNodes: new Set(),
+        thumbnailScope: null, viewMode, virtualizer: null,
     };
 }
 
@@ -479,10 +602,12 @@ function mountCollectionItems(documentObject, ui, host, index, model, spec) {
         return;
     }
     if (visibleRows.length <= VIRTUALIZE_THRESHOLD) {
+        const thumbnailScope = createPaneThumbnailScopeForSpec(documentObject, model, spec.scrollContainer);
+        index.thumbnailScope = thumbnailScope;
         const fragment = documentObject.createDocumentFragment();
         for (let rowIndex = 0; rowIndex < visibleRows.length; rowIndex += 1) {
             const row = visibleRows[rowIndex];
-            const itemNode = buildItemNode(documentObject, ui.dom, row, model, nowMs);
+            const itemNode = buildItemNode(documentObject, ui.dom, row, model, nowMs, thumbnailScope);
             index.rowIndexByPath.set(row.entry.path, rowIndex);
             registerIndexedRowNode(index, row.entry.path, itemNode, model);
             fragment.appendChild(itemNode);
@@ -490,9 +615,28 @@ function mountCollectionItems(documentObject, ui, host, index, model, spec) {
         itemsContainer.appendChild(fragment);
         host.replaceChildren(rootElement);
         PANE_CONTENT_INDEX.set(host, index);
+        thumbnailScope?.observeAll();
         return;
     }
     mountVirtualizedCollection(documentObject, ui, host, index, model, spec);
+}
+
+/**
+ * Creates a fresh `PaneThumbnailScope` when `model.thumbnailService` supports thumbnails.
+ * @param {Document} documentObject DOM document factory.
+ * @param {PaneRenderModel} model Pane state snapshot.
+ * @param {HTMLElement | null} scrollContainer Active vertical scroll container.
+ * @returns {PaneThumbnailScope | null}
+ */
+function createPaneThumbnailScopeForSpec(documentObject, model, scrollContainer) {
+    if (!model.thumbnailService?.hasThumbnails) {
+        return null;
+    }
+    return model.thumbnailService.createPaneScope({
+        documentObject,
+        globalObject: model.globalObject,
+        scrollContainer,
+    });
 }
 
 /**
@@ -518,7 +662,7 @@ function mountVirtualizedCollection(documentObject, ui, host, index, model, spec
                 virtualizer.dispose();
                 return;
             }
-            renderVirtualWindowSlice(documentObject, ui.dom, itemsContainer, index, model, buildItemNode, nowMs, windowState);
+            renderVirtualWindowSlice(documentObject, ui.dom, itemsContainer, index, model, buildItemNode, nowMs, windowState, scrollContainer, mounted);
         },
         readBoundingRect: ui.dom.readBoundingRect,
         scrollContainer,
@@ -530,6 +674,7 @@ function mountVirtualizedCollection(documentObject, ui, host, index, model, spec
     host.replaceChildren(rootElement);
     PANE_CONTENT_INDEX.set(host, index);
     mounted = true;
+    index.thumbnailScope?.observeAll();
 }
 
 /**
@@ -563,7 +708,9 @@ function registerIndexedRowNode(index, entryPath, node, model) {
  * @param {number} nowMs Hoisted current timestamp in milliseconds.
  * @param {VirtualWindowState} windowState Active virtual window geometry.
  */
-function renderVirtualWindowSlice(documentObject, uiDom, itemsContainer, index, model, buildItemNode, nowMs, windowState) {
+function renderVirtualWindowSlice(documentObject, uiDom, itemsContainer, index, model, buildItemNode, nowMs, windowState, scrollContainer, observeImmediately) {
+    index.thumbnailScope?.dispose();
+    index.thumbnailScope = createPaneThumbnailScopeForSpec(documentObject, model, scrollContainer);
     index.rowNodesByPath.clear();
     index.selectedNodes.clear();
     index.cutNodes.clear();
@@ -583,7 +730,7 @@ function renderVirtualWindowSlice(documentObject, uiDom, itemsContainer, index, 
     const endIndex = Math.min(visibleRows.length, windowState.endIndex);
     for (let rowIndex = windowState.startIndex; rowIndex < endIndex; rowIndex += 1) {
         const row = visibleRows[rowIndex];
-        const itemNode = buildItemNode(documentObject, uiDom, row, windowModel, nowMs);
+        const itemNode = buildItemNode(documentObject, uiDom, row, windowModel, nowMs, index.thumbnailScope);
         registerIndexedRowNode(index, row.entry.path, itemNode, windowModel);
         fragment.appendChild(itemNode);
     }
@@ -591,6 +738,9 @@ function renderVirtualWindowSlice(documentObject, uiDom, itemsContainer, index, 
         fragment.appendChild(createSpacer("data-sf-virtual-bottom", windowState.bottomSpacerPx));
     }
     itemsContainer.replaceChildren(fragment);
+    if (observeImmediately) {
+        index.thumbnailScope?.observeAll();
+    }
 }
 
 /**
@@ -694,8 +844,9 @@ function syncIndexedSelection(index, model) {
 /** @typedef {import("./file_browser_pane_view.js").PaneRenderModel} PaneRenderModel */
 /** @typedef {import("./file_browser_pane_view.js").PaneSelectionModel} PaneSelectionModel */
 /** @typedef {import("./file_browser_pane_view.js").VisiblePaneRow} VisiblePaneRow */
+/** @typedef {import("./file_browser_thumbnails.js").PaneThumbnailScope} PaneThumbnailScope */
 /** @typedef {import("./file_browser_virtualizer.js").PaneVirtualizerController} PaneVirtualizerController */
 /** @typedef {import("./file_browser_virtualizer.js").VirtualWindowState} VirtualWindowState */
 /** @typedef {{ buildItemNode: PaneItemNodeBuilder, itemsContainer: HTMLElement, nowMs: number, rootElement: HTMLElement, scrollContainer: HTMLElement }} PaneCollectionMountSpec */
-/** @typedef {(documentObject: Document, uiDom: Readonly<StratomiconUiDomApi>, row: VisiblePaneRow, model: PaneRenderModel, nowMs: number) => HTMLElement} PaneItemNodeBuilder */
-/** @typedef {{ cursorNode: HTMLElement | null, cutNodes: Set<HTMLElement>, liveSelection: { cursorId: string | null, cutPaths: ReadonlySet<string>, selectedIds: ReadonlySet<string> }, rootChild: HTMLElement | null, rowIndexByPath: Map<string, number>, rowNodesByPath: Map<string, HTMLElement>, selectedNodes: Set<HTMLElement>, viewMode: "grid" | "list", virtualizer: PaneVirtualizerController | null }} PaneContentDomIndex */
+/** @typedef {(documentObject: Document, uiDom: Readonly<StratomiconUiDomApi>, row: VisiblePaneRow, model: PaneRenderModel, nowMs: number, thumbnailScope: PaneThumbnailScope | null) => HTMLElement} PaneItemNodeBuilder */
+/** @typedef {{ cursorNode: HTMLElement | null, cutNodes: Set<HTMLElement>, liveSelection: { cursorId: string | null, cutPaths: ReadonlySet<string>, selectedIds: ReadonlySet<string> }, rootChild: HTMLElement | null, rowIndexByPath: Map<string, number>, rowNodesByPath: Map<string, HTMLElement>, selectedNodes: Set<HTMLElement>, thumbnailScope: PaneThumbnailScope | null, viewMode: "grid" | "list", virtualizer: PaneVirtualizerController | null }} PaneContentDomIndex */

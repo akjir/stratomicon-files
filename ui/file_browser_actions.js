@@ -37,16 +37,19 @@ export function buildExplorerActions(deps) {
     const {
         fileOps, handleOpenNewWindow, handlePinFolders, handleSetRestoreSession,
         lifecycleSignal, navigateHistory, navigatePane, overlays, persistOption, rebuildAllRows, refreshAllPanes,
-        refreshInspectorApps, refreshPlaces, resolveViewMode, schedulePaneSearch, state, syncAllViews,
-        syncSelectionView,
+        refreshInspectorApps, refreshInspectorPreview = null, refreshPlaces, resolveViewMode, schedulePaneSearch,
+        state, syncAllViews, syncSelectionView,
     } = deps;
     const ui = state.ui;
     const { clearSelection, moveCursor, selectAll, selectRange, selectSingle, toggleItem } = ui.selection;
 
     const syncSelectionAndInspector = () => {
         syncSelectionView();
-        void refreshInspectorApps().then((changed) => {
-            if (changed && !lifecycleSignal.aborted) {
+        void Promise.all([
+            refreshInspectorApps(),
+            typeof refreshInspectorPreview === "function" ? refreshInspectorPreview() : Promise.resolve(false),
+        ]).then(([appsChanged, previewChanged]) => {
+            if ((appsChanged || previewChanged) && !lifecycleSignal.aborted) {
                 syncSelectionView();
             }
         });
@@ -731,6 +734,7 @@ async function toggleSortDirectionAction(deps, persistSortState) {
  *   rebuildAllRows: () => void,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshInspectorApps: () => Promise<boolean>,
+ *   refreshInspectorPreview?: () => Promise<boolean>,
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
  *   refreshPlaces: () => Promise<void>,
  *   renderPaneOnly: () => void,
