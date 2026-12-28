@@ -439,6 +439,15 @@ function bootExplorerWindowRuntime(deps) {
                 return;
             }
             disposers.push(controller.registerSessionStateProvider());
+            if (windowId && typeof shell?.emit === "function") {
+                try {
+                    void Promise.resolve(
+                        shell.emit(`${pluginId}:window-state-request`, { requesterWindowId: windowId })
+                    ).catch(() => {});
+                } catch {
+                    // Ignore sibling sync request errors in isolated test doubles.
+                }
+            }
             if (typeof context.log?.info === "function") {
                 try {
                     await Promise.resolve(

@@ -8,7 +8,6 @@
  */
 
 import {
-    extractBasename,
     getParentPath,
     isSafeSingleSegment,
     isSafeSystemPath,
@@ -18,7 +17,6 @@ import {
     stripControlCharacters,
 } from "./file_browser_model.js";
 import {
-    buildLegacyDuplicateNames,
     isTildeShorthand,
     normalizeOpenWithApps,
     normalizePlacesList,
@@ -48,21 +46,6 @@ export function createFsAdapter(context) {
         return createSystemFsAdapter(context, systemFs);
     }
     return createVaultFallbackAdapter(context);
-}
-
-/**
- * Throws a descriptive error when a system duplicate batch reports failed outcomes.
- * @param {TransferBatchResult} result Normalized batch transfer result.
- */
-function assertDuplicateBatchSucceeded(result) {
-    if (result.failed.length === 0) {
-        return;
-    }
-    const reason = result.failed[0].errorCode ?? "operation_failed";
-    if (result.succeeded.length === 0) {
-        throw new Error(`Duplicate failed (${reason}).`);
-    }
-    throw new Error(`Duplicated ${result.succeeded.length} item(s), ${result.failed.length} failed (${reason}).`);
 }
 
 /**
@@ -138,6 +121,7 @@ async function buildSystemCapabilities(systemFs, shell, currentHomePath) {
             canChmod: Boolean(rawCapabilities?.canChmod && typeof systemFs.setExecutable === "function"),
             canCompress: Boolean(rawCapabilities?.canCompress && typeof systemFs.compressEntries === "function"),
             canCopy: Boolean(rawCapabilities?.canWrite && typeof systemFs.copyEntries === "function"),
+            canCopyFolder: Boolean(rawCapabilities?.canWrite && typeof systemFs.copyEntries === "function"),
             canDeleteNonNom: Boolean(
                 rawCapabilities?.canWrite && typeof systemFs.deletePermanently === "function"
             ),
@@ -251,22 +235,6 @@ function createSystemFsAdapter(context, systemFs) {
             const paths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const safeJobId = sanitizeJobId(options?.jobId);
             await systemFs.deletePermanently(paths, safeJobId ? { jobId: safeJobId } : undefined);
-        },
-        async duplicateEntries(entries, parentPath, siblingNames) {
-            if (typeof systemFs.copyEntries !== "function") {
-                throw new Error("Duplicating entries requires Stratomicon system_fs:write support.");
-            }
-            const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
-            const validParent = resolveValidatedSystemPath(parentPath, cachedHomePath, cachedSeparator);
-            const rawOutcomes = await systemFs.copyEntries(sourcePaths, validParent, { conflictPolicy: "rename" });
-            const result = normalizeTransferOutcomes(rawOutcomes, entries, validParent, cachedSeparator);
-            assertDuplicateBatchSucceeded(result);
-            if (Array.isArray(rawOutcomes)) {
-                return result.succeeded.map((outcome) =>
-                    extractBasename(outcome.destinationPath || outcome.sourcePath)
-                );
-            }
-            return buildLegacyDuplicateNames(entries, siblingNames);
         },
         async emptyTrash() {
             if (typeof systemFs.emptyTrash !== "function") {
@@ -554,6 +522,7 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
  *   canChmod: boolean,
  *   canCompress: boolean,
  *   canCopy: boolean,
+ *   canCopyFolder: boolean,
  *   canDeleteNonNom: boolean,
  *   canMoveFolder: boolean,
  *   canOpenExternally: boolean,
@@ -582,7 +551,6 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
  *   createDirectory: (parentPath: string, name: string) => Promise<void>,
  *   createFile: (parentPath: string, name: string) => Promise<void>,
  *   deletePermanently: (entries: ReadonlyArray<ExplorerEntry>, options?: { jobId?: string }) => Promise<void>,
- *   duplicateEntries: (entries: ReadonlyArray<ExplorerEntry>, parentPath: string, siblingNames: Iterable<string>) => Promise<Array<string>>,
  *   emptyTrash: () => Promise<void>,
  *   getCapabilities: () => Promise<ExplorerCapabilities>,
  *   listDirectory: (dirPath: string, options?: { includeHidden?: boolean }) => Promise<{ entries: Array<ExplorerEntry>, parentPath: string | null, path: string, truncated: boolean }>,

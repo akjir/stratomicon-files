@@ -11,6 +11,7 @@ import {
     buildLeftFooterDom, buildLeftPanelDom, buildRightInspectorDom, buildSettingsDom,
     renderLeftFooterState, renderLeftSidebar, renderSettingsState,
 } from "./file_browser_chrome_view.js";
+import { resolveClipboardCapabilities } from "./file_browser_clipboard.js";
 import { renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { bindPaneInteractions } from "./file_browser_interactions.js";
 import {
@@ -148,6 +149,9 @@ export function mountExplorerWindowSurface(deps) {
         if (transferDrag && typeof windowShell?.registerDropTarget === "function") {
             disposers.push(transferDrag.registerDropTarget(windowShell));
         }
+        if (controller.clipboard && typeof windowShell?.registerClipboardTarget === "function") {
+            disposers.push(controller.clipboard.registerWindowClipboardTarget(windowShell));
+        }
         if (typeof windowShell?.onExternalFileDrop === "function") {
             disposers.push(
                 windowShell.onExternalFileDrop((payload) => controller.actions.handleExternalFileDrop(payload))
@@ -188,7 +192,7 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
     const hasHostState = hasHostWorkspaceStateApi(context);
     const localState = {
         capabilities: {
-            canChmod: false, canCompress: false, canCopy: false, canDeleteNonNom: false,
+            canChmod: false, canCompress: false, canCopy: false, canCopyFolder: false, canDeleteNonNom: false,
             canMoveFolder: false, canOpenExternally: false, canOpenSystemFile: false, canOpenTerminal: false,
             canOpenVaultFile: false, canOpenWith: false,
             canRecents: true, canReveal: false, canTrash: false, canWatch: false, canWrite: false,
@@ -227,6 +231,7 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
         if (!signal.aborted) {
             renderSettingsState(refs, {
                 capabilities: /** @type {import("./fs_adapter.js").ExplorerCapabilities} */ (localState.capabilities),
+                clipboardCapabilities: resolveClipboardCapabilities(context),
                 config: localState.config,
                 hostSessionState: hasHostState ? { enabled: Boolean(context.state?.isEnabled?.()) } : null,
             });
@@ -540,7 +545,13 @@ function bindSidebarPlaceList(listElement, controller, signal, dragController = 
  * @returns {ReadonlySet<string>}
  */
 function buildCutPathsSet(state) {
-    if (state.clipboard.mode !== "cut" || state.clipboard.entries.length === 0) {
+    if (state.clipboard.mode !== "cut") {
+        return EMPTY_STRING_SET;
+    }
+    if (Array.isArray(state.clipboard.paths) && state.clipboard.paths.length > 0) {
+        return new Set(state.clipboard.paths);
+    }
+    if (state.clipboard.entries.length === 0) {
         return EMPTY_STRING_SET;
     }
     return new Set(state.clipboard.entries.map((entry) => entry.path));

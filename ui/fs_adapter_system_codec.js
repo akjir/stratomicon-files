@@ -7,7 +7,6 @@
  */
 
 import {
-    buildUniqueCopyName,
     expandHomeShorthand,
     extractBasename,
     extractLowercaseExtension,
@@ -23,26 +22,6 @@ const MAX_LABEL_LENGTH = 128;
 const MAX_PERMISSIONS_LENGTH = 64;
 const VALID_CONFLICT_POLICIES = Object.freeze(new Set(["fail", "overwrite", "rename", "skip"]));
 const WINDOWS_ABSOLUTE_PATTERN = /^[A-Za-z]:[\\/]/;
-
-/**
- * Computes sequential collision-free duplicate names for legacy hosts that omit batch outcomes.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Entries being duplicated.
- * @param {Iterable<string>} siblingNames Existing sibling entry names.
- * @returns {Array<string>}
- */
-export function buildLegacyDuplicateNames(entries, siblingNames) {
-    const occupied = new Set();
-    for (const sibling of siblingNames ?? []) {
-        occupied.add(String(sibling).toLowerCase());
-    }
-    const createdNames = [];
-    for (const entry of entries) {
-        const nextName = buildUniqueCopyName(entry.name, occupied, { alreadyLowercaseSet: true });
-        occupied.add(nextName.toLowerCase());
-        createdNames.push(nextName);
-    }
-    return createdNames;
-}
 
 /**
  * Returns true when `rawPath` uses a leading tilde home shorthand (`~`, `~/...`, `~\...`).

@@ -3,7 +3,7 @@
 This document specifies the desktop filesystem host capabilities, Tile App Shell window/drawer APIs, external iframe sandbox (`plugin-bridge/1`), and shared 7-namespace UI kit consumed by `stratomicon-files` under Stratomicon `STRAT-PLUGIN 0.4.0`.
 
 > [!NOTE]
-> `stratomicon-files` (`0.1.0`) declares `plugin_spec 0.4.0` and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/fs_adapter.js` operates in Vault mode (`ui/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
+> `stratomicon-files` (`0.1.0`) declares `plugin_spec 0.4.0`, clipboard permissions (`clipboard:read`, `clipboard:write`), and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/fs_adapter.js` operates in Vault mode (`ui/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
 
 ## 1. Scope and Design Goals
 
@@ -18,6 +18,8 @@ Desktop-scoped capabilities declared in `plugin.nom`:
 
 | Permission | Origin | Risk Level | Approval Requirement | Unlocks |
 | :--- | :--- | :--- | :--- | :--- |
+| `clipboard:read` | Core or External | `Medium` / `High` | Declared in `plugin.nom` and approved in Settings -> Plugins (hash-pinned for external plugins) | Read payloads from Stratomicon's unified Shell clipboard (`shell.clipboard.read`, `windowShell.registerClipboardTarget` `onPaste`/`onProbe`), including native OS file lists and cross-window payloads. |
+| `clipboard:write` | Core or External | `Medium` / `High` | Declared in `plugin.nom` and approved in Settings -> Plugins (hash-pinned for external plugins) | Write structured items to Stratomicon's unified Shell clipboard (`shell.clipboard.write`, `shell.clipboard.clear`, `windowShell.registerClipboardTarget` `onCopy`/`onCut`) and copy plain text via `shell.copyText`. |
 | `system_fs:read` | Core or External | `High` | Explicit user approval in Settings -> Plugins (hash-pinned to `packageSha256`) | Read OS directory listings, file metadata, system places/drives, recent files, and directory watch events outside the active vault. |
 | `system_fs:write` | Core or External | `High` | Explicit user approval (implies `system_fs:read` confirmation) | Create folders/files, rename, move, recursive copy/duplicate, compress/extract, permanent delete, and POSIX executable bit (`chmod +x` on Linux). |
 | `system_fs:trash` | Core or External | `High` | Explicit user approval | Move items to OS Trash / Windows Recycle Bin, list Trash entries, restore from Trash, and empty Trash. |
@@ -114,7 +116,7 @@ interface SystemFsCapabilities {
 | `createFile(parentPath, name)` | `system_fs:write` | Creates a new empty file without overwriting existing entries. |
 | `renameEntry(path, newName)` | `system_fs:write` | Renames a file or folder in place. |
 | `moveEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Moves files and folders across directories (drag-and-drop, cut/paste). Returns per-item outcome list for Undo. |
-| `copyEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Recursively copies files and folders (`Ctrl+C`/`Ctrl+V`, `Ctrl`-drag, `Duplicate`). `conflictPolicy`: `"fail" \| "rename" \| "overwrite" \| "skip"`. |
+| `copyEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Recursively copies files and folders (`Ctrl+C`/`Ctrl+V`, `Ctrl`-drag). `conflictPolicy`: `"fail" \| "rename" \| "overwrite" \| "skip"`. |
 | `deletePermanently(paths, { jobId? })` | `system_fs:write` | Permanently removes files or folders after explicit user confirmation (`Shift+Delete`). |
 | `compressEntries(paths, targetArchivePath, { format?, jobId? })` | `system_fs:write` | Creates a `.zip` (or `.tar.gz` on Linux) archive from selected entries. |
 | `setExecutable(path, executable)` | `system_fs:write` | Toggles POSIX `+x` mode bits on Linux. |
@@ -131,7 +133,7 @@ interface SystemFsCapabilities {
 ### 3.3 Vault API Surface (`STRAT-PLUGIN 0.4.0` / `plugin-bridge/1`)
 
 - `VaultFileEntry` exposes `createdAtMs`, `modifiedAtMs`, `isHidden`, `mimeType`, `entityId`, and `entityDirective`.
-- `context.files` (`file:write`) exposes `createRawTextFile(relativePath, content)`, `saveRawTextFile(relativePath, content)`, `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, and `moveFolder(oldRelativePath, newRelativePath)`. `ui/fs_adapter_vault_ops.js` prefers `createRawTextFile` before `saveRawTextFile`.
+- `context.files` (`file:write`) exposes `createRawTextFile(relativePath, content)`, `saveRawTextFile(relativePath, content)`, `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, `copyFolder(sourceRelativePath, targetRelativePath)`, and `moveFolder(oldRelativePath, newRelativePath)`. `ui/fs_adapter_vault_ops.js` prefers `createRawTextFile` before `saveRawTextFile` and uses `copyFolder` for recursive Vault folder copies (with `self_target` guard and conflict policies).
 - `context.shell.openVaultFile(relativePath, options)` opens Vault files inside Stratomicon honoring `Settings -> File handling` (used in Vault mode and as fallback for non-symlink, non-dotfile in-vault desktop paths on older hosts without `openSystemFile`); `context.transport.openFileExternally(relativePath)` supports the secondary Vault `Open externally` context menu item.
 - `context.shell.openSystemFile(absolutePath, options)` routes non-symlink desktop files through Stratomicon's authoritative `Settings -> File handling` classifier (delegating in-vault files to `openVaultFile`, minting single-file capability grants for out-of-vault plugin handlers such as `Images`, or returning `false` for unhandled/excluded paths so `ui/fs_adapter.js` falls back cleanly to `context.systemFs.openWithApp(path, null)`). Symlinks bypass `shell.openSystemFile` and launch directly via `context.systemFs.openWithApp`.
 - `context.transport.kind === "plugin-bridge/1"` delivers Core reactive events over the bridge (`canWatch: true`), while `revealFileInExplorer` is omitted in the external bridge (`canReveal` is gated strictly on `typeof transport?.revealFileInExplorer === "function"`).
@@ -161,8 +163,21 @@ Mounted Tile Windows receive `{ container, launchParams, restoredState, signal, 
   - `onDragOver(offer, point)` receives `{ localX, localY }` in the iframe's CSS viewport coordinate space (shared by the pane and its mounted Left/Right drawers) and returns `{ accepted, effect, label }`; `onDrop(transfer, point)` receives `{ ...offer, effect, payload }` and returns `{ accepted, effect }`.
 - `windowShell.onExternalFileDrop(handler)` receives desktop Tauri file drop events (`{ clientX, clientY, paths }`).
 - `windowShell.onCaptureCloseState(handler)` captures serializable per-window close state returned back as `windowContext.restoredState` on Tile Shell window Undo.
+- `windowShell.registerClipboardTarget(spec)` integrates the window into Stratomicon's `STRAT-PLUGIN-025` unified Shell clipboard (`onCopy`, `onCut`, `onPaste`, `onProbe`, `getCapabilities`). Over external `plugin-bridge/1`, `onCopy`/`onCut` require approved `clipboard:write` and `onPaste`/`onProbe` require approved `clipboard:read`.
 
-### 4.3 Per-Vault Workspace Session State (`context.state`)
+### 4.3 Unified Shell Clipboard (`STRAT-PLUGIN-025`, `context.shell.clipboard`)
+
+Stratomicon exposes a frozen `context.shell.clipboard` service (`getInfo`, `write`, `read`, `clear`, `consumeCut`, `paste`, `resolvePasteMenu`, `resolvePasteMenuSync`, `registerAction`, `executeAction`, `syncFromOs`) backed by a single host clipboard model synchronized with the OS clipboard:
+- **Permission gating:** `getInfo()` returns a metadata-only `ClipboardInfo` snapshot (`id`, `revision`, `hasContent`, `effect`, `types`, `hints`, `itemCount`, `preview`, `sourceOrigin`, `sourcePluginId`, `sourceWindowId`, `createdAtMs`) without exposing payload contents (`samePluginMeta` is exposed only on `ClipboardReadResult` returned by `read()`). `write()`, `clear()`, and `consumeCut()` require approved `clipboard:write`; `read()`, `paste()`, `resolvePasteMenu()`, and `executeAction()` require approved `clipboard:read`. `shell.copyText(text)` also enforces `clipboard:write` on Stratomicon `>= 0.34.0`.
+- **Canonical representations and OS synchronization (`stratomicon-app >= 0.36.0`):**
+  - `stratomicon/system-fs-entries`: `{ entries: [{ isDir, mimeType, name, path }] }` exchanged across Desktop System-FS Files windows, mapped from OS file-list clipboard reads (`arboard 3.7.0`), and written back to the native OS file clipboard (`write_clipboard_files`, `CF_HDROP` on Windows and `text/uri-list` on Linux X11/Wayland, `1..=256` validated existing local paths) via `SystemFsEntriesClipboardData.toOsFiles()` so files copied in Files paste directly into external OS file managers. When native file-list writing is unavailable or fails, the host falls back to `toOsText()` (`write_clipboard_text`).
+  - **Self-write suppression:** After any OS clipboard write (`write_clipboard_files` or `write_clipboard_text`), the host records `read_clipboard_fingerprint` (`os-files-v1` / `os-text-v1` SHA-256) and awaits in-flight OS writes during `syncFromOs()` so focus polls suppress self-write overwrites and preserve internal `effect: "cut"` and dual representations.
+  - `stratomicon/vault-files`: `{ entries: [{ displayName, entityId, kind, relativePath }] }` exchanged bidirectionally between `stratomicon-files` and `app-docs` (offered alongside `stratomicon/system-fs-entries` when all cut/copied Desktop entries are regular non-symlink, non-dotfile paths inside the active vault).
+  - `stratomicon/nom-entities`: `{ entities }` emitted alongside `stratomicon/vault-files` for entity-backed Vault files.
+  - `text/plain`: newline-joined paths (`<= 262,144` chars) written alongside structured file representations for external text paste targets.
+- **Cut lifecycle and events:** Host broadcasts `clipboard:changed` whenever the active clipboard item changes and delivers source-scoped `clipboard:consumed` when another window completes a cut transfer with `{ accepted: true, consumeCut: true }`. `stratomicon-files` coordinates sibling-window `.sf-item-cut` dimming via `${pluginId}:clipboard-cut`.
+
+### 4.4 Per-Vault Workspace Session State (`context.state`)
 
 Stratomicon injects a frozen per-vault `context.state` API (`registerProvider`, `markDirty`, `load`, `save`, `clear`, `isEnabled`, `runRestore`) governed by **Settings -> Appearance -> Restore workspace state** (`app.restore_workspace_state`) and **Reset saved state**:
 - External plugin entries persist in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`, bounded to `64 KiB` UTF-8 JSON and max depth `16` per plugin.

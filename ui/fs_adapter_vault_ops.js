@@ -15,36 +15,6 @@ import {
 const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
 
 /**
- * Copies a single file inside Vault v1 fallback using host `copyVaultFile` or text read/write.
- * @param {string} sourcePath Source vault-relative path.
- * @param {string} targetPath Destination vault-relative path.
- * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
- * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
- */
-export async function copySingleVaultFile(sourcePath, targetPath, filesApi, transport) {
-    if (!isSafeVaultRelativePath(sourcePath) || !isSafeVaultRelativePath(targetPath)) {
-        throw createCodedError("Invalid vault file path.", "invalid_path");
-    }
-    if (typeof filesApi?.copyVaultFile === "function") {
-        await filesApi.copyVaultFile(sourcePath, targetPath);
-        return;
-    }
-    const hasTextWrite =
-        typeof filesApi?.createRawTextFile === "function" ||
-        typeof transport?.createRawTextFile === "function" ||
-        typeof transport?.saveRawTextFile === "function";
-    if (typeof transport?.readVaultFileBase64 === "function" && hasTextWrite) {
-        const decoded = await readValidatedVaultTextPayload(sourcePath, transport);
-        await writeVaultTextCopy(targetPath, decoded, filesApi, transport);
-        return;
-    }
-    throw createCodedError(
-        "Copying files requires Stratomicon system_fs:write host support.",
-        "capability_unavailable"
-    );
-}
-
-/**
  * Deletes one entry inside Vault v1 fallback mode, gating non-`.nom` files honestly.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Entry to delete.
  * @param {Readonly<PluginFilesApi> | undefined} filesApi Plugin files API.
@@ -195,7 +165,7 @@ function classifyBatchOutcome(outcome, succeeded, skipped, failed) {
 }
 
 /**
- * Copies one vault file into `targetDir` while honoring `conflictPolicy` without destructive pre-deletes.
+ * Copies one vault file or folder into `targetDir` while honoring `conflictPolicy` without destructive pre-deletes.
  * @param {VaultTransferEntryOptions} options Copy operation arguments.
  * @returns {Promise<SystemFsBatchOutcome>}
  */
@@ -212,10 +182,7 @@ async function copyVaultEntryWithPolicy(options) {
     } = options;
     assertValidVaultSourceEntry(entry);
     if (entry.isDir) {
-        throw createCodedError(
-            "Copying folders requires Stratomicon system_fs:write support.",
-            "unsupported_folder_copy"
-        );
+        return copyVaultFolderWithPolicy(options);
     }
     const hasNativeCopy = typeof filesApi?.copyVaultFile === "function";
     const hasTextCopy =
@@ -268,6 +235,61 @@ async function copyVaultEntryWithPolicy(options) {
     } else {
         await writeVaultTextCopy(destinationPath, /** @type {string} */ (decodedPayload), filesApi, transport);
     }
+    targetSiblings.add(targetName.toLowerCase());
+    targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
+    return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+}
+
+/**
+ * Recursively copies one vault folder via `context.files.copyFolder` while enforcing self-target and conflict guards.
+ * @param {VaultTransferEntryOptions} options Copy operation arguments.
+ * @returns {Promise<SystemFsBatchOutcome>}
+ */
+async function copyVaultFolderWithPolicy(options) {
+    const {
+        conflictPolicy,
+        entry,
+        filesApi,
+        pruneRecentPath,
+        targetByLowerName,
+        targetDir,
+        targetSiblings,
+        transport,
+    } = options;
+    const lowerSource = entry.path.toLowerCase();
+    const lowerTargetDir = targetDir.toLowerCase();
+    if (lowerTargetDir === lowerSource || lowerTargetDir.startsWith(`${lowerSource}/`)) {
+        throw createCodedError("Cannot copy a folder into itself.", "self_target");
+    }
+    if (typeof filesApi?.copyFolder !== "function") {
+        throw createCodedError(
+            "Copying folders requires Stratomicon copyFolder or system_fs:write support.",
+            "unsupported_folder_copy"
+        );
+    }
+    const existing = targetByLowerName.get(entry.name.toLowerCase()) ?? null;
+    let targetName = entry.name;
+    if (existing !== null) {
+        const earlyOutcome = resolveEarlyConflictOutcome(conflictPolicy, entry.path);
+        if (earlyOutcome !== null) {
+            return earlyOutcome;
+        }
+        if (conflictPolicy === "rename") {
+            targetName = buildUniqueCopyName(entry.name, targetSiblings, { alreadyLowercaseSet: true });
+        }
+    }
+    const destinationPath = joinDirectoryPath(targetDir, targetName, "vault");
+    if (!isSafeVaultRelativePath(destinationPath)) {
+        throw createCodedError("Target folder path is invalid.", "invalid_path");
+    }
+    if (conflictPolicy === "overwrite" && destinationPath.toLowerCase() === lowerSource) {
+        return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };
+    }
+    if (existing !== null && conflictPolicy === "overwrite" && existing.path.toLowerCase() !== lowerSource) {
+        await deleteSingleVaultEntry(existing, filesApi, transport);
+        pruneRecentPath(existing.path, existing.isDir);
+    }
+    await filesApi.copyFolder(entry.path, destinationPath);
     targetSiblings.add(targetName.toLowerCase());
     targetByLowerName.set(targetName.toLowerCase(), { ...entry, name: targetName, path: destinationPath });
     return { destinationPath, errorCode: null, sourcePath: entry.path, status: "ok" };

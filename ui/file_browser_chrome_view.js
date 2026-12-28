@@ -294,6 +294,7 @@ export function renderLeftSidebar(documentObject, ui, refs, model) {
  * @param {SettingsRefs} refs Mounted Settings card refs.
  * @param {{
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
+ *   clipboardCapabilities?: { canRead: boolean, canWrite: boolean, hostManaged: boolean } | null,
  *   config: import("./file_browser_model.js").NormalizedPluginConfig,
  *   hostSessionState?: { enabled: boolean } | null,
  * }} state Current settings state.
@@ -315,15 +316,20 @@ export function renderSettingsState(refs, state) {
         refs.restoreSessionToggle.setChecked(Boolean(state.config.restoreSession));
     }
     refs.resetHiddenButton.disabled = state.config.hiddenPlaces.length === 0;
+    const clipboardSuffix = formatClipboardGrantsNote(state.clipboardCapabilities ?? null);
     if (state.capabilities.mode === "system") {
         const grants = ["Read"];
         if (state.capabilities.canWrite) { grants.push("Write"); }
         if (state.capabilities.canTrash) { grants.push("Trash"); }
         if (state.capabilities.canOpenWith || state.capabilities.canOpenTerminal) { grants.push("Launch"); }
+        if (state.clipboardCapabilities?.hostManaged) {
+            if (state.clipboardCapabilities.canRead) { grants.push("Clipboard read"); }
+            if (state.clipboardCapabilities.canWrite) { grants.push("Clipboard write"); }
+        }
         refs.modeNote.textContent = `Backend: Desktop System-FS (${state.capabilities.platform}; ${grants.join(", ")}). Preferences persist in config.nom.`;
     } else {
         refs.modeNote.textContent =
-            "Backend: Vault mode. Approve desktop host permissions in Settings -> Plugins -> Files to enable full OS filesystem browsing.";
+            `Backend: Vault mode.${clipboardSuffix} Approve desktop host permissions in Settings -> Plugins -> Files to enable full OS filesystem browsing.`;
     }
 }
 
@@ -513,6 +519,25 @@ function buildToggleRow(documentObject, ui, scope, labelText, markerAttr) {
     });
     toggle.button.setAttribute(markerAttr, "true");
     return toggle;
+}
+
+/**
+ * Formats approved clipboard permission status for Vault mode settings copy.
+ * @param {{ canRead: boolean, canWrite: boolean, hostManaged: boolean } | null} clipboardCapabilities Clipboard approval summary.
+ * @returns {string}
+ */
+function formatClipboardGrantsNote(clipboardCapabilities) {
+    if (!clipboardCapabilities?.hostManaged) {
+        return "";
+    }
+    const grants = [];
+    if (clipboardCapabilities.canRead) {
+        grants.push("Clipboard read");
+    }
+    if (clipboardCapabilities.canWrite) {
+        grants.push("Clipboard write");
+    }
+    return grants.length > 0 ? ` Clipboard: ${grants.join(", ")}.` : "";
 }
 
 /**

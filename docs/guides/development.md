@@ -18,7 +18,7 @@ Build `dist/plugins/stratomicon-files-0.1.0.nomp` (or pass a custom output file 
 ./scripts/pack-plugin.sh /tmp/stratomicon-files-0.1.0.nomp
 ```
 
-The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 38 files total), enforces `STRAT-PLUGIN 0.4.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest. Shared `stratomicon-ui` modules and `.skit-*` styles come directly from Stratomicon (`context.ui` and `stratomicon-ui.css`).
+The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 39 files total), enforces `STRAT-PLUGIN 0.4.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest. Shared `stratomicon-ui` modules and `.skit-*` styles come directly from Stratomicon (`context.ui` and `stratomicon-ui.css`).
 
 ## 3. Verification Gates
 
@@ -58,14 +58,14 @@ cp dist/plugins/stratomicon-files-0.1.0.nomp "<vault>/.stratomicon/plugins/"
 2. Launch Stratomicon (`STRAT-PLUGIN 0.4.0` Tile App Shell) on Linux or Windows and open `<vault>`:
    - Open **Settings -> Plugins**, enable **Allow external plugins**, and observe **Stratomicon files** showing `High (Host access)` risk (`host_access`, zero WASM).
    - Before desktop permissions are approved, **Stratomicon files** operates cleanly in Vault mode (double-clicking files opens them inside Stratomicon via `shell.openVaultFile`; right-click exposes `Open externally`).
-   - Approve `system_fs:read`, `system_fs:write`, `system_fs:trash`, and `os:launch` (hash-pinned to `packageSha256`) in **Settings -> Plugins**; Stratomicon live-reloads the plugin into full Desktop System-FS mode.
+   - Approve `clipboard:read`, `clipboard:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, and `os:launch` (hash-pinned to `packageSha256`) in **Settings -> Plugins**; Stratomicon live-reloads the plugin into full Desktop System-FS mode with unified clipboard support.
 3. Launch **Stratomicon files** from the Top Bar launcher, Command Palette, or **Settings -> Stratomicon files -> Open Stratomicon files**:
    - Verify the multi-instance Tile Window (`files-browser`) opens inside its isolated iframe with a clean single-view path breadcrumb bar (`~` in Desktop System-FS mode or `Vault` before approval, zero internal tabs or split dividers, `Ctrl+L` supports `~` and `~/...` shorthand, `Escape` cancels cleanly).
    - Verify the Left window drawer displays OS `HOME` places (`Home`, `Documents`, `Downloads`, `Music`, `Pictures`, `Videos`, mounts/drives), `PINNED`, `DEVICES`, and `VIEWS` (`Recents`, `Trash`) above its sticky footer (`?` Keyboard shortcuts, View mode cycle `List` -> `Grid` -> `Columns`, and the Sort popover).
 4. Verify multi-window exploration, cross-window drag-and-drop, and Desktop System-FS features:
    - Click the toolbar **New window** button (or right-click any folder and select **Open in new window**) to open a second **Stratomicon files** Tile Window tiled side-by-side.
    - Navigate Back/Forward with `Ctrl+[` / `Ctrl+]` (confirming Stratomicon's `Alt+ArrowLeft`/`Alt+ArrowRight` window focus shortcuts remain unobstructed).
-   - Select files or folders (`Shift+Click`, `Ctrl+Click`, or marquee drag on empty space) and drag them onto folders, breadcrumbs, sidebar places, `PINNED`, `Trash`, or directly into the second **Stratomicon files** window (`Ctrl`-drag to copy); also test dragging Vault files between **Stratomicon files** and Stratomicon's Vault Workspace (`app-docs`), and dropping external OS files (`windowShell.onExternalFileDrop`).
+   - Select files or folders (`Shift+Click`, `Ctrl+Click`, or marquee drag on empty space) and test both drag-and-drop (onto folders, breadcrumbs, sidebar places, `PINNED`, `Trash`, a second **Files** window, or Stratomicon's Vault Workspace `app-docs`) and unified clipboard (`Ctrl+C`/`Ctrl+X`/`Ctrl+V` across sibling **Files** windows with synchronized cut dimming, between **Files** and `app-docs`, and bidirectionally with the external OS file manager), plus external OS file drops (`windowShell.onExternalFileDrop`).
    - Right-click any file to confirm the in-iframe floating context menu and cascading `Open with >` submenu populate registered OS applications; right-click empty pane space to verify `Open terminal here`.
    - Press `Space` to inspect the SVG placeholder Quick Preview modal and open the Right drawer **Details** view to confirm synchronized selection details, `Symlink target`, and the `Opens with` selector.
    - Open `Trash` from the Left drawer to confirm `Restore` and `Empty Trash` confirmation dialogs.

@@ -290,7 +290,6 @@ function buildExplorerShortcutBindings(context) {
             description: "Rename",
             section: "FILES",
         },
-        { action: () => actions.menuActions.duplicateEntries(selected()), combo: "Ctrl+Shift+D", description: "Duplicate", section: "FILES" },
         { action: () => actions.menuActions.createFolder(), combo: "Ctrl+Shift+N", description: "New folder", section: "FILES" },
         { action: () => actions.menuActions.createFolder(), combo: "F7", description: "New folder", section: "FILES" },
         { action: () => actions.menuActions.createFile(), combo: "Ctrl+Alt+N", description: "New file", section: "FILES" },

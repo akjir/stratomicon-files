@@ -8,13 +8,12 @@
 
 import {
     createExplorerLocation, formatPluginError, getExplorerViewState, getLocationPath, getParentPath,
-    isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, normalizePathForCompare, PLUGIN_ID,
+    isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, PLUGIN_ID,
 } from "./file_browser_model.js";
 import {
-    appendSelfTargetWarning, buildDirectSiblingNameSet, buildEntriesByParentIndex, collectCopyPaths,
-    copyPathText, createMoveUndoAction, createUndoHistoryController, deduplicateValidSystemPaths,
-    emptyTransferResult, formatCopyPathToast, groupEntriesByParentDir, mergeSiblingNames,
-    openEntryPreviewModal, resolveSiblingNamesForDir, statPathsInChunks, validateCreateCandidate,
+    appendSelfTargetWarning, buildDirectSiblingNameSet, collectCopyPaths, copyPathText,
+    createMoveUndoAction, createUndoHistoryController, deduplicateValidSystemPaths, emptyTransferResult,
+    formatCopyPathToast, openEntryPreviewModal, statPathsInChunks, validateCreateCandidate,
 } from "./file_browser_ops_helpers.js";
 import { usesStratomiconFileHandling } from "./file_browser_state.js";
 import {
@@ -201,7 +200,6 @@ export function createFileOperations(deps) {
         createFile: () => runPromptAndCreateEntry(runtime, "file"),
         createFolder: () => runPromptAndCreateEntry(runtime, "folder"),
         deletePermanently: (entries) => runDeletePermanently(runtime, entries),
-        duplicateEntries: (entries) => runDuplicateEntries(runtime, entries),
         emptyTrash: () => runEmptyTrash(runtime),
         executeTransfer,
         async importExternalDrop(rawPaths, explicitTargetDir = null) {
@@ -279,7 +277,9 @@ function pruneCompletedCutClipboardEntries(state, transferClipboardMode, result)
     }
     const movedSources = new Set(result.succeeded.map((item) => item.sourcePath));
     state.clipboard.entries = state.clipboard.entries.filter((item) => !movedSources.has(item.path));
+    state.clipboard.paths = state.clipboard.entries.map((item) => item.path);
     if (state.clipboard.entries.length === 0) {
+        state.clipboard.clipboardId = null;
         state.clipboard.mode = "copy";
     }
 }
@@ -341,38 +341,6 @@ function resolveDropTargetDir(runtime, explicitTargetDir) {
               ? getLocationPath(location)
               : null;
     return targetDir && isSafeSystemPath(targetDir) ? targetDir : null;
-}
-
-/**
- * Resolves sibling names for `parentDir`, merging hidden/unloaded Vault entries when the cached listing may be incomplete.
- * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Active pane state.
- * @param {string} parentDir Target parent directory.
- * @param {string} currentDirPath Active directory path.
- * @param {boolean} isSearchActive Whether inline search is active.
- * @param {Map<string, Array<string>>} entriesByParent Pre-indexed parent-to-names map.
- * @param {number} expectedEpoch Captured `state.historyEpoch`.
- * @returns {Promise<Array<string> | null>}
- */
-async function resolveDuplicateSiblingNames(
-    runtime, paneState, parentDir, currentDirPath, isSearchActive, entriesByParent, expectedEpoch
-) {
-    const { adapter, lifecycleSignal, state } = runtime;
-    const baseNames = resolveSiblingNamesForDir(paneState, parentDir, currentDirPath, state.capabilities.mode, entriesByParent);
-    const parentOutsideLoaded =
-        !paneState.expandedChildren.has(parentDir) &&
-        normalizePathForCompare(parentDir, "vault") !== normalizePathForCompare(currentDirPath, "vault");
-    const needsVaultMerge =
-        state.capabilities.mode === "vault" &&
-        (isSearchActive || !state.config.showHidden || paneState.truncated || parentOutsideLoaded);
-    if (!needsVaultMerge) {
-        return baseNames;
-    }
-    const listing = await adapter.listDirectory(parentDir, { includeHidden: true }).catch(() => null);
-    if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
-        return null;
-    }
-    return Array.isArray(listing?.entries) ? mergeSiblingNames(baseNames, listing.entries) : baseNames;
 }
 
 /**
@@ -466,52 +434,6 @@ async function runDeletePermanently(runtime, entries) {
         clearSelection(state.pane.selection);
         notifyStatus(`Deleted ${label}.`, "success");
         await refreshAllPanes();
-    } catch (error) {
-        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
-            notifyStatus(formatPluginError(error), "error");
-            await refreshAllPanes();
-        }
-    }
-}
-
-/**
- * Duplicates entries grouped by actual parent directory (supporting expanded tree children).
- * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
- */
-async function runDuplicateEntries(runtime, entries) {
-    const { adapter, lifecycleSignal, notifyStatus, refreshAllPanes, state } = runtime;
-    const expectedEpoch = state.historyEpoch;
-    const location = state.navigation.location;
-    const duplicable = entries.filter((entry) => entry && entry.trashId === null);
-    if (location.kind !== "directory" || duplicable.length === 0 || !state.capabilities.canCopy) {
-        return;
-    }
-    const paneState = state.pane;
-    const currentDirPath = getLocationPath(location);
-    const isSearchActive = getExplorerViewState(state.navigation).searchQuery.trim().length > 0;
-    const entriesByParent = buildEntriesByParentIndex(paneState.entries, state.capabilities.mode);
-    const groupsByParent = groupEntriesByParentDir(duplicable, currentDirPath, state.capabilities.mode);
-    try {
-        let totalCreated = 0;
-        for (const [parentDir, group] of groupsByParent) {
-            if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
-                return;
-            }
-            const siblingNames = await resolveDuplicateSiblingNames(
-                runtime, paneState, parentDir, currentDirPath, isSearchActive, entriesByParent, expectedEpoch
-            );
-            if (siblingNames === null || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
-                return;
-            }
-            const created = await adapter.duplicateEntries(group, parentDir, siblingNames);
-            totalCreated += Array.isArray(created) ? created.length : group.length;
-        }
-        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
-            return;
-        }
-        notifyStatus(`Duplicated ${totalCreated} item${totalCreated === 1 ? "" : "s"}.`, "success");
-        await refreshAllPanes(currentDirPath);
     } catch (error) {
         if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             notifyStatus(formatPluginError(error), "error");
@@ -775,7 +697,6 @@ function validateTransferCapability(capabilities, mode) {
  *   createFile: () => Promise<void>,
  *   createFolder: () => Promise<void>,
  *   deletePermanently: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
- *   duplicateEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   emptyTrash: () => Promise<void>,
  *   executeTransfer: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, targetDir: string, mode: "copy" | "move", options?: { onBeforeRefresh?: (result: import("./file_browser_transfer.js").TransferExecutionSummary) => void }) => Promise<{ cancelled: boolean, failed: Array<SystemFsBatchOutcome>, outcomes: Array<SystemFsBatchOutcome>, skipped: Array<SystemFsBatchOutcome>, succeeded: Array<SystemFsBatchOutcome> }>,
  *   importExternalDrop: (rawPaths: ReadonlyArray<string>, explicitTargetDir?: string | null) => Promise<void>,

@@ -709,6 +709,7 @@ async function toggleSortDirectionAction(deps, persistSortState) {
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
  *   cancelPaneSearchJob: () => void,
+ *   clipboard?: import("./file_browser_clipboard.js").ExplorerClipboardController | null,
  *   contextMenu?: import("./file_browser_context_menu.js").ExplorerContextMenuController | null,
  *   documentObject: Document,
  *   fileOps: import("./file_browser_ops.js").FileOperationsApi,

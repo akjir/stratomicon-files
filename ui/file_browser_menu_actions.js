@@ -70,7 +70,7 @@ export function buildMenuActionHandlers(deps) {
  * @param {MouseEvent} event Triggering contextmenu event.
  */
 export function openEmptyContextMenuAction(deps, menuActions, event) {
-    const { contextMenu = null, isActiveOwner, overlays, shell, state } = deps;
+    const { clipboard = null, contextMenu = null, isActiveOwner, overlays, shell, state } = deps;
     if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
         return;
     }
@@ -85,10 +85,10 @@ export function openEmptyContextMenuAction(deps, menuActions, event) {
         buildEmptyPaneContextMenu({
             actions: menuActions,
             canOpenTerminal: state.capabilities.canOpenTerminal,
-            canPaste: state.clipboard.entries.length > 0,
+            canPaste: clipboard ? clipboard.canPaste() : state.clipboard.entries.length > 0,
             canWrite: state.capabilities.canWrite,
             capabilities: state.capabilities,
-            clipboard: state.clipboard,
+            clipboard: clipboard ? undefined : state.clipboard,
             currentDirPath: location.kind === "directory" ? getLocationPath(location) : null,
             showHidden: state.config.showHidden,
         })
@@ -104,7 +104,7 @@ export function openEmptyContextMenuAction(deps, menuActions, event) {
  */
 export function openEntryContextMenuAction(deps, menuActions, entryPath, event) {
     const {
-        contextMenu = null, getSelected, isActiveOwner, lifecycleSignal, overlays,
+        clipboard = null, contextMenu = null, getSelected, isActiveOwner, lifecycleSignal, overlays,
         refreshInspectorApps, shell, state, syncSelectionView,
     } = deps;
     if (
@@ -160,9 +160,9 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
             clientY,
             buildEntryContextMenu(currentEntry, {
                 actions: menuActions,
-                canPaste: state.clipboard.entries.length > 0,
+                canPaste: clipboard ? clipboard.canPaste() : state.clipboard.entries.length > 0,
                 capabilities: state.capabilities,
-                clipboard: state.clipboard,
+                clipboard: clipboard ? undefined : state.clipboard,
                 isPinned: hasNormalizedPath(state.config.pinnedPaths, currentEntry.path, state.capabilities.mode),
                 isTrashView: currentLoc.kind === "trash",
                 openWithApps: paneState.openWithAppsPath === currentEntry.path ? paneState.openWithApps : [],
@@ -288,29 +288,41 @@ export function openTerminalForPaneAction(deps, menuActions) {
 }
 
 /**
- * Builds clipboard and duplicate handlers for context menus and shortcuts.
+ * Builds clipboard handlers for context menus and keyboard shortcuts.
  * @param {MenuActionBuilderDeps} deps Controller services and mutation callbacks.
- * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "copyPath" | "copyToClipboard" | "cutToClipboard" | "duplicateEntries" | "paste" | "pasteIntoFolder">}
+ * @returns {Pick<import("./file_browser_menus.js").MenuActionHandlers, "copyPath" | "copyToClipboard" | "cutToClipboard" | "paste" | "pasteIntoFolder">}
  */
 function buildClipboardMenuHandlers(deps) {
-    const { fileOps, notifyStatus, state, syncSelectionView } = deps;
+    const { clipboard = null, fileOps, notifyStatus, state, syncSelectionView } = deps;
+    const allowFolderCopy = () =>
+        typeof state.capabilities.canCopyFolder === "boolean"
+            ? state.capabilities.canCopyFolder
+            : state.capabilities.mode !== "vault";
     return {
         copyPath: (entryOrEntries) => void fileOps.copyPath(entryOrEntries),
         copyToClipboard: (entries) => {
+            if (clipboard) {
+                void clipboard.copyEntries(entries);
+                return;
+            }
             if (!state.capabilities.canCopy) {
                 return;
             }
             const copyable = entries.filter(
-                (item) => Boolean(item) && item.trashId === null && !(state.capabilities.mode === "vault" && item.isDir)
+                (item) => Boolean(item) && item.trashId === null && (!item.isDir || allowFolderCopy())
             );
             if (copyable.length === 0) {
                 return;
             }
-            state.clipboard = { entries: [...copyable], mode: "copy" };
+            state.clipboard = { clipboardId: null, entries: [...copyable], mode: "copy", paths: [] };
             notifyStatus(`Copied ${copyable.length} item${copyable.length === 1 ? "" : "s"} to clipboard.`, "info");
             syncSelectionView();
         },
         cutToClipboard: (entries) => {
+            if (clipboard) {
+                void clipboard.cutEntries(entries);
+                return;
+            }
             if (!state.capabilities.canWrite) {
                 return;
             }
@@ -320,13 +332,18 @@ function buildClipboardMenuHandlers(deps) {
             if (cuttable.length === 0) {
                 return;
             }
-            state.clipboard = { entries: [...cuttable], mode: "cut" };
+            state.clipboard = {
+                clipboardId: null,
+                entries: [...cuttable],
+                mode: "cut",
+                paths: cuttable.map((item) => item.path),
+            };
             notifyStatus(`Cut ${cuttable.length} item${cuttable.length === 1 ? "" : "s"}.`, "info");
             syncSelectionView();
         },
-        duplicateEntries: (entries) => void fileOps.duplicateEntries(entries),
-        paste: () => void fileOps.paste(),
-        pasteIntoFolder: (targetDirectory) => void fileOps.paste(targetDirectory),
+        paste: () => void (clipboard ? clipboard.pasteEntries() : fileOps.paste()),
+        pasteIntoFolder: (targetDirectory) =>
+            void (clipboard ? clipboard.pasteEntries(targetDirectory) : fileOps.paste(targetDirectory)),
     };
 }
 
@@ -589,6 +606,7 @@ function toPlaceFolderEntry(place) {
 /**
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
+ *   clipboard?: import("./file_browser_clipboard.js").ExplorerClipboardController | null,
  *   fileOps: import("./file_browser_ops.js").FileOperationsApi,
  *   handleHidePlace: (placePath: string) => Promise<void>,
  *   handleOpenNewWindow: (path?: string | null) => Promise<string | null>,

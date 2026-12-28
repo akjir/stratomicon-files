@@ -676,39 +676,8 @@ test("fs_adapter System-FS validates paths everywhere, expands ~, hardens payloa
     assert.deepEqual(lastCopy.sourcePaths, ["/home/stefan/a.txt"]);
     assert.equal(lastCopy.targetDir, "/home/stefan/Work");
 
-    // duplicateEntries: trailing slash stripping, legacy fallback occupied tracking, and partial failure error.
-    copyOutcomeMode = "trailing-slash";
-    const dupTrailing = await adapter.duplicateEntries(
-        [{ isDir: true, name: "docs", path: "/home/stefan/docs" }],
-        "/home/stefan",
-        ["docs"]
-    );
-    assert.deepEqual(dupTrailing, ["docs copy"]);
-
-    copyOutcomeMode = "legacy";
-    const dupLegacy = await adapter.duplicateEntries(
-        [
-            { isDir: false, name: "a.txt", path: "/home/stefan/a.txt" },
-            { isDir: false, name: "a.txt", path: "/home/stefan/sub/a.txt" },
-        ],
-        "/home/stefan",
-        ["a.txt"]
-    );
-    assert.deepEqual(dupLegacy, ["a copy.txt", "a copy 2.txt"]);
-
-    copyOutcomeMode = "partial-failure";
-    await assert.rejects(
-        () =>
-            adapter.duplicateEntries(
-                [
-                    { isDir: false, name: "ok.txt", path: "/home/stefan/ok.txt" },
-                    { isDir: false, name: "deny.txt", path: "/home/stefan/deny.txt" },
-                ],
-                "/home/stefan",
-                []
-            ),
-        /failed/
-    );
+    // Standalone duplicateEntries is removed in favor of unified Copy + Paste (same-folder rename).
+    assert.equal("duplicateEntries" in adapter, false, "System-FS adapter must omit removed duplicateEntries");
 });
 
 test("fs_adapter Vault mode prevents overwrite data loss, isolates recents per vault, coalesces snapshots, and hardens normalization", async () => {
@@ -923,7 +892,7 @@ test("fs_adapter Vault mode prevents overwrite data loss, isolates recents per v
     await assert.rejects(() => adapter.openEntry({ isDir: false, name: "x", path: "../escape" }), /Invalid entry path/);
     await assert.rejects(() => adapter.revealInExplorer({ isDir: false, name: "x", path: ".stratomicon/a" }), /Invalid entry path/);
     await assert.rejects(() => adapter.renameEntry({ isDir: false, name: "x", path: "../escape" }, "ok.txt"), /Invalid entry path/);
-    await assert.rejects(() => adapter.duplicateEntries([{ isDir: false, name: "a.txt", path: "../escape" }], "", []), /Invalid entry path/);
+    assert.equal("duplicateEntries" in adapter, false, "Vault adapter must omit removed duplicateEntries");
 
     const docsSearchSelf = await adapter.searchDirectory("docs/", "docs");
     assert.equal(docsSearchSelf.length, 0, "searching ancestor folder name inside rootPath must not match child files");
@@ -952,19 +921,10 @@ test("fs_adapter Vault mode prevents overwrite data loss, isolates recents per v
     await adapter.renameEntry({ isDir: false, name: "good.txt", path: "src/good.txt" }, "good-renamed.txt");
     assert.equal((await adapter.listRecents()).length, 0, "renaming entry must prune stale path from recents");
 
-    // 6b. Vault duplicateEntries, createFile, revealInExplorer, move conflict policies, and slash-injected entry.name rejection.
+    // 6b. Vault createFile, revealInExplorer, move conflict policies, and slash-injected entry.name rejection.
     await adapter.createFile("src", "fresh.txt");
     await adapter.revealInExplorer({ isDir: false, name: "fresh.txt", path: "src/fresh.txt" });
     assert.deepEqual(harness.revealedFiles, ["src/fresh.txt"]);
-    const dupVault = await adapter.duplicateEntries(
-        [
-            { isDir: false, name: "good.txt", path: "src/good.txt" },
-            { isDir: false, name: "good.txt", path: "src/good.txt" },
-        ],
-        "src",
-        ["good.txt"]
-    );
-    assert.deepEqual(dupVault, ["good copy.txt", "good copy 2.txt"]);
     const slashNameCopy = await adapter.copyEntries(
         [{ isDir: false, name: "sub/evil.txt", path: "src/good.txt" }],
         "dest",
@@ -1383,7 +1343,18 @@ test("fs_adapter System-FS bridges in-vault and vault-to-external transfers thro
         { destinationPath: "archive/existing copy.md", sourcePath: "archive/existing.md" },
     ]);
 
-    // 3. In-vault folder move routes through context.files.moveFolder.
+    // 3. In-vault folder move and recursive folder copy route through context.files.moveFolder and copyFolder.
+    const folderCopy = await adapter.copyEntries(
+        [{ isDir: true, isSymlink: false, name: "notes", path: "/home/stefan/Vault/notes" }],
+        "/home/stefan/Vault/archive"
+    );
+    assert.equal(folderCopy.succeeded.length, 1);
+    assert.equal(folderCopy.succeeded[0].destinationPath, "/home/stefan/Vault/archive/notes");
+    assert.deepEqual(harness.copiedFolders, [
+        { sourceRelativePath: "notes", targetRelativePath: "archive/notes" },
+    ]);
+    assert.equal(systemCalls.length, 0, "in-vault folder copy must route through context.files.copyFolder");
+
     const folderMove = await adapter.moveEntries(
         [{ isDir: true, isSymlink: false, name: "notes", path: "/home/stefan/Vault/notes" }],
         "/home/stefan/Vault/archive"
@@ -1413,4 +1384,71 @@ test("fs_adapter System-FS bridges in-vault and vault-to-external transfers thro
     assert.equal(externalMove.succeeded.length, 1);
     assert.equal(systemCalls.length, 2);
     assert.equal(systemCalls[1].op, "move");
+});
+
+test("fs_adapter Vault mode supports recursive folder copy via context.files.copyFolder with conflict policies and self-target guard", async () => {
+    const harness = createMockPluginContext({
+        enableVaultFilesV3: true,
+        fileContents: {
+            "docs/guide.nom": "NOM 1.0.0\n",
+            "existing/docs/old.txt": "old",
+        },
+        files: [
+            { documentId: "doc-1", fileName: "guide.nom", isNom: true, relativePath: "docs/guide.nom", sizeBytes: 10 },
+            { documentId: null, fileName: "old.txt", isNom: false, relativePath: "existing/docs/old.txt", sizeBytes: 3 },
+        ],
+        folders: ["archive", "docs", "existing", "existing/docs"],
+    });
+    const adapter = createFsAdapter(harness.context);
+    const caps = await adapter.getCapabilities();
+    assert.equal(caps.canCopy, true);
+    assert.equal(caps.canCopyFolder, true, "Vault capabilities must expose canCopyFolder when files.copyFolder exists");
+
+    // 1. Copy folder into empty destination folder.
+    const okCopy = await adapter.copyEntries(
+        [{ isDir: true, name: "docs", path: "docs" }],
+        "archive",
+        { conflictPolicy: "fail" }
+    );
+    assert.equal(okCopy.succeeded.length, 1);
+    assert.equal(okCopy.succeeded[0].destinationPath, "archive/docs");
+    assert.deepEqual(harness.copiedFolders[0], {
+        sourceRelativePath: "docs",
+        targetRelativePath: "archive/docs",
+    });
+
+    // 2. Copy folder into same parent with rename allocates unique folder name.
+    const renameCopy = await adapter.copyEntries(
+        [{ isDir: true, name: "docs", path: "docs" }],
+        "",
+        { conflictPolicy: "rename" }
+    );
+    assert.equal(renameCopy.succeeded.length, 1);
+    assert.equal(renameCopy.succeeded[0].destinationPath, "docs copy");
+
+    // 3. Copy folder into itself or descendant records self_target failure.
+    const selfCopy = await adapter.copyEntries(
+        [{ isDir: true, name: "docs", path: "docs" }],
+        "docs",
+        { conflictPolicy: "rename" }
+    );
+    assert.equal(selfCopy.failed.length, 1);
+    assert.equal(selfCopy.failed[0].errorCode, "self_target");
+
+    // 4. Conflict policies skip and overwrite honor existing folder safely.
+    const skipCopy = await adapter.copyEntries(
+        [{ isDir: true, name: "docs", path: "docs" }],
+        "existing",
+        { conflictPolicy: "skip" }
+    );
+    assert.equal(skipCopy.skipped.length, 1);
+
+    const overwriteCopy = await adapter.copyEntries(
+        [{ isDir: true, name: "docs", path: "docs" }],
+        "existing",
+        { conflictPolicy: "overwrite" }
+    );
+    assert.equal(overwriteCopy.succeeded.length, 1);
+    assert.equal(overwriteCopy.succeeded[0].destinationPath, "existing/docs");
+    assert.ok(harness.deletedFolders.includes("existing/docs"));
 });

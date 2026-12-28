@@ -28,6 +28,7 @@ const EXPECTED_RUNTIME_FILES = [
     "rulesets/config.nom",
     "ui/file_browser_actions.js",
     "ui/file_browser_chrome_view.js",
+    "ui/file_browser_clipboard.js",
     "ui/file_browser_context_menu.js",
     "ui/file_browser_controller.js",
     "ui/file_browser_inspector_view.js",
@@ -156,6 +157,8 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants wit
     assert.match(manifest, /\bversion\s+0\.1\.0\b/);
     assert.match(manifest, /\borigin\s+external\b/);
     assert.doesNotMatch(manifest, /Stratomicon\s+files/i);
+    assert.match(manifest, /\bclipboard:read\b/);
+    assert.match(manifest, /\bclipboard:write\b/);
     assert.match(manifest, /\bconfig:read\b/);
     assert.match(manifest, /\bconfig:write\b/);
     assert.match(manifest, /\bfile:read\b/);

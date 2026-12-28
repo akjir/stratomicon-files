@@ -1331,3 +1331,406 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
         { appId: null, callerPluginId: PLUGIN_ID, filePath: "/home/stefan/Pictures/link.webp" },
     ]);
 });
+
+test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges multi-window Files clipboard, app-docs interop, and OS file-list paste", async (t) => {
+    const shellHostPath = path.join(STRATOMICON_REPO_ROOT, "frontend", "shell", "host.js");
+    const mockDomPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "mock_dom.mjs");
+    const shellHarnessPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "shell_harness.mjs");
+    const sandboxBridgePath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "sandbox_bridge.mjs");
+    if (
+        !fs.existsSync(shellHostPath) ||
+        !fs.existsSync(mockDomPath) ||
+        !fs.existsSync(shellHarnessPath) ||
+        !fs.existsSync(sandboxBridgePath)
+    ) {
+        t.skip("Sibling Stratomicon Tile Shell sandbox test harness is not present.");
+        return;
+    }
+    const [
+        { createShellHost },
+        { createMockDocumentFromIndexHtml },
+        { createSkeletonTransport },
+        { createSandboxTestHarness, settleSandboxMessages },
+    ] = await Promise.all([
+        import(pathToFileURL(shellHostPath).href),
+        import(pathToFileURL(mockDomPath).href),
+        import(pathToFileURL(shellHarnessPath).href),
+        import(pathToFileURL(sandboxBridgePath).href),
+    ]);
+    const pluginModule = await import("../ui/stratomicon-files.js");
+
+    const diskFiles = new Map([
+        ["/home/stefan/Vault/docs/spec.nom", "NOM 1.0.0\n"],
+        ["/home/stefan/Vault/docs/readme.txt", "hello"],
+        ["/home/stefan/Downloads/os-file.txt", "from-os"],
+    ]);
+    const movedVaultFiles = [];
+    const copiedVaultFiles = [];
+    const copiedSystemEntries = [];
+    const writtenOsClipboardFiles = [];
+    const writtenOsClipboardTexts = [];
+    let osSnapshot = { byteLength: 0, fingerprint: "empty-0", itemCount: 0, kind: "empty", paths: null, text: null };
+    let coreShell = null;
+
+    const appDocsStub = {
+        activate(context) {
+            coreShell = context.shell;
+            const dispose = context.shell.registerWindowType({
+                default: false,
+                icon: "documents",
+                id: "app-docs:editor",
+                mount() {},
+                order: 10,
+                placement: "none",
+                title: "Documents",
+                windowMode: "multi",
+            });
+            return { dispose };
+        },
+    };
+
+    const documentObject = createMockDocumentFromIndexHtml();
+    const stageElement = documentObject.getElementById("tile-stage");
+    if (stageElement) {
+        stageElement.clientWidth = 1156;
+        stageElement.clientHeight = 762;
+        attachRect(stageElement, makeRect(44, 38, 1156, 762));
+    }
+    const sandbox = createSandboxTestHarness({
+        baseGlobal: {
+            addEventListener: documentObject.addEventListener.bind(documentObject),
+            innerHeight: 900,
+            innerWidth: 1400,
+            localStorage: new Map(),
+            navigator: { clipboard: { writeText: async () => {} }, userActivation: { isActive: true } },
+            removeEventListener: documentObject.removeEventListener.bind(documentObject),
+        },
+        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        testContext: t,
+    });
+
+    const listDirEntries = (dirPath) => {
+        if (dirPath === "/home/stefan/Vault") {
+            return [
+                { childCount: 2, createdAtMs: 1700000000000, extension: "", isDir: true, isExecutable: false, isHidden: false, isReadonly: false, isSymlink: false, mimeType: "inode/directory", modifiedAtMs: 1700000000000, name: "docs", path: "/home/stefan/Vault/docs", permissionsText: "rwxr-xr-x", sizeBytes: 0, symlinkTarget: null },
+                { childCount: 0, createdAtMs: 1700000000000, extension: "", isDir: true, isExecutable: false, isHidden: false, isReadonly: false, isSymlink: false, mimeType: "inode/directory", modifiedAtMs: 1700000000000, name: "archive", path: "/home/stefan/Vault/archive", permissionsText: "rwxr-xr-x", sizeBytes: 0, symlinkTarget: null },
+            ];
+        }
+        const prefix = `${dirPath}/`;
+        const entries = [];
+        for (const fullPath of diskFiles.keys()) {
+            if (!fullPath.startsWith(prefix)) {
+                continue;
+            }
+            const rest = fullPath.slice(prefix.length);
+            if (!rest.includes("/")) {
+                entries.push({
+                    childCount: null,
+                    createdAtMs: 1700000000000,
+                    extension: rest.includes(".") ? rest.split(".").pop() : "",
+                    isDir: false,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "text/plain",
+                    modifiedAtMs: 1700000000000,
+                    name: rest,
+                    path: fullPath,
+                    permissionsText: "rw-r--r--",
+                    sizeBytes: diskFiles.get(fullPath).length,
+                    symlinkTarget: null,
+                });
+            }
+        }
+        return entries;
+    };
+
+    const baseTransport = createSkeletonTransport({
+        async getConfigSection() {
+            return {};
+        },
+        async listFolders() {
+            return ["archive", "docs"];
+        },
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+                    enabled: true,
+                    id: "app-docs",
+                    name: "Documents",
+                    origin: "core",
+                    permissions: ["clipboard:read", "clipboard:write", "file:read", "file:write"],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs-stub.js", styles: null, tagName: null },
+                    uiSlots: [{ capabilities: [], default: false, icon: "documents", id: "editor", order: 10, placement: "none", region: "window", title: "Documents", windowMode: "multi" }],
+                    version: "0.37.0",
+                },
+                {
+                    active: true,
+                    approvedHostPermissions: ["clipboard:read", "clipboard:write", "system_fs:read", "system_fs:write"],
+                    enabled: true,
+                    id: PLUGIN_ID,
+                    name: "Files",
+                    origin: "external",
+                    permissions: [
+                        "clipboard:read",
+                        "clipboard:write",
+                        "config:read",
+                        "config:write",
+                        "file:read",
+                        "file:write",
+                        "system_fs:read",
+                        "system_fs:write",
+                    ],
+                    required: false,
+                    riskLevel: "high",
+                    status: "active",
+                    ui: { entry: "ui/stratomicon-files.js", styles: "ui/stratomicon-files.css", tagName: null },
+                    uiSlots: [{ capabilities: [], default: false, icon: "folder", id: "files-browser", minHeight: 260, minWidth: 360, order: 35, placement: "top", region: "window", title: "Files", windowMode: "multi" }],
+                    version: "0.1.0",
+                    wasmDeclared: false,
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async listVaultFiles() {
+            return [];
+        },
+        async openVault() {
+            return {
+                entities: [],
+                files: [],
+                folders: ["archive", "docs"],
+                stats: { blockCount: 0, brokenLinkCount: 0, entityCount: 0, entityCountsByDirective: {}, linkCount: 0 },
+                vaultPath: "/home/stefan/Vault",
+            };
+        },
+        async pluginCopyVaultFile(_caller, sourcePath, destinationPath) {
+            copiedVaultFiles.push({ destinationPath, sourcePath });
+            const absSrc = `/home/stefan/Vault/${sourcePath}`;
+            const absDst = `/home/stefan/Vault/${destinationPath}`;
+            diskFiles.set(absDst, diskFiles.get(absSrc) ?? "copied");
+            return { fileName: destinationPath.split("/").pop(), isNom: false, newRelativePath: destinationPath, oldRelativePath: sourcePath, sizeBytes: 5 };
+        },
+        async pluginMoveVaultFile(_caller, oldPath, newPath) {
+            movedVaultFiles.push({ newPath, oldPath });
+            const absSrc = `/home/stefan/Vault/${oldPath}`;
+            const absDst = `/home/stefan/Vault/${newPath}`;
+            diskFiles.set(absDst, diskFiles.get(absSrc) ?? "moved");
+            diskFiles.delete(absSrc);
+            return { fileName: newPath.split("/").pop(), isNom: false, newRelativePath: newPath, oldRelativePath: oldPath, sizeBytes: 5 };
+        },
+        async pluginSystemFsCopyEntries(_caller, sourcePaths, targetDir) {
+            copiedSystemEntries.push({ sourcePaths: [...sourcePaths], targetDir });
+            return sourcePaths.map((sourcePath) => {
+                const name = sourcePath.split("/").pop();
+                const dest = `${targetDir}/${name}`;
+                diskFiles.set(dest, diskFiles.get(sourcePath) ?? "copied");
+                return { destinationPath: dest, errorCode: null, sourcePath, status: "ok" };
+            });
+        },
+        async pluginSystemFsGetCapabilities() {
+            return { canChmod: false, canCompress: false, canOpenTerminal: false, canOpenWith: false, canRead: true, canRecents: false, canTrash: false, canWatch: false, canWrite: true, pathSeparator: "/", platform: "linux" };
+        },
+        async pluginSystemFsListDirectory(_caller, dirPath) {
+            return { entries: listDirEntries(dirPath), parentPath: "/home/stefan/Vault", path: dirPath, truncated: false };
+        },
+        async pluginSystemFsListPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Vault", path: "/home/stefan/Vault" }];
+        },
+        async pluginSystemFsMoveEntries(_caller, sourcePaths, targetDir) {
+            return sourcePaths.map((sourcePath) => {
+                const name = sourcePath.split("/").pop();
+                const dest = `${targetDir}/${name}`;
+                diskFiles.set(dest, diskFiles.get(sourcePath) ?? "moved");
+                diskFiles.delete(sourcePath);
+                return { destinationPath: dest, errorCode: null, sourcePath, status: "ok" };
+            });
+        },
+        async pluginSystemFsStatPath(_caller, candidatePath) {
+            if (!diskFiles.has(candidatePath)) {
+                return null;
+            }
+            const slash = candidatePath.lastIndexOf("/");
+            const name = candidatePath.slice(slash + 1);
+            return { childCount: null, createdAtMs: 1700000000000, extension: "txt", isDir: false, isExecutable: false, isHidden: false, isReadonly: false, isSymlink: false, mimeType: "text/plain", modifiedAtMs: 1700000000000, name, path: candidatePath, permissionsText: "rw-r--r--", sizeBytes: diskFiles.get(candidatePath).length, symlinkTarget: null };
+        },
+        async readClipboardFingerprint() {
+            return { byteLength: osSnapshot.byteLength, fingerprint: osSnapshot.fingerprint, itemCount: osSnapshot.itemCount, kind: osSnapshot.kind };
+        },
+        async readClipboardSnapshot() {
+            return { ...osSnapshot };
+        },
+        async writeClipboardFiles(paths) {
+            writtenOsClipboardFiles.push([...paths]);
+            const joined = paths.join("\n");
+            osSnapshot = {
+                byteLength: joined.length,
+                fingerprint: `os-files-self-${writtenOsClipboardFiles.length}`,
+                itemCount: paths.length,
+                kind: "files",
+                paths: [...paths],
+                text: null,
+            };
+            return true;
+        },
+        async writeClipboardText(text) {
+            writtenOsClipboardTexts.push(text);
+            osSnapshot = {
+                byteLength: text.length,
+                fingerprint: `os-text-self-${writtenOsClipboardTexts.length}`,
+                itemCount: 1,
+                kind: "text",
+                paths: null,
+                text,
+            };
+            return true;
+        },
+    });
+
+    const waitFor = async (predicate, maxRounds = 120) => {
+        for (let round = 0; round < maxRounds; round += 1) {
+            const value = predicate();
+            if (value) {
+                return value;
+            }
+            await settleSandboxMessages(2);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return predicate();
+    };
+
+    const shell = createShellHost({
+        documentObject,
+        fetchPluginAssetText: sandbox.fetchPluginAssetText,
+        globalObject: sandbox.globalObject,
+        importPluginModule: async (entryUrl) =>
+            String(entryUrl ?? "").includes("app-docs") ? appDocsStub : pluginModule,
+        onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
+        sessionStateDebounceMs: 0,
+    });
+    t.after(async () => {
+        shell.dispose();
+        await settleSandboxMessages(15);
+        sandbox.dispose();
+    });
+
+    await shell.bootstrap(baseTransport);
+    await settleSandboxMessages(20);
+
+    const winAId = coreShell.spawnWindow(WINDOW_TYPE_ID, {
+        launchParams: { kind: "directory", path: "/home/stefan/Vault/docs" },
+    });
+    const winBId = coreShell.spawnWindow(WINDOW_TYPE_ID, {
+        launchParams: { kind: "directory", path: "/home/stefan/Vault/docs" },
+    });
+    const winCId = coreShell.spawnWindow(WINDOW_TYPE_ID, {
+        launchParams: { kind: "directory", path: "/home/stefan/Vault/archive" },
+    });
+    const frameA = await waitFor(() => sandbox.frames.find((frame) => frame.initPayload?.windowId === winAId));
+    const frameB = await waitFor(() => sandbox.frames.find((frame) => frame.initPayload?.windowId === winBId));
+    const frameC = await waitFor(() => sandbox.frames.find((frame) => frame.initPayload?.windowId === winCId));
+    assert.ok(frameA && frameB && frameC);
+
+    const rowA = await waitFor(() =>
+        frameA.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/readme.txt"]')
+    );
+    await waitFor(() =>
+        frameB.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/readme.txt"]')
+    );
+    await waitFor(() =>
+        frameC.frameDocument.querySelector('[data-sf-crumb-path="/home/stefan/Vault/archive"]')
+    );
+
+    // 1. Cut readme.txt in Window A over plugin-bridge/1 -> dims in BOTH Window A and sibling Window B, and exposes dual vault+system types to app-docs!
+    coreShell.focusWindow(winAId);
+    rowA.click();
+    await settleSandboxMessages(10);
+    frameA.frameDocument.dispatchEvent({ ctrlKey: true, key: "x", type: "keydown" });
+
+    await waitFor(() =>
+        frameA.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/readme.txt"]')?.classList.contains("sf-item-cut")
+    );
+    await waitFor(() =>
+        frameB.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/readme.txt"]')?.classList.contains("sf-item-cut")
+    );
+    const liveInfo = coreShell.clipboard.getInfo();
+    assert.equal(liveInfo.effect, "cut");
+    assert.equal(liveInfo.types.includes("stratomicon/system-fs-entries"), true);
+    assert.equal(liveInfo.types.includes("stratomicon/vault-files"), true);
+    assert.deepEqual(
+        writtenOsClipboardFiles,
+        [["/home/stefan/Vault/docs/readme.txt"]],
+        "Desktop cut must write the native OS file list via writeClipboardFiles"
+    );
+    assert.deepEqual(
+        writtenOsClipboardTexts,
+        [],
+        "Native OS file-list write must take priority over plain-text fallback"
+    );
+
+    // 1b. Returning focus runs syncFromOs() -> self-write SHA-256 fingerprint suppression must preserve internal cut + dual vault representation and sibling dimming!
+    await coreShell.clipboard.syncFromOs();
+    const afterFocusInfo = coreShell.clipboard.getInfo();
+    assert.equal(afterFocusInfo.sourceOrigin, "internal");
+    assert.equal(afterFocusInfo.effect, "cut");
+    assert.equal(afterFocusInfo.types.includes("stratomicon/system-fs-entries"), true);
+    assert.equal(afterFocusInfo.types.includes("stratomicon/vault-files"), true);
+    assert.equal(
+        frameA.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/readme.txt"]')?.classList.contains("sf-item-cut"),
+        true,
+        "Window A cut dimming must survive syncFromOs self-write poll"
+    );
+    assert.equal(
+        frameB.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/readme.txt"]')?.classList.contains("sf-item-cut"),
+        true,
+        "Window B cut dimming must survive syncFromOs self-write poll"
+    );
+
+    // 2. Focus Window C (archive) and run Shell clipboard paste -> moves via Vault bridge, consumes Cut, and clears dimming in Window A and B!
+    coreShell.focusWindow(winCId);
+    await settleSandboxMessages(10);
+    const pasteOutcome = await coreShell.clipboard.paste({ surface: "global" });
+    assert.equal(pasteOutcome.accepted, true, "Shell paste targeting external Files iframe must succeed");
+    assert.equal(pasteOutcome.consumeCut, true);
+    assert.deepEqual(movedVaultFiles, [{ newPath: "archive/readme.txt", oldPath: "docs/readme.txt" }]);
+    assert.equal(coreShell.clipboard.getInfo().hasContent, false);
+    await waitFor(() =>
+        !frameB.frameDocument.querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/readme.txt"]')?.classList.contains("sf-item-cut")
+    );
+
+    // 3. app-docs copies spec.nom -> paste into Files Window C over plugin-bridge/1 copies via Vault bridge.
+    await coreShell.clipboard.write({
+        dataByType: {
+            "stratomicon/vault-files": {
+                entries: [{ isDir: false, name: "spec.nom", relativePath: "docs/spec.nom" }],
+            },
+        },
+        effect: "copy",
+        types: ["stratomicon/vault-files"],
+    });
+    const docsPaste = await coreShell.clipboard.paste({ surface: "global" });
+    assert.equal(docsPaste.accepted, true);
+    assert.deepEqual(copiedVaultFiles, [{ destinationPath: "archive/spec.nom", sourcePath: "docs/spec.nom" }]);
+
+    // 4. External OS file manager copies /home/stefan/Downloads/os-file.txt -> syncFromOs + paste into Files Window C copies via systemFs.copyEntries.
+    osSnapshot = {
+        byteLength: 34,
+        fingerprint: "os-files-1",
+        itemCount: 1,
+        kind: "files",
+        paths: ["/home/stefan/Downloads/os-file.txt"],
+        text: null,
+    };
+    await coreShell.clipboard.syncFromOs();
+    const osPaste = await coreShell.clipboard.paste({ surface: "global" });
+    assert.equal(osPaste.accepted, true);
+    assert.deepEqual(copiedSystemEntries, [
+        { sourcePaths: ["/home/stefan/Downloads/os-file.txt"], targetDir: "/home/stefan/Vault/archive" },
+    ]);
+});

@@ -66,31 +66,6 @@ export function buildDirectSiblingNameSet(entries, targetDir, mode, caseInsensit
 }
 
 /**
- * Indexes entry names by normalized parent directory path in a single `O(N)` pass.
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Pane entries.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @returns {Map<string, Array<string>>}
- */
-export function buildEntriesByParentIndex(entries, mode) {
-    /** @type {Map<string, Array<string>>} */
-    const index = new Map();
-    for (const item of entries) {
-        if (typeof item?.path !== "string" || typeof item?.name !== "string" || item.name.length === 0) {
-            continue;
-        }
-        const itemParent = getParentPath(item.path, mode) ?? "";
-        const normalizedParent = normalizeCompareKey(itemParent, mode);
-        let names = index.get(normalizedParent);
-        if (!names) {
-            names = [];
-            index.set(normalizedParent, names);
-        }
-        names.push(item.name);
-    }
-    return index;
-}
-
-/**
  * Collects sibling entry names into a `Set<string>`, optionally folded to lowercase.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Directory entries.
  * @param {boolean} caseInsensitive Whether names are compared case-insensitively.
@@ -172,7 +147,14 @@ export async function copyPathText(options) {
             }
         } catch (error) {
             if (!lifecycleSignal.aborted) {
-                notifyStatus(formatPluginError(error), "error");
+                const code =
+                    error && typeof error === "object" ? /** @type {{ code?: unknown }} */ (error).code : null;
+                notifyStatus(
+                    code === "permission_denied"
+                        ? "Copying paths requires approving clipboard:write under Settings -> Plugins."
+                        : formatPluginError(error),
+                    "error"
+                );
             }
         }
         return;
@@ -354,58 +336,6 @@ export function formatCopyPathToast(resolvedPaths, maxToastChars) {
 }
 
 /**
- * Groups entries by their parent directory path (falling back to `fallbackDir` when parent is null).
- * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Entries to group.
- * @param {string} fallbackDir Active tab directory path.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @returns {Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>}
- */
-export function groupEntriesByParentDir(entries, fallbackDir, mode) {
-    /** @type {Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>} */
-    const groups = new Map();
-    for (const entry of entries) {
-        const parentDir = getParentPath(entry.path, mode) ?? fallbackDir;
-        let bucket = groups.get(parentDir);
-        if (!bucket) {
-            bucket = [];
-            groups.set(parentDir, bucket);
-        }
-        bucket.push(entry);
-    }
-    return groups;
-}
-
-/**
- * Merges base sibling names with names from a fresh directory listing without case-insensitive duplicates.
- * @param {ReadonlyArray<string>} baseNames Known sibling names.
- * @param {ReadonlyArray<{ name?: unknown }>} listedEntries Freshly listed directory entries.
- * @returns {Array<string>}
- */
-export function mergeSiblingNames(baseNames, listedEntries) {
-    /** @type {Array<string>} */
-    const merged = [];
-    /** @type {Set<string>} */
-    const seen = new Set();
-    for (const name of baseNames) {
-        const key = name.toLowerCase();
-        if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(name);
-        }
-    }
-    for (const entry of listedEntries) {
-        if (typeof entry?.name === "string" && entry.name.length > 0) {
-            const key = entry.name.toLowerCase();
-            if (!seen.has(key)) {
-                seen.add(key);
-                merged.push(entry.name);
-            }
-        }
-    }
-    return merged;
-}
-
-/**
  * Opens the `Space` Quick Preview modal rendering `renderDetailsInspector` and live Open With controls.
  * @param {PreviewModalOptions} options Quick Preview dependencies.
  */
@@ -417,37 +347,6 @@ export function openEntryPreviewModal(options) {
         title: options.entry.name,
         width: "md",
     });
-}
-
-/**
- * Resolves known sibling entry names for `parentDir` from expanded tree children, a pre-built parent index, or pane entries.
- * @param {import("./file_browser_state.js").PaneRuntimeState} paneState Active pane runtime state.
- * @param {string} parentDir Target parent directory path.
- * @param {string} tabDir Active tab root directory path.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @param {Map<string, Array<string>> | null} [entriesByParent] Optional pre-indexed parent-to-names map.
- * @returns {Array<string>}
- */
-export function resolveSiblingNamesForDir(paneState, parentDir, tabDir, mode, entriesByParent = null) {
-    const expanded = paneState.expandedChildren?.get(parentDir);
-    if (Array.isArray(expanded)) {
-        return expanded.map((item) => item.name);
-    }
-    const normalizedParent = normalizeCompareKey(parentDir, mode);
-    if (entriesByParent instanceof Map) {
-        return [...(entriesByParent.get(normalizedParent) ?? [])];
-    }
-    if (normalizedParent === normalizeCompareKey(tabDir, mode)) {
-        return paneState.entries.map((item) => item.name);
-    }
-    const matching = [];
-    for (const item of paneState.entries) {
-        const itemParent = getParentPath(item.path, mode) ?? "";
-        if (normalizeCompareKey(itemParent, mode) === normalizedParent) {
-            matching.push(item.name);
-        }
-    }
-    return matching;
 }
 
 /**

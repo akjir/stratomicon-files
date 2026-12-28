@@ -459,6 +459,7 @@ export function createMockPluginContext(options = {}) {
     const logEntries = [];
     const movedFiles = [];
     const movedFolders = [];
+    const copiedFolders = [];
     const copiedVaultFiles = [];
     const deletedVaultFiles = [];
     const deletedFolders = [];
@@ -515,16 +516,21 @@ export function createMockPluginContext(options = {}) {
         platform: "linux",
     };
 
+    const defaultApprovedHostPermissions = options.systemFs
+        ? ["clipboard:read", "clipboard:write", "os:launch", "system_fs:read", "system_fs:trash", "system_fs:write"]
+        : ["clipboard:read", "clipboard:write"];
     const pluginDescriptor = {
         active: true,
-        approvedHostPermissions: options.systemFs
-            ? ["os:launch", "system_fs:read", "system_fs:trash", "system_fs:write"]
-            : [],
+        approvedHostPermissions: Array.isArray(options.approvedHostPermissions)
+            ? [...options.approvedHostPermissions]
+            : defaultApprovedHostPermissions,
         enabled: true,
         id: "stratomicon-files",
         name: "Files",
         origin: "external",
         permissions: [
+            "clipboard:read",
+            "clipboard:write",
             "config:read",
             "config:write",
             "file:read",
@@ -566,6 +572,7 @@ export function createMockPluginContext(options = {}) {
             runCleanup(cleanup);
         }
         closing.drawerCleanups.length = 0;
+        closing.clipboardTargets.length = 0;
         closing.dropTargets.length = 0;
         closing.windowContainer.remove();
         closing.drawerHosts.left.remove();
@@ -861,6 +868,7 @@ export function createMockPluginContext(options = {}) {
         documentObject.body.append(drawerHosts.left, windowContainer, drawerHosts.right, drawerHosts.bottom);
 
         const drawerCleanups = [];
+        const clipboardTargets = [];
         const dropTargets = [];
         const externalDropHandlers = new Set();
         const captureCloseHandlers = new Set();
@@ -910,6 +918,15 @@ export function createMockPluginContext(options = {}) {
             onExternalFileDrop(handler) {
                 externalDropHandlers.add(handler);
                 return () => externalDropHandlers.delete(handler);
+            },
+            registerClipboardTarget(spec) {
+                clipboardTargets.push(spec);
+                return () => {
+                    const index = clipboardTargets.indexOf(spec);
+                    if (index >= 0) {
+                        clipboardTargets.splice(index, 1);
+                    }
+                };
             },
             registerDrawerView(side, spec) {
                 const bucket = registered.drawers[side];
@@ -985,6 +1002,7 @@ export function createMockPluginContext(options = {}) {
             abortController,
             beforeCloseGuards,
             captureCloseHandlers,
+            clipboardTargets,
             drawerCleanups,
             drawerHosts,
             dropTargets,
@@ -1027,6 +1045,7 @@ export function createMockPluginContext(options = {}) {
                 }
                 return captured;
             },
+            clipboardTargets,
             close: () => unmountSingleWindow(windowId),
             drawerHosts,
             dropTargets,
@@ -1054,13 +1073,344 @@ export function createMockPluginContext(options = {}) {
         };
     };
 
+    let clipboardRevision = 0;
+    /** @type {any} */
+    let activeClipboardRecord = null;
+    const hasApprovedHostPermission = (permission) =>
+        pluginDescriptor.permissions.includes(permission) &&
+        pluginDescriptor.approvedHostPermissions.includes(permission);
+    const buildEmptyClipboardInfo = () =>
+        Object.freeze({
+            createdAtMs: 0,
+            effect: "copy",
+            hasContent: false,
+            hints: Object.freeze({}),
+            id: null,
+            itemCount: 0,
+            preview: Object.freeze({ count: 0, icon: null, label: "" }),
+            revision: clipboardRevision,
+            sourceOrigin: "internal",
+            sourcePluginId: null,
+            sourceWindowId: null,
+            types: Object.freeze([]),
+        });
+    const toClipboardInfo = (record) =>
+        record
+            ? Object.freeze({
+                  createdAtMs: record.createdAtMs,
+                  effect: record.effect,
+                  hasContent: record.types.length > 0,
+                  hints: Object.freeze({ ...(record.hints ?? {}) }),
+                  id: record.id,
+                  itemCount: record.itemCount,
+                  preview: Object.freeze({ ...(record.preview ?? { count: 0, icon: null, label: "" }) }),
+                  revision: record.revision,
+                  sourceOrigin: record.sourceOrigin,
+                  sourcePluginId: record.sourcePluginId,
+                  sourceWindowId: record.sourceWindowId,
+                  types: Object.freeze([...record.types]),
+              })
+            : buildEmptyClipboardInfo();
+    const toClipboardPayload = (record, requestingPluginId) => {
+        if (!record) {
+            return null;
+        }
+        const primaryType = record.types[0] ?? null;
+        return Object.freeze({
+            dataByType: Object.freeze({ ...record.dataByType }),
+            effect: record.effect,
+            hints: Object.freeze({ ...(record.hints ?? {}) }),
+            id: record.id,
+            itemCount: record.itemCount,
+            payload: primaryType !== null ? record.dataByType[primaryType] ?? null : null,
+            preview: Object.freeze({ ...(record.preview ?? { count: 0, icon: null, label: "" }) }),
+            revision: record.revision,
+            samePluginMeta:
+                requestingPluginId !== null && record.sourcePluginId === requestingPluginId
+                    ? record.samePluginMeta ?? null
+                    : null,
+            sourceOrigin: record.sourceOrigin,
+            sourcePluginId: record.sourcePluginId,
+            sourceWindowId: record.sourceWindowId,
+            text: record.text ?? null,
+            types: Object.freeze([...record.types]),
+        });
+    };
+    const emitClipboardChanged = () => {
+        if (hasApprovedHostPermission("clipboard:read")) {
+            emitEvent("clipboard:changed", toClipboardInfo(activeClipboardRecord));
+        }
+    };
+    const writeHostClipboardRecord = (spec, meta = {}) => {
+        clipboardRevision += 1;
+        const dataByType =
+            spec?.dataByType && typeof spec.dataByType === "object" ? { ...spec.dataByType } : {};
+        const types = Array.isArray(spec?.types)
+            ? [...spec.types]
+            : Object.keys(dataByType);
+        if (types.length === 0) {
+            return null;
+        }
+        if (spec?.payload !== undefined && !Object.hasOwn(dataByType, types[0])) {
+            dataByType[types[0]] = spec.payload;
+        }
+        const sysEntries = Array.isArray(dataByType["stratomicon/system-fs-entries"]?.entries)
+            ? dataByType["stratomicon/system-fs-entries"].entries
+            : null;
+        const vaultEntries = Array.isArray(dataByType["stratomicon/vault-files"]?.entries)
+            ? dataByType["stratomicon/vault-files"].entries
+            : null;
+        const derivedHints = {};
+        if (sysEntries) {
+            derivedHints.hasDirectories = sysEntries.some((entry) => Boolean(entry?.isDir));
+            derivedHints.itemCount = sysEntries.length;
+        }
+        if (vaultEntries) {
+            derivedHints.hasFolders = vaultEntries.some((entry) => Boolean(entry?.isDir));
+            derivedHints.itemCount = vaultEntries.length;
+        }
+        const hints = { ...derivedHints, ...(spec?.hints ?? {}) };
+        const text =
+            typeof dataByType["text/plain"] === "string"
+                ? dataByType["text/plain"]
+                : typeof spec?.text === "string"
+                  ? spec.text
+                  : typeof spec?.osText === "string"
+                    ? spec.osText
+                    : null;
+        if (text !== null) {
+            copiedClipboard.push(text);
+        }
+        activeClipboardRecord = {
+            createdAtMs: Date.now(),
+            dataByType,
+            effect: spec?.effect === "cut" ? "cut" : "copy",
+            hints,
+            id: `clip-${clipboardRevision}`,
+            itemCount: Number.isInteger(spec?.itemCount)
+                ? spec.itemCount
+                : sysEntries?.length ?? vaultEntries?.length ?? 1,
+            preview: spec?.preview ?? { count: 1, icon: null, label: "Item" },
+            revision: clipboardRevision,
+            samePluginMeta: spec?.samePluginMeta ?? null,
+            sourceOrigin: meta.sourceOrigin === "os" ? "os" : "internal",
+            sourcePluginId: meta.sourcePluginId !== undefined ? meta.sourcePluginId : pluginDescriptor.id,
+            sourceWindowId: meta.sourceWindowId !== undefined ? meta.sourceWindowId : activeWindowId,
+            text,
+            types,
+        };
+        emitClipboardChanged();
+        return toClipboardInfo(activeClipboardRecord);
+    };
+    const consumeHostClipboardCut = (consumedByPluginId = pluginDescriptor.id, expectedItemId = null) => {
+        if (!activeClipboardRecord || activeClipboardRecord.effect !== "cut") {
+            return false;
+        }
+        if (expectedItemId !== null && expectedItemId !== undefined && activeClipboardRecord.id !== expectedItemId) {
+            return false;
+        }
+        const consumed = activeClipboardRecord;
+        activeClipboardRecord = null;
+        clipboardRevision += 1;
+        if (
+            consumed.sourcePluginId === pluginDescriptor.id &&
+            (hasApprovedHostPermission("clipboard:write") || hasApprovedHostPermission("clipboard:read"))
+        ) {
+            emitEvent(
+                "clipboard:consumed",
+                Object.freeze({
+                    consumedByPluginId,
+                    id: consumed.id,
+                    revision: consumed.revision,
+                    samePluginMeta: consumed.samePluginMeta,
+                    sourcePluginId: consumed.sourcePluginId,
+                    sourceWindowId: consumed.sourceWindowId,
+                    types: Object.freeze([...consumed.types]),
+                })
+            );
+        }
+        emitClipboardChanged();
+        return true;
+    };
+    const dispatchClipboardCopy = async (mode = "copy", targetWindowId = null) => {
+        const win = getActiveWindowRecord(targetWindowId);
+        if (!win || !hasApprovedHostPermission("clipboard:write")) {
+            return false;
+        }
+        const ordered = [...win.clipboardTargets].sort((left, right) => (right.priority ?? 100) - (left.priority ?? 100));
+        for (const target of ordered) {
+            const fn = mode === "cut" ? target.onCut : target.onCopy;
+            if (typeof fn !== "function") {
+                continue;
+            }
+            const spec = await fn();
+            if (spec === true) {
+                return true;
+            }
+            if (spec && typeof spec === "object") {
+                return (
+                    writeHostClipboardRecord(
+                        { ...spec, effect: mode },
+                        { sourcePluginId: pluginDescriptor.id, sourceWindowId: win.windowId }
+                    ) !== null
+                );
+            }
+        }
+        return false;
+    };
+    const dispatchClipboardPaste = async (surfaceContext = {}, targetWindowId = null) => {
+        const win = getActiveWindowRecord(targetWindowId);
+        if (!win || !activeClipboardRecord || !hasApprovedHostPermission("clipboard:read")) {
+            return Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null });
+        }
+        const info = toClipboardInfo(activeClipboardRecord);
+        const ordered = [...win.clipboardTargets].sort((left, right) => (right.priority ?? 100) - (left.priority ?? 100));
+        for (const target of ordered) {
+            if (typeof target.onPaste !== "function") {
+                continue;
+            }
+            if (
+                Array.isArray(target.accepts) &&
+                target.accepts.length > 0 &&
+                !target.accepts.some((type) => info.types.includes(type))
+            ) {
+                continue;
+            }
+            if (typeof target.onProbe === "function" && !(await target.onProbe(info, surfaceContext))) {
+                continue;
+            }
+            const payload = toClipboardPayload(activeClipboardRecord, pluginDescriptor.id);
+            const raw = await target.onPaste(payload, surfaceContext);
+            const accepted = raw === true || Boolean(raw && typeof raw === "object" && raw.accepted);
+            if (accepted) {
+                const consumeCut =
+                    raw && typeof raw === "object" && "consumeCut" in raw
+                        ? Boolean(raw.consumeCut)
+                        : payload.effect === "cut";
+                if (consumeCut) {
+                    consumeHostClipboardCut(pluginDescriptor.id, payload.id);
+                }
+                return Object.freeze({
+                    accepted: true,
+                    consumeCut,
+                    effect: payload.effect,
+                    message: typeof raw?.message === "string" ? raw.message : null,
+                });
+            }
+        }
+        return Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null });
+    };
+    const permissionError = (permission, methodName) =>
+        Object.assign(
+            new Error(`Plugin ${pluginDescriptor.id} lacks declared and approved host permission ${permission} for ${methodName}.`),
+            { code: "permission_denied" }
+        );
+    const clipboardApi = Object.freeze({
+        async clear() {
+            if (!hasApprovedHostPermission("clipboard:write")) {
+                throw permissionError("clipboard:write", "shell.clipboard.clear");
+            }
+            if (!activeClipboardRecord) {
+                return false;
+            }
+            activeClipboardRecord = null;
+            clipboardRevision += 1;
+            emitClipboardChanged();
+            return true;
+        },
+        async consumeCut(expectedItemId = null) {
+            if (!hasApprovedHostPermission("clipboard:read")) {
+                throw permissionError("clipboard:read", "shell.clipboard.consumeCut");
+            }
+            return consumeHostClipboardCut(pluginDescriptor.id, expectedItemId);
+        },
+        async executeAction() {
+            return Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null });
+        },
+        getInfo() {
+            if (!hasApprovedHostPermission("clipboard:read")) {
+                return buildEmptyClipboardInfo();
+            }
+            return toClipboardInfo(activeClipboardRecord);
+        },
+        async paste(surfaceContext = {}) {
+            if (!hasApprovedHostPermission("clipboard:read")) {
+                throw permissionError("clipboard:read", "shell.clipboard.paste");
+            }
+            return dispatchClipboardPaste(surfaceContext, activeWindowId);
+        },
+        async read() {
+            if (!hasApprovedHostPermission("clipboard:read")) {
+                throw permissionError("clipboard:read", "shell.clipboard.read");
+            }
+            return toClipboardPayload(activeClipboardRecord, pluginDescriptor.id);
+        },
+        registerAction() {
+            return () => {};
+        },
+        async resolvePasteMenu() {
+            if (!hasApprovedHostPermission("clipboard:read")) {
+                throw permissionError("clipboard:read", "shell.clipboard.resolvePasteMenu");
+            }
+            return Object.freeze([]);
+        },
+        async syncFromOs() {
+            if (!hasApprovedHostPermission("clipboard:read")) {
+                throw permissionError("clipboard:read", "shell.clipboard.syncFromOs");
+            }
+            return toClipboardInfo(activeClipboardRecord);
+        },
+        async write(spec) {
+            if (!hasApprovedHostPermission("clipboard:write")) {
+                throw permissionError("clipboard:write", "shell.clipboard.write");
+            }
+            return writeHostClipboardRecord(spec, {
+                sourceOrigin: "internal",
+                sourcePluginId: pluginDescriptor.id,
+                sourceWindowId: activeWindowId,
+            });
+        },
+    });
+
     const shell = {
+        ...(options.disableHostClipboard ? {} : { clipboard: clipboardApi }),
         async closeSettings() {
             settingsClosedCount += 1;
             return true;
         },
         async closeWindow(windowId) {
             return unmountSingleWindow(windowId);
+        },
+        async copyText(text) {
+            if (!options.disableHostClipboard && !hasApprovedHostPermission("clipboard:write")) {
+                throw permissionError("clipboard:write", "shell.copyText");
+            }
+            const stringText = String(text ?? "");
+            copiedClipboard.push(stringText);
+            if (!options.disableHostClipboard) {
+                clipboardRevision += 1;
+                activeClipboardRecord =
+                    stringText.length > 0
+                        ? {
+                              createdAtMs: Date.now(),
+                              dataByType: { "text/plain": stringText },
+                              effect: "copy",
+                              hints: { textLength: stringText.length },
+                              id: `clip-${clipboardRevision}`,
+                              itemCount: 1,
+                              preview: { count: 1, icon: "file-text", label: stringText.slice(0, 48) },
+                              revision: clipboardRevision,
+                              samePluginMeta: null,
+                              sourceOrigin: "internal",
+                              sourcePluginId: pluginDescriptor.id,
+                              sourceWindowId: activeWindowId,
+                              text: stringText,
+                              types: ["text/plain"],
+                          }
+                        : null;
+                emitClipboardChanged();
+            }
+            return true;
         },
         createIcon(iconName, extraClass = "") {
             const icon = documentObject.createElement("span");
@@ -1315,6 +1665,41 @@ export function createMockPluginContext(options = {}) {
         },
     };
     if (options.enableVaultFilesV3) {
+        filesApi.copyFolder = async (sourceRelativePath, targetRelativePath) => {
+            copiedFolders.push({ sourceRelativePath, targetRelativePath });
+            const copiedFolderList = [targetRelativePath];
+            for (const folder of [...currentFolders]) {
+                if (folder.startsWith(`${sourceRelativePath}/`)) {
+                    const nextFolder = `${targetRelativePath}${folder.slice(sourceRelativePath.length)}`;
+                    copiedFolderList.push(nextFolder);
+                }
+            }
+            for (const folder of copiedFolderList) {
+                if (!currentFolders.includes(folder)) {
+                    currentFolders.push(folder);
+                }
+            }
+            const newFiles = [];
+            for (const entry of [...currentFiles]) {
+                if (entry.relativePath.startsWith(`${sourceRelativePath}/`)) {
+                    const nextPath = `${targetRelativePath}${entry.relativePath.slice(sourceRelativePath.length)}`;
+                    const content = vaultContents.get(entry.relativePath) ?? "";
+                    vaultContents.set(nextPath, content);
+                    newFiles.push({
+                        ...entry,
+                        fileName: nextPath.split("/").pop() ?? entry.fileName,
+                        relativePath: nextPath,
+                    });
+                }
+            }
+            currentFiles.push(...newFiles);
+            return {
+                copiedFileCount: newFiles.length,
+                folders: [...currentFolders],
+                sourceRelativePath,
+                targetRelativePath,
+            };
+        };
         filesApi.copyVaultFile = async (sourcePath, destinationPath) => {
             copiedVaultFiles.push({ destinationPath, sourcePath });
             const content = vaultContents.get(sourcePath) ?? "";
@@ -1537,14 +1922,19 @@ export function createMockPluginContext(options = {}) {
             return captured;
         },
         configStore,
+        consumeHostClipboardCut,
         context: contextObject,
         copiedClipboard,
+        copiedFolders,
         copiedVaultFiles,
         createdFolders,
         createdRawTextFiles,
         deletedDocuments,
         deletedFolders,
         deletedVaultFiles,
+        dispatchClipboardCopy,
+        dispatchClipboardCut: (targetWindowId = null) => dispatchClipboardCopy("cut", targetWindowId),
+        dispatchClipboardPaste,
         dispatchExternalTransferDrop,
         dispatchExternalTransferHover,
         dropTransfer,
@@ -1560,6 +1950,7 @@ export function createMockPluginContext(options = {}) {
         getContextMenuRoot: () => documentObject.body.querySelector('[data-sf-context-menu="true"]'),
         getDrawerHost: (side, targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.drawerHosts?.[side] ?? null,
         getHeaderState: (targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.headerState ?? null,
+        getHostClipboardInfo: () => toClipboardInfo(activeClipboardRecord),
         getHostStateDirtyCount: () => hostStateDirtyCount,
         getMountedWindows: () => [...mountedWindows.values()],
         getPaneRoot: (targetWindowId = null) =>
@@ -1581,6 +1972,13 @@ export function createMockPluginContext(options = {}) {
         renamedFolders,
         revealedFiles,
         savedRawTextFiles,
+        setExternalClipboard(spec, meta = {}) {
+            return writeHostClipboardRecord(spec, {
+                sourceOrigin: meta.sourceOrigin ?? "internal",
+                sourcePluginId: meta.sourcePluginId !== undefined ? meta.sourcePluginId : "app-docs",
+                sourceWindowId: meta.sourceWindowId !== undefined ? meta.sourceWindowId : "win-app-docs-1",
+            });
+        },
         setFiles(nextFiles) {
             currentFiles = [...nextFiles];
         },

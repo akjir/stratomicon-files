@@ -158,7 +158,10 @@ function resolveBridgeableInVaultSource(entry, mode, vaultPath, filesApi) {
         return null;
     }
     if (mode === "copy") {
-        return !entry.isDir && typeof filesApi.copyVaultFile === "function" ? sourceRel : null;
+        if (entry.isDir) {
+            return typeof filesApi.copyFolder === "function" ? sourceRel : null;
+        }
+        return typeof filesApi.copyVaultFile === "function" ? sourceRel : null;
     }
     if (entry.isDir) {
         return typeof filesApi.moveFolder === "function" ? sourceRel : null;
@@ -200,6 +203,11 @@ async function executeInVaultSingleEntry(args) {
         separator, siblingNames, sourceRel, targetDir, targetVaultDir, vaultPath,
     } = args;
     const baseName = entry.name || extractBasename(entry.path);
+    const lowerSourceRel = sourceRel.toLowerCase();
+    const lowerTargetDir = targetVaultDir.toLowerCase();
+    if (entry.isDir && (lowerTargetDir === lowerSourceRel || lowerTargetDir.startsWith(`${lowerSourceRel}/`))) {
+        return { destinationPath: null, errorCode: "self_target", sourcePath: entry.path, status: "error" };
+    }
     const existing = existingByLower.get(baseName.toLowerCase()) ?? null;
     let targetName = baseName;
 
@@ -232,7 +240,11 @@ async function executeInVaultSingleEntry(args) {
         return { destinationPath: destSystemPath, errorCode: null, sourcePath: entry.path, status: "ok" };
     }
     if (mode === "copy") {
-        await filesApi.copyVaultFile?.(sourceRel, destRel);
+        if (entry.isDir) {
+            await filesApi.copyFolder?.(sourceRel, destRel);
+        } else {
+            await filesApi.copyVaultFile?.(sourceRel, destRel);
+        }
     } else if (entry.isDir) {
         await filesApi.moveFolder?.(sourceRel, destRel);
     } else {

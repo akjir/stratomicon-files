@@ -462,12 +462,25 @@ test("buildEntryContextMenu gates mixed file+folder selection, Copy, Delete, Pas
         selectedEntries: [fileEntry, folderEntry],
     });
     assert.equal(findMenuItem(mixedMenu, "Rename...")?.disabled, true);
-    assert.equal(findMenuItem(mixedMenu, "Duplicate")?.disabled, true);
+    assert.equal(findMenuItem(mixedMenu, "Duplicate"), null, "standalone Duplicate must be removed");
     assert.equal(findMenuItem(mixedMenu, "Copy")?.disabled, true);
     assert.equal(findMenuItem(mixedMenu, "Cut")?.disabled, true);
     assert.equal(findMenuItem(mixedMenu, "Copy to opposite pane"), null);
     assert.equal(findMenuItem(mixedMenu, "Move to opposite pane"), null);
     assert.equal(findMenuItem(mixedMenu, "Delete...")?.disabled, true);
+
+    // Vault mode with canCopyFolder enables folder Copy in context menus while keeping Duplicate removed.
+    const vaultFolderCopyMenu = buildEntryContextMenu(folderEntry, {
+        actions,
+        canPaste: false,
+        capabilities: makeCapabilities({ canCopy: true, canCopyFolder: true, canMoveFolder: true, mode: "vault" }),
+        isPinned: false,
+        isTrashView: false,
+        openWithApps: [],
+        selectedEntries: [folderEntry],
+    });
+    assert.equal(findMenuItem(vaultFolderCopyMenu, "Copy")?.disabled, false);
+    assert.equal(findMenuItem(vaultFolderCopyMenu, "Duplicate"), null);
 
     // Empty selectedEntries must NEVER make Delete... vacuously enabled in Vault mode!
     const emptySelectionMenu = buildEntryContextMenu(fileEntry, {
@@ -1349,47 +1362,29 @@ test("createFile prevents Vault 0-byte truncation (case-insensitively), captures
     assert.equal(harness.statuses[harness.statuses.length - 1].tone, "error");
 });
 
-test("duplicateEntries groups expanded tree children by actual parentDir and refreshes panes on partial failure", async () => {
-    const duplicateCalls = [];
-    let shouldFail = false;
+test("createFileOperations omits standalone duplicateEntries and copyPathText translates clipboard:write permission_denied", async () => {
     const harness = createOpsHarness({
-        adapter: {
-            async duplicateEntries(entries, parentDir, siblingNames) {
-                duplicateCalls.push({ entries: entries.map((e) => e.path), parentDir, siblingNames });
-                if (shouldFail) {
-                    throw new Error("Disk full");
-                }
-                return entries.map((e) => `${e.name} copy`);
-            },
-        },
         capabilities: makeCapabilities({ mode: "vault" }),
         initialPath: "docs",
     });
+    assert.equal("duplicateEntries" in harness.ops, false, "fileOps must omit removed duplicateEntries");
 
-    const rootFile = makeEntry({ name: "top.txt", path: "docs/top.txt" });
-    const nestedFile = makeEntry({ name: "inner.txt", path: "docs/sub/inner.txt" });
-    const nestedSibling = makeEntry({ name: "other.txt", path: "docs/sub/other.txt" });
-    harness.state.pane.entries = [rootFile, makeEntry({ isDir: true, name: "sub", path: "docs/sub" })];
-    harness.state.pane.expandedChildren.set("docs/sub", [nestedFile, nestedSibling]);
-
-    await harness.ops.duplicateEntries([rootFile, nestedFile]);
-    assert.equal(duplicateCalls.length, 2);
-    assert.deepEqual(duplicateCalls[0], {
-        entries: ["docs/top.txt"],
-        parentDir: "docs",
-        siblingNames: ["top.txt", "sub"],
+    const deniedStatuses = [];
+    const abort = new AbortController();
+    await copyPathText({
+        globalObject: undefined,
+        lifecycleSignal: abort.signal,
+        notifyStatus: (message, tone) => deniedStatuses.push({ message, tone }),
+        shell: {
+            async copyText() {
+                throw Object.assign(new Error("Plugin lacks clipboard:write"), { code: "permission_denied" });
+            },
+        },
+        text: "/home/stefan/note.txt",
     });
-    assert.deepEqual(duplicateCalls[1], {
-        entries: ["docs/sub/inner.txt"],
-        parentDir: "docs/sub",
-        siblingNames: ["inner.txt", "other.txt"],
-    });
-
-    // Partial/thrown error still triggers refreshAllPanes to prevent stale UI.
-    shouldFail = true;
-    const refreshesBefore = harness.getRefreshCount();
-    await harness.ops.duplicateEntries([rootFile]);
-    assert.equal(harness.getRefreshCount(), refreshesBefore + 1);
+    assert.equal(deniedStatuses.length, 1);
+    assert.equal(deniedStatuses[0].tone, "error");
+    assert.match(deniedStatuses[0].message, /clipboard:write.*Settings -> Plugins/);
 });
 
 test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, copyPath, and previewEntry enforce safety guards", async () => {
@@ -1967,15 +1962,10 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
     await winHarness.ops.importExternalDrop(["C:\\Drop\\Folder\\", "c:/drop/folder", "../unsafe"]);
     assert.deepEqual(winCopied, [{ entries: ["Folder"], targetDir: "C:\\Users\\Stefan" }]);
 
-    // 4. renameEntry Undo & Redo + duplicateEntries for unexpanded search results + Copy paste preserves clipboard.
+    // 4. renameEntry Undo & Redo + Copy paste preserves clipboard.
     const renameCalls = [];
-    const dupCalls = [];
     const opsHarness = createOpsHarness({
         adapter: {
-            async duplicateEntries(entries, parentDir, siblingNames) {
-                dupCalls.push({ entries: entries.map((e) => e.path), parentDir, siblingNames });
-                return ["hit copy.txt"];
-            },
             async renameEntry(entry, newName) {
                 renameCalls.push({ newName, path: entry.path });
                 return null;
@@ -1992,17 +1982,8 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
         { newName: "beta.txt", path: "/home/stefan/alpha.txt" },
     ]);
 
-    // Unexpanded search result entry in a subfolder resolves matching siblings from paneState.entries.
-    const searchHit = makeEntry({ name: "hit.txt", path: "/home/stefan/sub/hit.txt" });
-    const searchPeer = makeEntry({ name: "peer.txt", path: "/home/stefan/sub/peer.txt" });
-    opsHarness.state.pane.entries = [searchHit, searchPeer];
-    await opsHarness.ops.duplicateEntries([searchHit]);
-    assert.deepEqual(dupCalls, [
-        { entries: ["/home/stefan/sub/hit.txt"], parentDir: "/home/stefan/sub", siblingNames: ["hit.txt", "peer.txt"] },
-    ]);
-
     // Copy paste preserves clipboard entries, while empty clipboard or Recents view is a no-op.
-    opsHarness.state.clipboard = { entries: [doc], mode: "copy" };
+    opsHarness.state.clipboard = { clipboardId: null, entries: [doc], mode: "copy", paths: [] };
     await opsHarness.ops.paste("/dest");
     assert.equal(opsHarness.state.clipboard.entries.length, 1);
     navigateLocation(opsHarness.state.navigation, createExplorerLocation({ kind: "recents", title: "Recents" }));
@@ -2457,7 +2438,7 @@ test("buildEntryContextMenu guards Copy paths, empty selection batch items, Open
     copyMultiItem.onSelect();
     assert.strictEqual(calls[0].args[0], clonedSelected);
 
-    // 2. Empty selectedEntries disables Duplicate, Copy, Cut, opposite-pane transfers, Compress, and Trash.
+    // 2. Empty selectedEntries disables Copy, Cut, Compress, and Trash (Duplicate is removed).
     const emptyBatchMenu = buildEntryContextMenu(fileA, {
         actions,
         canPaste: false,
@@ -2469,7 +2450,7 @@ test("buildEntryContextMenu guards Copy paths, empty selection batch items, Open
         paneId: "left",
         selectedEntries: [],
     });
-    assert.equal(findMenuItem(emptyBatchMenu, "Duplicate")?.disabled, true);
+    assert.equal(findMenuItem(emptyBatchMenu, "Duplicate"), null);
     assert.equal(findMenuItem(emptyBatchMenu, "Copy")?.disabled, true);
     assert.equal(findMenuItem(emptyBatchMenu, "Cut")?.disabled, true);
     assert.equal(findMenuItem(emptyBatchMenu, "Copy to opposite pane"), null);
@@ -2734,15 +2715,10 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
     await harness.ops.createFile();
     assert.equal(createCalls, 0);
 
-    let duplicateEpochCalls = 0;
     const statEpochHarness = createOpsHarness({
         adapter: {
             async createFile() {
                 createCalls += 1;
-            },
-            async duplicateEntries() {
-                duplicateEpochCalls += 1;
-                return ["a copy.txt"];
             },
             async listDirectory() {
                 statEpochHarness.state.historyEpoch += 1;
@@ -2759,9 +2735,6 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
     statEpochHarness.overlays.prompt = async () => "after-stat.txt";
     await statEpochHarness.ops.createFile();
     assert.equal(createCalls, 0, "epoch change during statPath must abort before createFile");
-
-    await statEpochHarness.ops.duplicateEntries([makeEntry({ name: "a.txt", path: "docs/a.txt" })]);
-    assert.equal(duplicateEpochCalls, 0, "epoch change during Vault listDirectory must abort before duplicateEntries");
 
     // 4. deletePermanently epoch change during confirm skips adapter.deletePermanently.
     harness.overlays.confirm = async () => {
@@ -2820,27 +2793,15 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
     assert.equal(harness.statuses.length, statusCountBeforeUndoError, "stale epoch undo error must not emit toast");
 });
 
-test("Vault createFile rejects hidden .env via statPath probe, avoids search false collision, and duplicateEntries merges hidden siblings", async () => {
+test("Vault createFile rejects hidden .env via statPath probe and avoids search false collision", async () => {
     const createdFiles = [];
-    const duplicateCalls = [];
     const hiddenEnv = makeEntry({ isHidden: true, name: ".env", path: "docs/.env" });
-    const hiddenCopy = makeEntry({ isHidden: true, name: "note copy.txt", path: "docs/note copy.txt" });
     const visibleNote = makeEntry({ name: "note.txt", path: "docs/note.txt" });
 
     const harness = createOpsHarness({
         adapter: {
             async createFile(parent, name) {
                 createdFiles.push({ name, parent });
-            },
-            async duplicateEntries(entries, parentDir, siblingNames) {
-                duplicateCalls.push({ entries: entries.map((item) => item.path), parentDir, siblingNames });
-                return ["note copy 2.txt"];
-            },
-            async listDirectory(dirPath, opts) {
-                if (dirPath === "docs" && opts?.includeHidden) {
-                    return { entries: [visibleNote, hiddenEnv, hiddenCopy], parentPath: "", path: dirPath, truncated: false };
-                }
-                return { entries: [], parentPath: null, path: dirPath, truncated: false };
             },
             async statPath(candidatePath) {
                 return candidatePath === "docs/.env" ? hiddenEnv : null;
@@ -2874,19 +2835,6 @@ test("Vault createFile rejects hidden .env via statPath probe, avoids search fal
     await harness.ops.createFile();
     assert.equal(validateError, null, "search result in subfolder must not trigger false collision in root");
     assert.deepEqual(createdFiles, [{ name: "report.txt", parent: "" }]);
-
-    // 3. Vault duplicateEntries merges hidden siblings from listDirectory({ includeHidden: true }).
-    navigateLocation(
-        harness.state.navigation,
-        createExplorerLocation({ kind: "directory", path: "docs", title: "docs" }, "Vault")
-    );
-    harness.state.pane.entries = [visibleNote];
-    await harness.ops.duplicateEntries([visibleNote]);
-    assert.equal(duplicateCalls.length, 1);
-    assert.ok(
-        duplicateCalls[0].siblingNames.includes("note copy.txt"),
-        "Vault duplicateEntries must merge hidden siblings to avoid overwrite"
-    );
 });
 
 test("state timers clear searchTimerId and trimPaneRuntimeCaches reports accurate cleared status and prunes mismatched apps", () => {

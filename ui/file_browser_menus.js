@@ -45,7 +45,6 @@ const SHORTCUTS_CATALOG = Object.freeze(
                 { description: "Move or copy across windows", keys: ["Ctrl"], note: "drag items; hold Ctrl to copy" },
                 { description: "Copy selected path(s) as text", keys: ["Ctrl", "Shift", "C"] },
                 { description: "Rename", keys: ["F2"] },
-                { description: "Duplicate", keys: ["Ctrl", "Shift", "D"] },
                 { description: "New folder", keys: ["Ctrl", "Shift", "N", "/", "F7"] },
                 { description: "New file", keys: ["Ctrl", "Alt", "N"] },
                 { description: "Preview the selected file", keys: ["Space"] },
@@ -300,7 +299,7 @@ function buildDeleteMenuItem(selectedEntries, capabilities, actions) {
 }
 
 /**
- * Builds the shared Rename, Duplicate, Copy, Cut, optional Paste into folder, and Copy path items.
+ * Builds the shared Rename, Copy, Cut, optional Paste into folder, and Copy path items.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked file or folder entry.
  * @param {EntryMenuOptions} options Entry menu options.
  * @param {{ canCopySelection: boolean, canCutOrMoveSelection: boolean }} flags Selection capability gates.
@@ -316,12 +315,6 @@ function buildEditClipboardItems(entry, options, flags) {
             label: "Rename...",
             onSelect: () => actions.renameEntry(entry),
             shortcut: "F2",
-        },
-        {
-            disabled: !flags.canCopySelection,
-            label: "Duplicate",
-            onSelect: () => actions.duplicateEntries(selectedEntries),
-            shortcut: "Ctrl+Shift+D",
         },
         {
             disabled: !flags.canCopySelection,
@@ -556,14 +549,14 @@ function canExecutePaste(canPaste, clipboard, capabilities, fallbackCanWrite) {
             return !hasFolders || !capabilities || capabilities.canMoveFolder;
         }
         if (capabilities) {
-            return capabilities.canCopy && !(hasFolders && capabilities.mode === "vault");
+            return capabilities.canCopy && (!hasFolders || supportsFolderCopy(capabilities));
         }
         return Boolean(canPaste && fallbackCanWrite);
     }
     if (!canPaste) {
         return false;
     }
-    return capabilities ? capabilities.canWrite : Boolean(fallbackCanWrite);
+    return capabilities ? Boolean(capabilities.canWrite || capabilities.canCopy) : Boolean(fallbackCanWrite);
 }
 
 /**
@@ -611,7 +604,7 @@ function resolvePlacePathMode(placePath, capabilities, mode) {
 }
 
 /**
- * Resolves copy/duplicate and cut/move capability gates for single or mixed file+folder selections.
+ * Resolves copy and cut/move capability gates for single or mixed file+folder selections.
  * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked entry.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Selected entries.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active adapter capabilities.
@@ -622,10 +615,21 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
     const hasSelectedFolders = entry.isDir || selectedEntries.some((item) => Boolean(item?.isDir));
     return {
         canCopySelection:
-            hasSelection && capabilities.canCopy && !(hasSelectedFolders && capabilities.mode === "vault"),
+            hasSelection && capabilities.canCopy && (!hasSelectedFolders || supportsFolderCopy(capabilities)),
         canCutOrMoveSelection:
             hasSelection && capabilities.canWrite && (!hasSelectedFolders || capabilities.canMoveFolder),
     };
+}
+
+/**
+ * Returns true when `capabilities` supports copying folders.
+ * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active adapter capabilities.
+ * @returns {boolean}
+ */
+function supportsFolderCopy(capabilities) {
+    return typeof capabilities.canCopyFolder === "boolean"
+        ? capabilities.canCopyFolder
+        : capabilities.mode !== "vault";
 }
 
 /**
@@ -644,7 +648,6 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
  *   createFolder: () => void,
  *   cutToClipboard: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   deleteEntriesPermanently: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
- *   duplicateEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   emptyTrash: () => void,
  *   hidePlace: (path: string) => void,
  *   openContainingFolder?: (entry: import("./fs_adapter.js").ExplorerEntry) => void,

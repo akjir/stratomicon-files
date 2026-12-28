@@ -94,6 +94,7 @@ export function resolveVaultTransition(state, shell, rawPayload) {
 export function subscribeToShellEvents(deps) {
     subscribeCoreTopics(deps);
     subscribeConfigAndSessionEvents(deps);
+    subscribeClipboardEvents(deps);
     subscribeSiblingWindowEvents(deps);
 }
 
@@ -148,6 +149,39 @@ function readIncomingVaultPath(rawPayload, shell) {
         }
     }
     return null;
+}
+
+/**
+ * Subscribes to host `STRAT-PLUGIN-025` clipboard events (`clipboard:changed`, `clipboard:consumed`)
+ * and plugin-scoped sibling cut-dimming synchronization (`${pluginId}:clipboard-cut`).
+ * @param {ShellEventDeps} deps Subscription dependencies.
+ */
+function subscribeClipboardEvents(deps) {
+    const { controller, disposers, lifecycleSignal, pluginId, shell } = deps;
+    if (!controller?.clipboard) {
+        return;
+    }
+    disposers.push(
+        shell.on("clipboard:changed", (info) => {
+            if (!lifecycleSignal.aborted) {
+                controller.clipboard.handleClipboardChanged(info);
+            }
+        })
+    );
+    disposers.push(
+        shell.on("clipboard:consumed", (event) => {
+            if (!lifecycleSignal.aborted) {
+                controller.clipboard.handleClipboardConsumed(event);
+            }
+        })
+    );
+    disposers.push(
+        shell.on(`${pluginId}:clipboard-cut`, (payload) => {
+            if (!lifecycleSignal.aborted) {
+                controller.clipboard.handleSiblingCutSync(payload);
+            }
+        })
+    );
 }
 
 /**
@@ -316,6 +350,7 @@ function subscribeSiblingWindowEvents(deps) {
             const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
             if (payload?.requesterWindowId !== state.windowId) {
                 broadcastWindowStateSnapshot(shell, pluginId, state);
+                controller.clipboard?.broadcastCutStateIfOwned();
             }
         })
     );

@@ -7,6 +7,7 @@
  */
 
 import { buildExplorerActions } from "./file_browser_actions.js";
+import { createExplorerClipboardController } from "./file_browser_clipboard.js";
 import { createPaneLoader } from "./file_browser_loader.js";
 import {
     createExplorerLocation, formatPluginError, getExplorerViewState, getFocusPath, getLocationPath,
@@ -180,9 +181,13 @@ export function createFileExplorerController(options) {
         adapter, documentObject, globalObject, lifecycleSignal, navigatePane,
         notifyStatus, overlays, pluginId, refreshAllPanes, shell, state,
     });
+    const clipboard = createExplorerClipboardController({
+        adapter, context, fileOps, getSelectedEntries: getSelected, isInteractionBlocked,
+        lifecycleSignal, notifyStatus, pluginId, scheduleRefresh, state, syncSelectionView,
+    });
 
     const builtActions = buildExplorerActions({
-        adapter, cancelPaneSearchJob, contextMenu, documentObject, fileOps, getSelected,
+        adapter, cancelPaneSearchJob, clipboard, contextMenu, documentObject, fileOps, getSelected,
         handleHidePlace: (placePath) => hideSidebarPlace(runtime, placePath),
         handleOpenNewWindow: openNewWindow,
         handlePinFolders: (paths) => pinSidebarFolders(runtime, paths),
@@ -211,6 +216,7 @@ export function createFileExplorerController(options) {
         },
         captureCloseState: () => captureSingleWindowCloseState(state),
         clearStatusFeedback,
+        clipboard,
         disposeWatches, handleFsChangedEvent,
         initialize: (initOptions = {}) =>
             initializeExplorer(
@@ -254,7 +260,7 @@ function applyResetForVaultChange(state, loader, clearSelection, resetTypeahead,
     state.placesEpoch += 1;
     state.entryMenuEpoch += 1;
     state.sessionRestoreEpoch += 1;
-    state.clipboard = { entries: [], mode: "copy" };
+    state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
     state.undoStack.length = 0;
     state.redoStack.length = 0;
     if (clearPlaces) {
@@ -602,6 +608,7 @@ function trimExplorerMemory(runtime, documentObject) {
  *   canGoUp: () => boolean,
  *   captureCloseState: () => import("./file_browser_workspace_state.js").SingleWindowCloseStateData,
  *   clearStatusFeedback: () => void,
+ *   clipboard: import("./file_browser_clipboard.js").ExplorerClipboardController,
  *   disposeWatches: () => Promise<void>,
  *   handleFsChangedEvent: (envelope: unknown) => void,
  *   initialize: (initOptions?: { launchParams?: Record<string, unknown> | null, restoredState?: unknown }) => Promise<void>,

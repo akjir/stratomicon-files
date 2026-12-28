@@ -2818,3 +2818,228 @@ test("windowShell title tracks current folder across System-FS navigation, Recen
 
     handle.dispose();
 });
+
+test("unified Shell clipboard dims cut items across sibling and newly opened windows, bridges app-docs/OS pastes, registers window targets, and removes Duplicate", async () => {
+    const movedBatches = [];
+    const copiedBatches = [];
+    const diskFiles = new Map([
+        ["/home/stefan/Vault/docs/report.md", "report-body"],
+        ["/home/stefan/Vault/docs/keep.txt", "keep-body"],
+        ["/home/stefan/External/photo.png", "png-bytes"],
+    ]);
+
+    const buildListingEntries = (dirPath) => {
+        const prefix = `${dirPath}/`;
+        const entries = [];
+        for (const fullPath of diskFiles.keys()) {
+            if (!fullPath.startsWith(prefix)) {
+                continue;
+            }
+            const rest = fullPath.slice(prefix.length);
+            if (!rest.includes("/")) {
+                entries.push(createShellEntry(dirPath, rest, { sizeBytes: diskFiles.get(fullPath).length }));
+            }
+        }
+        return entries;
+    };
+
+    const systemFs = {
+        async copyEntries(sourcePaths, targetDir) {
+            copiedBatches.push({ sourcePaths: [...sourcePaths], targetDir });
+            const outcomes = [];
+            for (const sourcePath of sourcePaths) {
+                const name = sourcePath.split("/").pop();
+                const dest = `${targetDir}/${name}`;
+                diskFiles.set(dest, diskFiles.get(sourcePath) ?? "copied");
+                outcomes.push({ destinationPath: dest, errorCode: null, sourcePath, status: "ok" });
+            }
+            return outcomes;
+        },
+        getCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: false,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async listDirectory(dirPath) {
+            if (dirPath === "/home/stefan/Vault") {
+                return {
+                    entries: [
+                        createShellEntry("/home/stefan/Vault", "docs", { isDir: true }),
+                        createShellEntry("/home/stefan/Vault", "archive", { isDir: true }),
+                    ],
+                    parentPath: "/home/stefan",
+                    path: dirPath,
+                    truncated: false,
+                };
+            }
+            return {
+                entries: buildListingEntries(dirPath),
+                parentPath: "/home/stefan/Vault",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+        async listOpenWithApps() {
+            return [];
+        },
+        async listPlaces() {
+            return [
+                { icon: "home", id: "home", kind: "home", label: "Vault", path: "/home/stefan/Vault" },
+                { icon: "folder", id: "docs", kind: "user_dir", label: "docs", path: "/home/stefan/Vault/docs" },
+                { icon: "folder", id: "archive", kind: "user_dir", label: "archive", path: "/home/stefan/Vault/archive" },
+            ];
+        },
+        async moveEntries(sourcePaths, targetDir) {
+            movedBatches.push({ sourcePaths: [...sourcePaths], targetDir });
+            const outcomes = [];
+            for (const sourcePath of sourcePaths) {
+                const name = sourcePath.split("/").pop();
+                const dest = `${targetDir}/${name}`;
+                diskFiles.set(dest, diskFiles.get(sourcePath) ?? "moved");
+                diskFiles.delete(sourcePath);
+                outcomes.push({ destinationPath: dest, errorCode: null, sourcePath, status: "ok" });
+            }
+            return outcomes;
+        },
+        async statPath(candidatePath) {
+            if (!diskFiles.has(candidatePath)) {
+                return null;
+            }
+            const slash = candidatePath.lastIndexOf("/");
+            return createShellEntry(candidatePath.slice(0, slash), candidatePath.slice(slash + 1), {
+                sizeBytes: diskFiles.get(candidatePath).length,
+            });
+        },
+    };
+
+    const harness = createMockPluginContext({
+        enableVaultFilesV3: true,
+        fileContents: {
+            "docs/keep.txt": "keep-body",
+            "docs/report.md": "report-body",
+        },
+        files: [
+            { documentId: null, fileName: "report.md", isNom: false, relativePath: "docs/report.md", sizeBytes: 11 },
+            { documentId: null, fileName: "keep.txt", isNom: false, relativePath: "docs/keep.txt", sizeBytes: 9 },
+        ],
+        folders: ["archive", "docs"],
+        systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+
+    const handle = await activate(harness.context);
+    const unmountSettings = harness.mountSettings();
+    await flushMicrotasks();
+    const settingsNote = harness.settingsHost.querySelector('[data-sf-settings-mode="true"]')?.textContent ?? "";
+    assert.ok(settingsNote.includes("Clipboard read"), "Settings card must report approved clipboard:read");
+    assert.ok(settingsNote.includes("Clipboard write"), "Settings card must report approved clipboard:write");
+    unmountSettings();
+
+    const win1 = harness.mountWindow({ launchParams: { kind: "directory", path: "/home/stefan/Vault/docs" } });
+    const win2 = harness.mountWindow({ launchParams: { kind: "directory", path: "/home/stefan/Vault/docs" } });
+    await flushMicrotasks();
+
+    // 1. Entry context menu omits Duplicate, and Cut in Window 1 dims the row in Window 1, Window 2, AND newly spawned Window 3.
+    const rowInWin1 = win1.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/report.md"]');
+    assert.ok(rowInWin1);
+    rowInWin1.dispatchEvent({ clientX: 20, clientY: 20, type: "contextmenu" });
+    await flushMicrotasks();
+    const menuLabels = getContextMenuLabels(harness);
+    assert.equal(menuLabels.includes("Duplicate"), false, "context menu must omit removed Duplicate");
+    const cutBtn = harness.getContextMenuRoot().querySelectorAll('[role="menuitem"]').find((node) => node.textContent.includes("Cut"));
+    assert.ok(cutBtn);
+    cutBtn.click();
+    await flushMicrotasks();
+
+    assert.equal(
+        win1.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/report.md"]')?.classList.contains("sf-item-cut"),
+        true,
+        "Cut item must dim in originating window"
+    );
+    assert.equal(
+        win2.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/report.md"]')?.classList.contains("sf-item-cut"),
+        true,
+        "Cut item must dim in sibling window viewing the same folder"
+    );
+    const clipInfo = harness.getHostClipboardInfo();
+    assert.equal(clipInfo.effect, "cut");
+    assert.deepEqual(clipInfo.types, ["stratomicon/system-fs-entries", "stratomicon/vault-files", "text/plain"]);
+
+    const win3 = harness.mountWindow({ launchParams: { kind: "directory", path: "/home/stefan/Vault/docs" } });
+    await flushMicrotasks();
+    assert.equal(
+        win3.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/report.md"]')?.classList.contains("sf-item-cut"),
+        true,
+        "Newly spawned sibling window must inherit active cut dimming"
+    );
+
+    // 2. Paste into Window 4 (archive folder) via registered windowShell clipboard target consumes Cut and clears dimming everywhere.
+    const win4 = harness.mountWindow({ launchParams: { kind: "directory", path: "/home/stefan/Vault/archive" } });
+    await flushMicrotasks();
+    assert.equal(win4.clipboardTargets.length, 1, "window must register one clipboard target");
+    const pasteResult = await harness.dispatchClipboardPaste({ surface: "global" }, win4.windowId);
+    await flushMicrotasks();
+    assert.equal(pasteResult.accepted, true);
+    assert.equal(pasteResult.consumeCut, true);
+    assert.equal(harness.getHostClipboardInfo().hasContent, false, "Cut must be consumed after move");
+    assert.deepEqual(harness.movedFiles, [{ newPath: "archive/report.md", oldPath: "docs/report.md" }]);
+    assert.equal(
+        win2.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/Vault/docs/report.md"]')?.classList.contains("sf-item-cut") ?? false,
+        false,
+        "Sibling cut dimming must clear once cut is consumed"
+    );
+
+    // 3. Copy in OS file manager (sourceOrigin: "os") pastes directly into Desktop Files window.
+    harness.setExternalClipboard(
+        {
+            dataByType: {
+                "stratomicon/system-fs-entries": {
+                    entries: [{ isDir: false, name: "photo.png", path: "/home/stefan/External/photo.png" }],
+                },
+            },
+            effect: "copy",
+            types: ["stratomicon/system-fs-entries"],
+        },
+        { sourceOrigin: "os", sourcePluginId: null, sourceWindowId: null }
+    );
+    const osPaste = await harness.dispatchClipboardPaste({ surface: "global" }, win4.windowId);
+    await flushMicrotasks();
+    assert.equal(osPaste.accepted, true);
+    assert.equal(copiedBatches.length, 1);
+    assert.deepEqual(copiedBatches[0], {
+        sourcePaths: ["/home/stefan/External/photo.png"],
+        targetDir: "/home/stefan/Vault/archive",
+    });
+
+    // 4. Copy in app-docs (stratomicon/vault-files) pastes into Desktop Files window via Vault bridge.
+    harness.setExternalClipboard(
+        {
+            dataByType: {
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, name: "keep.txt", relativePath: "docs/keep.txt" }],
+                },
+            },
+            effect: "copy",
+            types: ["stratomicon/vault-files"],
+        },
+        { sourceOrigin: "internal", sourcePluginId: "app-docs", sourceWindowId: "win-docs-1" }
+    );
+    const docsPaste = await harness.dispatchClipboardPaste({ surface: "global" }, win4.windowId);
+    await flushMicrotasks();
+    assert.equal(docsPaste.accepted, true);
+    assert.deepEqual(harness.copiedVaultFiles, [
+        { destinationPath: "archive/keep.txt", sourcePath: "docs/keep.txt" },
+    ]);
+
+    handle.dispose();
+});

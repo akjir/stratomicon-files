@@ -790,7 +790,11 @@ function resolveOutgoingAllowedEffects(capabilities, hasFolders, canPin) {
         capabilities.mode === "vault"
             ? (capabilities.canWrite && (!hasFolders || capabilities.canMoveFolder)) || canPin
             : capabilities.canWrite || capabilities.canTrash || canPin;
-    const canCopy = capabilities.canCopy && !(hasFolders && capabilities.mode === "vault");
+    const supportsFolderCopy =
+        typeof capabilities.canCopyFolder === "boolean"
+            ? capabilities.canCopyFolder
+            : capabilities.mode !== "vault";
+    const canCopy = capabilities.canCopy && (!hasFolders || supportsFolderCopy);
     if (canMove) {
         effects.push("move");
     }

@@ -7,7 +7,6 @@
  */
 
 import {
-    buildUniqueCopyName,
     extractLowercaseExtension,
     getParentPath,
     isSafeSingleSegment,
@@ -17,7 +16,6 @@ import {
     parseSearchQuery,
 } from "./file_browser_model.js";
 import {
-    copySingleVaultFile,
     deleteSingleVaultEntry,
     runVaultTransferBatch,
 } from "./fs_adapter_vault_ops.js";
@@ -154,35 +152,6 @@ export function createVaultFallbackAdapter(context) {
                 await deleteSingleVaultEntry(entry, files, transport);
                 pruneRecentPath(entry.path, Boolean(entry.isDir));
             }
-        },
-        async duplicateEntries(entries, parentPath, siblingNames) {
-            if (parentPath !== "" && !isSafeVaultRelativePath(parentPath)) {
-                throw new Error("Invalid target folder path.");
-            }
-            const createdNames = [];
-            const occupied = new Set(Array.from(siblingNames, (name) => String(name).toLowerCase()));
-            for (const entry of entries) {
-                if (
-                    !isSafeVaultRelativePath(entry?.path) ||
-                    typeof entry?.name !== "string" ||
-                    entry.name.length === 0 ||
-                    entry.name.includes("/")
-                ) {
-                    throw new Error("Invalid entry path.");
-                }
-                if (entry.isDir) {
-                    throw new Error("Duplicating folders requires Stratomicon system_fs:write support.");
-                }
-                const nextName = buildUniqueCopyName(entry.name, occupied, { alreadyLowercaseSet: true });
-                const targetPath = joinDirectoryPath(parentPath, nextName, "vault");
-                if (!isSafeVaultRelativePath(targetPath)) {
-                    throw new Error("Target file path is invalid.");
-                }
-                await copySingleVaultFile(entry.path, targetPath, files, transport);
-                occupied.add(nextName.toLowerCase());
-                createdNames.push(nextName);
-            }
-            return createdNames;
         },
         async emptyTrash() {
             throw new Error("OS Trash requires Stratomicon system_fs:trash host support.");
@@ -397,6 +366,7 @@ async function buildVaultCapabilities(files, shell, transport) {
         canCopy:
             typeof files?.copyVaultFile === "function" ||
             (typeof transport?.readVaultFileBase64 === "function" && hasTextCreate),
+        canCopyFolder: typeof files?.copyFolder === "function",
         canDeleteNonNom: typeof files?.deleteVaultFile === "function",
         canMoveFolder: typeof files?.moveFolder === "function",
         canOpenExternally: Boolean(
