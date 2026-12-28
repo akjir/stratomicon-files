@@ -236,20 +236,9 @@
     user-select: none;
 }
 
-.sf-pane-body-columns {
-    overflow: hidden;
-}
-
 .sf-content-host {
     flex: 1 0 auto;
     min-height: 100%;
-}
-
-.sf-pane-body-columns .sf-content-host {
-    flex: 1 1 0;
-    min-height: 0;
-    height: 100%;
-    overflow: hidden;
 }
 
 /* List and inline expandable tree view (Folio screenshots 10-45-47, 10-47-34, 10-48-44) */
@@ -378,8 +367,7 @@
     color: var(--accent);
 }
 
-.sf-row-name,
-.sf-col-name {
+.sf-row-name {
     flex: 0 1 auto;
     min-width: 0;
     overflow: hidden;
@@ -428,8 +416,7 @@
 }
 
 .sf-item-selected .sf-row-name,
-.sf-item-selected .sf-grid-name,
-.sf-item-selected .sf-col-name {
+.sf-item-selected .sf-grid-name {
     color: var(--accent);
 }
 
@@ -443,7 +430,6 @@
 }
 
 .sf-item-hidden .sf-row-name,
-.sf-item-hidden .sf-col-name,
 .sf-item-hidden .sf-grid-name,
 .sf-item-hidden .sf-row-icon,
 .sf-item-hidden .sf-grid-thumb {
@@ -597,38 +583,7 @@
     font-weight: 700;
 }
 
-/* Columns / Details view (Folio screenshot 10-46-49) and Right panel Inspector */
-.sf-columns-view {
-    display: grid;
-    grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
-    height: 100%;
-    min-height: 0;
-}
-
-.sf-columns-list {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 8px;
-    border-right: 1px solid var(--border-subtle, var(--border));
-    overflow: auto;
-}
-
-.sf-col-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 0 0 auto;
-    height: 30px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    cursor: default;
-}
-
-.sf-col-row:hover {
-    background: var(--surface-hover);
-}
-
+/* Right panel Details Inspector */
 .sf-right-inspector {
     display: flex;
     flex-direction: column;
@@ -637,7 +592,6 @@
     overflow: hidden;
 }
 
-.sf-columns-detail,
 .sf-right-inspector-body {
     display: flex;
     flex-direction: column;
@@ -1111,18 +1065,6 @@
     font-variant-numeric: tabular-nums;
     color: var(--text-muted);
     white-space: nowrap;
-}
-
-@media (max-width: 820px) {
-    .sf-columns-view {
-        grid-template-columns: minmax(0, 1fr);
-        grid-template-rows: minmax(140px, 45%) minmax(0, 1fr);
-    }
-
-    .sf-columns-list {
-        border-right: 0;
-        border-bottom: 1px solid var(--border-subtle, var(--border));
-    }
 }
 
 @media (prefers-reduced-motion: reduce) {

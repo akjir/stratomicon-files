@@ -104,14 +104,6 @@ const UI_ICON_SHAPES = new Map([
         ],
     ],
     [
-        "columns",
-        [
-            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
-            ["line", { x1: "9", x2: "9", y1: "4", y2: "20" }],
-            ["line", { x1: "15", x2: "15", y1: "4", y2: "20" }],
-        ],
-    ],
-    [
         "document",
         [
             ["path", { d: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" }],
@@ -348,7 +340,7 @@ export function createEntryRowIcon(documentObject, uiDom, entry, extraClass = ""
 
 /**
  * Creates a large Folio-aligned SVG placeholder graphic (folder silhouette or badged file card)
- * used in Grid view, Columns/Details preview, Right panel Inspector, and Quick Preview modal.
+ * used in Grid view, Right panel Inspector, and Quick Preview modal.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.

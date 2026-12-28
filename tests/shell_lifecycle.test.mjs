@@ -130,17 +130,20 @@ test("activate registers Tile Window and Settings slots, mounts drawers and Foli
     assert.equal(harness.getHeaderState()?.subtitle, null);
     assert.ok(getPane(harness, "left").textContent.includes("<img onerror=alert(1)>.png"));
 
-    // Cycle view modes via sticky Left drawer footer: list -> grid -> columns -> list.
+    // Cycle view modes via sticky Left drawer footer: list -> grid -> list.
     const viewCycleBtn = leftDrawer.querySelector("[data-sf-footer-view-mode]");
     assert.ok(viewCycleBtn);
     viewCycleBtn.click();
     await flushMicrotasks();
     assert.ok(getPane(harness, "left").querySelector(".sf-grid-view"));
     assert.ok(getPane(harness, "left").querySelector(".sf-placeholder-svg"));
+    assert.equal(viewCycleBtn.title, "Show as list");
 
     viewCycleBtn.click();
     await flushMicrotasks();
-    assert.ok(getPane(harness, "left").querySelector(".sf-columns-view"));
+    assert.ok(getPane(harness, "left").querySelector(".sf-list-view"));
+    assert.equal(getPane(harness, "left").querySelector(".sf-columns-view"), null);
+    assert.equal(viewCycleBtn.title, "Show as grid");
 
     // Open Sort popover and select Size.
     const sortBtn = leftDrawer.querySelector("[data-sf-footer-sort]");
@@ -1091,7 +1094,7 @@ test("double-clicking folders opens them and double-clicking files opens System 
     assert.equal(getCurrentTitle(harness), "Documents");
     assert.ok(getPane(harness, "left").textContent.includes("manual.pdf"));
 
-    // 5. Grid and Columns view double-click launches file while preserving row DOM identity.
+    // 5. Grid and List view double-click launches file while preserving row DOM identity.
     const viewCycleBtn = leftDrawer.querySelector("[data-sf-footer-view-mode]");
     assert.ok(viewCycleBtn);
     viewCycleBtn.click(); // list -> grid
@@ -1099,14 +1102,15 @@ test("double-clicking folders opens them and double-clicking files opens System 
     const pdfTile = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
     assert.ok(pdfTile);
     await simulateRealisticDoubleClick(pdfTile, harness.context.documentObject);
+    assert.equal(getPane(harness, "left").contains(pdfTile), true, "Grid view selection update must not detach tile DOM");
     assert.deepEqual(launched[1], { appId: null, filePath: "/home/stefan/Documents/manual.pdf" });
 
-    viewCycleBtn.click(); // grid -> columns
+    viewCycleBtn.click(); // grid -> list
     await flushMicrotasks();
-    const pdfColRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
-    assert.ok(pdfColRow);
-    await simulateRealisticDoubleClick(pdfColRow, harness.context.documentObject);
-    assert.equal(getPane(harness, "left").contains(pdfColRow), true, "Columns view selection update must not detach compact row DOM");
+    const pdfListRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/Documents/manual.pdf"]');
+    assert.ok(pdfListRow);
+    await simulateRealisticDoubleClick(pdfListRow, harness.context.documentObject);
+    assert.equal(getPane(harness, "left").contains(pdfListRow), true, "List view selection update must not detach row DOM");
     assert.deepEqual(launched[2], { appId: null, filePath: "/home/stefan/Documents/manual.pdf" });
 
     handle.dispose();

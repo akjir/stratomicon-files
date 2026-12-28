@@ -44,6 +44,7 @@ import {
     normalizePathForCompare,
     normalizeSortDirection,
     normalizeSortField,
+    normalizeViewMode,
     OPTION_RESTORE_SESSION,
     OPTION_SESSION_PATH,
     OPTION_SORT_DIRECTION,
@@ -528,7 +529,9 @@ test("model formatters, sorting, root-relative search filter, frozen sets, and i
     assert.equal(Object.isFrozen(VALID_VIEW_MODES), true);
     assert.equal(typeof VALID_SORT_FIELDS.add, "undefined");
     assert.equal(typeof VALID_VIEW_MODES.clear, "undefined");
-    assert.deepEqual([...VALID_VIEW_MODES], ["list", "grid", "columns"]);
+    assert.deepEqual([...VALID_VIEW_MODES], ["list", "grid"]);
+    assert.equal(VALID_VIEW_MODES.has("columns"), false);
+    assert.equal(normalizeViewMode("columns"), "list");
 
     // Bounded search query and error formatting handle massive inputs cleanly.
     const giantError = formatPluginError(`${"x".repeat(50_000)}`);
@@ -1218,11 +1221,22 @@ test("normalizeConfigOptions enforces scalar bounds, normalized deduplication, a
     assert.equal(normalizeConfigOptions({ session_path: over512EmojiSystemPath }).sessionPath, null);
     assert.equal(normalizeConfigOptions({ session_path: "/home/\uD800bad" }).sessionPath, null);
 
-    // getExplorerViewState rejects invalid viewMode on the fast path while preserving valid state identity.
+    // getExplorerViewState rejects invalid or legacy viewMode on the fast path while preserving valid state identity.
     const validState = createExplorerViewState();
-    validState.viewMode = "columns";
+    validState.viewMode = "grid";
     const validNav = { state: validState };
     assert.equal(getExplorerViewState(validNav), validState);
+
+    const legacyColumnsNav = {
+        state: {
+            expandedDirs: new Set(),
+            searchOpen: false,
+            searchQuery: "",
+            viewMode: "columns",
+        },
+    };
+    assert.equal(getExplorerViewState(legacyColumnsNav).viewMode, null);
+    assert.equal(normalizeConfigOptions({ view_mode: "columns" }).viewMode, "list");
 
     const invalidModeNav = {
         state: {

@@ -124,7 +124,7 @@ test("serializeWindowNavigation and hydrateWindowNavigation round-trip v2 state,
             },
             right: {
                 activeTabIndex: 0,
-                tabs: [{ history: [dirLoc("/right", "right")], historyIndex: 0, state: { viewMode: "columns" } }],
+                tabs: [{ history: [dirLoc("/right", "right")], historyIndex: 0, state: { viewMode: "grid" } }],
             },
         },
         split: true,
@@ -136,7 +136,7 @@ test("serializeWindowNavigation and hydrateWindowNavigation round-trip v2 state,
     });
     assert.ok(migrated);
     assert.equal(migrated.location.key, "dir:/right");
-    assert.equal(migrated.state.viewMode, "columns");
+    assert.equal(migrated.state.viewMode, "grid");
 
     assert.equal(hydrateWindowNavigation(null, dirLoc("/home")), null);
     assert.equal(hydrateWindowNavigation({ version: 99 }, dirLoc("/home")), null);

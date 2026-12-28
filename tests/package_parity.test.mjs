@@ -201,7 +201,8 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
     assert.match(ruleset, /\bnamespace\s+stratomicon-files\b/);
     assert.match(ruleset, /\bdirective\s+stratomicon-files::config\b/);
     assert.match(ruleset, /\bvalues\s+name\s+kind\s+newest\s+oldest\s+size\b/);
-    assert.match(ruleset, /\bvalues\s+list\s+grid\s+columns\b/);
+    assert.match(ruleset, /\bvalues\s+list\s+grid\b/);
+    assert.doesNotMatch(ruleset, /\bvalues\s+list\s+grid\s+columns\b/);
     assert.match(ruleset, /\bmin_args\s+1\b/);
     assert.match(ruleset, /\bmax_args\s+64\b/);
 
@@ -400,7 +401,7 @@ test("ui/stratomicon-files.css conforms to STRAT-UIKIT-004 token, scoping, layer
     assert.doesNotMatch(stripped, /:root\b/, "plugin CSS must not override :root tokens");
     assert.doesNotMatch(stripped, /!important\b/i, "plugin CSS must not use !important");
     assert.match(stripped, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)/, "CSS must respect prefers-reduced-motion");
-    assert.match(stripped, /@media\s*\(\s*max-width:\s*820px\s*\)/, "CSS must include compact viewport breakpoint");
+    assert.doesNotMatch(stripped, /\.sf-columns-(?:view|list|detail)\b|\.sf-pane-body-columns\b|\.sf-col-(?:row|name)\b/, "CSS must not retain removed Columns view rules");
 
     for (const match of stripped.matchAll(/z-index\s*:\s*(-?\d+)/gi)) {
         const value = Number.parseInt(match[1], 10);

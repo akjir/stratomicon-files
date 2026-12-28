@@ -286,7 +286,7 @@ function compactPayloadToByteBudget(payload, ownKey) {
 function hydrateViewState(rawState) {
     const viewState = createExplorerViewState();
     if (typeof rawState?.viewMode === "string" && VALID_VIEW_MODES.has(rawState.viewMode)) {
-        viewState.viewMode = /** @type {"columns" | "grid" | "list"} */ (rawState.viewMode);
+        viewState.viewMode = /** @type {"grid" | "list"} */ (rawState.viewMode);
     }
     return viewState;
 }

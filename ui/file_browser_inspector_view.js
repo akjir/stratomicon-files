@@ -3,7 +3,7 @@
 
 /**
  * Shared Folio-aligned File Details and SVG Placeholder Preview renderer
- * reused by the `columns` view mode, `right_panel` Inspector, and `Space` Quick Preview modal.
+ * reused by the `right_panel` Inspector and `Space` Quick Preview modal.
  */
 
 import {

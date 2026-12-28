@@ -555,7 +555,7 @@ async function setSortByAction(deps, nextSort, persistSortState) {
 }
 
 /**
- * Persists a global or per-window view mode (`list`, `grid`, `columns`) and updates mounted views.
+ * Persists a global or per-window view mode (`list`, `grid`) and updates mounted views.
  * @param {ControllerActionsDeps} deps Controller action dependencies.
  * @param {string} nextMode Requested view mode.
  * @param {boolean} perWindowOverride True when triggered from this window's footer/shortcut.
@@ -734,7 +734,7 @@ async function toggleSortDirectionAction(deps, persistSortState) {
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
  *   refreshPlaces: () => Promise<void>,
  *   renderPaneOnly: () => void,
- *   resolveViewMode: () => "columns" | "grid" | "list",
+ *   resolveViewMode: () => "grid" | "list",
  *   schedulePaneSearch: () => void,
  *   shell: ShellPluginApi,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,

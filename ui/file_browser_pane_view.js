@@ -15,8 +15,6 @@ import {
     getPanePageStepCount,
     getPaneScrollContainer,
     hasActiveSearchQuery,
-    readColumnsScrollOffsets,
-    renderColumnsView,
     renderGridView,
     renderListView,
     scrollPaneCursorIntoView,
@@ -94,10 +92,6 @@ export function renderPane(documentObject, ui, refs, model) {
     const locationPath = getLocationPath(model.location);
     const locationKey = `${model.location.kind}:${locationPath}`;
     const sameLocation = refs.root.getAttribute("data-sf-rendered-location") === locationKey;
-    const savedColumnsScroll =
-        sameLocation && model.viewMode === "columns"
-            ? readColumnsScrollOffsets(refs.contentHost)
-            : { detailScrollTop: 0, listScrollTop: 0 };
 
     syncPaneToolbarState(refs, model);
     renderBreadcrumbs(documentObject, ui.dom, refs, model, locationPath);
@@ -107,13 +101,10 @@ export function renderPane(documentObject, ui, refs, model) {
         refs.root.setAttribute("data-sf-rendered-location", locationKey);
         refs.body.scrollTop = 0;
     }
-    refs.body.classList.toggle("sf-pane-body-columns", model.viewMode === "columns");
 
     const nowMs = Date.now();
     if (model.viewMode === "grid") {
         renderGridView(documentObject, ui, refs.contentHost, model, nowMs, refs.body);
-    } else if (model.viewMode === "columns") {
-        renderColumnsView(documentObject, ui, refs.contentHost, model, savedColumnsScroll);
     } else {
         renderListView(documentObject, ui, refs.contentHost, model, nowMs, refs.body);
     }
@@ -521,31 +512,21 @@ function syncPaneToolbarState(refs, model) {
  *   editingAddress: boolean,
  *   globalObject?: Record<string, unknown>,
  *   location: UiWorkspaceLocation,
- *   openWithApps: ReadonlyArray<SystemAppInfo>,
  *   searchOpen: boolean,
  *   searchQuery: string,
- *   selectedAppId?: string | null,
- *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   selectedIds: ReadonlySet<string>,
  *   sortBy?: "kind" | "name" | "newest" | "oldest" | "size",
  *   sortDirection?: "asc" | "desc",
  *   truncated: boolean,
- *   useFileHandling?: boolean,
- *   viewMode: "columns" | "grid" | "list",
+ *   viewMode: "grid" | "list",
  *   visibleRows: ReadonlyArray<VisiblePaneRow>,
  * }} PaneRenderModel
  */
 
 /**
  * @typedef {{
- *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,
  *   cursorId: string | null,
  *   cutPaths: ReadonlySet<string>,
- *   openWithApps: ReadonlyArray<SystemAppInfo>,
- *   selectedAppId?: string | null,
- *   selectedEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   selectedIds: ReadonlySet<string>,
- *   useFileHandling?: boolean,
- *   viewMode: "columns" | "grid" | "list",
  * }} PaneSelectionModel
  */

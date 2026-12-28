@@ -89,7 +89,7 @@ test("captureExplorerWorkspaceState strips transient state, merges sibling windo
         history: [createExplorerLocation({ kind: "directory", path: "assets", title: "assets" }, "Vault")],
         historyIndex: 0,
         location: createExplorerLocation({ kind: "directory", path: "assets", title: "assets" }, "Vault"),
-        state: { viewMode: "columns" },
+        state: { viewMode: "list" },
         version: 1,
     });
 
@@ -98,7 +98,7 @@ test("captureExplorerWorkspaceState strips transient state, merges sibling windo
     assert.equal(captured.windows["win-1"].location.data.path, "notes");
     assert.deepEqual(captured.windows["win-1"].state, { viewMode: "grid" });
     assert.equal(captured.windows["win-2"].location.data.path, "assets");
-    assert.deepEqual(captured.windows["win-2"].state, { viewMode: "columns" });
+    assert.deepEqual(captured.windows["win-2"].state, { viewMode: "list" });
 
     const singleClose = captureSingleWindowCloseState(state);
     assert.equal(singleClose.mode, "vault");
@@ -241,7 +241,7 @@ test("restoreExplorerWorkspaceState reconciles per-window snapshots, migrates le
                     ],
                     historyIndex: 2,
                     location: createExplorerLocation({ kind: "directory", path: "assets" }, "Vault"),
-                    state: { viewMode: "columns" },
+                    state: { viewMode: "grid" },
                     version: 1,
                 },
             },
@@ -252,11 +252,32 @@ test("restoreExplorerWorkspaceState reconciles per-window snapshots, migrates le
     const ok = await restoreExplorerWorkspaceState(runtime, adapter, savedV2);
     assert.equal(ok, true);
     assert.equal(state.navigation.location.data.path, "assets");
-    assert.equal(getExplorerViewState(state.navigation).viewMode, "columns");
+    assert.equal(getExplorerViewState(state.navigation).viewMode, "grid");
     assert.equal(state.navigation.history.length, 2, "vault root '' and 'assets' survive; 'deleted-dir' pruned");
     assert.equal(statCalls.filter((item) => item === "assets").length, 1, "directory probes must be deduplicated");
     assert.equal(state.dirtyWhileInactive, true);
     assert.equal(refreshedAll, 0);
+
+    // Legacy persisted "columns" per-window viewMode hydrates cleanly to null (inheriting default viewMode).
+    const legacyColumnsSaved = {
+        data: {
+            defaultWindow: savedV2.data.defaultWindow,
+            mode: "vault",
+            windows: {
+                "win-2": {
+                    ...savedV2.data.windows["win-2"],
+                    state: { viewMode: "columns" },
+                },
+            },
+        },
+        version: EXPLORER_WORKSPACE_STATE_VERSION,
+    };
+    assert.equal(await restoreExplorerWorkspaceState(runtime, adapter, legacyColumnsSaved), true);
+    assert.equal(
+        getExplorerViewState(state.navigation).viewMode,
+        null,
+        "legacy persisted columns viewMode must clear to null"
+    );
 
     // Explicit launchParams location must NOT be overwritten by host workspace-state restore!
     state.launchLocationApplied = true;

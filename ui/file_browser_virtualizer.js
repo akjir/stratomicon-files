@@ -7,7 +7,7 @@
  */
 
 /**
- * @typedef {"columns" | "grid" | "list"} VirtualizerViewMode
+ * @typedef {"grid" | "list"} VirtualizerViewMode
  */
 
 /**
@@ -67,7 +67,6 @@
  * }} PaneVirtualizerController
  */
 
-export const COLUMNS_ROW_HEIGHT_PX = 32;
 export const GRID_COL_GAP_PX = 14;
 export const GRID_MIN_COL_WIDTH_PX = 144;
 export const GRID_PADDING_X_PX = 40;
@@ -141,12 +140,6 @@ export function computePageStepCount(options = {}) {
             Math.floor(Math.max(GRID_ROW_HEIGHT_PX, viewportHeight) / GRID_ROW_HEIGHT_PX)
         );
         return rowsPerPage * safeColumnsPerRow;
-    }
-    if (viewMode === "columns") {
-        return Math.max(
-            1,
-            Math.floor(Math.max(COLUMNS_ROW_HEIGHT_PX, viewportHeight) / COLUMNS_ROW_HEIGHT_PX)
-        );
     }
     const effectiveHeight = Math.max(LIST_ROW_HEIGHT_PX, viewportHeight - LIST_HEADER_HEIGHT_PX);
     return Math.max(1, Math.floor(effectiveHeight / LIST_ROW_HEIGHT_PX));
@@ -580,15 +573,12 @@ function normalizeNonNegativeInteger(value, fallback) {
 }
 
 /**
- * Normalizes any raw view mode value into `"columns"`, `"grid"`, or `"list"`.
+ * Normalizes any raw view mode value into `"grid"` or `"list"`.
  * @param {unknown} viewMode Raw view mode string.
  * @returns {VirtualizerViewMode}
  */
 function normalizeViewMode(viewMode) {
-    if (viewMode === "grid" || viewMode === "columns") {
-        return viewMode;
-    }
-    return "list";
+    return viewMode === "grid" ? "grid" : "list";
 }
 
 /**
@@ -609,13 +599,7 @@ function readScrollTop(scrollContainer) {
  * @returns {number}
  */
 function resolveRowHeightPx(viewMode) {
-    if (viewMode === "grid") {
-        return GRID_ROW_HEIGHT_PX;
-    }
-    if (viewMode === "columns") {
-        return COLUMNS_ROW_HEIGHT_PX;
-    }
-    return LIST_ROW_HEIGHT_PX;
+    return viewMode === "grid" ? GRID_ROW_HEIGHT_PX : LIST_ROW_HEIGHT_PX;
 }
 
 /**
@@ -624,11 +608,5 @@ function resolveRowHeightPx(viewMode) {
  * @returns {number}
  */
 function resolveTopOffsetPx(viewMode) {
-    if (viewMode === "list") {
-        return LIST_HEADER_HEIGHT_PX;
-    }
-    if (viewMode === "grid") {
-        return GRID_TOP_OFFSET_PX;
-    }
-    return 0;
+    return viewMode === "grid" ? GRID_TOP_OFFSET_PX : LIST_HEADER_HEIGHT_PX;
 }

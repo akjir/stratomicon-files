@@ -578,7 +578,7 @@ test("legacy start_split config stays ignored and background core events defer w
     handle.dispose();
 });
 
-test("expanded inline tree children re-sort on Settings sort change and do not load subtrees in grid/columns view", async () => {
+test("expanded inline tree children re-sort on Settings sort change and do not load subtrees in grid view", async () => {
     const sys = createSystemHarness();
     const handle = await activate(sys.harness.context);
     sys.harness.mountWindow();
@@ -786,7 +786,7 @@ test("marquee selection snapshots additive base selection, cleans up listeners, 
     handle.dispose();
 });
 
-test("async entry context menu race, place rename basename/pinned sync, Columns context menu, and external drop guards", async () => {
+test("async entry context menu race, place rename basename/pinned sync, unbound Ctrl+3, and external drop guards", async () => {
     const appsGate = makeDeferred();
     const sys = createSystemHarness({
         initialConfig: { pinned_paths: ["/home/stefan/Documents"] },
@@ -820,13 +820,14 @@ test("async entry context menu race, place rename basename/pinned sync, Columns 
 
     sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "3", type: "keydown" });
     await flushMicrotasks();
-    const colsInspector = getPane(sys.harness, "left").querySelector("[data-sf-columns-inspector]");
-    assert.ok(colsInspector);
-    colsInspector.dispatchEvent({ clientX: 50, clientY: 50, type: "contextmenu" });
     assert.equal(
-        sys.harness.getContextMenuRoot(),
+        getPane(sys.harness, "left").querySelector(".sf-columns-view"),
         null,
-        "contextmenu inside Columns details inspector must not open empty-folder menu"
+        "Ctrl+3 must remain unbound and never mount a Columns view"
+    );
+    assert.ok(
+        getPane(sys.harness, "left").querySelector(".sf-list-view"),
+        "Ctrl+3 must leave the current List view intact"
     );
 
     const docsPlaceBtn = leftDrawer.querySelector('[data-sf-place-path="/home/stefan/Documents"]');

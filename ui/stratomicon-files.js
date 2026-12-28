@@ -271,7 +271,7 @@ function bootExplorerWindowRuntime(deps) {
         if (windowAbort.signal.aborted || !controller) {
             return;
         }
-        syncMountedPaneSelection(documentObject, state);
+        syncMountedPaneSelection(state);
         renderChromeOnly();
     };
 

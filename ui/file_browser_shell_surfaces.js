@@ -399,7 +399,6 @@ export function renderMountedPane(documentObject, state, controller, globalObjec
         return;
     }
     const viewState = getExplorerViewState(state.navigation);
-    const selectedEntries = getSelectedEntries(state);
     renderPane(documentObject, state.ui, paneState.refs, {
         canGoBack: controller.canGoBack(),
         canGoForward: controller.canGoForward(),
@@ -410,42 +409,30 @@ export function renderMountedPane(documentObject, state, controller, globalObjec
         editingAddress: paneState.editingAddress,
         globalObject,
         location: state.navigation.location,
-        openWithApps: resolveMatchedOpenWithApps(paneState, selectedEntries),
         searchOpen: viewState.searchOpen,
         searchQuery: viewState.searchQuery,
-        selectedAppId: paneState.selectedOpenWithAppId,
-        selectedEntries,
         selectedIds: paneState.selection.selectedIds,
         sortBy: state.config.sortBy,
         sortDirection: state.config.sortDirection,
         truncated: paneState.truncated,
-        useFileHandling: selectedEntries.length === 1 && usesStratomiconFileHandling(selectedEntries[0], state),
         viewMode: resolvePaneViewMode(state),
         visibleRows: paneState.visibleRows,
     });
 }
 
 /**
- * Synchronizes selection classes and the inline Columns Inspector in place.
- * @param {Document} documentObject DOM document factory.
+ * Synchronizes selection, cursor, and cut classes in place on the mounted pane.
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  */
-export function syncMountedPaneSelection(documentObject, state) {
+export function syncMountedPaneSelection(state) {
     const paneState = state.pane;
     if (!paneState.refs) {
         return;
     }
-    const selectedEntries = getSelectedEntries(state);
-    syncPaneSelectionDom(documentObject, state.ui, paneState.refs, {
-        capabilities: state.capabilities,
+    syncPaneSelectionDom(paneState.refs, {
         cursorId: paneState.selection.cursorId,
         cutPaths: buildCutPathsSet(state),
-        openWithApps: resolveMatchedOpenWithApps(paneState, selectedEntries),
-        selectedAppId: paneState.selectedOpenWithAppId,
-        selectedEntries,
         selectedIds: paneState.selection.selectedIds,
-        useFileHandling: selectedEntries.length === 1 && usesStratomiconFileHandling(selectedEntries[0], state),
-        viewMode: resolvePaneViewMode(state),
     });
 }
 

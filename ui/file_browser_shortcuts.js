@@ -325,7 +325,6 @@ function buildExplorerShortcutBindings(context) {
         { action: () => actions.openTerminalForPane(), combo: "Ctrl+Shift+Enter", description: "Open terminal here", section: "FILES" },
         { action: () => void actions.setViewMode("list", true), combo: "Ctrl+1", description: "List view", section: "VIEW" },
         { action: () => void actions.setViewMode("grid", true), combo: "Ctrl+2", description: "Grid view", section: "VIEW" },
-        { action: () => void actions.setViewMode("columns", true), combo: "Ctrl+3", description: "Columns view", section: "VIEW" },
         { action: () => void actions.setShowHidden(!state.config.showHidden), combo: "Ctrl+H", description: "Toggle hidden", section: "VIEW" },
         { action: () => actions.menuActions.refreshPane(), combo: "Ctrl+R", description: "Refresh window", section: "VIEW" },
         { action: () => actions.openShortcutsModal(), combo: "?", description: "Keyboard shortcuts", section: "VIEW" },

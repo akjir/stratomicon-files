@@ -189,13 +189,6 @@ function bindContentDelegationListeners(options) {
     const isClickSuppressed = () =>
         dragController.shouldSuppressClick() || Boolean(transferDrag?.shouldSuppressClick());
 
-    refs.contentHost.addEventListener("change", (event) => {
-        const selectElement = /** @type {HTMLSelectElement | null} */ (resolveEventElement(event.target)?.closest?.("[data-sf-opens-with]"));
-        if (selectElement) {
-            actions.setInspectorSelectedApp(selectElement.value);
-        }
-    }, { signal });
-
     refs.contentHost.addEventListener("click", (event) => {
         if (isClickSuppressed() || controller.isInteractionBlocked()) {
             return;
@@ -214,20 +207,6 @@ function bindContentDelegationListeners(options) {
             return;
         }
         if (target?.closest?.(".sf-list-header")) {
-            return;
-        }
-        const inspectOpenButton = target?.closest?.("[data-sf-inspector-open]");
-        if (inspectOpenButton) {
-            const entry = findVisibleEntry(state.pane, inspectOpenButton.getAttribute("data-sf-inspector-open"));
-            if (entry) {
-                const inspectorScope = inspectOpenButton.closest("[data-sf-columns-inspector]") ?? refs.contentHost;
-                const selectElement = /** @type {HTMLSelectElement | null} */ (inspectorScope.querySelector("[data-sf-opens-with]"));
-                const chosenAppId = selectElement && typeof selectElement.value === "string" && selectElement.value.length > 0 ? selectElement.value : null;
-                actions.menuActions.openEntry(entry, chosenAppId);
-            }
-            return;
-        }
-        if (target?.closest?.("[data-sf-columns-inspector]")) {
             return;
         }
         const itemElement = target?.closest?.("[data-sf-entry-path]");
@@ -250,7 +229,7 @@ function bindContentDelegationListeners(options) {
             return;
         }
         const target = resolveEventElement(event.target);
-        if (!target || target.closest("[data-sf-expand-dir], [data-sf-columns-inspector], [data-sf-sort-column], .sf-list-header")) {
+        if (!target || target.closest("[data-sf-expand-dir], [data-sf-sort-column], .sf-list-header")) {
             return;
         }
         const itemElement = target.closest("[data-sf-entry-path]");
@@ -263,7 +242,7 @@ function bindContentDelegationListeners(options) {
 
     refs.contentHost.addEventListener("contextmenu", (event) => {
         const target = resolveEventElement(event.target);
-        if (target?.closest?.("[data-sf-columns-inspector], .sf-list-header")) {
+        if (target?.closest?.(".sf-list-header")) {
             return;
         }
         const itemElement = target?.closest?.("[data-sf-entry-path]");
@@ -280,7 +259,7 @@ function bindContentDelegationListeners(options) {
             return;
         }
         const target = resolveEventElement(pointerEvent.target);
-        if (target?.closest?.("[data-sf-expand-dir], [data-sf-columns-inspector], .sf-list-header, [data-sf-sort-column]")) {
+        if (target?.closest?.("[data-sf-expand-dir], .sf-list-header, [data-sf-sort-column]")) {
             return;
         }
         const itemElement = /** @type {HTMLElement | null} */ (target?.closest?.("[data-sf-entry-path]"));

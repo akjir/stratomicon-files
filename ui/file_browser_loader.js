@@ -691,7 +691,7 @@ async function syncDirectoryWatchForPane(runtime, location, expectedEpoch) {
  *   lifecycleSignal: AbortSignal,
  *   logWarning: (eventName: string, error: unknown) => void,
  *   reconcileSelection: StratomiconUiSelectionApi["reconcileSelection"],
- *   resolveViewMode: () => "columns" | "grid" | "list",
+ *   resolveViewMode: () => "grid" | "list",
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  * }} PaneLoaderRuntime
  */
@@ -706,7 +706,7 @@ async function syncDirectoryWatchForPane(runtime, location, expectedEpoch) {
  *   logWarning: (eventName: string, error: unknown) => void,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   renderPaneOnly: () => void,
- *   resolveViewMode: () => "columns" | "grid" | "list",
+ *   resolveViewMode: () => "grid" | "list",
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  *   syncSelectionView: () => void,
  * }} PaneLoaderDeps

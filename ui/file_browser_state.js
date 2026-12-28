@@ -351,7 +351,7 @@ export function resolveCurrentFocusPath(selection) {
 /**
  * Resolves the effective view mode for this window (per-window override or persisted default).
  * @param {ExplorerRuntimeState} state Explorer state.
- * @returns {"columns" | "grid" | "list"}
+ * @returns {"grid" | "list"}
  */
 export function resolvePaneViewMode(state) {
     const viewModeOverride = getExplorerViewState(state.navigation).viewMode;

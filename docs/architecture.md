@@ -9,7 +9,7 @@ This document describes the desktop architecture of `stratomicon-files` (`0.1.0`
 - **Zero WASM, pure vanilla ES modules:** Ships as an inspectable `STRAT-PLUGIN 0.4.0` package (`RiskLevel::High`, `host_access` due to explicit desktop host permissions; zero WASM binary overhead, zero runtime npm dependencies, zero frontend build step; see [ADR 0001](decisions/0001-desktop-explorer-and-host-boundaries.md), [ADR 0002](decisions/0002-adopt-strat-plugin-030-and-system-fs.md), [ADR 0003](decisions/0003-host-provided-stratomicon-ui.md), [ADR 0004](decisions/0004-adopt-tile-shell-040-and-iframe-sandbox.md), and [ADR 0005](decisions/0005-multi-window-and-cross-window-transfer.md)).
 - **Multi-window Tile App Shell exploration, cross-window transfer, and unified clipboard:** Mounts independent `window_mode multi`, `placement top` Tile Windows (`stratomicon-files:files-browser`) inside isolated `<iframe sandbox="allow-scripts">` instances (`plugin-bridge/1`). Zero internal tabs or internal vertical split; users tile multiple Files windows side-by-side (via toolbar **New window**, folder context-menu **Open in new window**, or Command Palette **New Files window**) and move or copy files and folders across windows or between Files and Stratomicon's Vault Workspace (`app-docs`) via host-brokered `STRAT-PLUGIN-024` drag and drop (`ui/file_browser_transfer_drag.js`) and `STRAT-PLUGIN-025` unified Shell clipboard (`ui/file_browser_clipboard.js`, including native OS file-list paste and sibling-window `.sf-item-cut` dimming). Each window manages its own directory, history, breadcrumb/address bar (`Ctrl+L` with `Tab`/`Shift+Tab` completion), inline search (`/` with `ext:...`, cancelable `jobId`, relative subpaths, and `<mark>` highlights), and per-window view mode via `ui/file_browser_workspace.js`.
 - **Lazy per-surface iframe isolation:** `activate(context)` registers only `files-browser` (`window`) and `files-settings` (`settings`). Opening Settings mounts a standalone config card (`mountStandaloneSettingsSurface`) that communicates over `context.config` and `${pluginId}:config-updated` without booting the explorer runtime or registering `context.state`, preventing sibling-iframe state races.
-- **Folio surfaces:** Registers a combined Left drawer (`HOME`, `PINNED` with drag-to-pin and drag-reorder, `DEVICES`, `VIEWS`: `Recents`, `Trash`, plus sticky `?` shortcuts / view-cycle / Sort footer) and a Right Details Inspector drawer (`Symlink target`, `Opens with` selector) via `windowShell.registerDrawerView`, renders List/Expandable-Tree (clickable `Name`, `Size`, `Modified` column headers), Grid, and Columns/Details views with windowed virtualization (>200 entries) and safe-DOM SVG placeholders, renders cascading `Open with >` floating context menus inside the iframe (`ui/file_browser_context_menu.js`), renders an in-window bottom status bar (item/byte summary, feedback banner, and Undo button), persists multi-window state via `context.state` (`version: 2`, migrating legacy v1 split snapshots) + `onCaptureCloseState`/`restoredState` (with legacy `restore_session` / `session_path` fallback), and trims transient caches via `trimPluginMemory()` and `visibilitychange`.
+- **Folio surfaces:** Registers a combined Left drawer (`HOME`, `PINNED` with drag-to-pin and drag-reorder, `DEVICES`, `VIEWS`: `Recents`, `Trash`, plus sticky `?` shortcuts / view-toggle / Sort footer) and a Right Details Inspector drawer (`Symlink target`, `Opens with` selector) via `windowShell.registerDrawerView`, renders List/Expandable-Tree (clickable `Name`, `Size`, `Modified` column headers) and Grid views with windowed virtualization (>200 entries) and safe-DOM SVG placeholders, renders cascading `Open with >` floating context menus inside the iframe (`ui/file_browser_context_menu.js`), renders an in-window bottom status bar (item/byte summary, feedback banner, and Undo button), persists multi-window state via `context.state` (`version: 2`, migrating legacy v1 split snapshots) + `onCaptureCloseState`/`restoredState` (with legacy `restore_session` / `session_path` fallback), and trims transient caches via `trimPluginMemory()` and `visibilitychange`.
 - **Host-mediated dual-mode I/O and Vault bridge:** Auto-detects Stratomicon's desktop System-FS API (`context.systemFs`, [stratomicon-host-api-extensions.md](specs/stratomicon-host-api-extensions.md)) once `system_fs:read` is approved in Settings -> Plugins, bridges in-vault and vault-to-external Desktop System-FS transfers through `context.files` (`ui/fs_adapter_vault_bridge.js`) to keep Stratomicon's Vault index synchronized, and falls back cleanly to Stratomicon Vault mode (`context.transport`, `context.files.createRawTextFile`, and `shell.openVaultFile` + Vault `Open externally`) before approval.
 
 ## 2. Host-Mediated Data and UI Flow
@@ -56,7 +56,6 @@ flowchart LR
     Ops --> Transfer["ui/file_browser_transfer.js"]
     Pane --> PaneContent["ui/file_browser_pane_content.js"]
     PaneContent --> Virt
-    PaneContent --> Insp
     PaneContent --> Icons["ui/file_icons.js"]
     CtxMenu --> Icons
 ```
@@ -89,13 +88,12 @@ Zero circular ES-module imports exist across `ui/` (enforced automatically by `s
 - Layer 1: `ui/file_browser_menus`, `ui/file_browser_navigation_helpers`, `ui/file_browser_sort`.
 - Layer 2: `ui/file_browser_model`.
 - Layer 3: `ui/file_browser_session`, `ui/file_browser_state`, `ui/file_browser_transfer`, `ui/file_icons`, `ui/fs_adapter_vault_ops`.
-- Layer 4: `ui/file_browser_chrome_view`, `ui/file_browser_clipboard`, `ui/file_browser_context_menu`, `ui/file_browser_inspector_view`, `ui/file_browser_workspace_state`, `ui/fs_adapter_vault`.
-- Layer 5: `ui/file_browser_menu_actions`, `ui/file_browser_ops_helpers`, `ui/file_browser_pane_content`, `ui/file_browser_shell_events`, `ui/fs_adapter_system_codec`.
-- Layer 6: `ui/file_browser_ops`, `ui/file_browser_pane_view`, `ui/fs_adapter_vault_bridge`.
-- Layer 7: `ui/file_browser_actions`, `ui/file_browser_loader`, `ui/file_browser_shortcuts`, `ui/file_browser_transfer_drag`, `ui/fs_adapter`.
-- Layer 8: `ui/file_browser_controller`, `ui/file_browser_interactions`.
-- Layer 9: `ui/file_browser_shell_surfaces`.
-- Layer 10: `ui/stratomicon-files`.
+- Layer 4: `ui/file_browser_chrome_view`, `ui/file_browser_clipboard`, `ui/file_browser_context_menu`, `ui/file_browser_inspector_view`, `ui/file_browser_pane_content`, `ui/file_browser_workspace_state`, `ui/fs_adapter_vault`.
+- Layer 5: `ui/file_browser_menu_actions`, `ui/file_browser_ops_helpers`, `ui/file_browser_pane_view`, `ui/file_browser_shell_events`, `ui/fs_adapter_system_codec`.
+- Layer 6: `ui/file_browser_actions`, `ui/file_browser_loader`, `ui/file_browser_ops`, `ui/file_browser_shortcuts`, `ui/file_browser_transfer_drag`, `ui/fs_adapter_vault_bridge`.
+- Layer 7: `ui/file_browser_interactions`, `ui/fs_adapter`.
+- Layer 8: `ui/file_browser_controller`, `ui/file_browser_shell_surfaces`.
+- Layer 9: `ui/stratomicon-files`.
 
 ## 4. Packaging Parity
 

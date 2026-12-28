@@ -52,7 +52,7 @@ const BYTES_PER_GB = 1024 * 1024 * 1024;
 const BYTES_PER_KB = 1024;
 const BYTES_PER_MB = 1024 * 1024;
 const DEFAULT_WINDOW_TITLE = "Files";
-const INTERNAL_VIEW_MODES = new Set(["list", "grid", "columns"]);
+const INTERNAL_VIEW_MODES = new Set(["list", "grid"]);
 const MAX_CONFIG_PATH_SCALARS = 512;
 const MAX_ERROR_LENGTH = 240;
 const MAX_PINNED_LIST = 64;
@@ -125,7 +125,7 @@ export function cloneExplorerViewState(rawState) {
         searchQuery: typeof source?.searchQuery === "string" ? source.searchQuery : "",
         viewMode:
             rawViewMode && INTERNAL_VIEW_MODES.has(rawViewMode)
-                ? /** @type {"columns" | "grid" | "list"} */ (rawViewMode)
+                ? /** @type {"grid" | "list"} */ (rawViewMode)
                 : null,
     };
 }
@@ -417,13 +417,13 @@ export function normalizeConfigOptions(rawConfig) {
 }
 
 /**
- * Normalizes a window view mode into `"list"`, `"grid"`, or `"columns"`.
+ * Normalizes a window view mode into `"list"` or `"grid"`.
  * @param {unknown} rawMode Raw view mode.
- * @returns {"columns" | "grid" | "list"}
+ * @returns {"grid" | "list"}
  */
 export function normalizeViewMode(rawMode) {
     if (typeof rawMode === "string" && INTERNAL_VIEW_MODES.has(rawMode)) {
-        return /** @type {"columns" | "grid" | "list"} */ (rawMode);
+        return /** @type {"grid" | "list"} */ (rawMode);
     }
     return "list";
 }
@@ -635,7 +635,7 @@ function resolveHomePlaceLabel(targetPath, places) {
  *   expandedDirs: Set<string>,
  *   searchOpen: boolean,
  *   searchQuery: string,
- *   viewMode: "columns" | "grid" | "list" | null,
+ *   viewMode: "grid" | "list" | null,
  * }} ExplorerViewState
  */
 
@@ -649,6 +649,6 @@ function resolveHomePlaceLabel(targetPath, places) {
  *   showHidden: boolean,
  *   sortBy: "kind" | "name" | "newest" | "oldest" | "size",
  *   sortDirection: "asc" | "desc",
- *   viewMode: "columns" | "grid" | "list",
+ *   viewMode: "grid" | "list",
  * }} NormalizedPluginConfig
  */

@@ -7,7 +7,6 @@ import test from "node:test";
 import { MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import {
-    COLUMNS_ROW_HEIGHT_PX,
     computeGridColumnCount,
     computeGridVerticalDelta,
     computePageStepCount,
@@ -115,7 +114,6 @@ function createFakeAnimationFrameHost() {
 }
 
 test("virtualizer exports exact geometry and threshold constants", () => {
-    assert.equal(COLUMNS_ROW_HEIGHT_PX, 32);
     assert.equal(GRID_COL_GAP_PX, 14);
     assert.equal(GRID_MIN_COL_WIDTH_PX, 144);
     assert.equal(GRID_PADDING_X_PX, 40);
@@ -234,12 +232,12 @@ test("computeGridVerticalDelta moves by grid rows and integrates safely with str
     assert.equal(selectionState.cursorId, "item-0");
 });
 
-test("computePageStepCount calculates viewport-scaled steps for list, columns, grid, and headless fallbacks", () => {
+test("computePageStepCount calculates viewport-scaled steps for list, grid, legacy fallback, and headless fallbacks", () => {
     assert.equal(computePageStepCount({ columnsPerRow: 4, viewMode: "list", viewportHeight: 0 }), 10);
     assert.equal(computePageStepCount({ columnsPerRow: 4, viewMode: "list", viewportHeight: -100 }), 10);
     assert.equal(computePageStepCount({ columnsPerRow: 4, viewMode: "grid", viewportHeight: Number.NaN }), 10);
     assert.equal(
-        computePageStepCount({ columnsPerRow: 4, viewMode: "columns", viewportHeight: Number.POSITIVE_INFINITY }),
+        computePageStepCount({ columnsPerRow: 4, viewMode: /** @type {any} */ ("columns"), viewportHeight: Number.POSITIVE_INFINITY }),
         10
     );
 
@@ -247,9 +245,11 @@ test("computePageStepCount calculates viewport-scaled steps for list, columns, g
     assert.equal(computePageStepCount({ columnsPerRow: 1, viewMode: "list", viewportHeight: 20 }), 1);
     assert.equal(computePageStepCount({ columnsPerRow: 1, viewMode: "list", viewportHeight: 94 }), 2);
 
-    assert.equal(computePageStepCount({ columnsPerRow: 1, viewMode: "columns", viewportHeight: 320 }), 10);
-    assert.equal(computePageStepCount({ columnsPerRow: 1, viewMode: "columns", viewportHeight: 16 }), 1);
-    assert.equal(computePageStepCount({ columnsPerRow: 1, viewMode: "columns", viewportHeight: 95 }), 2);
+    // Legacy "columns" falls back to list geometry.
+    assert.equal(
+        computePageStepCount({ columnsPerRow: 1, viewMode: /** @type {any} */ ("columns"), viewportHeight: 342 }),
+        10
+    );
 
     assert.equal(computePageStepCount({ columnsPerRow: 4, viewMode: "grid", viewportHeight: 400 }), 8);
     assert.equal(computePageStepCount({ columnsPerRow: 5, viewMode: "grid", viewportHeight: 100 }), 5);
@@ -260,7 +260,7 @@ test("computePageStepCount calculates viewport-scaled steps for list, columns, g
     );
 });
 
-test("computeVirtualWindow handles empty lists, 10,000-item list/columns views, and extreme scroll inputs", () => {
+test("computeVirtualWindow handles empty lists, 10,000-item list views, legacy fallback, and extreme scroll inputs", () => {
     const emptyList = computeVirtualWindow({
         columnsPerRow: 1,
         overscanRows: 6,
@@ -315,21 +315,21 @@ test("computeVirtualWindow handles empty lists, 10,000-item list/columns views, 
         "spacer heights plus rendered rows match total content height"
     );
 
-    const columnsMid = computeVirtualWindow({
+    const legacyColumnsFallback = computeVirtualWindow({
         columnsPerRow: 3,
         overscanRows: 0,
-        scrollTop: 100 * COLUMNS_ROW_HEIGHT_PX,
+        scrollTop: LIST_HEADER_HEIGHT_PX + 100 * LIST_ROW_HEIGHT_PX,
         totalCount: 10000,
-        viewMode: "columns",
-        viewportHeight: 320,
+        viewMode: /** @type {any} */ ("columns"),
+        viewportHeight: 310,
     });
-    assert.deepEqual(columnsMid, {
-        bottomSpacerPx: (10000 - 110) * COLUMNS_ROW_HEIGHT_PX,
+    assert.deepEqual(legacyColumnsFallback, {
+        bottomSpacerPx: (10000 - 110) * LIST_ROW_HEIGHT_PX,
         columnsPerRow: 1,
         endIndex: 110,
-        rowHeightPx: COLUMNS_ROW_HEIGHT_PX,
+        rowHeightPx: LIST_ROW_HEIGHT_PX,
         startIndex: 100,
-        topSpacerPx: 100 * COLUMNS_ROW_HEIGHT_PX,
+        topSpacerPx: 100 * LIST_ROW_HEIGHT_PX,
         totalRows: 10000,
     });
 
@@ -456,16 +456,16 @@ test("computeRowScrollTarget computes up, down, already-visible, unmeasured, and
         LIST_HEADER_HEIGHT_PX + 21 * LIST_ROW_HEIGHT_PX - 310
     );
 
-    // Unmeasured viewport returns itemTop directly.
+    // Unmeasured viewport returns itemTop adjusted for list sticky header.
     assert.equal(
         computeRowScrollTarget({
             columnsPerRow: 1,
             index: 5,
             scrollTop: 0,
-            viewMode: "columns",
+            viewMode: "list",
             viewportHeight: 0,
         }),
-        5 * COLUMNS_ROW_HEIGHT_PX
+        5 * LIST_ROW_HEIGHT_PX
     );
 
     // Grid mode row lookup (index 11 with 4 columns -> row 2).
@@ -738,17 +738,17 @@ test("createPaneVirtualizer binds passive scroll listeners, handles rAF id 0, th
         readBoundingRect: STRATOMICON_UI.dom.readBoundingRect,
         scrollContainer: syncScrollContainer,
         totalCount: 500,
-        viewMode: "columns",
+        viewMode: "list",
     });
 
     syncVirtualizer.updateWindow(true);
-    syncScrollContainer.scrollTop = 640;
+    syncScrollContainer.scrollTop = LIST_HEADER_HEIGHT_PX + 20 * LIST_ROW_HEIGHT_PX;
     syncScrollContainer.dispatchEvent({ type: "scroll" });
-    syncScrollContainer.scrollTop = 1600;
+    syncScrollContainer.scrollTop = LIST_HEADER_HEIGHT_PX + 50 * LIST_ROW_HEIGHT_PX;
     syncScrollContainer.dispatchEvent({ type: "scroll" });
     assert.equal(syncRendered.length, 3, "re-entrant rAF allows subsequent scroll updates");
-    assert.equal(syncVirtualizer.ensureIndexVisible(120), true, "scrolls columns view to index 120");
-    assert.equal(syncScrollContainer.scrollTop, 121 * COLUMNS_ROW_HEIGHT_PX - 320);
+    assert.equal(syncVirtualizer.ensureIndexVisible(120), true, "scrolls list view to index 120");
+    assert.equal(syncScrollContainer.scrollTop, LIST_HEADER_HEIGHT_PX + 121 * LIST_ROW_HEIGHT_PX - 320);
     syncVirtualizer.dispose();
 });
 
@@ -1007,56 +1007,59 @@ test("createPaneVirtualizer ensureIndexVisible batches a single layout read befo
 });
 
 test("createPaneVirtualizer supports single-pass initialScrollTop and explicit overrideScrollTop", () => {
-    const columnsContainer = createMockScrollContainer({ clientHeight: 320, clientWidth: 220, scrollTop: 0 });
+    const listContainer = createMockScrollContainer({ clientHeight: 310, clientWidth: 220, scrollTop: 0 });
+    const initialOffset = LIST_HEADER_HEIGHT_PX + 50 * LIST_ROW_HEIGHT_PX;
+    const overrideOffset = LIST_HEADER_HEIGHT_PX + 100 * LIST_ROW_HEIGHT_PX;
+    const preScrolledOffset = LIST_HEADER_HEIGHT_PX + 20 * LIST_ROW_HEIGHT_PX;
     const renderedWindows = [];
     const virtualizer = createPaneVirtualizer({
-        initialScrollTop: 1600,
+        initialScrollTop: initialOffset,
         onRenderWindow(windowState) {
             renderedWindows.push(windowState);
         },
         readBoundingRect: STRATOMICON_UI.dom.readBoundingRect,
-        scrollContainer: columnsContainer,
+        scrollContainer: listContainer,
         totalCount: 500,
-        viewMode: "columns",
+        viewMode: "list",
     });
 
     assert.equal(virtualizer.updateWindow(true), true);
     assert.equal(renderedWindows.length, 1, "initialScrollTop must render target slice in a single pass");
-    assert.equal(renderedWindows[0].startIndex, 44, "1600 / 32 = row 50 minus 6 overscan");
+    assert.equal(renderedWindows[0].startIndex, 44, "row 50 minus 6 overscan");
     assert.equal(renderedWindows[0].endIndex, 66, "row 50 + 10 visible + 6 overscan");
 
     // Applying matching scrollTop and firing scroll produces no redundant re-render.
-    columnsContainer.scrollTop = 1600;
-    columnsContainer.dispatchEvent({ type: "scroll" });
+    listContainer.scrollTop = initialOffset;
+    listContainer.dispatchEvent({ type: "scroll" });
     assert.equal(renderedWindows.length, 1, "restoring scrollTop after initialScrollTop must not double-render");
 
     // Scrolling back to 0 later must NOT re-apply consumed initialScrollTop.
-    columnsContainer.scrollTop = 0;
-    columnsContainer.dispatchEvent({ type: "scroll" });
+    listContainer.scrollTop = 0;
+    listContainer.dispatchEvent({ type: "scroll" });
     assert.equal(renderedWindows.length, 2);
     assert.equal(renderedWindows[1].startIndex, 0);
 
     // Explicit overrideScrollTop takes precedence even when scrollContainer.scrollTop is 0.
-    assert.equal(virtualizer.updateWindow(true, 3200), true);
+    assert.equal(virtualizer.updateWindow(true, overrideOffset), true);
     assert.equal(renderedWindows.length, 3);
-    assert.equal(renderedWindows[2].startIndex, 94, "overrideScrollTop 3200 / 32 = row 100 minus 6 overscan");
+    assert.equal(renderedWindows[2].startIndex, 94, "overrideScrollTop row 100 minus 6 overscan");
 
     // Non-zero existing scrollContainer.scrollTop takes precedence over initialScrollTop.
-    const preScrolledContainer = createMockScrollContainer({ clientHeight: 320, clientWidth: 220, scrollTop: 640 });
+    const preScrolledContainer = createMockScrollContainer({ clientHeight: 310, clientWidth: 220, scrollTop: preScrolledOffset });
     const preScrolledWindows = [];
     const preScrolledVirtualizer = createPaneVirtualizer({
-        initialScrollTop: 3200,
+        initialScrollTop: overrideOffset,
         onRenderWindow(windowState) {
             preScrolledWindows.push(windowState);
         },
         readBoundingRect: STRATOMICON_UI.dom.readBoundingRect,
         scrollContainer: preScrolledContainer,
         totalCount: 500,
-        viewMode: "columns",
+        viewMode: "list",
     });
     preScrolledVirtualizer.updateWindow(true);
     assert.equal(preScrolledWindows.length, 1);
-    assert.equal(preScrolledWindows[0].startIndex, 14, "existing non-zero scrollTop 640 / 32 = 20 minus 6 overscan");
+    assert.equal(preScrolledWindows[0].startIndex, 14, "existing non-zero scrollTop row 20 minus 6 overscan");
 
     virtualizer.dispose();
     preScrolledVirtualizer.dispose();

@@ -46,7 +46,7 @@ ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {
             description "Default window file display mode."
             arg 1 {
                 type enum
-                values list grid columns
+                values list grid
                 default list
             }
         }

@@ -2081,12 +2081,16 @@ test("buildShortcutsCatalog includes newly added shortcuts and stays deeply froz
     const openTerminal = findShortcutItem(catalog, "FILES", "Open terminal here");
     assert.deepEqual(openTerminal.keys, ["Ctrl", "Shift", "↵"]);
 
+    const switchView = findShortcutItem(catalog, "VIEW", "Switch between list and grid view");
+    assert.deepEqual(switchView.keys, ["Ctrl", "1", "/", "2"]);
+
     const refreshPane = findShortcutItem(catalog, "VIEW", "Refresh current window");
     assert.deepEqual(refreshPane.keys, ["Ctrl", "R"]);
     for (const section of catalog) {
         for (const item of section.items) {
             assert.equal(item.description.toLowerCase().includes("tab"), false, "no tab shortcuts should remain");
             assert.equal(item.description.toLowerCase().includes("split"), false, "no split shortcuts should remain");
+            assert.equal(item.description.toLowerCase().includes("columns"), false, "no columns shortcuts should remain");
         }
     }
 });

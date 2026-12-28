@@ -28,20 +28,17 @@ const SORT_MENU_OPTIONS = Object.freeze([
     Object.freeze({ label: "Size", value: "size" }),
 ]);
 const VIEW_MODE_CYCLE_META = Object.freeze({
-    columns: Object.freeze({ icon: "columns", nextLabel: "Show as list", nextMode: "list" }),
-    grid: Object.freeze({ icon: "grid", nextLabel: "Show as columns", nextMode: "columns" }),
+    grid: Object.freeze({ icon: "grid", nextLabel: "Show as list", nextMode: "list" }),
     list: Object.freeze({ icon: "list", nextLabel: "Show as grid", nextMode: "grid" }),
 });
 const VIEW_MODE_OPTIONS = Object.freeze([
     Object.freeze({ label: "List", value: "list" }),
     Object.freeze({ label: "Grid", value: "grid" }),
-    Object.freeze({ label: "Columns", value: "columns" }),
 ]);
 const WINDOWS_DRIVE_START_PATTERN = /^[A-Za-z]:/;
 
 /**
- * Builds the Left panel footer (`?` shortcuts, view-mode cycle, Sort popover trigger)
- * matching Folio screenshots `10-45-47`, `10-45-57`, `10-46-49`, and `10-47-34`.
+ * Builds the Left panel footer (`?` shortcuts, view-mode toggle, Sort popover trigger).
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @returns {LeftFooterRefs}
@@ -201,9 +198,9 @@ export function buildSettingsDom(documentObject, ui) {
 }
 
 /**
- * Returns the next view mode in the Folio cycle (`list` -> `grid` -> `columns` -> `list`).
- * @param {"columns" | "grid" | "list"} currentMode Current mode.
- * @returns {"columns" | "grid" | "list"}
+ * Returns the next view mode in the toggle cycle (`list` -> `grid` -> `list`).
+ * @param {"grid" | "list"} currentMode Current mode.
+ * @returns {"grid" | "list"}
  */
 export function nextViewModeInCycle(currentMode) {
     return resolveViewModeCycleMeta(currentMode).nextMode;
@@ -215,7 +212,7 @@ export function nextViewModeInCycle(currentMode) {
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {LeftFooterRefs} refs Left footer DOM refs.
- * @param {"columns" | "grid" | "list"} activeViewMode Focused pane view mode.
+ * @param {"grid" | "list"} activeViewMode Focused pane view mode.
  */
 export function renderLeftFooterState(documentObject, ui, refs, activeViewMode) {
     const meta = resolveViewModeCycleMeta(activeViewMode);
@@ -744,11 +741,11 @@ function resolveSidebarPathMode(model, places) {
 /**
  * Looks up view-mode cycle metadata safely using `Object.hasOwn`, falling back to `list`.
  * @param {unknown} rawMode Candidate view mode key.
- * @returns {{ icon: string, nextLabel: string, nextMode: "columns" | "grid" | "list" }}
+ * @returns {{ icon: string, nextLabel: string, nextMode: "grid" | "list" }}
  */
 function resolveViewModeCycleMeta(rawMode) {
     if (typeof rawMode === "string" && Object.hasOwn(VIEW_MODE_CYCLE_META, rawMode)) {
-        return VIEW_MODE_CYCLE_META[/** @type {"columns" | "grid" | "list"} */ (rawMode)];
+        return VIEW_MODE_CYCLE_META[/** @type {"grid" | "list"} */ (rawMode)];
     }
     return VIEW_MODE_CYCLE_META.list;
 }

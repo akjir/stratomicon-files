@@ -59,7 +59,7 @@ const SHORTCUTS_CATALOG = Object.freeze(
         },
         {
             items: [
-                { description: "Cycle list, grid, and columns view", keys: ["Ctrl", "1", "/", "2", "/", "3"] },
+                { description: "Switch between list and grid view", keys: ["Ctrl", "1", "/", "2"] },
                 { description: "Toggle hidden files", keys: ["Ctrl", "H"] },
                 { description: "Refresh current window", keys: ["Ctrl", "R"] },
                 { description: "Keyboard shortcuts", keys: ["?"] },

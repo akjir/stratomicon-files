@@ -470,10 +470,10 @@ test("chrome view guards VIEW_MODE_CYCLE_META against prototype keys and preserv
     documentObject.body.appendChild(footerRefs.root);
 
     assert.equal(nextViewModeInCycle("list"), "grid");
-    assert.equal(nextViewModeInCycle("grid"), "columns");
-    assert.equal(nextViewModeInCycle("columns"), "list");
+    assert.equal(nextViewModeInCycle("grid"), "list");
+    assert.equal(nextViewModeInCycle(/** @type {any} */ ("columns")), "grid");
 
-    for (const unsafeMode of ["constructor", "toString", "__proto__", "valueOf", "hasOwnProperty", "", null, undefined]) {
+    for (const unsafeMode of ["columns", "constructor", "toString", "__proto__", "valueOf", "hasOwnProperty", "", null, undefined]) {
         assert.equal(
             nextViewModeInCycle(/** @type {any} */ (unsafeMode)),
             "grid",
@@ -486,7 +486,7 @@ test("chrome view guards VIEW_MODE_CYCLE_META against prototype keys and preserv
     }
 
     renderLeftFooterState(documentObject, UI_KIT, footerRefs, "grid");
-    assert.equal(footerRefs.viewModeButton.title, "Show as columns");
+    assert.equal(footerRefs.viewModeButton.title, "Show as list");
     const gridIconNode = footerRefs.viewModeButton.children[0];
     assert.ok(gridIconNode);
 
@@ -498,13 +498,13 @@ test("chrome view guards VIEW_MODE_CYCLE_META against prototype keys and preserv
     );
 
     // Switching mode updates icon and label.
-    renderLeftFooterState(documentObject, UI_KIT, footerRefs, "columns");
-    assert.equal(footerRefs.viewModeButton.title, "Show as list");
+    renderLeftFooterState(documentObject, UI_KIT, footerRefs, "list");
+    assert.equal(footerRefs.viewModeButton.title, "Show as grid");
     assert.ok(footerRefs.viewModeButton.children[0] !== gridIconNode);
 
     // Clearing children or replacing with a foreign node externally forces rebuild on same mode.
     footerRefs.viewModeButton.replaceChildren(documentObject.createElement("span"));
-    renderLeftFooterState(documentObject, UI_KIT, footerRefs, "columns");
+    renderLeftFooterState(documentObject, UI_KIT, footerRefs, "list");
     assert.equal(footerRefs.viewModeButton.children.length, 1);
     assert.equal(footerRefs.viewModeButton.children[0].tagName, "SVG");
 });
@@ -656,18 +656,23 @@ test("chrome view renders Settings card, Sort popover, and Right inspector shell
             showHidden: true,
             sortBy: "size",
             startSplit: true,
-            viewMode: "columns",
+            viewMode: "grid",
         },
     });
     assert.equal(settingsRefs.root.classList.contains("skit-card"), true);
     assert.equal(settingsRefs.sortSelect.classList.contains("skit-select"), true);
     assert.equal(settingsRefs.viewModeSelect.classList.contains("skit-select"), true);
+    assert.deepEqual(
+        [...settingsRefs.viewModeSelect.children].map((opt) => opt.value),
+        ["list", "grid"],
+        "Settings view mode selector must expose only List and Grid"
+    );
     assert.equal(settingsRefs.resetHiddenButton.classList.contains("skit-btn"), true);
     assert.equal(settingsRefs.foldersFirstToggle.button.getAttribute("role"), "switch");
     assert.equal(settingsRefs.hiddenToggle.button.getAttribute("role"), "switch");
     assert.equal("startSplitToggle" in settingsRefs, false);
     assert.equal(settingsRefs.sortSelect.value, "size");
-    assert.equal(settingsRefs.viewModeSelect.value, "columns");
+    assert.equal(settingsRefs.viewModeSelect.value, "grid");
     assert.equal(settingsRefs.foldersFirstToggle.isChecked(), false);
     assert.equal(settingsRefs.foldersFirstToggle.button.getAttribute("aria-checked"), "false");
     assert.equal(settingsRefs.hiddenToggle.isChecked(), true);
@@ -885,35 +890,27 @@ test("renderPane hoists Date.now() once per render across List and Grid views", 
     assert.ok(refs.contentHost.querySelector(".sf-grid-view .sf-empty-state") || refs.contentHost.querySelector(".sf-empty-state"));
 });
 
-test("renderColumnsView preserves scrollTop on same location and resets to 0 on navigation", () => {
+test("renderPane falls back to List view for legacy columns viewMode and resets body scrollTop on navigation", () => {
     const documentObject = new MockDocument();
     const refs = buildPaneDom(documentObject, UI_KIT, "left");
     documentObject.body.appendChild(refs.root);
 
     const fileEntry = createEntry({ name: "notes.txt", path: "/home/stefan/notes.txt", sizeBytes: 512 });
-    const baseModel = createPaneModel({
-        selectedEntries: [fileEntry],
-        selectedIds: new Set([fileEntry.path]),
-        viewMode: "columns",
-        visibleRows: [{ depth: 0, entry: fileEntry, expanded: false }],
-    });
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({
+            selectedEntries: [fileEntry],
+            selectedIds: new Set([fileEntry.path]),
+            viewMode: /** @type {any} */ ("columns"),
+            visibleRows: [{ depth: 0, entry: fileEntry, expanded: false }],
+        })
+    );
+    assert.ok(refs.contentHost.querySelector(".sf-list-view"), "legacy columns viewMode must fall back to List view");
+    assert.equal(refs.contentHost.querySelector(".sf-columns-view"), null);
+    assert.equal(refs.body.classList.contains("sf-pane-body-columns"), false);
 
-    renderPane(documentObject, UI_KIT, refs, baseModel);
-    const listColBefore = refs.contentHost.querySelector(".sf-columns-list");
-    const detailColBefore = refs.contentHost.querySelector(".sf-columns-detail");
-    assert.ok(listColBefore && detailColBefore);
-    listColBefore.scrollTop = 145;
-    detailColBefore.scrollTop = 72;
-
-    // Re-render same location -> scroll positions preserved!
-    renderPane(documentObject, UI_KIT, refs, baseModel);
-    const listColSame = refs.contentHost.querySelector(".sf-columns-list");
-    const detailColSame = refs.contentHost.querySelector(".sf-columns-detail");
-    assert.ok(listColSame && detailColSame);
-    assert.equal(listColSame.scrollTop, 145, "same-location columns re-render must preserve list scrollTop");
-    assert.equal(detailColSame.scrollTop, 72, "same-location columns re-render must preserve detail scrollTop");
-
-    // Navigate to a different location -> scroll positions reset to 0!
     refs.body.scrollTop = 88;
     renderPane(
         documentObject,
@@ -921,15 +918,11 @@ test("renderColumnsView preserves scrollTop on same location and resets to 0 on 
         refs,
         createPaneModel({
             location: { kind: "directory", path: "/home/stefan/Documents", title: "Documents" },
-            viewMode: "columns",
+            viewMode: "list",
             visibleRows: [],
         })
     );
-    const listColNav = refs.contentHost.querySelector(".sf-columns-list");
-    const detailColNav = refs.contentHost.querySelector(".sf-columns-detail");
     assert.equal(refs.body.scrollTop, 0);
-    assert.equal(listColNav?.scrollTop, 0, "navigating to another folder must reset columns list scrollTop");
-    assert.equal(detailColNav?.scrollTop, 0, "navigating to another folder must reset columns detail scrollTop");
 });
 
 test("renderPane defers breadcrumbs scrollWidth read until after content DOM writes finish", () => {
@@ -1004,15 +997,10 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
     };
 
     // Incremental selection, cursor, and cut update must NOT scan via querySelectorAll.
-    syncPaneSelectionDom(documentObject, UI_KIT, refs, {
-        capabilities: createCapabilities(),
+    syncPaneSelectionDom(refs, {
         cursorId: entries[4].path,
         cutPaths: new Set([entries[3].path]),
-        openWithApps: [],
-        selectedAppId: null,
-        selectedEntries: [entries[3], entries[4]],
         selectedIds: new Set([entries[3].path, entries[4].path]),
-        viewMode: "list",
     });
     assert.equal(queryAllCalls, 0, "indexed syncPaneSelectionDom must avoid O(N) querySelectorAll scans");
     assert.equal(node0.classList.contains("sf-item-selected"), false);
@@ -1036,69 +1024,25 @@ test("syncPaneSelectionDom and scrollPaneCursorIntoView use WeakMap index in O(d
     scrollPaneCursorIntoView(null, entries[4].path);
     scrollPaneCursorIntoView(refs, null);
 
-    // Columns mode syncPaneSelectionDom updates embedded inspector without scanning and preserves <select>.
-    const apps = [
-        { id: "nvim", isDefault: true, name: "Neovim" },
-        { id: "code", isDefault: false, name: "VS Code" },
-    ];
-    renderPane(
-        documentObject,
-        UI_KIT,
-        refs,
-        createPaneModel({
-            cursorId: entries[0].path,
-            openWithApps: apps,
-            selectedAppId: "nvim",
-            selectedEntries: [entries[0]],
-            selectedIds: new Set([entries[0].path]),
-            viewMode: "columns",
-            visibleRows,
-        })
-    );
-    const colSelect = refs.contentHost.querySelector("[data-sf-opens-with]");
-    assert.ok(colSelect);
-    queryAllCalls = 0;
-    syncPaneSelectionDom(documentObject, UI_KIT, refs, {
-        capabilities: createCapabilities(),
-        cursorId: entries[0].path,
-        cutPaths: new Set(),
-        openWithApps: apps,
-        selectedAppId: "code",
-        selectedEntries: [entries[0]],
-        selectedIds: new Set([entries[0].path]),
-        viewMode: "columns",
-    });
-    assert.equal(queryAllCalls, 0, "columns syncPaneSelectionDom must use cached detail column without querySelectorAll");
-    assert.ok(refs.contentHost.querySelector("[data-sf-opens-with]") === colSelect);
-    assert.equal(colSelect.value, "code");
-
     // Fallback path when contentHost is populated externally (bypassing renderPane).
     const externalRow = documentObject.createElement("div");
     externalRow.setAttribute("data-sf-entry-path", "/external/a.txt");
-    const externalDetail = documentObject.createElement("div");
-    externalDetail.setAttribute("data-sf-columns-inspector", "left");
     let externalScrolled = false;
     externalRow.scrollIntoView = () => {
         externalScrolled = true;
     };
-    refs.contentHost.replaceChildren(externalRow, externalDetail);
+    refs.contentHost.replaceChildren(externalRow);
     queryAllCalls = 0;
-    syncPaneSelectionDom(documentObject, UI_KIT, refs, {
-        capabilities: createCapabilities(),
+    syncPaneSelectionDom(refs, {
         cursorId: "/external/a.txt",
         cutPaths: new Set(["/external/a.txt"]),
-        openWithApps: [],
-        selectedAppId: null,
-        selectedEntries: [entries[0]],
         selectedIds: new Set(["/external/a.txt"]),
-        viewMode: "columns",
     });
-    assert.equal(queryAllCalls, 2, "unindexed columns contentHost must fall back to querySelectorAll + inspector query");
+    assert.equal(queryAllCalls, 1, "unindexed contentHost must fall back to querySelectorAll");
     assert.equal(externalRow.classList.contains("sf-item-selected"), true);
     assert.equal(externalRow.classList.contains("sf-item-cursor"), true);
     assert.equal(externalRow.classList.contains("sf-item-cut"), true);
     assert.equal(externalRow.getAttribute("aria-selected"), "true");
-    assert.ok(externalDetail.textContent.includes(entries[0].name));
 
     scrollPaneCursorIntoView(refs, "/external/missing.txt");
     assert.equal(externalScrolled, false);
@@ -1122,7 +1066,7 @@ test("pane view renders breadcrumbs safely and keeps XSS payloads inert across v
         sizeBytes: 320,
     });
 
-    for (const viewMode of /** @type {Array<"columns" | "grid" | "list">} */ (["list", "grid", "columns"])) {
+    for (const viewMode of /** @type {Array<"grid" | "list">} */ (["list", "grid"])) {
         renderPane(
             documentObject,
             UI_KIT,
@@ -1182,7 +1126,7 @@ test("UI micro-helpers cache style scopes per host UI instance and resolve pane 
     assert.equal(isPointInPositiveRect({ bottom: 10, height: 0, left: 5, right: 15, top: 10, width: 10 }, 10, 10), false);
     assert.equal(isPointInPositiveRect(null, 0, 0), false);
 
-    // Indexed getPaneScrollContainer avoids querySelector across list, grid, and columns modes.
+    // getPaneScrollContainer always resolves refs.body in O(1) without calling querySelector.
     const refs = buildPaneDom(documentObject, UI_KIT, "left");
     const entry = createEntry({ name: "doc.txt", path: "/home/stefan/doc.txt" });
     renderPane(
@@ -1197,25 +1141,15 @@ test("UI micro-helpers cache style scopes per host UI instance and resolve pane 
         queryCalls += 1;
         return originalQuery(selector);
     };
-    assert.equal(getPaneScrollContainer(refs), refs.body, "indexed list mode resolves refs.body in O(1)");
-    assert.equal(queryCalls, 0, "indexed list mode must not call querySelector");
-
+    assert.equal(getPaneScrollContainer(refs), refs.body, "list mode resolves refs.body in O(1)");
     renderPane(
         documentObject,
         UI_KIT,
         refs,
-        createPaneModel({ viewMode: "columns", visibleRows: [{ depth: 0, entry, expanded: false }] })
+        createPaneModel({ viewMode: "grid", visibleRows: [{ depth: 0, entry, expanded: false }] })
     );
-    const indexedColumnsList = getPaneScrollContainer(refs);
-    assert.equal(indexedColumnsList.className, "sf-columns-list", "indexed columns mode resolves list node in O(1)");
-    assert.equal(queryCalls, 0, "indexed columns mode must not call querySelector");
-
-    // Replacing contentHost externally invalidates the WeakMap index and triggers querySelector fallback.
-    const externalList = documentObject.createElement("div");
-    externalList.className = "sf-columns-list";
-    refs.contentHost.replaceChildren(externalList);
-    assert.equal(getPaneScrollContainer(refs), externalList, "unindexed contentHost must fall back to querySelector");
-    assert.equal(queryCalls, 1);
+    assert.equal(getPaneScrollContainer(refs), refs.body, "grid mode resolves refs.body in O(1)");
+    assert.equal(queryCalls, 0, "getPaneScrollContainer must never call querySelector");
 });
 
 function assertListHeaderSortCase(documentObject, refs, sortCase) {
@@ -1304,7 +1238,7 @@ function assertSearchHighlightAndSubpathForMode(documentObject, viewMode) {
         sizeBytes: 256,
     });
     const subpathClass = viewMode === "grid" ? ".sf-grid-subpath" : ".sf-row-subpath";
-    const nameClass = viewMode === "grid" ? ".sf-grid-name" : viewMode === "columns" ? ".sf-col-name" : ".sf-row-name";
+    const nameClass = viewMode === "grid" ? ".sf-grid-name" : ".sf-row-name";
 
     renderPane(
         documentObject,
@@ -1523,14 +1457,8 @@ function assertVirtualizationForMode(documentObject, viewMode) {
         })
     );
 
-    const scrollContainer =
-        viewMode === "columns"
-            ? refs.contentHost.querySelector(".sf-columns-list")
-            : refs.body;
+    const scrollContainer = refs.body;
     assert.ok(scrollContainer, `${viewMode} must provide an active scroll container`);
-    if (viewMode === "columns") {
-        scrollContainer.clientHeight = 400;
-    }
 
     const initialMounted = refs.contentHost.querySelectorAll("[data-sf-entry-path]");
     assert.ok(
@@ -1544,18 +1472,13 @@ function assertVirtualizationForMode(documentObject, viewMode) {
     assert.equal(refs.contentHost.querySelector(`[data-sf-entry-path="${rows[350].entry.path}"]`), null);
 
     // Sync selection and cursor for unmounted entries (350 and 351), then scroll to verify liveSelection rendering.
-    syncPaneSelectionDom(documentObject, UI_KIT, refs, {
-        capabilities: createCapabilities(),
+    syncPaneSelectionDom(refs, {
         cursorId: rows[350].entry.path,
         cutPaths: new Set([rows[351].entry.path]),
-        openWithApps: [],
-        selectedAppId: null,
-        selectedEntries: [rows[350].entry, rows[351].entry],
         selectedIds: new Set([rows[350].entry.path, rows[351].entry.path]),
-        viewMode,
     });
 
-    const targetScrollTop = viewMode === "grid" ? 18 + Math.floor(350 / 4) * 192 : viewMode === "columns" ? 350 * 32 : 32 + 350 * 31;
+    const targetScrollTop = viewMode === "grid" ? 18 + Math.floor(350 / 4) * 192 : 32 + 350 * 31;
     scrollContainer.scrollTop = targetScrollTop;
     scrollContainer.dispatchEvent({ type: "scroll" });
 
@@ -1921,23 +1844,23 @@ test("list view renders clickable sortable column headers with aria-sort, active
     assert.equal(refs.contentHost.querySelector(".sf-list-header"), null, "grid mode must omit list header");
 });
 
-test("search and Recents render relative subpaths and safe-DOM <mark> highlighting across List, Columns, and Grid", () => {
+test("search and Recents render relative subpaths and safe-DOM <mark> highlighting across List and Grid", () => {
     const documentObject = new MockDocument();
-    for (const viewMode of /** @type {Array<"columns" | "grid" | "list">} */ (["list", "columns", "grid"])) {
+    for (const viewMode of /** @type {Array<"grid" | "list">} */ (["list", "grid"])) {
         assertSearchHighlightAndSubpathForMode(documentObject, viewMode);
     }
 });
 
 test("entry state indicators render hidden class and symlink, executable (files only), and readonly flags across views", () => {
     const documentObject = new MockDocument();
-    for (const viewMode of /** @type {Array<"columns" | "grid" | "list">} */ (["list", "columns", "grid"])) {
+    for (const viewMode of /** @type {Array<"grid" | "list">} */ (["list", "grid"])) {
         assertEntryStateIndicatorsForMode(documentObject, viewMode);
     }
 });
 
 test("windowed virtualization bounds DOM nodes, updates spacers, preserves liveSelection, scrolls cursor, and disposes cleanly", () => {
     const documentObject = new MockDocument();
-    for (const viewMode of /** @type {Array<"columns" | "grid" | "list">} */ (["list", "columns", "grid"])) {
+    for (const viewMode of /** @type {Array<"grid" | "list">} */ (["list", "grid"])) {
         assertVirtualizationForMode(documentObject, viewMode);
     }
 });
@@ -2036,14 +1959,13 @@ test("renderDetailsInspector caches empty and multi-selection DOM across identic
     );
 });
 
-test("virtualized spacers subtract exact CSS row gap across List, Columns, and Grid and dispose on external replaceChildren", () => {
+test("virtualized spacers subtract exact CSS row gap across List and Grid and dispose on external replaceChildren", () => {
     const documentObject = new MockDocument();
     const totalCount = VIRTUALIZE_THRESHOLD + 200;
     const rows = createVirtualRows(totalCount);
 
     const modeSpecs = [
         { gapPx: 1, scrollTop: 32 + 120 * 31, viewMode: /** @type {"list"} */ ("list") },
-        { gapPx: 2, scrollTop: 120 * 32, viewMode: /** @type {"columns"} */ ("columns") },
         { gapPx: 18, scrollTop: 18 + 30 * 192, viewMode: /** @type {"grid"} */ ("grid") },
     ];
 
@@ -2054,13 +1976,8 @@ test("virtualized spacers subtract exact CSS row gap across List, Columns, and G
         refs.body.clientHeight = 400;
 
         renderPane(documentObject, UI_KIT, refs, createPaneModel({ viewMode, visibleRows: rows }));
-        const scrollContainer =
-            viewMode === "columns" ? refs.contentHost.querySelector(".sf-columns-list") : refs.body;
+        const scrollContainer = refs.body;
         assert.ok(scrollContainer);
-        if (viewMode === "columns") {
-            scrollContainer.clientWidth = 220;
-            scrollContainer.clientHeight = 400;
-        }
         scrollContainer.scrollTop = scrollTop;
         scrollContainer.dispatchEvent({ type: "scroll" });
 
@@ -2144,15 +2061,10 @@ test("scrollPaneCursorIntoView clears List 32px sticky header for overscan rows 
         return originalQueryAll(selector);
     };
     const allIds = new Set(rows.map((row) => row.entry.path));
-    syncPaneSelectionDom(documentObject, UI_KIT, refs, {
-        capabilities: createCapabilities(),
+    syncPaneSelectionDom(refs, {
         cursorId: rows[18].entry.path,
         cutPaths: new Set(),
-        openWithApps: [],
-        selectedAppId: null,
-        selectedEntries: rows.map((row) => row.entry),
         selectedIds: allIds,
-        viewMode: "list",
     });
     assert.equal(queryAllCalls, 0, "Ctrl+A virtualized syncPaneSelectionDom must not call querySelectorAll");
     const mountedSelected = originalQueryAll("[data-sf-entry-path]");
@@ -2172,15 +2084,10 @@ test("scrollPaneCursorIntoView clears List 32px sticky header for overscan rows 
     assert.ok(deepNode?.classList.contains("sf-item-selected"), "scrolled virtualized row must retain Ctrl+A selection");
 
     // Clearing selection removes class from all currently mounted rows cleanly.
-    syncPaneSelectionDom(documentObject, UI_KIT, refs, {
-        capabilities: createCapabilities(),
+    syncPaneSelectionDom(refs, {
         cursorId: null,
         cutPaths: new Set(),
-        openWithApps: [],
-        selectedAppId: null,
-        selectedEntries: [],
         selectedIds: new Set(),
-        viewMode: "list",
     });
     assert.equal(
         originalQueryAll("[data-sf-entry-path]").every(
@@ -2191,59 +2098,12 @@ test("scrollPaneCursorIntoView clears List 32px sticky header for overscan rows 
     disposePaneVirtualizer(refs.contentHost);
 });
 
-test("renderColumnsView restores savedScroll.listScrollTop in a single window pass and buildGridTile omits leading dot when childCount is null", () => {
+test("buildGridTile omits leading dot when childCount is null", () => {
     const documentObject = new MockDocument();
     const refs = buildPaneDom(documentObject, UI_KIT, "left");
     documentObject.body.appendChild(refs.root);
     refs.body.clientWidth = 680;
     refs.body.clientHeight = 400;
-
-    const rows = createVirtualRows(400);
-    const model = createPaneModel({ viewMode: "columns", visibleRows: rows });
-    renderPane(documentObject, UI_KIT, refs, model);
-
-    const initialListCol = refs.contentHost.querySelector(".sf-columns-list");
-    const initialDetailCol = refs.contentHost.querySelector(".sf-columns-detail");
-    assert.ok(initialListCol && initialDetailCol);
-    initialListCol.scrollTop = 250 * 32;
-    initialDetailCol.scrollTop = 96;
-
-    const builtEntryPaths = [];
-    const originalCreateElement = documentObject.createElement.bind(documentObject);
-    documentObject.createElement = (tagName) => {
-        const element = originalCreateElement(tagName);
-        const originalSetAttribute = element.setAttribute.bind(element);
-        element.setAttribute = (name, value) => {
-            if (name === "data-sf-entry-path") {
-                builtEntryPaths.push(String(value));
-            }
-            originalSetAttribute(name, value);
-        };
-        return element;
-    };
-
-    try {
-        renderPane(documentObject, UI_KIT, refs, model);
-    } finally {
-        documentObject.createElement = originalCreateElement;
-    }
-
-    const restoredListCol = refs.contentHost.querySelector(".sf-columns-list");
-    const restoredDetailCol = refs.contentHost.querySelector(".sf-columns-detail");
-    assert.equal(restoredListCol?.scrollTop, 250 * 32, "columns list scrollTop must be restored");
-    assert.equal(restoredDetailCol?.scrollTop, 96, "columns detail scrollTop must be restored");
-    assert.equal(
-        builtEntryPaths.includes(rows[0].entry.path),
-        false,
-        "single-pass columns restore must not render top slice row 0 before jumping to savedScroll.listScrollTop"
-    );
-    assert.equal(
-        builtEntryPaths.includes(rows[250].entry.path),
-        true,
-        "single-pass columns restore must mount target row 250 directly"
-    );
-    assert.ok(builtEntryPaths.length < 40, "single-pass columns restore must build only one virtual window slice");
-    disposePaneVirtualizer(refs.contentHost);
 
     // Grid tile metadata formatting when directory childCount is null omits leading middle-dot separator.
     const unknownCountDir = createEntry({
@@ -2563,10 +2423,10 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
     persistResolvers.pop()();
     await viewModePromise;
     assert.equal(state.config.viewMode, "grid");
-    const overridePromise = actions.setViewMode("columns", true);
+    const overridePromise = actions.setViewMode("list", true);
     await overridePromise;
     assert.equal(state.config.viewMode, "grid", "per-window viewMode override must not mutate global default");
-    assert.equal(getExplorerViewState(state.navigation).viewMode, "columns");
+    assert.equal(getExplorerViewState(state.navigation).viewMode, "list");
 
     // 7. toggleSearch closing with non-empty query updates DOM before refreshPane (even if refresh errors).
     viewState.searchOpen = true;
@@ -2772,7 +2632,7 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
         "64 pinnedPaths cap must disable Pin folder drop zone"
     );
 
-    // 4. Breadcrumb Text node click navigates instead of opening address editor; marquee tracks columns scroll, blocks cleanly, and bumps menu epoch.
+    // 4. Breadcrumb Text node click navigates instead of opening address editor; marquee tracks body scroll, blocks cleanly, and bumps menu epoch.
     const paneRefs = buildPaneDom(documentObject, UI_KIT);
     documentObject.body.appendChild(paneRefs.root);
     const crumbButton = documentObject.createElement("button");
@@ -2827,29 +2687,29 @@ test("interactions wire pin-reorder indicators, guard pinned hits and caps, clip
     assert.deepEqual(navPaths, ["C:\\Users\\Stefan"], "clicking breadcrumb Text node must navigate");
     assert.equal(openedEditor, 0, "clicking breadcrumb Text node must not open address editor");
 
-    // Marquee in Columns view reads scrollContainer.scrollTop, bumps entryMenuEpoch once, and aborts when blocked.
+    // Marquee reads pane body scrollTop, bumps entryMenuEpoch once, and aborts when blocked.
     paneRefs.body.setBoundingRect({ bottom: 300, height: 300, left: 0, right: 400, top: 0, width: 400 });
-    const columnsList = documentObject.createElement("div");
-    columnsList.className = "sf-columns-list";
-    columnsList.setBoundingRect({ bottom: 300, height: 300, left: 0, right: 200, top: 0, width: 200 });
+    const listRoot = documentObject.createElement("div");
+    listRoot.className = "sf-list-view";
+    listRoot.setBoundingRect({ bottom: 300, height: 300, left: 0, right: 400, top: 0, width: 400 });
     const rowNode = documentObject.createElement("div");
     rowNode.setAttribute("data-sf-entry-path", alphaDir.path);
     rowNode.setBoundingRect({ bottom: 100, height: 30, left: 10, right: 190, top: 70, width: 180 });
-    columnsList.appendChild(rowNode);
-    paneRefs.contentHost.replaceChildren(columnsList);
+    listRoot.appendChild(rowNode);
+    paneRefs.contentHost.replaceChildren(listRoot);
 
     const epochBeforeMarquee = state.entryMenuEpoch;
-    paneRefs.contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 10, pointerId: 7, target: columnsList, type: "pointerdown" });
+    paneRefs.contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 10, pointerId: 7, target: listRoot, type: "pointerdown" });
     documentObject.dispatchEvent({ clientX: 50, clientY: 80, pointerId: 7, type: "pointermove" });
     assert.equal(state.entryMenuEpoch, epochBeforeMarquee + 1, "marquee activation must increment entryMenuEpoch once");
     assert.equal(state.pane.selection.selectedIds.has(alphaDir.path), true);
 
-    // Scrolling .sf-columns-list invalidates cachedItemRects and reflects moved row rect.
-    columnsList.scrollTop = 100;
+    // Scrolling pane body invalidates cachedItemRects and reflects moved row rect.
+    paneRefs.body.scrollTop = 100;
     rowNode.setBoundingRect({ bottom: 260, height: 30, left: 10, right: 190, top: 230, width: 180 });
     documentObject.dispatchEvent({ clientX: 55, clientY: 85, pointerId: 7, type: "pointermove" });
     assert.equal(state.entryMenuEpoch, epochBeforeMarquee + 1, "subsequent marquee pointermove must not re-bump epoch");
-    assert.equal(state.pane.selection.selectedIds.has(alphaDir.path), false, "columns scroll must invalidate cachedItemRects");
+    assert.equal(state.pane.selection.selectedIds.has(alphaDir.path), false, "body scroll must invalidate cachedItemRects");
 
     // Blocking interaction during active marquee aborts and hides marqueeBox.
     blocked = true;
