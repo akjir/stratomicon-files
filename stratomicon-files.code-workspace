@@ -149,12 +149,14 @@
                 "type": "shell",
                 "command": "python3",
                 "args": [
+                    "-B",
                     "scripts/check-rules.py",
                     "--show-advisories"
                 ],
                 "windows": {
                     "command": "python",
                     "args": [
+                        "-B",
                         "scripts/check-rules.py",
                         "--show-advisories"
                     ]
@@ -196,6 +198,59 @@
                     "cwd": "${workspaceFolder}"
                 },
                 "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Run script tests",
+                "type": "shell",
+                "command": "python3",
+                "args": [
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "tests/scripts"
+                ],
+                "windows": {
+                    "command": "python",
+                    "args": [
+                        "-B",
+                        "-m",
+                        "unittest",
+                        "discover",
+                        "-s",
+                        "tests/scripts"
+                    ]
+                },
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "List worktrees",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/wt.sh",
+                    "list"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "none",
                 "presentation": {
                     "reveal": "always",
                     "panel": "shared",

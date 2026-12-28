@@ -7,7 +7,7 @@ description: Updates CHANGELOG.md under [Unreleased] (Keep a Changelog) for end-
 
 Maintain `CHANGELOG.md` per Keep a Changelog 1.1.0 and SemVer 2.0.0.
 - **Skip:** Missing `CHANGELOG.md` (never create unless requested); fixes to code added under `## [Unreleased]`; internal work (formatting, refactors, build config, agent rules/skills, tests) with no user-visible impact.
-- **Include:** User-visible features, behavior, App Shell UI, file operations, WASM commands, manifest permissions, or bug/perf fixes affecting a released version.
+- **Include:** User-visible features, behavior, Tile App Shell UI, file operations, host adapters, manifest permissions, or bug/perf fixes affecting a released version.
 
 ## Rules
 1. Confirm `CHANGELOG.md` exists and the change impacts users vs the latest release tag; else stop.

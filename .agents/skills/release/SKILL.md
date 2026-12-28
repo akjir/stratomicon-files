@@ -1,6 +1,6 @@
 ---
 name: release
-description: Runs the Stratomicon Files release workflow: Git and gh pre-flight, full verification + rustdoc, version alignment, WASM rebuild, optional CHANGELOG.md finalization, commit, X.Y.Z tag, push, and GitHub Release handling. Triggered by /release <version> or /release v<version>.
+description: Runs the Stratomicon Files release workflow: Git and gh pre-flight, full verification, version alignment, .nomp packaging, optional CHANGELOG.md finalization, commit, X.Y.Z tag, push, and GitHub Release handling. Triggered by /release <version> or /release v<version>.
 ---
 
 # Stratomicon Files Release Workflow (`/release`)
@@ -15,14 +15,13 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
    - Local tags: `git tag -l "<VERSION>" "v<VERSION>"`
    - Remote tags: `git ls-remote --tags origin "refs/tags/<VERSION>" "refs/tags/v<VERSION>"`
    - GitHub Releases: `gh release view "<VERSION>"` or `gh release view "v<VERSION>"`
-5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the repository (`update-documentation`). Run `scripts/verify.sh` (or `AGENTS.md` Sec 5 gates) and `RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path wasm/Cargo.toml --no-deps`; abort on failure.
+5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the repository (`update-documentation`). Run `./scripts/verify.sh`; abort on failure.
 
-## 2. Version Alignment & WASM Rebuild
-1. `plugin.nom`: set `version "<VERSION>"`.
-2. `wasm/Cargo.toml`: set `[package]` `version = "<VERSION>"`.
-3. `wasm/src/`: align `PLUGIN_INFO_JSON` (or version constant returned by `stratomicon_plugin_info`) to `"<VERSION>"`.
-4. `README.md` (if present): update the version or status note if it references a specific release version.
-5. Rebuild the release `wasm32-unknown-unknown` binary (via `scripts/build-wasm.sh` when present, else `cargo build --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --release`) so the tracked root `.wasm` artifact matches `wasm/src/` (confirm with the user if `.wasm` is gitignored and built solely in CI).
+## 2. Version Alignment
+1. `plugin.nom`: set `version <VERSION>`.
+2. `rulesets/config.nom`: set `version <VERSION>`.
+3. `tests/package_parity.test.mjs`: align expected manifest version and `dist/plugins/stratomicon-files-<VERSION>.nomp` path.
+4. `README.md`, `AGENTS.md`, and `docs/` (`docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`): align version references where applicable.
 
 ## 3. Changelog (`CHANGELOG.md`, Optional)
 Never create `CHANGELOG.md` unless explicitly requested by the user.
@@ -30,8 +29,8 @@ Never create `CHANGELOG.md` unless explicitly requested by the user.
 - If `CHANGELOG.md` exists: confirm `## [Unreleased]` is non-empty (else ask the user), audit per `changelog-updater` (user-visible outcomes only, zero code internals), and replace `## [Unreleased]` with `## [<VERSION>] - <YYYY-MM-DD>` (current local date; never insert or leave an empty `## [Unreleased]` heading).
 
 ## 4. Post-Bump Verification, Commit, Tag & Push
-1. Re-run `scripts/verify.sh` (or `AGENTS.md` Sec 5 gates) and `RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path wasm/Cargo.toml --no-deps` (abort and fix or roll back on failure).
-2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `wasm/target/`, `Cargo.lock`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `config.nom`, `.env`, private keys, credentials) are staged.
+1. Re-run `./scripts/verify.sh` (which builds the deterministic `dist/plugins/stratomicon-files-<VERSION>.nomp` archive and verifies rules, tests, and `tsc`; abort and fix or roll back on failure).
+2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `wasm/target/`, `__pycache__/`, `*.py[cod]`, `Cargo.lock`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
 3. Commit, create an annotated tag (no `v`), verify clean `git status --porcelain`, and push:
    ```bash
    git commit -m "Release <VERSION>"

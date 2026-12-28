@@ -3,6 +3,8 @@
 /target
 /wasm/target
 Cargo.lock
+__pycache__/
+*.py[cod]
 *.swp
 *.swo
 .DS_Store

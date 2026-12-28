@@ -68,8 +68,10 @@ Shared UI kit modules (`components.js`, `dom_helpers.js`, `theme_helpers.js`, `s
 - `stratomicon-files.code-workspace`: Project editor settings, hygiene defaults, search/watcher exclusions, verification/packaging tasks, and Node test debug launch configurations (kept in sync by `scripts/check-rules.py`).
 - `scripts/check-rules.py`: Automated hygiene, SPDX header, `AGENTS.md` budget, ES-module DAG cycle detection, forbidden sink, size advisory, and `stratomicon-files.code-workspace` parity checker.
 - `scripts/pack-plugin.sh`: Deterministic `.nomp` archive builder under `dist/plugins/` with `STRAT-PLUGIN 0.4.0` bounds checks and SHA-256 reporting.
-- `scripts/verify.sh`: Unified verification runner (`--fast` and full gates).
-- `tests/helpers/stratomicon_ui.mjs`: Resolves and imports Stratomicon's real 7-namespace `STRATOMICON_UI` from `STRATOMICON_UI_PATH` or sibling `../stratomicon/frontend/stratomicon-ui/index.js`.
+- `scripts/verify.sh`: Unified verification runner (`--fast` and full gates, including `tests/scripts/test_*.py`).
+- `scripts/wt.sh` & `scripts/wt-title.py`: Local-only `wt/<slug>` Git branch and sibling worktree manager (`../stratomicon-files-wt/<slug>`) backing `/wt-task` and `/wt-merge` (`create`, `list`, `status`, `preflight-merge`, `merge-squash`, `rollback-main`, `cleanup`, `discard`, `title`) plus best-effort Antigravity `WT:` / `WT: MERGE:` conversation title sync.
+- `tests/helpers/stratomicon_ui.mjs`: Resolves and imports Stratomicon's real 7-namespace `STRATOMICON_UI` from `STRATOMICON_UI_PATH`, sibling `../stratomicon/frontend/stratomicon-ui/index.js`, or a linked worktree's primary checkout sibling.
+- `tests/scripts/shell_helpers.py` & `tests/scripts/test_wt.py`: Cross-OS Bash resolution helper (`resolve_bash_executable`) and Python `unittest` regression suite for `scripts/wt.sh` + `scripts/wt-title.py` lifecycle, slug/prefix isolation, conflict/rollback safety, mid-rebase cleanup, and same-/cross-conversation title sync.
 - `tests/helpers/mock_dom.mjs`: Shared Mock DOM and mocked multi-window Tile App Shell `ShellPluginContext` (`mountWindow`, `unmountWindow`, `getMountedWindows`, `mountSettings`, `windowShell` drawers/header/captureCloseState/externalDrop/`startDrag`/`registerDropTarget`, in-memory transfer broker, `registerCommand`, `notify`, `openVaultFile`, async `getPlatformCapabilities`/`getVaultSnapshot`, `files` APIs, host `context.ui`, optional `context.state`, optional `systemFs`).
 - `tests/file_browser_workspace.test.mjs`: Unit tests for single-window navigation history, focus state, serialization/hydration codec, and legacy v1 split-workspace migration.
 - `tests/file_browser_transfer_drag.test.mjs`: Unit tests for `STRAT-PLUGIN-024` drag specs, dual in-vault Desktop offers, hover target resolution, self/parent guards, `app-docs` `stratomicon/vault-files` drop parsing, traversal rejection, click suppression, and highlight cleanup.
@@ -83,7 +85,7 @@ Shared UI kit modules (`components.js`, `dom_helpers.js`, `theme_helpers.js`, `s
 - `tests/file_browser_views.test.mjs`: Unit tests for Details Inspector, Left sidebar/footer/Settings chrome, and List/Grid/Columns pane rendering.
 - `tests/file_browser_lifecycle_hardening.test.mjs`: Lifecycle rollback, vault switch/close isolation, async watch/epoch races, shortcut/blur/hidden-window guards, marquee selection, multi-window New window / Open in new window / per-window viewMode isolation, bi-directional Settings sync, and drop-target geometry tests.
 - `tests/shell_lifecycle.test.mjs`: Multi-window Tile Window + Left/Right drawer + standalone Settings lifecycle, cross-window Move/Copy drag-and-drop, close-state location restore, modals/popovers/cascading context menus, Trash/Open With, XSS inertness, `trimPluginMemory()`, and `dispose()` tests.
-- `tests/package_parity.test.mjs`: `plugin.nom` (`0.4.0`), `rulesets/config.nom` (`stratomicon-files::config`), deterministic `.nomp` ZIP, unpacked SHA-256 parity, and `stratomicon-files.code-workspace` tooling drift tests.
+- `tests/package_parity.test.mjs`: `plugin.nom` (`0.4.0`), `rulesets/config.nom` (`stratomicon-files::config`), deterministic `.nomp` ZIP, unpacked SHA-256 parity, `stratomicon-files.code-workspace` tooling drift, and linked-worktree `stratomicon-ui` resolution tests.
 
 ## 5. Vertical-Slice Change Checklists
 

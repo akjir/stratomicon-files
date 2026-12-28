@@ -6,7 +6,7 @@ This guide covers testing, `.nomp` packaging, local Stratomicon installation, an
 
 - Python 3 (for `scripts/check-rules.py` and deterministic `.nomp` packaging).
 - Node.js (uses the built-in `node --test` runner; zero npm packages required).
-- Sibling checkout of `akjir/stratomicon` at `../stratomicon` (or `STRATOMICON_UI_PATH` pointing to `stratomicon/frontend/stratomicon-ui/index.js`) so Node tests load Stratomicon's real 7-namespace `stratomicon-ui` package (`context.ui`) and run the real `createShellHost` + `IframeSandbox` integration test.
+- Sibling checkout of `akjir/stratomicon` at `../stratomicon` (or `STRATOMICON_UI_PATH` pointing to `stratomicon/frontend/stratomicon-ui/index.js`) so Node tests load Stratomicon's real 7-namespace `stratomicon-ui` package (`context.ui`) and run the real `createShellHost` + `IframeSandbox` integration test. Linked worktrees under `../stratomicon-files-wt/<slug>` resolve the primary checkout's sibling `../stratomicon` automatically.
 - Optional: TypeScript (`tsc`) for static JSDoc checking against `jsconfig.json` and `types/stratomicon-plugin.d.ts`.
 
 ## 2. Packaging a Deterministic `.nomp` Archive
@@ -22,7 +22,7 @@ The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config
 
 ## 3. Verification Gates
 
-Run all verification gates (hygiene and DAG checks, `.nomp` packaging, Node test suites, and `tsc --noEmit` when available):
+Run all verification gates (hygiene and DAG checks, `.nomp` packaging, Node test suites, Python script tests, and `tsc --noEmit` when available):
 
 ```bash
 ./scripts/verify.sh
@@ -38,6 +38,12 @@ Run rule checks with file-size advisories printed:
 
 ```bash
 python3 scripts/check-rules.py --show-advisories
+```
+
+List active local-only `wt/<slug>` sibling worktrees (used by `/wt-task` and `/wt-merge`):
+
+```bash
+./scripts/wt.sh list
 ```
 
 ## 4. Local Stratomicon Installation and Manual Walkthrough

@@ -6,8 +6,8 @@ set -euo pipefail
 
 # Unified verification gate runner for stratomicon-files.
 # Usage:
-#   scripts/verify.sh          Run full verification gates (rules, .nomp packaging, Node tests, tsc).
-#   scripts/verify.sh --fast   Run fast inner-loop checks (rules, Node tests, tsc).
+#   scripts/verify.sh          Run full verification gates (rules, .nomp packaging, Node tests, script tests, tsc).
+#   scripts/verify.sh --fast   Run fast inner-loop checks (rules, Node tests, script tests, tsc).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -26,6 +26,10 @@ for arg in "$@"; do
     esac
 done
 
+run_script_tests() {
+    python3 -B -m unittest discover -s tests/scripts -p "test_*.py"
+}
+
 run_js_typecheck() {
     if [[ ! -f jsconfig.json ]]; then
         return 0
@@ -38,24 +42,32 @@ run_js_typecheck() {
     fi
 }
 
-echo "[1/4] Checking repository rules and hygiene..."
-python3 scripts/check-rules.py
-
 if [[ "$FAST_MODE" == "true" ]]; then
+    echo "[1/4] Checking repository rules and hygiene..."
+    python3 -B scripts/check-rules.py
     echo "[2/4] Running Node tests..."
     node --test tests/*.test.mjs
+    echo "[3/4] Running Python script tests..."
+    run_script_tests
+    echo "[4/4] Running static JSDoc/TypeScript check..."
     run_js_typecheck
     echo "Fast verification passed."
     exit 0
 fi
 
-echo "[2/4] Building deterministic .nomp package..."
+echo "[1/5] Checking repository rules and hygiene..."
+python3 -B scripts/check-rules.py
+
+echo "[2/5] Building deterministic .nomp package..."
 ./scripts/pack-plugin.sh
 
-echo "[3/4] Running Node UI, adapter, and package parity tests..."
+echo "[3/5] Running Node UI, adapter, and package parity tests..."
 node --test tests/*.test.mjs
 
-echo "[4/4] Running static JSDoc/TypeScript check..."
+echo "[4/5] Running Python script tests..."
+run_script_tests
+
+echo "[5/5] Running static JSDoc/TypeScript check..."
 run_js_typecheck
 
 echo "All verification gates passed."

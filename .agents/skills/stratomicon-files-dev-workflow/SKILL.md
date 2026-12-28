@@ -20,7 +20,8 @@ Enforce `AGENTS.md` and **`javascript-standards`** (`.agents/skills/javascript-s
      - Set explicit `clientWidth`/`clientHeight` and `getBoundingClientRect` on `#tile-stage` before spawning tiled windows or running `STRAT-PLUGIN-024` drop hit-tests; external window iframes mount Left/Right drawers in the same `localX`/`localY` CSS viewport coordinate space as the pane.
      - Mock `baseTransport.pluginMoveVaultFile(pluginId, oldPath, newPath)` for Vault moves, and `await settleSandboxMessages(...)` between `shell.dispose()` and `sandbox.dispose()` so iframe cleanup clears timers cleanly.
 - Preserve the unidirectional ES-module DAG (`0` circular SCCs across `ui/`), zero WASM, zero runtime npm dependencies, and zero frontend build step (`P-MINIMAL-DEPS`).
-- Scripts: `./scripts/verify.sh --fast` (inner TDD loop), `./scripts/verify.sh` (full rules, `.nomp` pack, Node tests, and `tsc --noEmit`), `./scripts/pack-plugin.sh` (deterministic `.nomp` archive).
+- Scripts: `./scripts/verify.sh --fast` (inner TDD loop), `./scripts/verify.sh` (full rules, `.nomp` pack, Node tests, Python script tests, and direct `tsc --noEmit -p jsconfig.json`; never `npx tsc`), `./scripts/pack-plugin.sh` (deterministic `.nomp` archive), `./scripts/wt.sh` (isolated `wt/<slug>` worktrees).
+- Cross-OS script hygiene: in `scripts/*.py` and `tests/scripts/*.py`, always pass `encoding="utf-8"` to `Path.read_text()`/`write_text()` and `newline="\n"` to `write_text()`, set `sys.dont_write_bytecode = True`, and never call bare `"bash"` or `"sh"` in subprocesses (use `resolve_bash_executable()` and `run_cmd()` from `tests/scripts/shell_helpers.py`). In `tests/*.mjs`, use `fileURLToPath(new URL(..., import.meta.url))` instead of `.pathname`.
 
 ## 2. TDD Cycle (`P-TDD-FIRST`)
 1. **Baseline:** Verify the targeted suite (`node --test tests/<suite>.test.mjs` or `./scripts/verify.sh --fast`).

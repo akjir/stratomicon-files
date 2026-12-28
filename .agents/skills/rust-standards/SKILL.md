@@ -1,6 +1,6 @@
 ---
 name: rust-standards
-description: Project-independent Rust standards: heap/memory efficiency, flat loops, 7-part layout, panic/type safety, I/O security, and testing. Activate for any .rs work.
+description: Project-independent Rust standards: heap/memory efficiency, clear control flow, 7-part layout, panic/type safety, I/O security, and testing. Activate for any .rs work.
 ---
 
 # Rust Engineering Standards
@@ -12,8 +12,8 @@ Load on demand:
 ## 1. Core & Hygiene
 - `P-TDD-FIRST`: Red-Green-Refactor (failing test -> minimal code -> refactor, gates green).
 - `P-LANG-RULES`: Factual English (ASD-STE100 80%), no emojis/filler/greetings; LF, EOF newline, no trailing space; `//!`/`///`/`//` (quirks only), forbid `/* */`.
-- `P-VERTICAL-CLARITY`, `P-FILE-SIZE`, `P-CLASS-COHESION`: Flat flow (`<= 3` indent), small helpers, cohesive modules; split `.rs` strictly by responsibility (never for line count; no test caps); minimal `lib.rs`/`mod.rs`, no pass-through shims; range-read large files.
-- `P-NO-ABBREV-VARS`, `P-FN-DOCS`: Never abbreviate vars (`i`, `j`, `x`, `y` ok); `///` on all prod types, constructors, `fn`s, methods (omit routine test docs).
+- `P-VERTICAL-CLARITY`, `P-FILE-SIZE`, `P-CLASS-COHESION`: Prioritize domain cohesion and readability; prefer flat flow and early returns (`<= 3` indent guideline; a 4th level is acceptable when micro-extraction fragments flow); split `.rs` strictly by responsibility (never for line count; no test caps); minimal `lib.rs`/`mod.rs`, no pass-through shims; range-read large files.
+- `P-NO-ABBREV-VARS`, `P-FN-DOCS`: Never abbreviate vars (`i`, `j`, `x`, `y` ok); target `///` docs by criticality: document public API contracts, crate boundaries, format/sync invariants, and complex non-trivial logic thoroughly (omit redundant docs on trivial internal boilerplate and routine tests).
 - `P-NO-DEAD-CODE`, `P-NO-IGNORE`, `P-ACYCLIC-DAG`: Delete orphans in same edit (active `Ok(())`/`Default` stubs ok), no `_unused`/commented code; no prod `#[allow(...)]`/`#![allow(...)]` (config in `Cargo.toml`/`clippy.toml`); `0` circular import SCCs (bottom-up).
 
 ## 2. `.rs` Layout (`P-DIRECTIVES-ORDER`)
@@ -30,13 +30,12 @@ Sort `#[derive]`, fields, and variants per visibility (`pub` first); explicit na
 
 ## 3. Memory & Performance
 Load [references/performance-and-memory.md](references/performance-and-memory.md) for deep tuning and Pragmatic Boundary.
-- `P-ZERO-ALLOC`, `P-BOUND-ALLOC`, `P-ZERO-COST-LOOKUP`, `P-STREAM-HASH`, `P-CRYPTO-KEY-SEP`: Borrow read-only params (`&str`/`&[u8]`/`&Path`/`Cow`), reuse scratch buffers, pre-alloc via named `MAX_*` before `(N+1)`, `Read::take(MAX_*)`, borrowed map keys, streaming hash with length/`\0` separators.
-- `P-ZERO-COPY`, `P-IDIOM-REPEAT`, `P-UTF8-LOOKAROUND`, `P-ZERO-ALLOC-CASE`, `P-CLI-PURE`, `P-UNIFIED-PARSER`, `P-NO-QUADRATIC`, `P-EFFICIENT-IO-LOOPS`, `P-O1-DISPATCH`, `P-MASK-SAFE`: Zero-copy slices (no `as_ptr` diffs), `str::repeat`, UTF-8 helpers, `eq_ignore_ascii_case`, `OsStr` CLI, single-pass `O(N)` parsers (no chained `.replace()`/`O(N^2)`), `1`-`2` pass I/O, `out.write_str`/`write!`, static `O(1)` dispatch + tripwires, bitflags/enums.
+- `P-ZERO-ALLOC`, `P-BOUND-ALLOC`, `P-ZERO-COST-LOOKUP`, `P-STREAM-HASH`, `P-CRYPTO-KEY-SEP`, `P-ZERO-COPY`, `P-IDIOM-REPEAT`, `P-UTF8-LOOKAROUND`, `P-ZERO-ALLOC-CASE`, `P-CLI-PURE`, `P-UNIFIED-PARSER`, `P-NO-QUADRATIC`, `P-EFFICIENT-IO-LOOPS`, `P-O1-DISPATCH`, `P-MASK-SAFE`: borrow read-only params, reuse scratch buffers, check `MAX_*` before `(N+1)`, bound reads with `Read::take`, use single-pass `O(N)` parsers and `O(1)` dispatch, avoid `O(N^2)` scans and hot-path allocs.
 
 ## 4. Loops, Safety, Types & Errors
-- **Loops (`P-NO-NESTED-LOOPS`, `P-LOOP-MODULARITY`, `P-FLAT-CONTROL-FLOW`, `P-FLATTEN-DISPATCH`, `P-FUNCTIONAL-COMBINATORS`):** No nested loops (extract helpers + map/set); indent `<= 3`, loops `< 25`L, dispatchers `< 40`L; early-exit guards; flat `for` over dense `?` chains.
-- **Safety (`P-STRICT-TYPES`, `P-NULL-SAFE`):** `#![forbid(unsafe_code)]`; no `static mut`, globals, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, or prod `.unwrap()`/`.expect()` (proven math invariants/tests only). Use `TryFrom`, checked/saturating math, `.get()`/`.split_first()`/`.split_once()`/`.strip_prefix()`, `match`/`if let`/`?`/`let ... else`.
-- **Models & Errors (`P-IMMUTABLE-MODELS`, `P-ATOMIC-STATE`, `P-EXHAUSTIVE-MATCH`, `P-ATTR-USAGE`, `P-ERR-PRESERVE`, `P-GLOBAL-ERROR-BOUNDARY`):** Concrete immutable types, named structs over tuples, two-state enums over `bool`, `Default`/`Display`/`FromStr`, `#[must_use]`, `const fn`, `BTreeMap`/`BTreeSet`/`.sort_unstable()`, atomic rollback, declaration-order exhaustive `match` (`_ =>` last), `#[inline]` on trivial getters/hot paths only; typed error enums (no `Result<T, String>`), preserve `Error::source`/`io::ErrorKind`, clean `BrokenPipe`, sanitize/clamp boundaries.
+- **Control Flow (`P-LOOP-COMPLEXITY`, `P-LOOP-MODULARITY`, `P-FLAT-CONTROL-FLOW`, `P-FLATTEN-DISPATCH`, `P-FUNCTIONAL-COMBINATORS`):** See [references/performance-and-memory.md](references/performance-and-memory.md) Sec 4; evaluate `O(n * m)` loops on large vaults, prefer early exits and flat `for` loops.
+- **Safety (`P-STRICT-TYPES`, `P-NULL-SAFE`):** `#![forbid(unsafe_code)]`; no `static mut`, globals, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, or prod `.unwrap()`/`.expect()` (proven invariants/tests only); checked/saturating math, `TryFrom`, safe slicing/matching.
+- **Models & Errors (`P-IMMUTABLE-MODELS`, `P-ATOMIC-STATE`, `P-EXHAUSTIVE-MATCH`, `P-ATTR-USAGE`, `P-ERR-PRESERVE`, `P-GLOBAL-ERROR-BOUNDARY`):** Immutable named structs/enums, `Default`/`Display`/`FromStr`, `#[must_use]`, `BTreeMap`/`BTreeSet` for deterministic output, atomic rollback, exhaustive `match`, `#[inline]` on hot/trivial fns only, typed error enums preserving `Error::source`/`io::ErrorKind`, sanitized boundaries.
 
 ## 5. Systems & I/O Security
 Load [references/security-and-testing.md](references/security-and-testing.md) for TOCTOU steps and exact control/BiDi ranges.

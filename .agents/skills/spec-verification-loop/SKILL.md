@@ -15,13 +15,13 @@ Run on any project spec (`docs/specs/*.md`, `docs/architecture.md`, design propo
    `[DECISION-XX | Iter N | LOCKED | <Target Section/Lines>]: <Committed rule and rationale>`
    Later iterations MUST NOT question, reopen, or reverse any `LOCKED` entry.
 5. **Circuit Breaker (`ERR_OSCILLATION_DETECTED`):** Abort immediately at any `iteration >= 2` if a `LOCKED` decision is modified/reopened, a prior defect reappears, or `defect_count >= previous_defect_count`.
-6. **Open Boundaries (`AGENTS.md` Sec 6):** Never silently freeze open areas without explicit user confirmation.
+6. **Open Boundaries (`AGENTS.md` Sec 5):** Never silently freeze open areas without explicit user confirmation.
 
 ## 2. Pre-Loop Alignment & Pillars
 1. **Inspect:** Range-read target (`read_file`) to establish scope, status, and baselines (`docs/architecture.md`, sibling `docs/specs/*.md`, `AGENTS.md`, and upstream Stratomicon plugin/UI contracts when referenced).
-2. **Clarify:** If scope, baseline, foundational premise, or Sec 6 open boundary is underspecified, ask FIRST (`ask_question` or concise text) and seed answers as `LOCKED` before `Iteration 1`.
+2. **Clarify:** If scope, baseline, foundational premise, or Sec 5 open boundary is underspecified, ask FIRST (`ask_question` or concise text) and seed answers as `LOCKED` before `Iteration 1`.
 3. **Pillars:**
-   - **Coherence:** Internal consistency (terms, WASM commands, manifest fields, states, events, examples) and baseline alignment.
+   - **Coherence:** Internal consistency (terms, host APIs, manifest fields, states, events, examples) and baseline alignment.
    - **Defect-Freedom:** Logical/technical/grammatical accuracy; zero broken cross-refs, unreachable states, Stratomicon sandbox contradictions, or `AGENTS.md` violations.
    - **Completeness:** Deterministic specs of sections, boundaries, `MAX_*` limits, error paths, security invariants, edge cases; zero `TBD`/`TODO` or ambiguities.
 

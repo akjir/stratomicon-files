@@ -11,6 +11,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
+import { resolveStratomiconUiEntryPath } from "./helpers/stratomicon_ui.mjs";
+
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_PATH = path.join(REPOSITORY_ROOT, "plugin.nom");
 const RULESET_PATH = path.join(REPOSITORY_ROOT, "rulesets", "config.nom");
@@ -396,5 +398,66 @@ test("ui/stratomicon-files.css conforms to STRAT-UIKIT-004 token, scoping, layer
     for (const match of stripped.matchAll(/z-index\s*:\s*(-?\d+)/gi)) {
         const value = Number.parseInt(match[1], 10);
         assert.ok(value <= 1200, `plugin z-index ${value} must not exceed STRAT-UIKIT extensionOverlay ceiling 1200`);
+    }
+});
+
+test("resolveStratomiconUiEntryPath supports explicit override, sibling checkout, and linked worktrees", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-ui-resolve-"));
+    try {
+        const siblingUiDir = path.join(tempDir, "stratomicon", "frontend", "stratomicon-ui");
+        const siblingUiEntry = path.join(siblingUiDir, "index.js");
+        fs.mkdirSync(siblingUiDir, { recursive: true });
+        fs.writeFileSync(siblingUiEntry, "export const STRATOMICON_UI = {};\n");
+
+        // Primary checkout resolves ../stratomicon directly.
+        const primaryRepo = path.join(tempDir, "stratomicon-files");
+        fs.mkdirSync(path.join(primaryRepo, ".git", "worktrees", "feature-a"), { recursive: true });
+        fs.writeFileSync(
+            path.join(primaryRepo, ".git", "worktrees", "feature-a", "commondir"),
+            "../..\n"
+        );
+        assert.equal(
+            resolveStratomiconUiEntryPath({ env: {}, repoRoot: primaryRepo }),
+            siblingUiEntry
+        );
+
+        // Linked worktree in an arbitrary directory resolves via .git -> commondir -> primary sibling.
+        const customWorktree = path.join(tempDir, "custom-wt-root", "nested", "feature-a");
+        fs.mkdirSync(customWorktree, { recursive: true });
+        fs.writeFileSync(
+            path.join(customWorktree, ".git"),
+            `gitdir: ${path.join(primaryRepo, ".git", "worktrees", "feature-a")}\n`
+        );
+        assert.equal(
+            resolveStratomiconUiEntryPath({ env: {}, repoRoot: customWorktree }),
+            siblingUiEntry
+        );
+
+        // Standard sibling worktree (../stratomicon-files-wt/<slug>) resolves even without .git file.
+        const siblingWorktree = path.join(tempDir, "stratomicon-files-wt", "feature-b");
+        fs.mkdirSync(siblingWorktree, { recursive: true });
+        assert.equal(
+            resolveStratomiconUiEntryPath({ env: {}, repoRoot: siblingWorktree }),
+            siblingUiEntry
+        );
+
+        // Explicit STRATOMICON_UI_PATH override works for both directory and file paths, and fails closed when missing.
+        assert.equal(
+            resolveStratomiconUiEntryPath({
+                env: { STRATOMICON_UI_PATH: siblingUiDir },
+                repoRoot: customWorktree,
+            }),
+            siblingUiEntry
+        );
+        assert.throws(
+            () =>
+                resolveStratomiconUiEntryPath({
+                    env: { STRATOMICON_UI_PATH: path.join(tempDir, "missing-ui") },
+                    repoRoot: primaryRepo,
+                }),
+            /Could not locate Stratomicon's stratomicon-ui entrypoint/
+        );
+    } finally {
+        fs.rmSync(tempDir, { force: true, recursive: true });
     }
 });
