@@ -11,7 +11,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 - Never commit on `main` or any non-`wt/` branch.
 - Never run `git push` on `wt/<slug>` and never set an upstream tracking branch.
 - Keep `plugin.nom` and `rulesets/config.nom` pinned at `0.1.0` unless the user explicitly instructs a version bump (`AGENTS.md` Sec 1).
-- **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
+- **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, `WT: MERGE: RUN: <Title>` while `/wt-merge` runs, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
 - Run verification and test commands inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds`.
 
 ## 1. Sync Conversation Title, Create Branch and Worktree (from Clean `main` HEAD)
