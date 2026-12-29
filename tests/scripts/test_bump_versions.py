@@ -225,6 +225,7 @@ class BumpVersionsScriptTests(unittest.TestCase):
             "scripts/helper.py",
             "types/stratomicon-plugin.d.ts",
             ".agents/skills/commit/SKILL.md",
+            "./.github/workflows/ci.yml",
             "jsconfig.json",
             "stratomicon-files.code-workspace",
             "ui/README.md",

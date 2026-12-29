@@ -10,6 +10,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,32 +21,49 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify and package
-    runs-on: ubuntu-latest
+    name: Verify and package (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux
+            os: ubuntu-latest
+          - label: Windows
+            os: windows-latest
     steps:
       - name: Checkout stratomicon-files
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: stratomicon-files
 
       - name: Checkout Stratomicon (stratomicon-ui host package)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: stratomicon
           repository: akjir/stratomicon
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
+
+      - name: Install TypeScript CLI
+        shell: bash
+        run: |
+          npm install -g typescript@7.1.2
+          tsc --version
 
       - name: Run verification gates
         working-directory: stratomicon-files
+        shell: bash
         env:
           STRATOMICON_UI_PATH: ${{ github.workspace }}/stratomicon/frontend/stratomicon-ui/index.js
-        run: ./scripts/verify.sh
+          STRATOMICON_NODE_TEST_CONCURRENCY: ${{ runner.os == 'Windows' && '2' || '' }}
+        run: ./scripts/verify.sh --full

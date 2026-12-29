@@ -735,6 +735,37 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertEqual(self.run_wt("create", "offline-wt", env=dead_env).returncode, 0)
         self.assertEqual(self.run_wt("discard", "offline-wt", env=dead_env).returncode, 0)
 
+    def test_install_hooks_blocks_wt_push_and_preserves_custom_hooks_without_force(self) -> None:
+        """install-hooks installs managed pre-push hook blocking wt/* pushes and honoring --force."""
+        installed = self.run_wt("install-hooks")
+        self.assertIn("Installed Stratomicon pre-push hook", installed.stdout)
+
+        hook_path = self.repo_dir / ".git" / "hooks" / "pre-push"
+        self.assertTrue(hook_path.is_file())
+        hook_text = hook_path.read_text(encoding="utf-8")
+        self.assertIn("STRATOMICON-MANAGED-PRE-PUSH-HOOK", hook_text)
+        self.assertIn("scripts/verify.sh --push", hook_text)
+
+        blocked = subprocess.run(
+            [BASH_EXECUTABLE, str(hook_path)],
+            cwd=str(self.repo_dir),
+            input="refs/heads/wt/demo 1111111111111111111111111111111111111111 refs/heads/wt/demo 0000000000000000000000000000000000000000\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Refusing to push local-only worktree branch", blocked.stderr)
+
+        # Custom non-managed hook is preserved unless --force is passed.
+        hook_path.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+        refused = self.run_wt("install-hooks", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        forced = self.run_wt("install-hooks", "--force")
+        self.assertIn("Installed Stratomicon pre-push hook", forced.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

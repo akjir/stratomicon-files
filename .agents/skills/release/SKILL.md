@@ -15,7 +15,7 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
    - Local tags: `git tag -l "<VERSION>" "v<VERSION>"`
    - Remote tags: `git ls-remote --tags origin "refs/tags/<VERSION>" "refs/tags/v<VERSION>"`
    - GitHub Releases: `gh release view "<VERSION>"` or `gh release view "v<VERSION>"`
-5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the repository (`update-documentation`). Run `./scripts/verify.sh`; abort on failure.
+5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the repository (`update-documentation`). Run `./scripts/verify.sh --full`; abort on failure.
 
 ## 2. Version Alignment
 1. Preview via `python3 -B scripts/bump-versions.py --set <VERSION>` (or `python -B` on Windows), then run `python3 -B scripts/bump-versions.py --set <VERSION> --apply` to update `plugin.nom` (`version <VERSION>`) and all tracked version mirrors (`README.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`, `docs/specs/stratomicon-host-api-extensions.md`, `tests/package_parity.test.mjs`) deterministically.
@@ -28,7 +28,7 @@ Never create `CHANGELOG.md` unless explicitly requested by the user.
 - If `CHANGELOG.md` exists: confirm `## [Unreleased]` is non-empty (else ask the user), audit per `changelog-updater` (user-visible outcomes only, zero code internals), and replace `## [Unreleased]` with `## [<VERSION>] - <YYYY-MM-DD>` (current local date; never insert or leave an empty `## [Unreleased]` heading).
 
 ## 4. Post-Bump Verification, Commit, Tag & Push
-1. Re-run `./scripts/verify.sh` (which builds the deterministic `dist/plugins/stratomicon-files-<VERSION>.nomp` archive and verifies rules, tests, and `tsc`; abort and fix or roll back on failure).
+1. Re-run `./scripts/verify.sh --full` (which builds the deterministic `dist/plugins/stratomicon-files-<VERSION>.nomp` archive and verifies rules, tests, and CI-pinned `tsc`; abort and fix or roll back on failure).
 2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
 3. Commit, create an annotated tag (no `v`), verify clean `git status --porcelain`, and push:
    ```bash

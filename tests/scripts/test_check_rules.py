@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
+"""Unit and integration tests for scripts/check-rules.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+SCRIPT_TESTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if SCRIPT_TESTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_TESTS_DIR)
+
+from shell_helpers import run_cmd
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+CHECK_RULES_PATH = REPO_ROOT / "scripts" / "check-rules.py"
+
+
+def load_check_rules_module():
+    spec = importlib.util.spec_from_file_location("stratomicon_files_check_rules", CHECK_RULES_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CHECK_RULES = load_check_rules_module()
+
+
+class CheckRulesPathScopingTests(unittest.TestCase):
+    """Verifies dotfile-safe --paths filtering in scripts/check-rules.py."""
+
+    def test_filter_workspace_files_matches_files_dirs_and_preserves_leading_dot_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-filter-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            targets = [
+                root / ".agents" / "skills" / "commit" / "SKILL.md",
+                root / ".github" / "workflows" / "ci.yml",
+                root / "ui" / "demo.js",
+                root / "docs" / "architecture.md",
+            ]
+            for target in targets:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8", newline="\n")
+
+            files = CHECK_RULES.iter_workspace_files(root)
+            matched_dotfiles = CHECK_RULES.filter_workspace_files(
+                files,
+                [
+                    "./.agents/skills/commit/SKILL.md",
+                    ".github/workflows/",
+                ],
+                root=root,
+            )
+            matched_rels = [path.relative_to(root).as_posix() for path in matched_dotfiles]
+            self.assertEqual(
+                matched_rels,
+                [
+                    ".agents/skills/commit/SKILL.md",
+                    ".github/workflows/ci.yml",
+                ],
+            )
+
+            matched_dir = CHECK_RULES.filter_workspace_files(files, ["ui"], root=root)
+            self.assertEqual(
+                [path.relative_to(root).as_posix() for path in matched_dir],
+                ["ui/demo.js"],
+            )
+
+
+class CheckRulesCiAndVerifyParityTests(unittest.TestCase):
+    """Verifies CI workflow pinning and verify.sh / impact-scope parity rules."""
+
+    def test_ci_workflow_pinning_rejects_unpinned_tsc_old_actions_missing_timeout_and_missing_full(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-ci-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            ci_path = root / ".github" / "workflows" / "ci.yml"
+            ci_path.parent.mkdir(parents=True, exist_ok=True)
+            ci_path.write_text(
+                "jobs:\n"
+                "  verify:\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "      - uses: actions/setup-python@v5\n"
+                "      - uses: actions/setup-node@v4\n"
+                "      - run: npm install -g typescript\n"
+                "      - run: ./scripts/verify.sh\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            CHECK_RULES.check_ci_workflow_pinning(root, errors)
+            joined = "\n".join(errors)
+            self.assertIn("unpinned 'npm install -g typescript'", joined)
+            self.assertIn("deprecated Node 20 GitHub Action", joined)
+            self.assertIn("timeout-minutes", joined)
+            self.assertIn("./scripts/verify.sh --full", joined)
+
+    def test_verify_script_parity_rejects_missing_node_flags_and_orphan_tests(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-verify-parity-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            (scripts_dir / "verify.sh").write_text(
+                "run_node_tests() {\n"
+                '    node --test tests/*.test.mjs\n'
+                "}\n"
+                "run_scoped_verification() {\n"
+                "    python3 scripts/impact-scope.py --format shell\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            impact_src = REPO_ROOT / "scripts" / "impact-scope.py"
+            (scripts_dir / "impact-scope.py").write_text(
+                impact_src.read_text(encoding="utf-8"),
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "ui").mkdir(parents=True, exist_ok=True)
+            (root / "ui" / "demo.js").write_text("export const x = 1;\n", encoding="utf-8", newline="\n")
+            tests_dir = root / "tests"
+            tests_dir.mkdir(parents=True, exist_ok=True)
+            (tests_dir / "mapped.test.mjs").write_text(
+                'import { x } from "../ui/demo.js";\nexport { x };\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (tests_dir / "orphan.test.mjs").write_text(
+                "// orphan test without imports or explicit binding\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            errors: list[str] = []
+            CHECK_RULES.check_verify_script_parity(root, errors)
+            joined = "\n".join(errors)
+            self.assertIn("--test-force-exit", joined)
+            self.assertIn("--test-timeout=", joined)
+            self.assertIn("tests/orphan.test.mjs", joined)
+            self.assertIn("explicit test binding", joined)
+
+    def test_real_repo_passes_ci_and_verify_script_parity(self) -> None:
+        errors: list[str] = []
+        CHECK_RULES.check_ci_workflow_pinning(REPO_ROOT, errors)
+        CHECK_RULES.check_verify_script_parity(REPO_ROOT, errors)
+        self.assertEqual(errors, [], f"unexpected live parity errors: {errors}")
+
+
+class CheckRulesAuditDiffTests(unittest.TestCase):
+    """Verifies check-rules.py --audit-diff security, perf, disposal, and OOM test cues."""
+
+    def test_audit_diff_flags_ui_js_and_node_test_antipatterns(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-audit-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            js_file = root / "ui" / "demo.js"
+            js_file.parent.mkdir(parents=True, exist_ok=True)
+            js_file.write_text(
+                "export function demo(el, items, win, obj) {\n"
+                "    win.postMessage({ ok: true }, '*');\n"
+                "    for (const key in obj) { void key; }\n"
+                "    const token = Math.random();\n"
+                "    setInterval(() => {}, 100);\n"
+                "    for (const item of items) {\n"
+                "        const rect = el.getBoundingClientRect();\n"
+                "        if (items.includes(item) && rect.width > 0 && token > 0) {}\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            test_file = root / "tests" / "demo.test.mjs"
+            test_file.parent.mkdir(parents=True, exist_ok=True)
+            test_file.write_text(
+                "assert.equal(document.getElementById('root'), null);\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            added = {
+                "ui/demo.js": [
+                    (2, "    win.postMessage({ ok: true }, '*');"),
+                    (3, "    for (const key in obj) { void key; }"),
+                    (4, "    const token = Math.random();"),
+                    (5, "    setInterval(() => {}, 100);"),
+                    (7, "        const rect = el.getBoundingClientRect();"),
+                    (8, "        if (items.includes(item) && rect.width > 0 && token > 0) {}"),
+                ],
+                "tests/demo.test.mjs": [
+                    (1, "assert.equal(document.getElementById('root'), null);"),
+                ],
+            }
+            findings = CHECK_RULES.audit_diff_lines(root, added)
+            joined = "\n".join(findings)
+            self.assertIn("P-TRANSPORT-SECURITY", joined)
+            self.assertIn("P-PROTO-SAFE", joined)
+            self.assertIn("P-SECRET-HYGIENE", joined)
+            self.assertIn("P-DISPOSE-RESOURCES", joined)
+            self.assertIn("P-BATCH-DOM", joined)
+            self.assertIn("P-NO-QUADRATIC", joined)
+            self.assertIn("OOM-GUARDRAIL", joined)
+
+    def test_collect_diff_added_lines_handles_mnemonic_prefix_on_working_tree_diff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-audit-git-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            run_cmd(["git", "init", "-b", "main"], cwd=root)
+            run_cmd(["git", "config", "user.email", "test@example.com"], cwd=root)
+            run_cmd(["git", "config", "user.name", "Test"], cwd=root)
+            run_cmd(["git", "config", "diff.mnemonicPrefix", "true"], cwd=root)
+
+            target = root / "ui" / "demo.js"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("export const a = 1;\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "."], cwd=root)
+            run_cmd(["git", "commit", "-m", "init"], cwd=root)
+
+            target.write_text(
+                "export const a = 1;\nexport const b = Math.random();\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            added = CHECK_RULES._collect_diff_added_lines(root, "HEAD")
+            self.assertIn("ui/demo.js", added)
+            findings = CHECK_RULES.audit_diff_lines(root, added)
+            self.assertTrue(any("P-SECRET-HYGIENE" in item for item in findings), findings)
+
+    def test_cli_audit_diff_fail_on_audit_flag(self) -> None:
+        completed = subprocess.run(
+            [sys.executable, "-B", str(CHECK_RULES_PATH), "--audit-diff", "HEAD..HEAD"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("Audit diff clean", completed.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

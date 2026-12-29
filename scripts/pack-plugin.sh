@@ -61,6 +61,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import zipfile
 
 MAX_ARCHIVE_ENTRIES = 512
@@ -275,38 +276,42 @@ for declared in required_paths:
         )
         sys.exit(1)
 
-os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+output_dir = os.path.dirname(os.path.abspath(output_path))
+os.makedirs(output_dir, exist_ok=True)
+fd, tmp_output_path = tempfile.mkstemp(prefix=".pack-plugin-", suffix=".nomp.tmp", dir=output_dir)
+os.close(fd)
 
 hasher = hashlib.sha256()
 hasher.update(HASH_DOMAIN)
 actual_uncompressed_bytes = 0
 
-with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-    for full_path, rel_path in files_to_pack:
-        info = zipfile.ZipInfo(rel_path)
-        info.compress_type = zipfile.ZIP_DEFLATED
-        info.date_time = (2026, 1, 1, 0, 0, 0)
-        info.create_system = 3
-        info.external_attr = 0o100644 << 16
-        with open(full_path, "rb") as source:
-            payload = source.read()
-        actual_uncompressed_bytes += len(payload)
-        if actual_uncompressed_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
-            archive.close()
-            if os.path.exists(output_path):
-                os.remove(output_path)
-            sys.stderr.write("Uncompressed archive contents exceed 64 MiB limit\n")
-            sys.exit(1)
-        hasher.update(rel_path.encode("utf-8"))
-        hasher.update(b"\x00")
-        hasher.update(struct.pack(">Q", len(payload)))
-        hasher.update(payload)
-        archive.writestr(info, payload)
+try:
+    with zipfile.ZipFile(tmp_output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for full_path, rel_path in files_to_pack:
+            info = zipfile.ZipInfo(rel_path)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.date_time = (2026, 1, 1, 0, 0, 0)
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            with open(full_path, "rb") as source:
+                payload = source.read()
+            actual_uncompressed_bytes += len(payload)
+            if actual_uncompressed_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                raise ValueError("Uncompressed archive contents exceed 64 MiB limit")
+            hasher.update(rel_path.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(struct.pack(">Q", len(payload)))
+            hasher.update(payload)
+            archive.writestr(info, payload)
 
-archive_size = os.path.getsize(output_path)
-if archive_size > MAX_ARCHIVE_FILE_BYTES:
-    os.remove(output_path)
-    sys.stderr.write("Packed .nomp archive exceeds 32 MiB limit\n")
+    archive_size = os.path.getsize(tmp_output_path)
+    if archive_size > MAX_ARCHIVE_FILE_BYTES:
+        raise ValueError("Packed .nomp archive exceeds 32 MiB limit")
+    os.replace(tmp_output_path, output_path)
+except Exception as error:
+    if os.path.exists(tmp_output_path):
+        os.remove(tmp_output_path)
+    sys.stderr.write(f"{error}\n")
     sys.exit(1)
 
 digest = hasher.hexdigest()

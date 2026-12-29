@@ -28,9 +28,10 @@ Prerequisites: Python 3 and Node.js (zero npm packages required).
 ./scripts/verify.sh
 ```
 
-Run fast inner-loop checks:
+Run impact-scoped or fast inner-loop checks:
 
 ```bash
+./scripts/verify.sh --changed
 ./scripts/verify.sh --fast
 ```
 

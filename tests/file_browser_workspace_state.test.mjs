@@ -832,9 +832,11 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
             first.shell.workspaceStore.getWindow(win2.windowId)?.title === "notes",
         120
     );
-    const switcherPill1 = first.documentObject.getElementById("tile-active-window-pill");
-    assert.ok(switcherPill1, "Top bar Fast Switcher pill must exist");
-    switcherPill1.click();
+    const switcherTrigger1 =
+        first.documentObject.getElementById("tile-ribbon-switcher-btn") ??
+        first.documentObject.getElementById("tile-active-window-pill");
+    assert.ok(switcherTrigger1, "Fast Switcher trigger must exist");
+    switcherTrigger1.click();
     const switcherTitles1 = first.documentObject
         .querySelectorAll(".tile-switcher-row-title")
         .map((node) => node.textContent?.replace(/Focused$/, "").trim());
@@ -953,7 +955,10 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
             second.shell.workspaceStore.getWindow(win2.windowId)?.title === "notes",
         120
     );
-    second.documentObject.getElementById("tile-active-window-pill")?.click();
+    (
+        second.documentObject.getElementById("tile-ribbon-switcher-btn") ??
+        second.documentObject.getElementById("tile-active-window-pill")
+    )?.click();
     const switcherTitles2 = second.documentObject
         .querySelectorAll(".tile-switcher-row-title")
         .map((node) => node.textContent?.replace(/Focused$/, "").trim());
@@ -1347,7 +1352,10 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
             shell.workspaceStore.getWindow(filesRecord.windowId)?.subtitle === "/home/stefan/Pictures",
         120
     );
-    documentObject.getElementById("tile-active-window-pill")?.click();
+    (
+        documentObject.getElementById("tile-ribbon-switcher-btn") ??
+        documentObject.getElementById("tile-active-window-pill")
+    )?.click();
     const systemSwitcherTitles = documentObject
         .querySelectorAll(".tile-switcher-row-title")
         .map((node) => node.textContent?.replace(/Focused$/, "").trim());

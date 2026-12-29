@@ -253,9 +253,18 @@ def update_plugin_nom_version(content: str, new_version: str) -> str:
 
 
 def run_git(root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Runs a git subprocess inside `root` with UTF-8 output capture."""
+    """Runs a git subprocess inside `root` with config-immune flags and UTF-8 output capture."""
     return subprocess.run(
-        ["git", "-c", "core.quotepath=false", *args],
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            *args,
+        ],
         cwd=str(root),
         text=True,
         encoding="utf-8",
@@ -267,11 +276,11 @@ def run_git(root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def normalize_rel_path(raw_path: str) -> str:
-    """Normalizes a relative repository path to forward slashes without leading `./`."""
+    """Normalizes a relative repository path without stripping leading dots from dotfiles."""
     cleaned = raw_path.strip().strip('"').replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    return cleaned
+    return cleaned.lstrip("/").rstrip("/")
 
 
 def is_production_path(rel_path: str) -> bool:

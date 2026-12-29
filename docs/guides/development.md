@@ -22,22 +22,27 @@ The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config
 
 ## 3. Verification Gates
 
-Run all verification gates (hygiene, version-mirror parity, CSS rules, ES-module DAG, shell syntax, `.nomp` packaging, Node test suites, Python script tests, and `tsc --noEmit`):
+Run all verification gates (hygiene, version-mirror parity, CSS rules, ES-module DAG, CI/`verify.sh` parity, shell syntax, `.nomp` packaging, Node test suites, sharded Python script tests, and `tsc --noEmit`; quiet failure-only output by default, pass `--verbose` for full passing traces and `--full` for strict CI-pinned `tsc` checks):
 
 ```bash
 ./scripts/verify.sh
+./scripts/verify.sh --full
 ```
 
-Run fast inner-loop checks while iterating:
+Run automated impact-scoped checks (powered by `scripts/impact-scope.py`) or fast inner-loop checks while iterating:
 
 ```bash
+./scripts/verify.sh --changed
+./scripts/verify.sh --changed --mode merge
+./scripts/verify.sh --push
 ./scripts/verify.sh --fast
 ```
 
-Run rule checks with file-size advisories printed:
+Run rule checks with file-size advisories or the zero-token diff security/performance pre-scanner:
 
 ```bash
 python3 -B scripts/check-rules.py --show-advisories
+python3 -B scripts/check-rules.py --audit-diff HEAD
 ```
 
 Preview a commit-time minor version bump and mirror sync (`plugin.nom`, docs, and `tests/package_parity.test.mjs`; leaves `rulesets/config.nom` schema version untouched):
@@ -46,10 +51,11 @@ Preview a commit-time minor version bump and mirror sync (`plugin.nom`, docs, an
 python3 -B scripts/bump-versions.py
 ```
 
-List active local-only `wt/<slug>` sibling worktrees (used by `/wt-task` and `/wt-merge`):
+List active local-only `wt/<slug>` sibling worktrees or install the managed `pre-push` hook (used by `/wt-task` and `/wt-merge`):
 
 ```bash
 ./scripts/wt.sh list
+./scripts/wt.sh install-hooks
 ```
 
 ## 4. Local Stratomicon Installation and Manual Walkthrough

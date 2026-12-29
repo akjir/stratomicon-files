@@ -1,13 +1,13 @@
 ---
 name: wt-merge
-description: Lists, automatically rebases on conflict, squash-merges, version-bumps, fully verifies (auto-repairing non-fundamental failures in the worktree), commits, and cleans up local wt/<slug> worktrees into main (rolling back main cleanly to HEAD on failure), or discards them safely. Triggered by /wt-merge [list | <slug> [push] | discard <slug>].
+description: Lists, automatically rebases on conflict, squash-merges, version-bumps, runs automated impact-scoped merge verification (or full pre-push verification when push is requested), auto-repairs non-fundamental failures in the worktree, commits, and cleans up local wt/<slug> worktrees into main (rolling back main cleanly to HEAD on failure), or discards them safely. Triggered by /wt-merge [list | <slug> [push] | discard <slug>].
 ---
 
 # Worktree Merge and Cleanup Workflow (`/wt-merge`)
 
 Trigger: `/wt-merge [list | <slug> [push] | discard <slug>]`.
 
-Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local branch `wt/<slug>` into `main` (automatically rebasing `wt/<slug>` onto `main` inside its worktree if conflicts occur), apply commit-time architectural minor version bumps when production files changed, run full `./scripts/verify.sh` on `main`, commit cleanly on `main` (pushing `main` only when `push` is specified), and delete the temporary worktree and local `wt/<slug>` branch.
+Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local branch `wt/<slug>` into `main` (automatically rebasing `wt/<slug>` onto `main` inside its worktree if conflicts occur), apply commit-time architectural minor version bumps when production files changed, run automated impact-scoped verification (`scripts/verify.sh --changed --mode merge`) for local merges or full workspace verification (`scripts/verify.sh --push`) when `push` is specified, commit cleanly on `main` (pushing `main` only when `push` is specified), and delete the temporary worktree and local `wt/<slug>` branch.
 - Never push any `wt/<slug>` branch to any remote.
 - Never touch or delete branches outside the `wt/` prefix (enforced by `scripts/wt.sh`).
 - Keep `rulesets/config.nom` independent schema version (`0.1.0`) untouched unless the schema itself changed (`AGENTS.md` Sec 1).
@@ -36,31 +36,36 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
      2. On each rebase conflict stop, inspect unmerged paths via `git -C "<worktree>" diff --name-only --diff-filter=U` and review both `main` and `wt/<slug>` changes.
      3. Edit each conflicted file in `<worktree>` to preserve both `main` and `wt/<slug>` behavior, documentation, and tests cleanly, verify zero conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) remain, stage resolved files with `git -C "<worktree>" add <paths>`, and continue via `timeout 60 env GIT_EDITOR=true git -C "<worktree>" rebase --continue` (or `git -C "<worktree>" rebase --skip` if a rebased commit becomes empty). Repeat until the rebase completes.
      4. **Ambiguity safety guard:** If a conflict involves genuinely incompatible architectural, contract, or behavioral choices that cannot be resolved unambiguously without user input (or if rebase fails unexpectedly), run `git -C "<worktree>" rebase --abort`, run `scripts/wt.sh title ready --slug <slug>`, leave `main` clean and `wt/<slug>` intact, and stop to report the conflicting options to the user.
-     5. **Post-rebase semantic drift check and verification inside `<worktree>` (before touching `main`):**
+     5. **Post-rebase semantic drift check and automated verification inside `<worktree>` (before touching `main`):**
         - When `wt/<slug>` removes or renames exports, config fields, options, or runtime `ui/*` files, grep newly landed files in `<orig_base>..main` inside `<worktree>` for those removed/renamed identifiers so non-conflicting semantic drift (such as newly added callers, tests, `EXPECTED_RUNTIME_FILES` in `tests/package_parity.test.mjs`, or `docs/codebase-map.md` file counts) is fixed in `<worktree>` before verification.
-        - Once `<worktree>` is clean after rebase (`git -C "<worktree>" status --short` is empty), run full verification inside `<worktree>` (including `check-rules.py`, `.nomp` packaging, Node tests, Python script tests, and direct `tsc --noEmit -p jsconfig.json`; never `npx tsc`):
+        - Once `<worktree>` is clean after rebase (`git -C "<worktree>" status --short` is empty), run automated scoped verification inside `<worktree>`:
         ```bash
-        cd "<worktree>" && timeout 180 ./scripts/verify.sh
+        cd "<worktree>" && timeout 180 ./scripts/verify.sh --changed --since main
         ```
      6. **Bounded rebase-fallout repair (max 2 passes, strictly inside `<worktree>`):** If Step 2.5 fails due to unambiguous rebase-integration fallout (missing import, merged JSDoc type mismatch, stale `EXPECTED_RUNTIME_FILES` list, missing callback forwarding in a newly landed file), fix it minimally inside `<worktree>`, commit the fix on `wt/<slug>` (preserving the Step 5 staging guard), and re-run Step 2.5. If it still fails after 2 passes or requires design choices, run `scripts/wt.sh title ready --slug <slug>`, stop without mutating `main`, and report the failure with `wt/<slug>` intact.
      7. Once Step 2.5 passes with clean `<worktree>`, re-run `scripts/wt.sh merge-squash <slug>` on `main` and proceed directly to Step 3 (if `wt/<slug>` is now 0 commits ahead of `main` because `main` already includes all changes, run `scripts/wt.sh title ready --slug <slug>`, stop without mutating `main`, and ask whether to run `/wt-merge discard <slug>`).
    - **If the squashed diff is empty (`git diff --cached --quiet`):** Run `scripts/wt.sh title ready --slug <slug>`, stop without creating an empty commit on `main`, inform the user, and ask whether to run `/wt-merge discard <slug>`.
 3. **Architectural Minor Version Bump (Commit Time Only):**
    - Inspect the squashed diff on `main` (`git status --porcelain` and `git diff --cached --stat`).
-   - Skip bumping when only docs, tests, scripts, types, comments, or formatting changed, or when `plugin.nom` already received an explicit target version bump in `wt/<slug>`.
-   - Otherwise preview via `python3 -B scripts/bump-versions.py --staged` (or `python -B` on Windows), then apply via `python3 -B scripts/bump-versions.py --staged --apply` to bump `plugin.nom` minor version (`0.X.0` -> `0.(X+1).0`) and sync all mirrors (`README.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`, `docs/specs/stratomicon-host-api-extensions.md`, `tests/package_parity.test.mjs`) while leaving `rulesets/config.nom` independent schema version (`0.1.0`) and historical `docs/decisions/*.md` untouched.
-   - Complete all version-bump edits before running verification (never invoke `./scripts/verify.sh` in the same parallel tool turn as `edit_file` or `bump-versions.py`). Run `timeout 60 python3 -B scripts/check-rules.py` first to verify version-mirror sync before launching Step 4.
-4. **Full Verification on `main`:**
-   - Run the complete verification gate in the primary `main` checkout with OS `timeout` and `NotificationTimeoutSeconds`:
+   - Preview `python3 -B scripts/bump-versions.py --staged` (or `python -B` on Windows) first and verify any detected production file edits (`plugin.nom`, `rulesets/`, `ui/`, `assets/`) represent behavioral or contract changes (not comment- or formatting-only edits) and that `plugin.nom` did not already receive an explicit target version bump in `wt/<slug>`.
+   - When a minor bump applies, run `python3 -B scripts/bump-versions.py --staged --apply` to bump `plugin.nom` (`0.X.0` -> `0.(X+1).0`) and sync all mirrors (`README.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`, `docs/specs/stratomicon-host-api-extensions.md`, `tests/package_parity.test.mjs`) while leaving `rulesets/config.nom` independent schema version (`0.1.0`) and historical `docs/decisions/*.md` untouched.
+   - Complete all version-bump edits before running verification (never invoke `./scripts/verify.sh` in the same parallel tool turn as `edit_file` or `bump-versions.py`).
+4. **Automated Verification on `main` (Impact-Scoped for Local Merge, Full Gate Before Push):**
+   - **Without `push` (fast, deterministic local merge gate):** Run automated impact-scoped verification covering the squashed diff plus Step 3 version-bump edits (ES-module reverse-import tests, `.nomp` pack + `package_parity.test.mjs` on runtime changes, rules/version-mirror parity, `tsc`, and affected script tests; quiet failure-only output by default):
      ```bash
-     timeout 180 ./scripts/verify.sh
+     timeout 180 ./scripts/verify.sh --changed --mode merge
+     ```
+   - **With `push` (complete pre-push gate):** Run the full verification suite once before pushing to `origin` (reusing `build/.verify-stamp` if the exact tree already passed):
+     ```bash
+     timeout 300 ./scripts/verify.sh --push
      ```
    - **On non-zero exit (mandatory clean rollback, then bounded auto-repair vs escalation):**
      1. Do **not** commit on `main` and do **not** remove the worktree or `wt/<slug>`. Immediately run `scripts/wt.sh rollback-main` to restore `main` cleanly to HEAD (preserving gitignored `build/` and `dist/`).
      2. **Fundamental-change escalation guard:** If resolving the failure requires a fundamental architectural, contract, security-boundary, dependency, or UX decision (or if `2` bounded auto-repair passes have already failed), run `scripts/wt.sh title ready --slug <slug>` to downgrade `WT: MERGE: RUN:` back to `WT: MERGE:`, stop without mutating `main`, report the exact verification failure and conflicting choices, and leave `wt/<slug>` intact in `../stratomicon-files-wt/<slug>`.
      3. **Non-fundamental auto-repair (max `2` passes, strictly inside `<worktree>`):** If the failure is an unambiguous mechanical or verification issue (for example `check-rules.py` hygiene/workspace/DAG/version-mirror violations, `tsc --noEmit -p jsconfig.json` JSDoc type errors, stale `EXPECTED_RUNTIME_FILES` or `.nomp` parity assertions, unused imports, or minor merge/test fallout):
-        - Apply the minimal fix strictly inside `<worktree>` (`../stratomicon-files-wt/<slug>`), verify the failed gate directly inside `<worktree>` (for example `python3 -B scripts/check-rules.py`, `tsc --noEmit -p jsconfig.json`, or the failing test suite), and commit the fix on `wt/<slug>` (preserving the Step 5 staging guard and never applying premature minor version bumps inside `<worktree>`).
-        - Once `<worktree>` is clean, automatically repeat Steps 2 to 4 on `main` (`scripts/wt.sh merge-squash <slug>`, Step 3 version bump, and full `./scripts/verify.sh`) and proceed directly to Steps 5 to 8 without requiring the user to invoke `/wt-task continue` or re-run `/wt-merge`.
+        - For stale version-bump assertions caused by Step 3 (outside `<worktree>`), grep the unquoted SemVer string (`X\.Y\.Z`, not `"X\.Y\.Z"`) across `docs/`, `ui/`, and `tests/` so every stale mirror is identified in one pass.
+        - Apply the minimal fix strictly inside `<worktree>` (`../stratomicon-files-wt/<slug>`), verify the failed gate directly inside `<worktree>`, and commit the fix on `wt/<slug>` (preserving the Step 5 staging guard and never applying premature minor version bumps inside `<worktree>`).
+        - Once `<worktree>` is clean, automatically repeat Steps 2 to 4 on `main` and proceed directly to Steps 5 to 8 without requiring the user to invoke `/wt-task continue` or re-run `/wt-merge`.
 5. **Stage and Commit on `main`:**
    - Run `git add -A`, then inspect `git status --short` and `git diff --cached --stat`.
    - Enforce the exact artifact/secret staging guard from `.agents/skills/commit/SKILL.md` Step 4 (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`, `.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials). If violated, immediately run `scripts/wt.sh rollback-main` and `scripts/wt.sh title ready --slug <slug>`, keep `wt/<slug>` intact, and report the offending paths.
@@ -69,6 +74,6 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
 6. **Cleanup Temp Worktree and Local Branch (Only After Commit Succeeds):**
    - Run `scripts/wt.sh cleanup <slug>`. This verifies `main` is clean, removes `../stratomicon-files-wt/<slug>`, prunes worktrees, deletes local branch `wt/<slug>`, and strips any leading `WT:`, `WT: MERGE:`, or `WT: MERGE: RUN:` prefix from the current and originating conversation titles.
 7. **Push (Only if `push`):**
-   - Run `git push origin main` (never push `wt/<slug>`).
+   - Run `git push origin main` (never push `wt/<slug>`). If the managed local `pre-push` hook (`scripts/wt.sh install-hooks`) is installed, re-running `scripts/verify.sh --push` inside the hook reuses `build/.verify-stamp` if Step 4 already verified the exact committed tree (or runs the full gate once if commits landed locally before push).
 8. **Report:**
-   - Report `git log -n 1 --oneline`, resolved rebase conflicts or Step 4 worktree auto-repairs (if any), bumped version (if any), cleanup confirmation, `git status -sb`, and `scripts/wt.sh list`.
+   - Report `git log -n 1 --oneline`, resolved rebase conflicts or Step 4 worktree auto-repairs (if any), bumped version (if any), verification mode executed, cleanup confirmation, `git status -sb`, and `scripts/wt.sh list`.

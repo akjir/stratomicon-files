@@ -5,12 +5,13 @@
 set -euo pipefail
 
 # Manages local-only wt/<slug> Git branches and sibling worktrees for isolated agent tasks.
-# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|title> [args]
+# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|install-hooks|title> [args]
 
 DEFAULT_BASE_REF="main"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 WT_TITLE_SCRIPT="${SCRIPT_DIR}/wt-title.py"
 PYTHON_CMD=()
+MANAGED_PRE_PUSH_MARKER="# STRATOMICON-MANAGED-PRE-PUSH-HOOK v1"
 
 print_usage() {
     cat <<'EOF'
@@ -25,12 +26,14 @@ Commands:
   rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/dist).
   cleanup <slug> [--base <ref>]         Remove clean wt/<slug> worktree and delete local branch after main commit.
   discard <slug> [--force]              Remove wt/<slug> worktree and delete local branch without touching main.
+  install-hooks [--force]               Install local pre-push hook blocking wt/* pushes and running full verify before push.
   title <active|ready|merging|clear> [--slug <slug>] [--fallback <text>]
                                         Sync Antigravity conversation title (WT: / WT: MERGE: / WT: MERGE: RUN: / base).
 
 Environment:
   STRATOMICON_WT_DIR                    Override sibling worktree root (default: <parent>/<repo>-wt).
   STRATOMICON_WT_DISABLE_TITLE          Set to 1 to disable Antigravity conversation title updates.
+  STRATOMICON_WT_DISABLE_HOOKS          Set to 1 to skip automatic pre-push hook installation on create.
 EOF
 }
 
@@ -375,6 +378,7 @@ cmd_create() {
 
     base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
     record_branch_conversation_id "$branch"
+    ensure_managed_pre_push_hook "true"
     sync_conversation_title "active" "$(humanize_slug "$slug")" "true"
 
     cat <<EOF
@@ -814,6 +818,96 @@ cmd_cleanup() {
     echo "Removed worktree and deleted local branch '$branch'."
 }
 
+ensure_managed_pre_push_hook() {
+    local quiet="$1"
+    local force="${2:-false}"
+    case "${STRATOMICON_WT_DISABLE_HOOKS:-}" in
+        1|true|TRUE|yes|YES|on|ON)
+            return 0
+            ;;
+    esac
+    local hook_path
+    hook_path="$(git -C "$PRIMARY_ROOT" rev-parse --git-path hooks/pre-push 2>/dev/null | tr -d '\r' || true)"
+    if [[ -z "$hook_path" ]]; then
+        return 0
+    fi
+    if [[ "$hook_path" != /* && ! "$hook_path" =~ ^[A-Za-z]:[/\\] ]]; then
+        hook_path="${PRIMARY_ROOT}/${hook_path}"
+    fi
+
+    if [[ -f "$hook_path" ]] && ! grep -Fq "$MANAGED_PRE_PUSH_MARKER" "$hook_path" 2>/dev/null; then
+        if [[ "$force" != "true" ]]; then
+            if [[ "$quiet" != "true" ]]; then
+                die "Existing custom pre-push hook found at '$hook_path'. Re-run with --force to replace it."
+            fi
+            return 0
+        fi
+    fi
+
+    mkdir -p "$(dirname "$hook_path")"
+    cat >"$hook_path" <<'EOF'
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+# STRATOMICON-MANAGED-PRE-PUSH-HOOK v1
+
+set -euo pipefail
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+has_non_delete_push=false
+
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
+    local_ref="${local_ref%$'\r'}"
+    local_sha="${local_sha%$'\r'}"
+    remote_ref="${remote_ref%$'\r'}"
+    remote_sha="${remote_sha%$'\r'}"
+    [[ -z "${local_ref:-}" ]] && continue
+    if [[ "$local_ref" == refs/heads/wt/* || "$remote_ref" == refs/heads/wt/* ]]; then
+        echo "Error: Refusing to push local-only worktree branch '${local_ref}'." >&2
+        exit 1
+    fi
+    if [[ "${local_sha:-}" != "$ZERO_SHA" ]]; then
+        has_non_delete_push=true
+    fi
+done
+
+if [[ "$has_non_delete_push" != "true" ]]; then
+    exit 0
+fi
+
+if [[ "${STRATOMICON_SKIP_PRE_PUSH_VERIFY:-0}" == "1" ]]; then
+    exit 0
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+if [[ -f "${ROOT_DIR}/scripts/verify.sh" ]]; then
+    echo "pre-push: running full verification gate (scripts/verify.sh --push)..."
+    cd "$ROOT_DIR"
+    "${BASH:-bash}" scripts/verify.sh --push
+fi
+EOF
+    chmod +x "$hook_path"
+    if [[ "$quiet" != "true" ]]; then
+        echo "Installed Stratomicon pre-push hook at '${hook_path}'."
+    fi
+}
+
+cmd_install_hooks() {
+    local force=false
+    while (($# > 0)); do
+        case "$1" in
+            --force)
+                force=true
+                ;;
+            *)
+                die "Unknown option for install-hooks: $1"
+                ;;
+        esac
+        shift
+    done
+    ensure_managed_pre_push_hook "false" "$force"
+}
+
 cmd_discard() {
     if (($# < 1)); then
         die "Missing <slug>. Usage: scripts/wt.sh discard <slug> [--force]"
@@ -948,7 +1042,7 @@ main() {
             print_usage
             exit 0
             ;;
-        create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard)
+        create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|install-hooks)
             init_repo_context
             ;;
         title)
@@ -969,6 +1063,7 @@ main() {
         rollback-main)   cmd_rollback_main "$@" ;;
         cleanup)         cmd_cleanup "$@" ;;
         discard)         cmd_discard "$@" ;;
+        install-hooks)   cmd_install_hooks "$@" ;;
         title)           cmd_title "$@" ;;
     esac
 }

@@ -88,6 +88,144 @@
                 ]
             },
             {
+                "label": "Verify (changed)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--changed"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": [
+                    "$tsc",
+                    {
+                        "owner": "stratomicon-rules",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^\\s*\\[error\\]\\s+([^:\\s][^:]*):(\\d+):\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
+                    }
+                ]
+            },
+            {
+                "label": "Verify (merge cluster)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--changed",
+                    "--mode",
+                    "merge"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": [
+                    "$tsc",
+                    {
+                        "owner": "stratomicon-rules",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^\\s*\\[error\\]\\s+([^:\\s][^:]*):(\\d+):\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
+                    }
+                ]
+            },
+            {
+                "label": "Verify (pre-push)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--push"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": [
+                    "$tsc",
+                    {
+                        "owner": "stratomicon-rules",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^\\s*\\[error\\]\\s+([^:\\s][^:]*):(\\d+):\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
+                    }
+                ]
+            },
+            {
+                "label": "Verify (strict CI)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--full"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": [
+                    "$tsc",
+                    {
+                        "owner": "stratomicon-rules",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^\\s*\\[error\\]\\s+([^:\\s][^:]*):(\\d+):\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
+                    }
+                ]
+            },
+            {
                 "label": "Verify (fast)",
                 "type": "shell",
                 "command": "bash",
@@ -272,6 +410,25 @@
                 "args": [
                     "scripts/wt.sh",
                     "list"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "none",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Install git pre-push hook",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/wt.sh",
+                    "install-hooks"
                 ],
                 "options": {
                     "cwd": "${workspaceFolder}"
