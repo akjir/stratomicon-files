@@ -224,7 +224,7 @@ function bootExplorerWindowRuntime(deps) {
         : null;
     const state = createInitialExplorerState(ui, windowId);
     const overlays = ui.overlays.createOverlayService({ documentObject, globalObject, shell });
-    const contextMenu = createContextMenuController({ documentObject, globalObject, ui });
+    const contextMenu = createLazyFallbackContextMenuController({ documentObject, globalObject, ui });
 
     /** @type {(import("./file_browser_controller.js").FileExplorerController & { trimMemory?: () => void }) | null} */
     let controller = null;
@@ -471,6 +471,48 @@ function bootExplorerWindowRuntime(deps) {
         });
 
     return cleanupWindow;
+}
+
+/**
+ * Lazily creates the local in-iframe `file_browser_context_menu.js` fallback controller only if
+ * `show()` is invoked (older hosts without `shell.openContextMenu` or `transport_unavailable`),
+ * avoiding unused DOM/listener allocations on modern hosts.
+ * @param {{
+ *   documentObject: Document,
+ *   globalObject: Record<string, any>,
+ *   ui: Readonly<StratomiconUiApi>,
+ * }} options Fallback controller dependencies.
+ * @returns {import("./file_browser_context_menu.js").ExplorerContextMenuController}
+ */
+function createLazyFallbackContextMenuController(options) {
+    /** @type {import("./file_browser_context_menu.js").ExplorerContextMenuController | null} */
+    let instance = null;
+    let disposed = false;
+    return {
+        close() {
+            instance?.close();
+        },
+        containsNode(node) {
+            return instance ? instance.containsNode(node) : false;
+        },
+        dispose() {
+            disposed = true;
+            instance?.dispose();
+            instance = null;
+        },
+        isOpen() {
+            return instance ? instance.isOpen() : false;
+        },
+        show(anchorOrEvent, items) {
+            if (disposed) {
+                return;
+            }
+            if (instance === null) {
+                instance = createContextMenuController(options);
+            }
+            instance.show(anchorOrEvent, items);
+        },
+    };
 }
 
 /**

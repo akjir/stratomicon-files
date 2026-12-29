@@ -16,7 +16,7 @@ import { resolveStratomiconUiEntryPath } from "./helpers/stratomicon_ui.mjs";
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_PATH = path.join(REPOSITORY_ROOT, "plugin.nom");
 const RULESET_PATH = path.join(REPOSITORY_ROOT, "rulesets", "config.nom");
-const EXPECTED_PLUGIN_VERSION = "0.13.0";
+const EXPECTED_PLUGIN_VERSION = "0.14.0";
 const EXPECTED_RULESET_SCHEMA_VERSION = "0.1.0";
 const DEFAULT_NOMP_PATH = path.join(
     REPOSITORY_ROOT,
@@ -42,6 +42,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_links.js",
     "ui/file_browser_loader.js",
     "ui/file_browser_menu_actions.js",
+    "ui/file_browser_menu_policy.js",
     "ui/file_browser_menus.js",
     "ui/file_browser_model.js",
     "ui/file_browser_navigation_helpers.js",

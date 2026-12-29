@@ -3368,7 +3368,7 @@ test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink(
                             windowMode: "multi",
                         },
                     ],
-                    version: "0.10.0",
+                    version: "0.13.0",
                     wasmDeclared: false,
                     wasmMode: "none",
                 },
@@ -3479,4 +3479,520 @@ test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink(
     } finally {
         shell.dispose();
     }
+});
+
+test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu (classic, radial_default, Shift fallback, 32-item Open with cap) and cross-plugin Open in Files", async (t) => {
+    const shellHostPath = path.join(STRATOMICON_REPO_ROOT, "frontend", "shell", "host.js");
+    const mockDomPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "mock_dom.mjs");
+    const shellHarnessPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "shell_harness.mjs");
+    const sandboxBridgePath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "sandbox_bridge.mjs");
+    if (
+        !fs.existsSync(shellHostPath) ||
+        !fs.existsSync(mockDomPath) ||
+        !fs.existsSync(shellHarnessPath) ||
+        !fs.existsSync(sandboxBridgePath)
+    ) {
+        t.skip("Sibling Stratomicon Tile Shell sandbox test harness is not present.");
+        return;
+    }
+
+    const [
+        { createShellHost },
+        { createMockDocumentFromIndexHtml },
+        { createSkeletonTransport },
+        { createSandboxTestHarness, settleSandboxMessages },
+    ] = await Promise.all([
+        import(pathToFileURL(shellHostPath).href),
+        import(pathToFileURL(mockDomPath).href),
+        import(pathToFileURL(shellHarnessPath).href),
+        import(pathToFileURL(sandboxBridgePath).href),
+    ]);
+    const pluginModule = await import("../ui/stratomicon-files.js");
+
+    let contextMenuMode = "classic";
+    let appDocsShell = null;
+    const launchedApps = [];
+    const fortyApps = Array.from({ length: 40 }, (_, idx) => ({
+        id: `app-${idx}.desktop`,
+        isDefault: idx === 15,
+        name: `App ${idx}`,
+    }));
+    const vaultRoot = "/home/stefan/Vault";
+
+    const appDocsStubModule = {
+        activate(context) {
+            appDocsShell = context.shell;
+            const dispose = context.shell.registerWindowType({
+                default: true,
+                icon: "documents",
+                id: "app-docs:workspace",
+                mount: () => () => {},
+                order: 10,
+                placement: "top",
+                title: "Docs",
+                windowMode: "multi",
+            });
+            return { dispose };
+        },
+    };
+
+    const documentObject = createMockDocumentFromIndexHtml();
+    const sandbox = createSandboxTestHarness({
+        baseGlobal: {
+            addEventListener: documentObject.addEventListener.bind(documentObject),
+            innerHeight: 900,
+            innerWidth: 1400,
+            localStorage: new Map(),
+            navigator: { clipboard: { writeText: async () => {} }, userActivation: { isActive: true } },
+            removeEventListener: documentObject.removeEventListener.bind(documentObject),
+        },
+        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        testContext: t,
+    });
+
+    const baseTransport = createSkeletonTransport({
+        async getConfigSection(scope) {
+            if (scope?.kind === "module" && scope?.name === "app") {
+                return { context_menu_mode: contextMenuMode };
+            }
+            return {};
+        },
+        async getVaultSnapshot() {
+            return {
+                documents: [],
+                fileCount: 2,
+                files: [
+                    { documentId: "doc-1", fileName: "note.nom", isNom: true, relativePath: "docs/note.nom", sizeBytes: 120 },
+                    { documentId: null, fileName: "readme.md", isNom: false, relativePath: "docs/readme.md", sizeBytes: 240 },
+                ],
+                folders: ["docs"],
+                vaultName: "Vault",
+                vaultPath: vaultRoot,
+            };
+        },
+        async listFolders() {
+            return ["docs"];
+        },
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    approvedHostPermissions: [],
+                    enabled: true,
+                    id: "app-docs",
+                    name: "Docs",
+                    origin: "core",
+                    permissions: ["config:read", "file:read", "file:write"],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+                    uiSlots: [{ default: true, icon: "documents", id: "workspace", order: 10, placement: "top", region: "window", title: "Docs", windowMode: "multi" }],
+                    version: "0.1.0",
+                    wasmMode: "none",
+                },
+                {
+                    active: true,
+                    approvedHostPermissions: [
+                        "clipboard:read",
+                        "clipboard:write",
+                        "os:launch",
+                        "system_fs:read",
+                        "system_fs:trash",
+                        "system_fs:write",
+                    ],
+                    enabled: true,
+                    id: PLUGIN_ID,
+                    name: "Files",
+                    origin: "external",
+                    permissions: [
+                        "clipboard:read",
+                        "clipboard:write",
+                        "config:read",
+                        "config:write",
+                        "file:read",
+                        "file:write",
+                        "os:launch",
+                        "system_fs:read",
+                        "system_fs:trash",
+                        "system_fs:write",
+                    ],
+                    required: false,
+                    riskLevel: "high",
+                    status: "active",
+                    ui: { entry: "ui/stratomicon-files.js", styles: "ui/stratomicon-files.css", tagName: null },
+                    uiSlots: [
+                        {
+                            default: false,
+                            icon: "folder",
+                            id: "files-browser",
+                            minHeight: 260,
+                            minWidth: 360,
+                            order: 35,
+                            placement: "top",
+                            region: "window",
+                            title: "Files",
+                            windowMode: "multi",
+                        },
+                    ],
+                    version: "0.13.0",
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async listVaultFiles() {
+            return [
+                { documentId: "doc-1", fileName: "note.nom", isNom: true, relativePath: "docs/note.nom", sizeBytes: 120 },
+                { documentId: null, fileName: "readme.md", isNom: false, relativePath: "docs/readme.md", sizeBytes: 240 },
+            ];
+        },
+        async openVault() {
+            return {
+                entities: [],
+                files: [
+                    { documentId: "doc-1", fileName: "note.nom", isNom: true, relativePath: "docs/note.nom", sizeBytes: 120 },
+                    { documentId: null, fileName: "readme.md", isNom: false, relativePath: "docs/readme.md", sizeBytes: 240 },
+                ],
+                folders: ["docs"],
+                stats: { blockCount: 0, brokenLinkCount: 0, entityCount: 0, entityCountsByDirective: {}, linkCount: 0 },
+                vaultPath: vaultRoot,
+            };
+        },
+        async pluginSystemFsGetCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async pluginSystemFsListDirectory(_callerPluginId, dirPath) {
+            if (dirPath === `${vaultRoot}/docs`) {
+                return {
+                    entries: [
+                        {
+                            childCount: null,
+                            createdAtMs: 1_700_000_000_000,
+                            extension: "nom",
+                            isDir: false,
+                            isExecutable: false,
+                            isHidden: false,
+                            isReadonly: false,
+                            isSymlink: false,
+                            mimeType: "text/plain",
+                            modifiedAtMs: 1_700_000_000_000,
+                            name: "note.nom",
+                            path: `${vaultRoot}/docs/note.nom`,
+                            permissionsText: "-rw-r--r--",
+                            sizeBytes: 120,
+                            symlinkTarget: null,
+                        },
+                        {
+                            childCount: null,
+                            createdAtMs: 1_700_000_000_000,
+                            extension: "md",
+                            isDir: false,
+                            isExecutable: false,
+                            isHidden: false,
+                            isReadonly: false,
+                            isSymlink: false,
+                            mimeType: "text/markdown",
+                            modifiedAtMs: 1_700_000_000_000,
+                            name: "readme.md",
+                            path: `${vaultRoot}/docs/readme.md`,
+                            permissionsText: "-rw-r--r--",
+                            sizeBytes: 240,
+                            symlinkTarget: null,
+                        },
+                    ],
+                    parentPath: vaultRoot,
+                    path: `${vaultRoot}/docs`,
+                    truncated: false,
+                };
+            }
+            return {
+                entries: [
+                    {
+                        childCount: 2,
+                        createdAtMs: 1_700_000_000_000,
+                        extension: "",
+                        isDir: true,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "inode/directory",
+                        modifiedAtMs: 1_700_000_000_000,
+                        name: "docs",
+                        path: `${vaultRoot}/docs`,
+                        permissionsText: "drwxr-xr-x",
+                        sizeBytes: 0,
+                        symlinkTarget: null,
+                    },
+                    {
+                        childCount: null,
+                        createdAtMs: 1_700_000_000_000,
+                        extension: "txt",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "text/plain",
+                        modifiedAtMs: 1_700_000_000_000,
+                        name: "outside.txt",
+                        path: `${vaultRoot}/outside.txt`,
+                        permissionsText: "-rw-r--r--",
+                        sizeBytes: 64,
+                        symlinkTarget: null,
+                    },
+                ],
+                parentPath: "/home/stefan",
+                path: vaultRoot,
+                truncated: false,
+            };
+        },
+        async pluginSystemFsListOpenWithApps() {
+            return fortyApps;
+        },
+        async pluginSystemFsListPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: vaultRoot }];
+        },
+        async pluginSystemFsOpenWithApp(_callerPluginId, filePath, appId) {
+            launchedApps.push({ appId, filePath });
+            return null;
+        },
+        async pluginSystemFsStatPath(_callerPluginId, targetPath) {
+            if (targetPath === vaultRoot || targetPath === `${vaultRoot}/docs`) {
+                return {
+                    childCount: 1,
+                    createdAtMs: 1_700_000_000_000,
+                    extension: "",
+                    isDir: true,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "inode/directory",
+                    modifiedAtMs: 1_700_000_000_000,
+                    name: path.posix.basename(targetPath),
+                    path: targetPath,
+                    permissionsText: "drwxr-xr-x",
+                    sizeBytes: 0,
+                    symlinkTarget: null,
+                };
+            }
+            return null;
+        },
+        async pluginSystemFsTrashEntries() {
+            return null;
+        },
+    });
+    const stage = documentObject.getElementById("tile-stage");
+    stage.clientWidth = 1200;
+    stage.clientHeight = 800;
+    stage.getBoundingClientRect = () => ({ bottom: 800, height: 800, left: 0, right: 1200, top: 0, width: 1200 });
+
+    const waitForCondition = async (predicate, maxRounds = 120) => {
+        for (let round = 0; round < maxRounds; round += 1) {
+            const value = predicate();
+            if (value) {
+                return value;
+            }
+            await settleSandboxMessages(2);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return predicate();
+    };
+
+    const shell = createShellHost({
+        documentObject,
+        fetchPluginAssetText: sandbox.fetchPluginAssetText,
+        globalObject: sandbox.globalObject,
+        importPluginModule: async (entryUrl) =>
+            String(entryUrl).includes("app-docs") ? appDocsStubModule : pluginModule,
+        onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
+        sessionStateDebounceMs: 0,
+    });
+    t.after(() => {
+        shell.dispose();
+        sandbox.dispose();
+    });
+    await shell.bootstrap(baseTransport);
+    await settleSandboxMessages(10);
+    assert.ok(appDocsShell !== null);
+    const filesWindowId = appDocsShell.spawnWindow(`${PLUGIN_ID}:files-browser`);
+    assert.ok(typeof filesWindowId === "string" && filesWindowId.length > 0);
+    const frame = await waitForCondition(() =>
+        sandbox.frames.find((entry) => entry.initPayload.windowId === filesWindowId)
+    );
+    assert.ok(frame !== null);
+    const outsideRow = await waitForCondition(() =>
+        frame.frameDocument.querySelector(`[data-sf-entry-path="${vaultRoot}/outside.txt"]`)
+    );
+    assert.ok(outsideRow !== null);
+
+    // 1. Classic mode: right-clicking file with 40 Open with apps opens Tier 4 host menu preserving Trash & Open with.
+    appDocsShell.focusWindow(filesWindowId);
+    outsideRow.dispatchEvent({
+        altKey: false,
+        buttons: 2,
+        clientX: 40,
+        clientY: 60,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        type: "contextmenu",
+    });
+    const hostMenu = await waitForCondition(() => {
+        const candidate = documentObject.body.querySelector(".context-menu");
+        return candidate && !candidate.hidden ? candidate : null;
+    }, 120);
+    assert.ok(hostMenu !== null, "host Tier 4 classic context menu must open outside iframe");
+    const hostLabels = hostMenu.querySelectorAll(".context-menu-label").map((node) => node.textContent);
+    assert.equal(hostLabels.includes("Open with"), true);
+    assert.equal(
+        hostLabels.includes("Trash"),
+        true,
+        `top-level Trash must survive 40-app Open with budget cap, got ${JSON.stringify(hostLabels)}`
+    );
+    assert.equal(
+        frame.frameDocument.body.querySelector('[data-sf-context-menu="true"]') === null,
+        true,
+        "local in-iframe context menu must not mount when host openContextMenu is available"
+    );
+
+    // Triggering Open with -> App 15 (default) routes selection back through host-only shell:context-menu-select.
+    const openWithBtn = hostMenu
+        .querySelectorAll(".context-menu-item")
+        .find((btn) => btn.querySelector(".context-menu-label")?.textContent === "Open with");
+    assert.ok(openWithBtn !== undefined);
+    openWithBtn.dispatchEvent({ type: "mouseenter" });
+    const submenuEl = await waitForCondition(() => documentObject.body.querySelector(".context-menu-submenu"), 40);
+    assert.ok(submenuEl !== null);
+    const defaultAppBtn = submenuEl
+        .querySelectorAll(".context-menu-item")
+        .find((btn) => btn.querySelector(".context-menu-label")?.textContent === "App 15 (default)");
+    assert.ok(defaultAppBtn !== undefined);
+    defaultAppBtn.click();
+    await waitForCondition(() => launchedApps.length === 1, 80);
+    assert.deepEqual(launchedApps[0], { appId: "app-15.desktop", filePath: `${vaultRoot}/outside.txt` });
+
+    // 2. Radial default mode: unmodified right-click opens host radial pie; Shift+Right-Click falls back to classic.
+    contextMenuMode = "radial_default";
+    const modeSelect = documentObject.getElementById("settings-context-menu-mode-select");
+    assert.ok(modeSelect !== null);
+    modeSelect.value = "radial_default";
+    modeSelect.dispatchEvent({ type: "change" });
+    await settleSandboxMessages(5);
+
+    outsideRow.dispatchEvent({
+        altKey: false,
+        buttons: 2,
+        clientX: 80,
+        clientY: 90,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        type: "contextmenu",
+    });
+    const radialOverlay = await waitForCondition(() => {
+        const el = documentObject.body.querySelector(".radial-menu-overlay");
+        return el && !el.hidden ? el : null;
+    }, 80);
+    assert.ok(radialOverlay !== null, "radial_default mode must open host radial pie menu from Files iframe");
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    await settleSandboxMessages(10);
+
+    outsideRow.dispatchEvent({
+        altKey: false,
+        buttons: 2,
+        clientX: 80,
+        clientY: 90,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: true,
+        type: "contextmenu",
+    });
+    const shiftClassicMenu = await waitForCondition(() => {
+        const candidate = documentObject.body.querySelector(".context-menu");
+        return candidate && !candidate.hidden ? candidate : null;
+    }, 80);
+    assert.ok(shiftClassicMenu !== null, "Shift+Right-Click in radial_default mode must open classic menu");
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+
+    // 3. Cross-plugin contextual action: app-docs opens a vault-file context menu -> includes Open in Files -> navigates Files iframe!
+    await waitForCondition(
+        () =>
+            shell.commandRegistry
+                ?.listAllActions?.({ context: "vault-file" })
+                ?.some((entry) => entry.id === `${PLUGIN_ID}:open-in-files`),
+        80
+    );
+    contextMenuMode = "classic";
+    modeSelect.value = "classic";
+    modeSelect.dispatchEvent({ type: "change" });
+    await settleSandboxMessages(5);
+    appDocsShell.openContextMenu({
+        clientX: 120,
+        clientY: 140,
+        context: {
+            data: { extension: "md", relativePath: "docs/readme.md" },
+            kind: "vault-file",
+        },
+        items: [{ label: "Docs action", onSelect() {} }],
+    });
+    const appDocsMenu = await waitForCondition(() => {
+        const candidate = documentObject.body.querySelector(".context-menu");
+        return candidate && !candidate.hidden ? candidate : null;
+    }, 60);
+    assert.ok(appDocsMenu !== null);
+    const openInFilesBtn = appDocsMenu
+        .querySelectorAll(".context-menu-item")
+        .find((btn) => btn.querySelector(".context-menu-label")?.textContent === "Open in Files");
+    assert.ok(openInFilesBtn !== undefined, "app-docs vault-file menu must receive Open in Files from Files plugin");
+    openInFilesBtn.click();
+
+    const focusedReadme = await waitForCondition(() => {
+        const row = frame.frameDocument.querySelector(`[data-sf-entry-path="${vaultRoot}/docs/readme.md"]`);
+        return row && row.classList.contains("sf-item-selected") ? row : null;
+    }, 120);
+    assert.ok(focusedReadme !== null, "clicking Open in Files in app-docs must navigate Files window and select target file");
+
+    // Also verify vault-folder context from app-docs navigates back to vault root ("") cleanly.
+    appDocsShell.openContextMenu({
+        clientX: 120,
+        clientY: 140,
+        context: {
+            data: { folderPath: "" },
+            kind: "vault-folder",
+        },
+        items: [{ label: "Docs folder action", onSelect() {} }],
+    });
+    const appDocsFolderMenu = await waitForCondition(() => {
+        const candidate = documentObject.body.querySelector(".context-menu");
+        return candidate && !candidate.hidden ? candidate : null;
+    }, 60);
+    assert.ok(appDocsFolderMenu !== null);
+    const openFolderInFilesBtn = appDocsFolderMenu
+        .querySelectorAll(".context-menu-item")
+        .find((btn) => btn.querySelector(".context-menu-label")?.textContent === "Open in Files");
+    assert.ok(openFolderInFilesBtn !== undefined, "app-docs vault-folder menu must receive Open in Files");
+    openFolderInFilesBtn.click();
+    const returnedOutsideRow = await waitForCondition(() =>
+        frame.frameDocument.querySelector(`[data-sf-entry-path="${vaultRoot}/outside.txt"]`),
+        120
+    );
+    assert.ok(returnedOutsideRow !== null, "clicking Open in Files on vault-folder root must navigate Files back to vault root");
+
+    shell.dispose();
+    await settleSandboxMessages(5);
+    sandbox.dispose();
 });

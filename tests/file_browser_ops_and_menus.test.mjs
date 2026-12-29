@@ -6,13 +6,20 @@ import test from "node:test";
 
 import { MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
+import { resolveVaultActionNavigationTarget } from "../ui/file_browser_commands.js";
 import { createInitialExplorerState } from "../ui/file_browser_controller.js";
 import { createPaneLoader } from "../ui/file_browser_loader.js";
 import {
+    budgetContextMenuItems,
     buildEmptyPaneContextMenu,
+    buildEmptyPaneContextMenuContext,
     buildEntryContextMenu,
+    buildEntryContextMenuContext,
     buildShortcutsCatalog,
     buildSidebarPlaceContextMenu,
+    buildSidebarPlaceContextMenuContext,
+    MAX_HOST_CONTEXT_MENU_DEPTH,
+    MAX_HOST_CONTEXT_MENU_ITEMS,
 } from "../ui/file_browser_menus.js";
 import { createExplorerLocation, getExplorerViewState } from "../ui/file_browser_model.js";
 import { createFileOperations } from "../ui/file_browser_ops.js";
@@ -3508,5 +3515,321 @@ test("createFileOperations renameEntries executes batch rename with Undo/Redo, s
     assert.equal(renameCalls.length, callsBeforeEpoch);
     harness.overlays.dispose();
     harness.lifecycleController.abort();
+});
+
+test("budgetContextMenuItems enforces 32-item depth-4 bridge cap without truncating top-level actions on large Open with lists", () => {
+    let openedDetails = 0;
+    const openedApps = [];
+    const actions = {
+        ...createMenuActionRecorder().actions,
+        openContainingFolder: () => {},
+        openDetailsInspector: () => {
+            openedDetails += 1;
+        },
+        openEntry: (_entry, appId) => {
+            openedApps.push(appId);
+        },
+    };
+    const fileEntry = makeEntry({
+        extension: "md",
+        mimeType: "text/markdown",
+        name: "notes.md",
+        path: "/home/stefan/Vault/docs/notes.md",
+    });
+    const largeOpenWithApps = Array.from({ length: 40 }, (_, idx) => ({
+        id: `app-${idx}.desktop`,
+        isDefault: idx === 25,
+        name: `App ${idx}`,
+    }));
+    const rawItems = buildEntryContextMenu(fileEntry, {
+        actions,
+        canPaste: true,
+        capabilities: makeCapabilities({
+            canChmod: true,
+            canCompress: true,
+            canOpenExternally: true,
+            canOpenWith: true,
+            canReveal: true,
+            canTrash: true,
+            mode: "system",
+            platform: "linux",
+        }),
+        isPinned: false,
+        isTrashView: false,
+        openWithApps: largeOpenWithApps,
+        selectedEntries: [fileEntry],
+        showRevealContainingFolder: true,
+        useFileHandling: true,
+    });
+    const budgeted = budgetContextMenuItems(rawItems);
+    const countNodes = (list, depth = 1) => {
+        let count = 0;
+        let maxSeenDepth = depth;
+        for (const item of list) {
+            count += 1;
+            if (Array.isArray(item.children) && item.children.length > 0) {
+                const nested = countNodes(item.children, depth + 1);
+                count += nested.count;
+                if (nested.maxSeenDepth > maxSeenDepth) {
+                    maxSeenDepth = nested.maxSeenDepth;
+                }
+            }
+        }
+        return { count, maxSeenDepth };
+    };
+    const stats = countNodes(budgeted);
+    assert.equal(stats.count <= MAX_HOST_CONTEXT_MENU_ITEMS, true, `budgeted count ${stats.count} must be <= 32`);
+    assert.equal(stats.maxSeenDepth <= MAX_HOST_CONTEXT_MENU_DEPTH, true, "depth must stay <= 4");
+
+    const topLabels = budgeted.filter((item) => item.type !== "separator").map((item) => item.label);
+    for (const required of [
+        "Open",
+        "Open externally",
+        "Open with",
+        "Open containing folder",
+        "Preview",
+        "Rename...",
+        "Copy",
+        "Cut",
+        "Copy path",
+        "Compress",
+        "Make executable",
+        "Reveal in system explorer",
+        "Trash",
+    ]) {
+        assert.equal(topLabels.includes(required), true, `top-level action "${required}" must survive budgeting`);
+    }
+
+    const openWithSubmenu = budgeted.find((entry) => entry.label === "Open with");
+    assert.ok(openWithSubmenu && Array.isArray(openWithSubmenu.children));
+    assert.equal(openWithSubmenu.children[0].label, "App 25 (default)", "default app must be prioritized first");
+    const overflowEntry = openWithSubmenu.children[openWithSubmenu.children.length - 1];
+    assert.equal(String(overflowEntry.label), "More apps in Details...");
+    overflowEntry.onSelect?.();
+    assert.equal(openedDetails, 1, "overflow item must open Right Details Inspector drawer");
+
+    const externallyEntry = budgeted.find((entry) => entry.label === "Open externally");
+    assert.equal(
+        String(externallyEntry?.icon ?? ""),
+        "external-link",
+        "Open externally must use Stratomicon-canonical external-link icon"
+    );
+    assert.equal(typeof externallyEntry?.shortLabel, "string");
+    assert.equal(typeof externallyEntry?.actionId, "string");
+
+    // Deeply nested trees beyond depth 4 are pruned cleanly without exceeding cap.
+    const deep = [{
+        children: [{
+            children: [{
+                children: [{
+                    children: [{ label: "Depth 5 dropped", onSelect() {} }],
+                    label: "Depth 4 leaf",
+                    onSelect() {},
+                }],
+                label: "Depth 3",
+            }],
+            label: "Depth 2",
+        }],
+        label: "Depth 1",
+    }];
+    const deepBudgeted = budgetContextMenuItems(deep);
+    assert.equal(countNodes(deepBudgeted).maxSeenDepth <= 4, true);
+});
+
+test("context menu context builders emit vault-file/vault-folder within 128-char bridge cap and plugin-namespaced contexts otherwise", () => {
+    const vaultFile = makeEntry({ extension: "md", name: "readme.md", path: "docs/readme.md" });
+    assert.deepEqual(
+        buildEntryContextMenuContext(vaultFile, {
+            activeVaultPath: "/home/stefan/Vault",
+            isPinned: false,
+            isTrashView: false,
+            mode: "vault",
+            selectedEntries: [vaultFile],
+        }),
+        {
+            data: { extension: "md", mode: "vault", relativePath: "docs/readme.md" },
+            kind: "vault-file",
+        }
+    );
+
+    const systemInVaultFile = makeEntry({
+        extension: "png",
+        name: "cover.png",
+        path: "/home/stefan/Vault/assets/cover.png",
+    });
+    assert.deepEqual(
+        buildEntryContextMenuContext(systemInVaultFile, {
+            activeVaultPath: "/home/stefan/Vault",
+            isPinned: false,
+            isTrashView: false,
+            mode: "system",
+            selectedEntries: [systemInVaultFile],
+        }),
+        {
+            data: { extension: "png", mode: "system", relativePath: "assets/cover.png" },
+            kind: "vault-file",
+        }
+    );
+
+    // Paths > 128 chars must NOT emit truncated vault-file/vault-folder paths over plugin-bridge/1.
+    const longPath = `${"a".repeat(70)}/${"b".repeat(70)}.md`;
+    const longFile = makeEntry({ extension: "md", name: `${"b".repeat(70)}.md`, path: longPath });
+    const longCtx = buildEntryContextMenuContext(longFile, {
+        activeVaultPath: "/home/stefan/Vault",
+        isPinned: false,
+        isTrashView: false,
+        mode: "vault",
+        selectedEntries: [longFile],
+    });
+    assert.equal(longCtx.kind, "stratomicon-files:file");
+
+    // Symlink inside vault and out-of-vault files stay namespaced under stratomicon-files:file.
+    const symlinkInVault = makeEntry({
+        extension: "png",
+        isSymlink: true,
+        name: "link.png",
+        path: "/home/stefan/Vault/link.png",
+    });
+    assert.equal(
+        buildEntryContextMenuContext(symlinkInVault, {
+            activeVaultPath: "/home/stefan/Vault",
+            isPinned: false,
+            isTrashView: false,
+            mode: "system",
+            selectedEntries: [symlinkInVault],
+        }).kind,
+        "stratomicon-files:file"
+    );
+
+    const inVaultFolder = makeEntry({
+        isDir: true,
+        name: "notes",
+        path: "/home/stefan/Vault/notes",
+    });
+    assert.deepEqual(
+        buildEntryContextMenuContext(inVaultFolder, {
+            activeVaultPath: "/home/stefan/Vault",
+            isPinned: true,
+            isTrashView: false,
+            mode: "system",
+            selectedEntries: [inVaultFolder],
+        }),
+        {
+            data: { folderPath: "notes", mode: "system" },
+            kind: "vault-folder",
+        }
+    );
+
+    // Control characters and overly long extensions are sanitized in context.data.
+    const dirtyExtFile = makeEntry({
+        extension: `\u0007\u202E${"x".repeat(60)}`,
+        name: "weird.ext",
+        path: "docs/weird.ext",
+    });
+    const dirtyCtx = buildEntryContextMenuContext(dirtyExtFile, {
+        activeVaultPath: "/home/stefan/Vault",
+        isPinned: false,
+        isTrashView: false,
+        mode: "vault",
+        selectedEntries: [dirtyExtFile],
+    });
+    assert.equal(dirtyCtx.kind, "vault-file");
+    assert.equal(dirtyCtx.data?.extension, "x".repeat(32));
+
+    assert.equal(
+        buildEmptyPaneContextMenuContext({
+            canWrite: true,
+            locationKind: "directory",
+            mode: "vault",
+            showHidden: false,
+        }).kind,
+        "stratomicon-files:empty-pane"
+    );
+    assert.equal(
+        buildSidebarPlaceContextMenuContext(
+            { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+            { isHome: true, isPinned: false }
+        ).kind,
+        "stratomicon-files:sidebar-place"
+    );
+});
+
+test("resolveVaultActionNavigationTarget validates vault-file, vault-folder, and nom-entity contexts and rejects traversal", () => {
+    assert.deepEqual(
+        resolveVaultActionNavigationTarget(
+            { data: { relativePath: "docs/sub/guide.md" }, kind: "vault-file" },
+            { activeVaultPath: "/home/stefan/Vault", mode: "vault", pathSeparator: "/" }
+        ),
+        { directoryPath: "docs/sub", focusPath: "docs/sub/guide.md" }
+    );
+    assert.deepEqual(
+        resolveVaultActionNavigationTarget(
+            { data: { relativePath: "docs/sub/guide.nom" }, kind: "nom-entity" },
+            { activeVaultPath: "/home/stefan/Vault", mode: "system", pathSeparator: "/" }
+        ),
+        {
+            directoryPath: "/home/stefan/Vault/docs/sub",
+            focusPath: "/home/stefan/Vault/docs/sub/guide.nom",
+        }
+    );
+    assert.deepEqual(
+        resolveVaultActionNavigationTarget(
+            { data: { folderPath: "" }, kind: "vault-folder" },
+            { activeVaultPath: "C:\\Users\\Stefan\\Vault", mode: "system", pathSeparator: "\\" }
+        ),
+        { directoryPath: "C:\\Users\\Stefan\\Vault", focusPath: null }
+    );
+    assert.deepEqual(
+        resolveVaultActionNavigationTarget(
+            { data: { folderPath: "projects/2026" }, kind: "vault-folder" },
+            { activeVaultPath: "C:\\Users\\Stefan\\Vault", mode: "system", pathSeparator: "\\" }
+        ),
+        { directoryPath: "C:\\Users\\Stefan\\Vault\\projects\\2026", focusPath: null }
+    );
+
+    // Reject prototype-inherited folderPath / relativePath properties fail-closed.
+    const inheritedFileData = Object.create({ relativePath: "docs/inherited.md" });
+    const inheritedFolderData = Object.create({ folderPath: "docs" });
+    assert.equal(
+        resolveVaultActionNavigationTarget(
+            { data: inheritedFileData, kind: "vault-file" },
+            { activeVaultPath: "/home/stefan/Vault", mode: "vault", pathSeparator: "/" }
+        ),
+        null,
+        "inherited relativePath must be rejected fail-closed"
+    );
+    assert.equal(
+        resolveVaultActionNavigationTarget(
+            { data: inheritedFolderData, kind: "vault-folder" },
+            { activeVaultPath: "/home/stefan/Vault", mode: "vault", pathSeparator: "/" }
+        ),
+        null,
+        "inherited folderPath must be rejected fail-closed"
+    );
+
+    // Reject traversal, hidden .stratomicon, encoded separators, BiDi/control chars, and wrong kinds fail-closed.
+    const invalidInputs = [
+        null,
+        { data: { relativePath: "../secret.txt" }, kind: "vault-file" },
+        { data: { relativePath: ".stratomicon/config.nom" }, kind: "vault-file" },
+        { data: { relativePath: "docs%2Fnote.md" }, kind: "vault-file" },
+        { data: { relativePath: "docs\\note.md" }, kind: "vault-file" },
+        { data: { relativePath: "docs/evil\u202Etxt" }, kind: "vault-file" },
+        { data: { folderPath: ".." }, kind: "vault-folder" },
+        { data: { folderPath: "/etc/passwd" }, kind: "vault-folder" },
+        { data: { relativePath: "" }, kind: "vault-file" },
+        { data: { relativePath: "docs/a.md" }, kind: "text-input" },
+    ];
+    for (const candidate of invalidInputs) {
+        assert.equal(
+            resolveVaultActionNavigationTarget(candidate, {
+                activeVaultPath: "/home/stefan/Vault",
+                mode: "system",
+                pathSeparator: "/",
+            }),
+            null,
+            `invalid context ${JSON.stringify(candidate)} must fail closed`
+        );
+    }
 });
 

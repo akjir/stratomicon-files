@@ -68,6 +68,7 @@ export function createFileExplorerController(options) {
     const isInteractionBlocked = () =>
         !isActiveOwner() ||
         Boolean(shell.isModalOpen?.()) ||
+        Boolean(shell.isContextMenuOpen?.()) ||
         Boolean(contextMenu?.isOpen?.()) ||
         overlays.isModalOpen();
     const clearStatusFeedback = () => {
@@ -333,6 +334,14 @@ async function applyLaunchParamsLocation(runtime, adapter, launchParams) {
     }
     if (applied && typeof launchParams.viewMode === "string") {
         getExplorerViewState(state.navigation).viewMode = normalizeViewMode(launchParams.viewMode);
+    }
+    if (
+        applied &&
+        typeof launchParams.focusPath === "string" &&
+        launchParams.focusPath.length > 0 &&
+        isPathCompatibleWithMode(launchParams.focusPath, mode)
+    ) {
+        state.pane.pendingFocusPath = launchParams.focusPath;
     }
     linkState.pendingLaunchLinkEcho = null;
     return { applied, feedbackResolution: null };

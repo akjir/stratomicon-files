@@ -3406,3 +3406,225 @@ test("multi-select F2 and Rename... context menu run batch rename modal with Ctr
 
     handle.dispose();
 });
+
+test("context menus delegate to shell.openContextMenu with triggers, 32-item budget, overflow drawer jump, and fallbacks", async () => {
+    const manyApps = Array.from({ length: 30 }, (_, idx) => ({
+        id: `editor-${idx}.desktop`,
+        isDefault: idx === 12,
+        name: `Editor ${idx}`,
+    }));
+    const directories = new Map([
+        [
+            "/home/stefan/Vault",
+            [
+                createShellEntry("/home/stefan/Vault", "docs", { isDir: true }),
+                createShellEntry("/home/stefan/Vault", "readme.md", {
+                    extension: "md",
+                    mimeType: "text/markdown",
+                    sizeBytes: 180,
+                }),
+            ],
+        ],
+    ]);
+    const mock = createDesktopFsMock({
+        appsByPath: new Map([["/home/stefan/Vault/readme.md", manyApps]]),
+        directories,
+        homePath: "/home/stefan/Vault",
+    });
+    const harness = createMockPluginContext({
+        systemFs: mock.systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+    const handle = await activate(harness.context);
+    const { windowId } = harness.mountWindow({
+        initialDrawerState: { leftOpen: true, rightOpen: false },
+        windowId: "win-ctx-1",
+    });
+    await flushMicrotasks();
+
+    const row = getPane(harness, windowId).querySelector('[data-sf-entry-path="/home/stefan/Vault/readme.md"]');
+    assert.ok(row !== null);
+    row.dispatchEvent({
+        altKey: false,
+        buttons: 2,
+        clientX: 48,
+        clientY: 64,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: true,
+        type: "contextmenu",
+    });
+    await flushMicrotasks();
+
+    assert.equal(harness.openedContextMenus.length, 1, "must invoke host shell.openContextMenu");
+    assert.equal(
+        harness.getContextMenuRoot()?.getAttribute("data-mock-host-context-menu"),
+        "true",
+        "must render through host overlay rather than local iframe menu"
+    );
+    const openSpec = harness.openedContextMenus[0];
+    assert.equal(openSpec.clientX, 48);
+    assert.equal(openSpec.clientY, 64);
+    assert.equal(openSpec.trigger?.shiftKey, true, "must forward Shift modifier for radial classic fallback");
+    assert.equal(openSpec.trigger?.buttons, 2, "must forward buttons mask for radial marking mode");
+    assert.equal(openSpec.context?.kind, "vault-file");
+    assert.equal(openSpec.context?.data?.relativePath, "readme.md");
+
+    const openWithBtn = findContextMenuButton(harness, "Open with");
+    assert.ok(openWithBtn !== null);
+    openWithBtn.click();
+    const subButtons = getSubmenuButtons(harness);
+    assert.equal(subButtons[0].querySelector(".sf-context-menu-label")?.textContent, "Editor 12 (default)");
+    const moreBtn = subButtons[subButtons.length - 1];
+    assert.equal(moreBtn.querySelector(".sf-context-menu-label")?.textContent, "More apps in Details...");
+    moreBtn.click();
+    assert.equal(harness.getDrawerOpenState("right", windowId), true, "More apps item must open Right Details drawer");
+    assert.equal(
+        harness.getActivatedDrawerViews(windowId).some((entry) => entry.side === "right" && entry.viewId === "files-inspector"),
+        true
+    );
+
+    // 2. permission_denied from shell.openContextMenu must fail closed (no stale local iframe menu).
+    const origOpenContextMenu = harness.context.shell.openContextMenu;
+    harness.context.shell.openContextMenu = () =>
+        Promise.reject(Object.assign(new Error("Focus lost"), { code: "permission_denied" }));
+    row.dispatchEvent({ clientX: 50, clientY: 50, type: "contextmenu" });
+    await flushMicrotasks();
+    assert.equal(harness.getContextMenuRoot() === null, true, "permission_denied must not open local fallback menu");
+
+    // 3. transport_unavailable from an older host falls back to local file_browser_context_menu.js.
+    harness.context.shell.openContextMenu = () =>
+        Promise.reject(Object.assign(new Error("Unavailable"), { code: "transport_unavailable" }));
+    row.dispatchEvent({ clientX: 50, clientY: 50, type: "contextmenu" });
+    await flushMicrotasks();
+    assert.equal(harness.getContextMenuRoot() !== null, true, "transport_unavailable must fall back to local menu");
+    assert.equal(harness.getContextMenuRoot()?.getAttribute("data-mock-host-context-menu"), null);
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    harness.context.shell.openContextMenu = origOpenContextMenu;
+
+    handle.dispose();
+
+    // 4. Legacy hosts without shell.openContextMenu fall back cleanly to local file_browser_context_menu.js.
+    const legacyHarness = createMockPluginContext({
+        disableOpenContextMenu: true,
+        files: [{ documentId: "doc-1", fileName: "note.nom", isNom: true, relativePath: "note.nom", sizeBytes: 42 }],
+        folders: [],
+    });
+    const legacyHandle = await activate(legacyHarness.context);
+    legacyHarness.mountWindow();
+    await flushMicrotasks();
+    const legacyRow = getPane(legacyHarness).querySelector('[data-sf-entry-path="note.nom"]');
+    assert.ok(legacyRow !== null);
+    legacyRow.dispatchEvent({ clientX: 24, clientY: 32, type: "contextmenu" });
+    assert.equal(legacyHarness.getContextMenuRoot() !== null, true);
+    assert.equal(legacyHarness.getContextMenuRoot()?.getAttribute("data-mock-host-context-menu"), null);
+    legacyHandle.dispose();
+});
+
+test("shell.registerAction registers Open in Files for vault-file, vault-folder, and nom-entity with single-owner failover and navigation", async () => {
+    const directories = new Map([
+        [
+            "/home/stefan/Vault",
+            [createShellEntry("/home/stefan/Vault", "notes", { isDir: true })],
+        ],
+        [
+            "/home/stefan/Vault/notes",
+            [
+                createShellEntry("/home/stefan/Vault/notes", "guide.md", { extension: "md", sizeBytes: 100 }),
+                createShellEntry("/home/stefan/Vault/notes", "doc.nom", { extension: "nom", sizeBytes: 220 }),
+            ],
+        ],
+    ]);
+    const mock = createDesktopFsMock({
+        directories,
+        homePath: "/home/stefan/Vault",
+    });
+    const harness = createMockPluginContext({
+        systemFs: mock.systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+    const handle = await activate(harness.context);
+    const win1 = harness.mountWindow({ windowId: "win-act-1" });
+    await flushMicrotasks();
+
+    const openInFilesAction = harness.registered.actions.find((entry) => entry.id === "open-in-files");
+    assert.ok(openInFilesAction !== undefined, "must register open-in-files via shell.registerAction");
+    assert.deepEqual(openInFilesAction.contexts, ["vault-file", "vault-folder", "nom-entity"]);
+    assert.equal(openInFilesAction.title, "Open in Files");
+    assert.equal(openInFilesAction.icon, "folder-open");
+
+    // Mount sibling window -> must NOT duplicate open-in-files registration.
+    const win2 = harness.mountWindow({ windowId: "win-act-2" });
+    await flushMicrotasks();
+    assert.equal(
+        harness.registered.actions.filter((entry) => entry.id === "open-in-files").length,
+        1,
+        "only elected owner window may register open-in-files"
+    );
+
+    // Invoke open-in-files for a vault-file context -> navigates win-act-1 to /home/stefan/Vault/notes, selects guide.md, and calls focusWindow.
+    await openInFilesAction.run({
+        data: { extension: "md", relativePath: "notes/guide.md" },
+        kind: "vault-file",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(harness, win1.windowId), "notes");
+    assert.equal(
+        getPane(harness, win1.windowId)
+            .querySelector('[data-sf-entry-path="/home/stefan/Vault/notes/guide.md"]')
+            ?.classList.contains("sf-item-selected"),
+        true,
+        "open-in-files must focus and select the target file"
+    );
+    assert.equal(harness.focusedWindows.includes(win1.windowId), true);
+
+    // Closing owner win-act-1 fails over open-in-files ownership cleanly to win-act-2.
+    harness.captureCloseState(win1.windowId);
+    harness.unmountWindow(win1.windowId);
+    await flushMicrotasks();
+    const failoverAction = harness.registered.actions.find((entry) => entry.id === "open-in-files");
+    assert.ok(failoverAction !== undefined, "surviving sibling must re-claim open-in-files");
+
+    await failoverAction.run({
+        data: { folderPath: "notes" },
+        kind: "vault-folder",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(harness, win2.windowId), "notes");
+
+    // Unsafe traversal path must fail closed without changing directory.
+    await failoverAction.run({
+        data: { relativePath: "../etc/passwd" },
+        kind: "vault-file",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(harness, win2.windowId), "notes");
+
+    // Stale vault snapshot fetched during a vault epoch switch must be discarded without navigating.
+    let resolveDelayedSnapshot = null;
+    harness.emitEvent("core:vault:closed", {});
+    await flushMicrotasks();
+    const origGetVaultSnapshot = harness.context.shell.getVaultSnapshot;
+    harness.context.shell.getVaultSnapshot = () =>
+        new Promise((resolve) => {
+            resolveDelayedSnapshot = resolve;
+        });
+    const staleOpenPromise = failoverAction.run({
+        data: { folderPath: "" },
+        kind: "vault-folder",
+    });
+    // Advance vault epoch while getVaultSnapshot is still in flight.
+    harness.setVaultContext({ vaultEpoch: 99, vaultPath: "/home/stefan/VaultB" });
+    resolveDelayedSnapshot?.({ files: [], folders: [], vaultPath: "/home/stefan/Vault" });
+    await staleOpenPromise;
+    await flushMicrotasks();
+    assert.equal(
+        getCurrentTitle(harness, win2.windowId),
+        "notes",
+        "stale getVaultSnapshot across vault epoch switch must not navigate window"
+    );
+    harness.context.shell.getVaultSnapshot = origGetVaultSnapshot;
+
+    handle.dispose();
+    assert.equal(harness.registered.actions.length, 0, "dispose must unregister contextual actions");
+});

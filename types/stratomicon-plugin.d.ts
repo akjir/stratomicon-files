@@ -424,6 +424,7 @@ type ContextMenuItem =
           type: "separator";
       }
     | {
+          actionId?: string;
           checked?: boolean;
           children?: ContextMenuItem[];
           danger?: boolean;
@@ -431,9 +432,78 @@ type ContextMenuItem =
           icon?: string;
           label: string;
           onSelect?: () => void;
+          shortLabel?: string;
           shortcut?: string;
           type?: "item";
       };
+
+interface ContextMenuTriggerInfo {
+    altKey: boolean;
+    buttons: number | null;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+    source: "contextmenu" | "keyboard" | "pointer";
+}
+
+interface ShellActionContext {
+    data?: Readonly<Record<string, boolean | number | string | null>>;
+    kind: string;
+    ownerData?: unknown;
+    ownerPluginId?: string | null;
+}
+
+interface ShellActionSpec {
+    category?: string;
+    contexts?: ReadonlyArray<string>;
+    danger?: boolean;
+    description?: string;
+    icon?: string;
+    id: string;
+    isChecked?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
+    isDisabled?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
+    keywords?: string[];
+    menuGroup?: string;
+    menuOrder?: number;
+    resolveLabel?: (actionContext: Readonly<ShellActionContext>) => string;
+    run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
+    shortLabel?: string;
+    shortcut?: string;
+    title: string;
+    when?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
+    whenContext?: Readonly<Record<string, boolean | number | string>>;
+}
+
+interface ShellActionSnapshot {
+    category: string;
+    contexts: ReadonlyArray<string>;
+    danger: boolean;
+    description: string;
+    icon: string;
+    id: string;
+    keywords: ReadonlyArray<string>;
+    menuGroup: string;
+    menuOrder: number;
+    pluginId: string | null;
+    shortLabel: string;
+    shortcut: string;
+    title: string;
+}
+
+interface ShellActionListFilter {
+    category?: string;
+    context?: string;
+    pluginId?: string;
+}
+
+interface ShellOpenContextMenuSpec {
+    clientX: number;
+    clientY: number;
+    context?: ShellActionContext | ReadonlyArray<ShellActionContext> | null;
+    includeGlobal?: boolean;
+    items?: ReadonlyArray<ContextMenuItem> | null;
+    trigger?: unknown;
+}
 
 type TileWindowMode = "multi" | "single";
 type WindowDrawerSide = "bottom" | "left" | "right";
@@ -727,17 +797,7 @@ interface WindowMountContext {
     workspaceId: number;
 }
 
-interface ShellCommandSpec {
-    category?: string;
-    description?: string;
-    icon?: string;
-    id: string;
-    keywords?: string[];
-    run: () => Promise<void> | void;
-    shortcut?: string;
-    title: string;
-    when?: () => boolean;
-}
+type ShellCommandSpec = ShellActionSpec;
 
 interface ShellOpenLinkPayload {
     kind: "local_path" | "url";
@@ -811,8 +871,10 @@ interface ShellPluginApi {
     isContextMenuOpen?: () => boolean;
     isModalOpen?: () => boolean;
     isNodeInContextMenu?: (node: Node | null | undefined) => boolean;
+    listActions?: (filter?: ShellActionListFilter) => ReadonlyArray<Readonly<ShellActionSnapshot>>;
     notify?: (message: string, tone?: string, undoHandler?: (() => void) | null) => Promise<boolean> | void;
     on: (eventName: string, handler: (payload?: unknown) => void) => () => void;
+    openContextMenu?: (spec: ShellOpenContextMenuSpec) => Promise<boolean> | void;
     openEntity?: (
         entityId: string,
         blockId?: string | null,
@@ -844,6 +906,7 @@ interface ShellPluginApi {
             targetWindowId?: string;
         }
     ) => Promise<boolean> | boolean;
+    registerAction?: (spec: ShellActionSpec) => () => void;
     registerCommand?: (spec: ShellCommandSpec) => () => void;
     registerRibbonAction?: (spec: {
         icon?: string;

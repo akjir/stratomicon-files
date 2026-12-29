@@ -472,10 +472,91 @@ export function createMockPluginContext(options = {}) {
     const documentObject = new MockDocument();
     const eventListeners = new Map();
     const registered = {
+        actions: [],
         commands: [],
         drawers: { bottom: [], left: [], right: [] },
         settingsSections: [],
         windowTypes: [],
+    };
+    const openedContextMenus = [];
+    const focusedWindows = [];
+    let hostMenuElement = null;
+    let hostSubmenuElement = null;
+    let hostMenuAbort = null;
+
+    const closeHostSubmenu = () => {
+        if (hostSubmenuElement) {
+            hostSubmenuElement.remove();
+            hostSubmenuElement = null;
+        }
+    };
+
+    const closeHostContextMenu = () => {
+        closeHostSubmenu();
+        if (hostMenuAbort) {
+            hostMenuAbort.abort();
+            hostMenuAbort = null;
+        }
+        if (hostMenuElement) {
+            hostMenuElement.remove();
+            hostMenuElement = null;
+        }
+    };
+
+    const renderMockHostMenuItems = (items, isSubmenu) => {
+        const container = documentObject.createElement("div");
+        container.setAttribute(
+            isSubmenu ? "data-sf-context-submenu" : "data-sf-context-menu",
+            "true"
+        );
+        container.setAttribute("data-mock-host-context-menu", "true");
+        container.setAttribute("role", "menu");
+        for (const item of items) {
+            if (!item || typeof item !== "object") {
+                continue;
+            }
+            if (item.type === "separator") {
+                const sep = documentObject.createElement("div");
+                sep.setAttribute("role", "separator");
+                container.appendChild(sep);
+                continue;
+            }
+            const btn = documentObject.createElement("button");
+            btn.type = "button";
+            btn.className = "sf-context-menu-item";
+            btn.setAttribute("role", typeof item.checked === "boolean" ? "menuitemcheckbox" : "menuitem");
+            btn.disabled = Boolean(item.disabled);
+            if (typeof item.actionId === "string" && item.actionId.length > 0) {
+                btn.setAttribute("data-action-id", item.actionId);
+            }
+            if (typeof item.icon === "string" && item.icon.length > 0) {
+                btn.setAttribute("data-icon", item.icon);
+            }
+            if (typeof item.shortLabel === "string" && item.shortLabel.length > 0) {
+                btn.setAttribute("data-short-label", item.shortLabel);
+            }
+            const labelSpan = documentObject.createElement("span");
+            labelSpan.className = "sf-context-menu-label";
+            labelSpan.textContent = String(item.label ?? "");
+            btn.appendChild(labelSpan);
+            btn.addEventListener("click", (event) => {
+                event.preventDefault?.();
+                event.stopPropagation?.();
+                if (item.disabled) {
+                    return;
+                }
+                if (!isSubmenu && Array.isArray(item.children) && item.children.length > 0) {
+                    closeHostSubmenu();
+                    hostSubmenuElement = renderMockHostMenuItems(item.children, true);
+                    documentObject.body.appendChild(hostSubmenuElement);
+                    return;
+                }
+                closeHostContextMenu();
+                item.onSelect?.();
+            });
+            container.appendChild(btn);
+        }
+        return container;
     };
     const statusHistory = [];
     const logEntries = [];
@@ -908,9 +989,12 @@ export function createMockPluginContext(options = {}) {
             left: mountOptions.initialDrawerState?.leftOpen ?? true,
             right: mountOptions.initialDrawerState?.rightOpen ?? true,
         };
+        const activatedDrawerViews = [];
 
         const windowShell = Object.freeze({
-            activateDrawerView() {},
+            activateDrawerView(side, viewId) {
+                activatedDrawerViews.push({ side, viewId });
+            },
             async close() {
                 return unmountSingleWindow(windowId);
             },
@@ -1022,11 +1106,13 @@ export function createMockPluginContext(options = {}) {
 
         const windowRecord = {
             abortController,
+            activatedDrawerViews,
             beforeCloseGuards,
             captureCloseHandlers,
             clipboardTargets,
             drawerCleanups,
             drawerHosts,
+            drawerOpenState,
             dropTargets,
             externalDropHandlers,
             headerState,
@@ -1447,6 +1533,7 @@ export function createMockPluginContext(options = {}) {
             emitEvent(eventName, payload);
         },
         async focusWindow(windowId) {
+            focusedWindows.push(windowId);
             if (typeof windowId === "string" && mountedWindows.has(windowId)) {
                 activeWindowId = windowId;
             }
@@ -1485,8 +1572,20 @@ export function createMockPluginContext(options = {}) {
                 vaultPath: currentVaultPath,
             };
         },
+        isContextMenuOpen() {
+            return hostMenuElement !== null;
+        },
         isModalOpen() {
             return modalOpen;
+        },
+        isNodeInContextMenu(node) {
+            if (!node) {
+                return false;
+            }
+            return Boolean(
+                (hostMenuElement && (hostMenuElement === node || hostMenuElement.contains?.(node))) ||
+                    (hostSubmenuElement && (hostSubmenuElement === node || hostSubmenuElement.contains?.(node)))
+            );
         },
         async notify(message, tone = "info") {
             statusHistory.push({ message, tone });
@@ -1503,12 +1602,68 @@ export function createMockPluginContext(options = {}) {
                 bucket.delete(handler);
             };
         },
+        openContextMenu(spec) {
+            closeHostContextMenu();
+            if (!spec || typeof spec !== "object") {
+                return Promise.resolve(false);
+            }
+            const items = Array.isArray(spec.items) ? spec.items : [];
+            if (items.length === 0) {
+                return Promise.resolve(true);
+            }
+            openedContextMenus.push(spec);
+            hostMenuElement = renderMockHostMenuItems(items, false);
+            const leftPx =
+                typeof spec.clientX === "number" && Number.isFinite(spec.clientX) ? Math.round(spec.clientX) : 0;
+            const topPx =
+                typeof spec.clientY === "number" && Number.isFinite(spec.clientY) ? Math.round(spec.clientY) : 0;
+            hostMenuElement.style.left = `${leftPx}px`;
+            hostMenuElement.style.top = `${topPx}px`;
+            documentObject.body.appendChild(hostMenuElement);
+            hostMenuAbort = new AbortController();
+            const menuSignal = hostMenuAbort.signal;
+            documentObject.addEventListener(
+                "keydown",
+                (event) => {
+                    if (event?.key === "Escape") {
+                        event.preventDefault?.();
+                        event.stopPropagation?.();
+                        if (hostSubmenuElement) {
+                            closeHostSubmenu();
+                        } else {
+                            closeHostContextMenu();
+                        }
+                    }
+                },
+                { capture: true, signal: menuSignal }
+            );
+            documentObject.addEventListener(
+                "pointerdown",
+                (event) => {
+                    const target = event?.target ?? null;
+                    if (!shell.isNodeInContextMenu(target)) {
+                        closeHostContextMenu();
+                    }
+                },
+                { capture: true, signal: menuSignal }
+            );
+            return Promise.resolve(true);
+        },
         async openSettings() {
             return true;
         },
         async openVaultFile(relativePath) {
             openedVaultFiles.push(relativePath);
             return true;
+        },
+        registerAction(spec) {
+            registered.actions.push(spec);
+            return () => {
+                const index = registered.actions.indexOf(spec);
+                if (index >= 0) {
+                    registered.actions.splice(index, 1);
+                }
+            };
         },
         registerCommand(spec) {
             registered.commands.push(spec);
@@ -1545,6 +1700,14 @@ export function createMockPluginContext(options = {}) {
     };
     if (options.disableOpenVaultFile) {
         delete shell.openVaultFile;
+    }
+    if (options.disableOpenContextMenu) {
+        delete shell.openContextMenu;
+        delete shell.isContextMenuOpen;
+        delete shell.isNodeInContextMenu;
+    }
+    if (options.disableRegisterAction) {
+        delete shell.registerAction;
     }
     if (typeof options.copyText === "function") {
         shell.copyText = options.copyText;
@@ -1950,6 +2113,7 @@ export function createMockPluginContext(options = {}) {
             }
             return captured;
         },
+        closeContextMenu: closeHostContextMenu,
         configStore,
         consumeHostClipboardCut,
         context: contextObject,
@@ -1974,10 +2138,15 @@ export function createMockPluginContext(options = {}) {
                 activeWindowId = windowId;
             }
         },
+        focusedWindows,
+        getActivatedDrawerViews: (targetWindowId = null) =>
+            getActiveWindowRecord(targetWindowId)?.activatedDrawerViews ?? [],
         getActiveTransferDrag: () => activeTransferSession,
         getActiveWindow: () => getActiveWindowRecord(null),
         getContextMenuRoot: () => documentObject.body.querySelector('[data-sf-context-menu="true"]'),
         getDrawerHost: (side, targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.drawerHosts?.[side] ?? null,
+        getDrawerOpenState: (side, targetWindowId = null) =>
+            getActiveWindowRecord(targetWindowId)?.drawerOpenState?.[side] ?? null,
         getHeaderState: (targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.headerState ?? null,
         getHostClipboardInfo: () => toClipboardInfo(activeClipboardRecord),
         getHostStateDirtyCount: () => hostStateDirtyCount,
@@ -1995,6 +2164,7 @@ export function createMockPluginContext(options = {}) {
         mountWindow,
         movedFiles,
         movedFolders,
+        openedContextMenus,
         openedExternally,
         openedVaultFiles,
         registered,

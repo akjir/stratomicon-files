@@ -2,12 +2,22 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context menu item builders and Folio-aligned keyboard shortcut catalog
- * for `stratomicon-files`.
+ * Context menu item builders and Folio-aligned keyboard shortcut catalog for `stratomicon-files`.
+ * Explicitly re-exports `STRAT-PLUGIN-023` budgeting and context builders from `file_browser_menu_policy.js`.
  */
 
+import {
+    budgetContextMenuItems,
+    buildEmptyPaneContextMenuContext,
+    buildEntryContextMenuContext,
+    buildSidebarPlaceContextMenuContext,
+    MAX_HOST_CONTEXT_MENU_DEPTH,
+    MAX_HOST_CONTEXT_MENU_ITEMS,
+    registerSubmenuOverflowTail,
+} from "./file_browser_menu_policy.js";
 import { getParentPath } from "./file_browser_paths.js";
 
+const PLUGIN_ID_PREFIX = "stratomicon-files";
 const SHORTCUTS_CATALOG = Object.freeze(
     [
         {
@@ -71,6 +81,15 @@ const SHORTCUTS_CATALOG = Object.freeze(
 );
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
 
+export {
+    budgetContextMenuItems,
+    buildEmptyPaneContextMenuContext,
+    buildEntryContextMenuContext,
+    buildSidebarPlaceContextMenuContext,
+    MAX_HOST_CONTEXT_MENU_DEPTH,
+    MAX_HOST_CONTEXT_MENU_ITEMS,
+};
+
 /**
  * Builds the context menu when right-clicking empty space inside a directory window.
  * @param {{
@@ -102,24 +121,30 @@ export function buildEmptyPaneContextMenu(options) {
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-new-folder`,
             disabled: !canMutateDir,
             icon: "folder-plus",
             label: "New folder",
             onSelect: () => actions.createFolder(),
+            shortLabel: "New folder",
             shortcut: "Ctrl+Shift+N",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-new-file`,
             disabled: !canMutateDir,
             icon: "file-plus",
             label: "New file",
             onSelect: () => actions.createFile(),
+            shortLabel: "New file",
             shortcut: "Ctrl+Alt+N",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-paste`,
             disabled: !pasteAllowed,
             icon: "paste",
             label: "Paste",
             onSelect: () => actions.paste(),
+            shortLabel: "Paste",
             shortcut: "Ctrl+V",
         },
     ];
@@ -127,9 +152,11 @@ export function buildEmptyPaneContextMenu(options) {
         items.push(
             { type: "separator" },
             {
+                actionId: `${PLUGIN_ID_PREFIX}:menu-open-terminal`,
                 icon: "terminal",
                 label: "Open terminal here",
                 onSelect: () => actions.openTerminal(currentDirPath),
+                shortLabel: "Terminal",
                 shortcut: "Ctrl+Shift+↵",
             }
         );
@@ -137,19 +164,26 @@ export function buildEmptyPaneContextMenu(options) {
     items.push(
         { type: "separator" },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-new-window`,
             icon: "plus",
             label: "Open in new window",
             onSelect: () => actions.openInNewWindow(hasDirTarget ? currentDirPath : null),
+            shortLabel: "New window",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-toggle-hidden`,
             checked: showHidden,
+            icon: showHidden ? "eye" : "eye-off",
             label: "Show hidden files",
             onSelect: () => actions.toggleShowHidden(),
+            shortLabel: "Hidden",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-refresh`,
             icon: "refresh",
             label: "Refresh",
             onSelect: () => actions.refreshPane(),
+            shortLabel: "Refresh",
             shortcut: "Ctrl+R",
         }
     );
@@ -194,9 +228,11 @@ export function buildSidebarPlaceContextMenu(place, options) {
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-new-window`,
             icon: "plus",
             label: "Open in new window",
             onSelect: () => actions.openInNewWindow(place.path),
+            shortLabel: "New window",
         },
     ];
     const managementItems = buildSidebarManagementItems(place, options);
@@ -218,30 +254,42 @@ function buildArchiveAndRevealItems(entry, options) {
     const items = [
         { type: "separator" },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-compress`,
             disabled: !capabilities.canCompress || selectedEntries.length === 0,
+            icon: "archive",
             label: "Compress",
             onSelect: () => actions.compressEntries(selectedEntries),
+            shortLabel: "Compress",
         },
     ];
     if (entry.isDir) {
         items.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-open-terminal`,
             disabled: !capabilities.canOpenTerminal,
+            icon: "terminal",
             label: "Open terminal here",
             onSelect: () => actions.openTerminal(entry.path),
+            shortLabel: "Terminal",
             shortcut: "Ctrl+Shift+↵",
         });
     } else if (capabilities.platform === "linux") {
         items.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-toggle-executable`,
             checked: entry.isExecutable,
             disabled: !capabilities.canChmod || entry.isSymlink,
+            icon: "code",
             label: entry.isExecutable ? "Remove executable" : "Make executable",
             onSelect: () => actions.toggleExecutable(entry),
+            shortLabel: "Executable",
         });
     }
     if (capabilities.canReveal) {
         items.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-reveal`,
+            icon: "folder-open",
             label: "Reveal in system explorer",
             onSelect: () => actions.revealInExplorer(entry),
+            shortLabel: "Reveal",
         });
     }
     items.push({ type: "separator" }, buildDeleteMenuItem(selectedEntries, capabilities, actions));
@@ -257,9 +305,13 @@ function buildArchiveAndRevealItems(entry, options) {
  */
 function buildCopyPathItem(entry, selectedEntries, actions) {
     const copyTargets = resolveMultiActionTargets(entry, selectedEntries);
+    const label = copyTargets.length > 1 ? "Copy paths" : "Copy path";
     return {
-        label: copyTargets.length > 1 ? "Copy paths" : "Copy path",
+        actionId: `${PLUGIN_ID_PREFIX}:menu-copy-path`,
+        icon: "copy",
+        label,
         onSelect: () => actions.copyPath(copyTargets.length > 1 ? copyTargets : entry),
+        shortLabel: label,
         shortcut: "Ctrl+Shift+C",
     };
 }
@@ -274,10 +326,13 @@ function buildCopyPathItem(entry, selectedEntries, actions) {
 function buildDeleteMenuItem(selectedEntries, capabilities, actions) {
     if (capabilities.canTrash) {
         return {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-delete`,
             danger: true,
             disabled: selectedEntries.length === 0,
+            icon: "trash",
             label: "Trash",
             onSelect: () => actions.trashEntries(selectedEntries),
+            shortLabel: "Trash",
             shortcut: "Delete",
         };
     }
@@ -286,10 +341,13 @@ function buildDeleteMenuItem(selectedEntries, capabilities, actions) {
         (capabilities.canDeleteNonNom ||
             selectedEntries.every((item) => !item.isDir && Boolean(item.documentId)));
     return {
+        actionId: `${PLUGIN_ID_PREFIX}:menu-delete`,
         danger: true,
         disabled: !canDelete,
+        icon: "trash",
         label: "Delete...",
         onSelect: () => actions.deleteEntriesPermanently(selectedEntries),
+        shortLabel: "Delete",
         shortcut: "Shift+Delete",
     };
 }
@@ -309,30 +367,42 @@ function buildEditClipboardItems(entry, options, flags) {
     const items = [
         { type: "separator" },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-rename`,
             disabled: !capabilities.canWrite || (isMultiRename && typeof actions.renameEntries !== "function"),
+            icon: "edit",
             label: "Rename...",
             onSelect: () => (isMultiRename ? actions.renameEntries?.(renameTargets) : actions.renameEntry(entry)),
+            shortLabel: "Rename",
             shortcut: "F2",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-copy`,
             disabled: !flags.canCopySelection,
+            icon: "copy",
             label: "Copy",
             onSelect: () => actions.copyToClipboard(selectedEntries),
+            shortLabel: "Copy",
             shortcut: "Ctrl+C",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-cut`,
             disabled: !flags.canCutOrMoveSelection,
+            icon: "cut",
             label: "Cut",
             onSelect: () => actions.cutToClipboard(selectedEntries),
+            shortLabel: "Cut",
             shortcut: "Ctrl+X",
         },
     ];
     if (entry.isDir) {
         const pasteAllowed = canExecutePaste(canPaste, clipboard, capabilities, capabilities.canWrite);
         items.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-paste-into`,
             disabled: !pasteAllowed,
+            icon: "paste",
             label: "Paste into folder",
             onSelect: () => actions.pasteIntoFolder(entry.path),
+            shortLabel: "Paste here",
         });
     }
     items.push(buildCopyPathItem(entry, selectedEntries, actions));
@@ -347,7 +417,8 @@ function buildEditClipboardItems(entry, options, flags) {
  */
 function buildFileEntryMenu(entry, options) {
     const { actions, capabilities, openWithApps, selectedEntries } = options;
-    const defaultApp = openWithApps.find((app) => app.isDefault) ?? openWithApps[0] ?? null;
+    const orderedApps = orderOpenWithAppsDefaultFirst(openWithApps);
+    const defaultApp = orderedApps.find((app) => app.isDefault) ?? orderedApps[0] ?? null;
     const isVaultMode = capabilities.mode === "vault";
     const useFileHandling = options.useFileHandling === true || isVaultMode;
     const openLabel = useFileHandling
@@ -362,35 +433,59 @@ function buildFileEntryMenu(entry, options) {
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-open`,
             disabled: openDisabled,
+            icon: useFileHandling ? "file-text" : "external-link",
             label: openLabel,
             onSelect: () => actions.openEntry(entry, useFileHandling ? null : (defaultApp?.id ?? null)),
+            shortLabel: "Open",
             shortcut: "↵",
         },
     ];
     if (useFileHandling && capabilities.canOpenExternally && typeof actions.openEntryExternally === "function") {
         items.push({
-            icon: "external",
+            actionId: `${PLUGIN_ID_PREFIX}:menu-open-externally`,
+            icon: "external-link",
             label: "Open externally",
             onSelect: () => actions.openEntryExternally(entry),
+            shortLabel: "External",
         });
     }
-    if (!isVaultMode && openWithApps.length > 0) {
-        items.push({
-            children: openWithApps.map((app) => ({
+    if (!isVaultMode && orderedApps.length > 0) {
+        /** @type {ContextMenuItem} */
+        const openWithSubmenu = {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-open-with`,
+            children: orderedApps.map((app) => ({
                 disabled: openWithDisabled,
+                icon: "external-link",
                 label: app.isDefault ? `${app.name} (default)` : app.name,
                 onSelect: () => actions.openEntry(entry, app.id),
+                shortLabel: app.name,
             })),
             disabled: openWithDisabled,
+            icon: "external-link",
             label: "Open with",
+            shortLabel: "Open with",
+        };
+        const hasDetailsOpener = typeof actions.openDetailsInspector === "function";
+        registerSubmenuOverflowTail(openWithSubmenu, {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-open-with-more`,
+            disabled: !hasDetailsOpener,
+            icon: "panel-right",
+            label: "More apps in Details...",
+            onSelect: hasDetailsOpener ? () => actions.openDetailsInspector?.() : undefined,
+            shortLabel: "More apps",
         });
+        items.push(openWithSubmenu);
     }
     items.push(
         ...buildRevealContainingFolderItems(entry, options),
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-preview`,
+            icon: "eye",
             label: "Preview",
             onSelect: () => actions.previewEntry(entry),
+            shortLabel: "Preview",
             shortcut: "Space",
         },
         ...buildEditClipboardItems(entry, options, flags),
@@ -410,24 +505,35 @@ function buildFolderEntryMenu(entry, options) {
     const flags = resolveSelectionCapabilities(entry, selectedEntries, capabilities);
     return [
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-open-folder`,
+            icon: "folder-open",
             label: "Open folder",
             onSelect: () => actions.openEntry(entry, null),
+            shortLabel: "Open",
             shortcut: "↵",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-new-window`,
             icon: "plus",
             label: "Open in new window",
             onSelect: () => actions.openInNewWindow(entry.path),
+            shortLabel: "New window",
         },
         ...buildRevealContainingFolderItems(entry, options),
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-preview`,
+            icon: "eye",
             label: "Preview",
             onSelect: () => actions.previewEntry(entry),
+            shortLabel: "Preview",
             shortcut: "Space",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-toggle-pin`,
+            icon: "pin",
             label: isPinned ? "Unpin" : "Pin",
             onSelect: () => actions.togglePin(entry.path),
+            shortLabel: isPinned ? "Unpin" : "Pin",
             shortcut: "Ctrl+P",
         },
         ...buildEditClipboardItems(entry, options, flags),
@@ -456,8 +562,11 @@ function buildRevealContainingFolderItems(entry, options) {
     }
     return [
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-open-containing`,
+            icon: "folder-open",
             label: "Open containing folder",
             onSelect: () => actions.openContainingFolder?.(entry),
+            shortLabel: "Containing",
         },
     ];
 }
@@ -476,18 +585,43 @@ function buildSidebarManagementItems(place, options) {
     /** @type {Array<ContextMenuItem>} */
     const managementItems = [];
     if (isMutablePlace && canWrite) {
-        managementItems.push({ label: "Rename...", onSelect: () => actions.renamePlace(place) });
+        managementItems.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-rename`,
+            icon: "edit",
+            label: "Rename...",
+            onSelect: () => actions.renamePlace(place),
+            shortLabel: "Rename",
+        });
     }
     if (isPinned) {
-        managementItems.push({ label: "Unpin", onSelect: () => actions.togglePin(place.path) });
+        managementItems.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-toggle-pin`,
+            icon: "pin",
+            label: "Unpin",
+            onSelect: () => actions.togglePin(place.path),
+            shortLabel: "Unpin",
+        });
     } else if (!isHome) {
-        managementItems.push({ label: "Hide", onSelect: () => actions.hidePlace(place.path) });
+        managementItems.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-hide-place`,
+            icon: "eye-off",
+            label: "Hide",
+            onSelect: () => actions.hidePlace(place.path),
+            shortLabel: "Hide",
+        });
     }
     if (isMutablePlace && canTrash) {
         if (managementItems.length > 0) {
             managementItems.push({ type: "separator" });
         }
-        managementItems.push({ danger: true, label: "Trash", onSelect: () => actions.trashPlace(place) });
+        managementItems.push({
+            actionId: `${PLUGIN_ID_PREFIX}:menu-delete`,
+            danger: true,
+            icon: "trash",
+            label: "Trash",
+            onSelect: () => actions.trashPlace(place),
+            shortLabel: "Trash",
+        });
     }
     return managementItems;
 }
@@ -502,19 +636,28 @@ function buildTrashEntryMenu(entry, options) {
     const { actions, capabilities, selectedEntries } = options;
     return [
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-restore`,
             disabled: !capabilities.canTrash || selectedEntries.length === 0,
+            icon: "restore",
             label: "Restore",
             onSelect: () => actions.restoreTrashEntries(selectedEntries),
+            shortLabel: "Restore",
         },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-empty-trash`,
             disabled: !capabilities.canTrash,
+            icon: "trash",
             label: "Empty Trash...",
             onSelect: () => actions.emptyTrash(),
+            shortLabel: "Empty Trash",
         },
         { type: "separator" },
         {
+            actionId: `${PLUGIN_ID_PREFIX}:menu-preview`,
+            icon: "eye",
             label: "Preview",
             onSelect: () => actions.previewEntry(entry),
+            shortLabel: "Preview",
             shortcut: "Space",
         },
         { type: "separator" },
@@ -579,6 +722,32 @@ function freezeShortcutSection(section) {
         items: Object.freeze(section.items.map(freezeShortcutItem)),
         title: section.title,
     });
+}
+
+/**
+ * Returns `openWithApps` with default app(s) ordered first while preserving relative order otherwise.
+ * @param {ReadonlyArray<SystemAppInfo>} openWithApps Raw OS applications list.
+ * @returns {Array<SystemAppInfo>}
+ */
+function orderOpenWithAppsDefaultFirst(openWithApps) {
+    if (!Array.isArray(openWithApps) || openWithApps.length <= 1) {
+        return Array.isArray(openWithApps) ? [...openWithApps] : [];
+    }
+    /** @type {Array<SystemAppInfo>} */
+    const defaults = [];
+    /** @type {Array<SystemAppInfo>} */
+    const others = [];
+    for (const app of openWithApps) {
+        if (!app || typeof app !== "object") {
+            continue;
+        }
+        if (app.isDefault) {
+            defaults.push(app);
+        } else {
+            others.push(app);
+        }
+    }
+    return [...defaults, ...others];
 }
 
 /**
@@ -665,6 +834,7 @@ function supportsFolderCopy(capabilities) {
  *   emptyTrash: () => void,
  *   hidePlace: (path: string) => void,
  *   openContainingFolder?: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
+ *   openDetailsInspector?: () => void,
  *   openEntry: (entry: import("./fs_adapter.js").ExplorerEntry, appId: string | null) => void,
  *   openEntryExternally?: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   openInNewWindow: (path?: string | null) => void,

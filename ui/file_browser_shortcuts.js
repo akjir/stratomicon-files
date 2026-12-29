@@ -462,7 +462,7 @@ function isInteractiveControlTarget(rawTarget) {
  * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {string | null} entryPath Target entry path, or `null` for empty-pane fallback.
  * @param {KeyboardEvent | undefined} event Triggering keyboard event.
- * @returns {{ clientX: number, clientY: number, preventDefault: () => void }}
+ * @returns {{ buttons: number, clientX: number, clientY: number, preventDefault: () => void, shiftKey: boolean, source: "keyboard" }}
  */
 function resolveKeyboardContextMenuAnchor(state, entryPath, event) {
     const refs = state.pane?.refs ?? null;
@@ -507,9 +507,12 @@ function resolveKeyboardContextMenuAnchor(state, entryPath, event) {
     }
 
     return {
+        buttons: 0,
         clientX,
         clientY,
         preventDefault: () => event?.preventDefault?.(),
+        shiftKey: Boolean(event?.shiftKey),
+        source: "keyboard",
     };
 }
 

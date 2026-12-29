@@ -170,6 +170,24 @@ export function buildExplorerActions(deps) {
         openShortcutsModal: () => overlays.showShortcutsModal("Keyboard shortcuts", buildShortcutsCatalog()),
         openSortPopover: (anchorElement) => openSortPopoverAction(deps, actions, anchorElement),
         openTerminalForPane: () => openTerminalForPaneAction(deps, menuActions),
+        openVaultContextTarget: async (target) => {
+            if (lifecycleSignal.aborted || !state.windowMounted || !target || typeof target.directoryPath !== "string") {
+                return;
+            }
+            const loc = createExplorerLocation(
+                { kind: "directory", path: target.directoryPath },
+                state.capabilities.homeLabel
+            );
+            await navigatePane(loc, { focusPath: target.focusPath ?? null });
+            if (
+                !lifecycleSignal.aborted &&
+                state.windowMounted &&
+                state.windowId &&
+                typeof deps.shell?.focusWindow === "function"
+            ) {
+                void Promise.resolve(deps.shell.focusWindow(state.windowId)).catch(() => {});
+            }
+        },
         pinFolders: (directoryPaths) => handlePinFolders(directoryPaths),
         redo: () => void fileOps.runRedo(),
         resetAddressCompletion: () => resetAddressCompletionState(state.pane),

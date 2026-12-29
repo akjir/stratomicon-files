@@ -2,22 +2,30 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Multi-window Command Palette ownership, deterministic lexicographical owner election,
- * live open-window reconciliation via `shell.getOpenWindows()`, and guarded cross-window
- * command dispatch for `stratomicon-files`.
+ * Multi-window Command Palette and `STRAT-PLUGIN-023` Action Registry ownership, deterministic
+ * owner election, live open-window reconciliation via `shell.getOpenWindows()`, guarded
+ * cross-window command dispatch, and contextual vault-file/folder navigation for `stratomicon-files`.
  */
+
+import {
+    getParentPath,
+    isSafeVaultRelativePath,
+    resolveSystemPathFromVaultRelativePath,
+} from "./file_browser_paths.js";
 
 const EXPLORER_COMMAND_SPECS = Object.freeze([
     Object.freeze({
         category: "Files",
         icon: "plus",
         id: "new-window",
+        shortLabel: "New window",
         title: "New Files window",
     }),
     Object.freeze({
         category: "Files",
         icon: "folder-plus",
         id: "new-folder",
+        shortLabel: "New folder",
         shortcut: "Ctrl+Shift+N",
         title: "New folder",
     }),
@@ -25,6 +33,7 @@ const EXPLORER_COMMAND_SPECS = Object.freeze([
         category: "Files",
         icon: "file-plus",
         id: "new-file",
+        shortLabel: "New file",
         shortcut: "Ctrl+Alt+N",
         title: "New file",
     }),
@@ -32,21 +41,37 @@ const EXPLORER_COMMAND_SPECS = Object.freeze([
         category: "Files",
         icon: "list",
         id: "cycle-view-mode",
+        shortLabel: "View mode",
         title: "Cycle view mode",
     }),
     Object.freeze({
         category: "Files",
         icon: "eye",
         id: "toggle-hidden",
+        shortLabel: "Hidden",
         shortcut: "Ctrl+H",
         title: "Toggle hidden files",
     }),
     Object.freeze({
         category: "Files",
-        icon: "help",
+        icon: "help-circle",
         id: "open-shortcuts",
+        shortLabel: "Shortcuts",
         shortcut: "?",
         title: "Show file browser shortcuts",
+    }),
+]);
+const EXPLORER_CONTEXT_ACTION_SPECS = Object.freeze([
+    Object.freeze({
+        category: "Files",
+        contexts: Object.freeze(["vault-file", "vault-folder", "nom-entity"]),
+        description: "Show this vault file or folder in Files.",
+        icon: "folder-open",
+        id: "open-in-files",
+        menuGroup: "navigation",
+        menuOrder: 40,
+        shortLabel: "Open in Files",
+        title: "Open in Files",
     }),
 ]);
 
@@ -72,6 +97,7 @@ export function createExplorerCommandManager(deps) {
     const ownedDisposers = new Map();
     /** @type {Set<string>} */
     const recentlyClosedIds = new Set();
+    const actionEpochState = { value: 0 };
     let reconcileEpoch = 0;
 
     const runExplorerCommand = (commandId) => executeExplorerCommand(commandId, controller, state);
@@ -113,32 +139,61 @@ export function createExplorerCommandManager(deps) {
     };
 
     const registerMissingCommands = () => {
-        if (signal.aborted || !state.windowMounted || typeof shell?.registerCommand !== "function") {
+        if (signal.aborted || !state.windowMounted) {
             return;
         }
-        for (const spec of EXPLORER_COMMAND_SPECS) {
-            if (ownedDisposers.has(spec.id)) {
-                continue;
-            }
-            try {
-                const disposeCommand = shell.registerCommand({
-                    ...spec,
-                    run: () =>
-                        dispatchMultiWindowCommand({
-                            commandId: spec.id,
-                            pluginId,
-                            reconcileOpenWindows,
-                            runExplorerCommand,
-                            shell,
-                            signal,
-                            state,
-                        }),
-                });
-                if (typeof disposeCommand === "function") {
-                    ownedDisposers.set(spec.id, disposeCommand);
+        if (typeof shell?.registerCommand === "function") {
+            for (const spec of EXPLORER_COMMAND_SPECS) {
+                if (ownedDisposers.has(spec.id)) {
+                    continue;
                 }
-            } catch {
-                // Sibling window already owns this command ID; re-claim occurs if that sibling closes.
+                try {
+                    const disposeCommand = shell.registerCommand({
+                        ...spec,
+                        run: () =>
+                            dispatchMultiWindowCommand({
+                                commandId: spec.id,
+                                pluginId,
+                                reconcileOpenWindows,
+                                runExplorerCommand,
+                                shell,
+                                signal,
+                                state,
+                            }),
+                    });
+                    if (typeof disposeCommand === "function") {
+                        ownedDisposers.set(spec.id, disposeCommand);
+                    }
+                } catch {
+                    // Sibling window already owns this command ID; re-claim occurs if that sibling closes.
+                }
+            }
+        }
+        if (typeof shell?.registerAction === "function") {
+            for (const spec of EXPLORER_CONTEXT_ACTION_SPECS) {
+                const ownerKey = `action:${spec.id}`;
+                if (ownedDisposers.has(ownerKey)) {
+                    continue;
+                }
+                try {
+                    const disposeAction = shell.registerAction({
+                        ...spec,
+                        contexts: [...spec.contexts],
+                        run: (actionContext) =>
+                            executeContextualExplorerAction(spec.id, actionContext, {
+                                actionEpochState,
+                                controller,
+                                shell,
+                                signal,
+                                state,
+                            }),
+                    });
+                    if (typeof disposeAction === "function") {
+                        ownedDisposers.set(ownerKey, disposeAction);
+                    }
+                } catch {
+                    // Sibling window already owns this action ID; re-claim occurs if that sibling closes.
+                }
             }
         }
     };
@@ -147,7 +202,10 @@ export function createExplorerCommandManager(deps) {
         if (signal.aborted || !state.windowMounted) {
             return;
         }
-        if (ownedDisposers.size >= EXPLORER_COMMAND_SPECS.length) {
+        const expectedCount =
+            (typeof shell?.registerCommand === "function" ? EXPLORER_COMMAND_SPECS.length : 0) +
+            (typeof shell?.registerAction === "function" ? EXPLORER_CONTEXT_ACTION_SPECS.length : 0);
+        if (expectedCount === 0 || ownedDisposers.size >= expectedCount) {
             return;
         }
         const firstLiveHostId = resolveOldestLiveHostWindowId(hostPluginIds, recentlyClosedIds);
@@ -162,6 +220,7 @@ export function createExplorerCommandManager(deps) {
 
     const dispose = () => {
         reconcileEpoch += 1;
+        actionEpochState.value += 1;
         recentlyClosedIds.clear();
         for (const disposeCommand of ownedDisposers.values()) {
             try {
@@ -319,6 +378,134 @@ export function executeExplorerCommand(commandId, controller, state) {
     } else if (commandId === "open-shortcuts") {
         controller.actions.openShortcutsModal();
     }
+}
+
+/**
+ * Validates an incoming `STRAT-PLUGIN-023` contextual action payload (`vault-file`, `vault-folder`,
+ * or `nom-entity`) and resolves the safe navigation `{ directoryPath, focusPath }` for the active
+ * filesystem mode (`"vault"` or `"system"`), returning `null` fail-closed on invalid or escaping paths.
+ * @param {unknown} actionContext Incoming host-delivered action context.
+ * @param {{
+ *   activeVaultPath?: string | null,
+ *   mode: "system" | "vault",
+ *   pathSeparator?: "/" | "\\",
+ * }} options Resolution context.
+ * @returns {{ directoryPath: string, focusPath: string | null } | null}
+ */
+export function resolveVaultActionNavigationTarget(actionContext, options) {
+    if (!actionContext || typeof actionContext !== "object" || Array.isArray(actionContext)) {
+        return null;
+    }
+    const record = /** @type {Record<string, any>} */ (actionContext);
+    const kind = typeof record.kind === "string" ? record.kind.trim() : "";
+    const data = record.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return null;
+    }
+    /** @type {string | null} */
+    let relativeDir = null;
+    /** @type {string | null} */
+    let relativeFocusPath = null;
+    if (kind === "vault-folder") {
+        const rawFolderPath = Object.hasOwn(data, "folderPath") ? data.folderPath : null;
+        if (typeof rawFolderPath !== "string") {
+            return null;
+        }
+        if (rawFolderPath === "") {
+            relativeDir = "";
+        } else if (isSafeVaultRelativePath(rawFolderPath)) {
+            relativeDir = rawFolderPath;
+        } else {
+            return null;
+        }
+    } else if (kind === "vault-file" || kind === "nom-entity") {
+        const rawRelativePath = Object.hasOwn(data, "relativePath") ? data.relativePath : null;
+        if (typeof rawRelativePath !== "string" || !isSafeVaultRelativePath(rawRelativePath)) {
+            return null;
+        }
+        relativeDir = getParentPath(rawRelativePath, "vault") ?? "";
+        relativeFocusPath = rawRelativePath;
+    } else {
+        return null;
+    }
+    const mode = options?.mode === "system" ? "system" : "vault";
+    if (mode === "vault") {
+        return { directoryPath: relativeDir, focusPath: relativeFocusPath };
+    }
+    const activeVaultPath = options?.activeVaultPath ?? null;
+    const separator = options?.pathSeparator === "\\" ? "\\" : "/";
+    const directoryPath = resolveSystemPathFromVaultRelativePath(relativeDir, activeVaultPath, separator);
+    if (directoryPath === null) {
+        return null;
+    }
+    if (relativeFocusPath === null) {
+        return { directoryPath, focusPath: null };
+    }
+    const focusPath = resolveSystemPathFromVaultRelativePath(relativeFocusPath, activeVaultPath, separator);
+    if (focusPath === null) {
+        return null;
+    }
+    return { directoryPath, focusPath };
+}
+
+/**
+ * Executes one registered contextual `STRAT-PLUGIN-023` action against the active Files window.
+ * @param {string} actionId Short action identifier.
+ * @param {unknown} actionContext Permission-filtered context payload from the host Action Registry.
+ * @param {{
+ *   actionEpochState: { value: number },
+ *   controller: import("./file_browser_controller.js").FileExplorerController,
+ *   shell: ShellPluginApi,
+ *   signal: AbortSignal,
+ *   state: import("./file_browser_state.js").ExplorerRuntimeState,
+ * }} deps Execution dependencies.
+ * @returns {Promise<void>}
+ */
+async function executeContextualExplorerAction(actionId, actionContext, deps) {
+    const { actionEpochState, controller, shell, signal, state } = deps;
+    if (signal.aborted || !state.windowMounted || actionId !== "open-in-files") {
+        return;
+    }
+    const callEpoch = ++actionEpochState.value;
+    const startHistoryEpoch = state.historyEpoch;
+    const readVaultEpoch = () => {
+        if (typeof shell?.getVaultEpoch !== "function") {
+            return null;
+        }
+        const value = shell.getVaultEpoch();
+        return typeof value === "number" && Number.isFinite(value) ? value : null;
+    };
+    const startVaultEpoch = readVaultEpoch();
+    let activeVaultPath = state.activeVaultPath;
+    if (
+        state.capabilities.mode === "system" &&
+        (typeof activeVaultPath !== "string" || activeVaultPath.length === 0) &&
+        typeof shell?.getVaultSnapshot === "function"
+    ) {
+        const snapshot = await Promise.resolve(shell.getVaultSnapshot()).catch(() => null);
+        if (
+            signal.aborted ||
+            !state.windowMounted ||
+            actionEpochState.value !== callEpoch ||
+            state.historyEpoch !== startHistoryEpoch ||
+            readVaultEpoch() !== startVaultEpoch
+        ) {
+            return;
+        }
+        if (typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0) {
+            activeVaultPath = snapshot.vaultPath;
+            state.activeVaultPath = snapshot.vaultPath;
+        }
+    }
+    const target = resolveVaultActionNavigationTarget(actionContext, {
+        activeVaultPath,
+        mode: state.capabilities.mode,
+        pathSeparator: state.capabilities.pathSeparator,
+    });
+    if (target === null || signal.aborted || !state.windowMounted || actionEpochState.value !== callEpoch) {
+        return;
+    }
+    await controller.actions.openVaultContextTarget?.(target);
 }
 
 /**
