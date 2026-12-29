@@ -108,6 +108,7 @@ function createMenuActionRecorder() {
             pasteIntoFolder: record("pasteIntoFolder"),
             previewEntry: record("previewEntry"),
             refreshPane: record("refreshPane"),
+            renameEntries: record("renameEntries"),
             renameEntry: record("renameEntry"),
             renamePlace: record("renamePlace"),
             restoreTrashEntries: record("restoreTrashEntries"),
@@ -449,7 +450,8 @@ test("buildEntryContextMenu gates mixed file+folder selection, Copy, Delete, Pas
         mode: "vault",
     });
 
-    // Mixed file + folder selection right-clicked on the file in Vault mode must disable folder-blocked operations.
+    // Mixed file + folder selection right-clicked on the file in Vault mode must disable folder-blocked operations,
+    // while enabling Rename... to invoke multi-entry batch rename.
     const mixedMenu = buildEntryContextMenu(fileEntry, {
         actions,
         canPaste: false,
@@ -461,7 +463,11 @@ test("buildEntryContextMenu gates mixed file+folder selection, Copy, Delete, Pas
         paneId: "left",
         selectedEntries: [fileEntry, folderEntry],
     });
-    assert.equal(findMenuItem(mixedMenu, "Rename...")?.disabled, true);
+    const mixedRenameItem = findMenuItem(mixedMenu, "Rename...");
+    assert.equal(mixedRenameItem?.disabled, false);
+    mixedRenameItem?.onSelect();
+    assert.equal(calls.at(-1)?.name, "renameEntries");
+    assert.equal(calls.at(-1)?.args[0]?.length, 2);
     assert.equal(findMenuItem(mixedMenu, "Duplicate"), null, "standalone Duplicate must be removed");
     assert.equal(findMenuItem(mixedMenu, "Copy")?.disabled, true);
     assert.equal(findMenuItem(mixedMenu, "Cut")?.disabled, true);
@@ -3430,5 +3436,77 @@ test("deduplicateValidSystemPaths rejects tilde shorthands and Quick Preview pre
     harness.ops.previewEntry(fileEntry);
     await new Promise((resolve) => setTimeout(resolve, 0));
     harness.overlays.closeAll();
+});
+
+test("createFileOperations renameEntries executes batch rename with Undo/Redo, single-entry delegation, cap, and epoch guard", async () => {
+    const renameCalls = [];
+    const disk = new Map([
+        ["/home/stefan/alpha.txt", makeEntry({ name: "alpha.txt", path: "/home/stefan/alpha.txt" })],
+        ["/home/stefan/beta.txt", makeEntry({ name: "beta.txt", path: "/home/stefan/beta.txt" })],
+    ]);
+    const harness = createOpsHarness({
+        adapter: {
+            async listDirectory() {
+                return { entries: [...disk.values()], parentPath: "/home", path: "/home/stefan", truncated: false };
+            },
+            async renameEntry(entry, newName) {
+                renameCalls.push({ from: entry.path, toName: newName });
+                const stored = disk.get(entry.path);
+                assert.ok(stored, `expected ${entry.path} on disk`);
+                const nextPath = `/home/stefan/${newName}`;
+                assert.equal(disk.has(nextPath), false, `unexpected collision at ${nextPath}`);
+                disk.delete(entry.path);
+                const updated = { ...stored, name: newName, path: nextPath };
+                disk.set(nextPath, updated);
+                return updated;
+            },
+        },
+        capabilities: { canWrite: true, mode: "system" },
+        initialPath: "/home/stefan",
+    });
+
+    const entries = [...disk.values()];
+    const batchPromise = harness.ops.renameEntries(entries);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const submitBtn = harness.documentObject.body.querySelector("[data-sf-batch-submit]");
+    assert.ok(submitBtn !== null, "renameEntries must open batch rename modal");
+    assert.equal(submitBtn.disabled, false);
+    submitBtn.click();
+
+    const changedCount = await batchPromise;
+    assert.equal(changedCount, 2);
+    assert.deepEqual([...disk.keys()].sort(), ["/home/stefan/alpha-01.txt", "/home/stefan/beta-02.txt"]);
+    assert.equal(harness.state.pane.pendingFocusPath, "/home/stefan/alpha-01.txt");
+    assert.equal(harness.statuses.at(-1)?.message, "Renamed 2 items.");
+    assert.equal(typeof harness.statuses.at(-1)?.undoHandler, "function");
+
+    // Undo and Redo replay the entire batch atomically.
+    await harness.ops.runUndo();
+    assert.deepEqual([...disk.keys()].sort(), ["/home/stefan/alpha.txt", "/home/stefan/beta.txt"]);
+    await harness.ops.runRedo();
+    assert.deepEqual([...disk.keys()].sort(), ["/home/stefan/alpha-01.txt", "/home/stefan/beta-02.txt"]);
+
+    // Exceeding MAX_BATCH_RENAME_ENTRIES fails closed with error status.
+    const tooMany = Array.from({ length: 2001 }, (_, idx) =>
+        makeEntry({ name: `f${idx}.txt`, path: `/home/stefan/f${idx}.txt` })
+    );
+    const overLimit = await harness.ops.renameEntries(tooMany);
+    assert.equal(overLimit, 0);
+    assert.equal(harness.statuses.at(-1)?.tone, "error");
+    assert.match(harness.statuses.at(-1)?.message ?? "", /2000/);
+
+    // Vault/history epoch switch while modal is open must discard submit cleanly.
+    const callsBeforeEpoch = renameCalls.length;
+    const stalePromise = harness.ops.renameEntries([...disk.values()]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    harness.state.historyEpoch += 1;
+    const staleSubmit = harness.documentObject.body.querySelector("[data-sf-batch-submit]");
+    assert.ok(staleSubmit !== null);
+    staleSubmit.click();
+    assert.equal(await stalePromise, 0);
+    assert.equal(renameCalls.length, callsBeforeEpoch);
+    harness.overlays.dispose();
+    harness.lifecycleController.abort();
 });
 

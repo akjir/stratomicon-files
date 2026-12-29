@@ -7,8 +7,15 @@
  */
 
 import {
+    createBatchRenameUndoAction,
+    executeBatchRenameSteps,
+    MAX_BATCH_RENAME_ENTRIES,
+    resolveCommonParentDir,
+} from "./file_browser_batch_rename.js";
+import { openBatchRenameModal } from "./file_browser_batch_rename_modal.js";
+import {
     createExplorerLocation, formatPluginError, getExplorerViewState, getLocationPath, getParentPath,
-    isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, PLUGIN_ID,
+    isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, normalizePathCompareKey, PLUGIN_ID,
 } from "./file_browser_model.js";
 import {
     appendSelfTargetWarning, buildDirectSiblingNameSet, collectCopyPaths, copyPathText,
@@ -66,8 +73,8 @@ export function createFileOperations(deps) {
 
     /** @type {FileOperationsRuntime} */
     const runtime = {
-        adapter, clearSelection, history, lifecycleSignal, notifyStatus, overlays,
-        refreshAllPanes: refreshAndBroadcast, state,
+        adapter, batchRenameInProgress: false, clearSelection, documentObject, history, lifecycleSignal, notifyStatus,
+        overlays, refreshAllPanes: refreshAndBroadcast, state,
     };
 
     const executeTransfer = async (entries, targetDir, mode, options = {}) => {
@@ -243,6 +250,7 @@ export function createFileOperations(deps) {
             });
         },
         previewEntry,
+        renameEntries: (entries) => runRenameEntries(runtime, entries),
         renameEntry: (entry) => runRenameEntry(runtime, entry),
         runRedo: history.runRedo,
         runUndo: history.runUndo,
@@ -549,6 +557,93 @@ async function runPromptAndCreateEntry(runtime, kind) {
 }
 
 /**
+ * Opens the batch rename modal for multiple selected entries, executes conflict-free steps on top of
+ * `adapter.renameEntry`, rolls back on mid-batch error, and records an atomic Undo/Redo entry.
+ * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
+ * @returns {Promise<number>}
+ */
+async function runRenameEntries(runtime, entries) {
+    const { adapter, documentObject, history, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const expectedEpoch = state.historyEpoch;
+    if (!state.capabilities.canWrite || runtime.batchRenameInProgress || !Array.isArray(entries)) {
+        return 0;
+    }
+    const seenPaths = new Set();
+    const cleanEntries = [];
+    for (const entry of entries) {
+        if (!entry || entry.trashId !== null || typeof entry.path !== "string") {
+            continue;
+        }
+        const key = normalizePathCompareKey(entry.path, state.capabilities.mode);
+        if (!seenPaths.has(key)) {
+            seenPaths.add(key);
+            cleanEntries.push(entry);
+        }
+    }
+    if (cleanEntries.length === 0) {
+        return 0;
+    }
+    if (cleanEntries.length === 1) {
+        const renamed = await runRenameEntry(runtime, cleanEntries[0]);
+        return renamed ? 1 : 0;
+    }
+    if (cleanEntries.length > MAX_BATCH_RENAME_ENTRIES) {
+        notifyStatus(`Cannot batch rename more than ${MAX_BATCH_RENAME_ENTRIES} items at once.`, "error");
+        return 0;
+    }
+
+    const plan = await openBatchRenameModal({
+        adapter,
+        documentObject,
+        entries: cleanEntries,
+        lifecycleSignal,
+        overlays,
+        state,
+    });
+    if (!plan || !plan.canExecute || plan.steps.length === 0 || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+        return 0;
+    }
+
+    const shouldContinue = () => !isOperationStale(lifecycleSignal, state, expectedEpoch);
+    const commonParent = resolveCommonParentDir(plan.items, state.capabilities.mode);
+    runtime.batchRenameInProgress = true;
+    try {
+        const result = await executeBatchRenameSteps(adapter, plan.steps, { shouldContinue });
+        if (result.aborted || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+            return 0;
+        }
+        if (!result.ok) {
+            const detail = formatPluginError(result.error);
+            const message =
+                result.rollbackFailedCount > 0
+                    ? `Batch rename failed (${detail}); rolled back ${result.rolledBackCount} of ${result.completedSteps.length} steps.`
+                    : `Batch rename failed and was rolled back: ${detail}`;
+            notifyStatus(message, "error");
+            await refreshAllPanes(commonParent);
+            return 0;
+        }
+        const undoAction = createBatchRenameUndoAction(
+            adapter,
+            result.completedSteps,
+            plan.changedCount,
+            shouldContinue
+        );
+        history.pushUndoAction(undoAction);
+        const firstChanged = plan.items.find((item) => item.status === "changed");
+        if (firstChanged) {
+            state.pane.pendingFocusPath = firstChanged.newPath;
+        }
+        const countLabel = plan.changedCount === 1 ? "1 item" : `${plan.changedCount} items`;
+        notifyStatus(`Renamed ${countLabel}.`, "success", history.createToastUndoHandler(undoAction));
+        await refreshAllPanes(commonParent);
+        return plan.changedCount;
+    } finally {
+        runtime.batchRenameInProgress = false;
+    }
+}
+
+/**
  * Prompts for a new entry name, renames via the adapter, and pushes an undoable rename record.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
  * @param {import("./fs_adapter.js").ExplorerEntry | null} entry Target entry.
@@ -664,7 +759,9 @@ function validateTransferCapability(capabilities, mode) {
 /**
  * @typedef {{
  *   adapter: import("./fs_adapter.js").ExplorerFsAdapter,
+ *   batchRenameInProgress: boolean,
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
+ *   documentObject: Document,
  *   history: ReturnType<typeof createUndoHistoryController>,
  *   lifecycleSignal: AbortSignal,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
@@ -704,6 +801,7 @@ function validateTransferCapability(capabilities, mode) {
  *   openEntryExternally: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<void>,
  *   paste: (explicitTargetDir?: string | null) => Promise<void>,
  *   previewEntry: (entry: import("./fs_adapter.js").ExplorerEntry | null) => void,
+ *   renameEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<number>,
  *   renameEntry: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<string | null>,
  *   runRedo: () => Promise<void>,
  *   runUndo: () => Promise<void>,

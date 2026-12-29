@@ -2022,6 +2022,27 @@ function createDesktopFsMock(options = {}) {
             async openTerminal(dirPath) {
                 openedTerminals.push(dirPath);
             },
+            async renameEntry(entryPath, newName) {
+                const slashIndex = entryPath.lastIndexOf("/");
+                const parentDir = slashIndex <= 0 ? "/" : entryPath.slice(0, slashIndex);
+                const list = directories.get(parentDir) ?? [];
+                const targetIndex = list.findIndex((item) => item.path === entryPath);
+                if (targetIndex < 0) {
+                    throw new Error(`Missing source: ${entryPath}`);
+                }
+                const nextPath = parentDir === "/" ? `/${newName}` : `${parentDir}/${newName}`;
+                if (nextPath !== entryPath && list.some((item) => item.path === nextPath)) {
+                    throw new Error(`Conflict: ${nextPath}`);
+                }
+                const current = list[targetIndex];
+                const updated = createShellEntry(parentDir, newName, {
+                    isDir: current.isDir,
+                    sizeBytes: current.sizeBytes,
+                });
+                list[targetIndex] = updated;
+                directories.set(parentDir, list);
+                return updated;
+            },
             async searchDirectory() {
                 return [...searchResults];
             },
@@ -3310,6 +3331,78 @@ test("navigation clears pending refreshTimerId, spawn supports launchParams.init
     await flushMicrotasks();
     assert.equal(forwardedCommands.length, 1, "command dispatch must verify focused sibling via shell.getOpenWindows()");
     assert.equal(forwardedCommands[0]?.targetWindowId, "win-2");
+
+    handle.dispose();
+});
+
+test("multi-select F2 and Rename... context menu run batch rename modal with Ctrl+Z Undo and Ctrl+Shift+Z Redo", async () => {
+    const directories = new Map([
+        [
+            "/home/stefan",
+            [
+                createShellEntry("/home/stefan", "alpha.txt", { sizeBytes: 100 }),
+                createShellEntry("/home/stefan", "beta.txt", { sizeBytes: 200 }),
+                createShellEntry("/home/stefan", "gamma.txt", { sizeBytes: 300 }),
+            ],
+        ],
+    ]);
+    const mock = createDesktopFsMock({ directories });
+    const harness = createMockPluginContext({ systemFs: mock.systemFs });
+    const handle = await activate(harness.context);
+    harness.mountWindow();
+    await flushMicrotasks();
+
+    const pane = getPane(harness);
+    const alphaRow = pane.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    const betaRow = pane.querySelector('[data-sf-entry-path="/home/stefan/beta.txt"]');
+    assert.ok(alphaRow !== null && betaRow !== null);
+
+    // Select two entries via click + Ctrl+click.
+    alphaRow.click();
+    betaRow.dispatchEvent({ ctrlKey: true, type: "click" });
+
+    // Right-click selection -> Rename... must be enabled.
+    betaRow.dispatchEvent({ clientX: 40, clientY: 60, type: "contextmenu" });
+    await flushMicrotasks();
+    const renameMenuItem = findContextMenuButton(harness, "Rename...");
+    assert.ok(renameMenuItem !== null, "Rename... must appear in multi-select context menu");
+    assert.equal(renameMenuItem.disabled, false, "Rename... must be enabled when multiple items are selected");
+    // Dismiss context menu via Escape.
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+
+    // Press F2 -> opens batch rename modal.
+    harness.context.documentObject.dispatchEvent({ key: "F2", type: "keydown" });
+    await flushMicrotasks();
+    const patternInput = harness.context.documentObject.body.querySelector("[data-sf-batch-pattern]");
+    const submitBtn = harness.context.documentObject.body.querySelector("[data-sf-batch-submit]");
+    assert.ok(patternInput !== null && submitBtn !== null, "F2 with 2 selected items must open batch rename modal");
+
+    // While batch rename modal is open, pane shortcuts like Delete must remain suspended.
+    harness.context.documentObject.dispatchEvent({ key: "Delete", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]') !== null, true);
+
+    patternInput.value = "note-{n}";
+    patternInput.dispatchEvent({ type: "input" });
+    submitBtn.click();
+    await flushMicrotasks();
+
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/note-01.txt"]') !== null, true);
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/note-02.txt"]') !== null, true);
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/gamma.txt"]') !== null, true);
+    assert.equal(getStatusUndoButton(harness) !== null, true, "status bar must expose Undo button after batch rename");
+
+    // Ctrl+Z undoes the batch rename atomically.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "z", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]') !== null, true);
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/beta.txt"]') !== null, true);
+
+    // Ctrl+Shift+Z redoes the batch rename atomically.
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "Z", shiftKey: true, type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/note-01.txt"]') !== null, true);
+    assert.equal(getPane(harness).querySelector('[data-sf-entry-path="/home/stefan/note-02.txt"]') !== null, true);
 
     handle.dispose();
 });

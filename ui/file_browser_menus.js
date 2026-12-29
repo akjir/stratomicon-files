@@ -256,12 +256,7 @@ function buildArchiveAndRevealItems(entry, options) {
  * @returns {ContextMenuItem}
  */
 function buildCopyPathItem(entry, selectedEntries, actions) {
-    const includesEntry =
-        selectedEntries.length > 1 &&
-        selectedEntries.some(
-            (item) => item === entry || (typeof item?.path === "string" && item.path === entry.path)
-        );
-    const copyTargets = includesEntry ? selectedEntries : [entry];
+    const copyTargets = resolveMultiActionTargets(entry, selectedEntries);
     return {
         label: copyTargets.length > 1 ? "Copy paths" : "Copy path",
         onSelect: () => actions.copyPath(copyTargets.length > 1 ? copyTargets : entry),
@@ -308,13 +303,15 @@ function buildDeleteMenuItem(selectedEntries, capabilities, actions) {
  */
 function buildEditClipboardItems(entry, options, flags) {
     const { actions, canPaste, capabilities, clipboard, selectedEntries } = options;
+    const renameTargets = resolveMultiActionTargets(entry, selectedEntries);
+    const isMultiRename = renameTargets.length > 1;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         { type: "separator" },
         {
-            disabled: !capabilities.canWrite || selectedEntries.length > 1,
+            disabled: !capabilities.canWrite || (isMultiRename && typeof actions.renameEntries !== "function"),
             label: "Rename...",
-            onSelect: () => actions.renameEntry(entry),
+            onSelect: () => (isMultiRename ? actions.renameEntries?.(renameTargets) : actions.renameEntry(entry)),
             shortcut: "F2",
         },
         {
@@ -585,6 +582,22 @@ function freezeShortcutSection(section) {
 }
 
 /**
+ * Resolves the effective target list for multi-entry menu actions (`Rename...`, `Copy paths`),
+ * using `selectedEntries` when it contains more than one entry including `entry`, otherwise `[entry]`.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Right-clicked entry.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} selectedEntries Active selection.
+ * @returns {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>}
+ */
+function resolveMultiActionTargets(entry, selectedEntries) {
+    const includesEntry =
+        selectedEntries.length > 1 &&
+        selectedEntries.some(
+            (item) => item === entry || (typeof item?.path === "string" && item.path === entry.path)
+        );
+    return includesEntry ? selectedEntries : [entry];
+}
+
+/**
  * Resolves the path mode (`"system"` or `"vault"`) used to detect root paths in sidebar place menus.
  * @param {string} placePath Sidebar place path.
  * @param {import("./fs_adapter.js").ExplorerCapabilities | undefined} capabilities Optional capabilities.
@@ -660,6 +673,7 @@ function supportsFolderCopy(capabilities) {
  *   pasteIntoFolder: (targetDir: string) => void,
  *   previewEntry: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   refreshPane: () => void,
+ *   renameEntries?: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,
  *   renameEntry: (entry: import("./fs_adapter.js").ExplorerEntry) => void,
  *   renamePlace: (place: SystemPlaceEntry) => void,
  *   restoreTrashEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => void,

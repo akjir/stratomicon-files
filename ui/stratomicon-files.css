@@ -1303,6 +1303,160 @@
     white-space: nowrap;
 }
 
+/* Batch multi-file rename modal */
+.sf-batch-rename-dialog {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.sf-batch-rename-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sf-batch-rename-section[hidden],
+.sf-batch-rename-grid-3[hidden],
+.sf-batch-rename-banner-host[hidden],
+.sf-batch-rename-preview-more[hidden] {
+    display: none;
+}
+
+.sf-batch-rename-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    align-items: end;
+}
+
+.sf-batch-rename-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    align-items: end;
+}
+
+.sf-batch-rename-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.sf-batch-rename-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+}
+
+.sf-batch-rename-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.sf-batch-rename-chip {
+    font-family: var(--font-mono);
+}
+
+.sf-batch-rename-toggles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding-top: 2px;
+}
+
+.sf-batch-rename-toggle-align {
+    display: flex;
+    align-items: center;
+    min-height: 34px;
+}
+
+.sf-batch-rename-summary {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.sf-batch-rename-preview-list {
+    display: flex;
+    flex-direction: column;
+    max-height: 260px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+}
+
+.sf-batch-rename-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 4px 8px;
+    align-items: center;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-subtle, var(--border));
+    font-family: var(--font-mono);
+    font-size: 12px;
+}
+
+.sf-batch-rename-row:last-child {
+    border-bottom: 0;
+}
+
+.sf-batch-rename-row[data-sf-batch-status="unchanged"] {
+    color: var(--text-muted);
+}
+
+.sf-batch-rename-row[data-sf-batch-status="error"] {
+    background: var(--danger-soft);
+}
+
+.sf-batch-rename-old,
+.sf-batch-rename-new {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sf-batch-rename-old {
+    color: var(--text-muted);
+}
+
+.sf-batch-rename-arrow {
+    color: var(--text-muted);
+    user-select: none;
+}
+
+.sf-batch-rename-new {
+    color: var(--text);
+    font-weight: 500;
+}
+
+.sf-batch-rename-row[data-sf-batch-status="changed"] .sf-batch-rename-new {
+    color: var(--accent);
+}
+
+.sf-batch-rename-row[data-sf-batch-status="error"] .sf-batch-rename-new {
+    color: var(--danger);
+}
+
+.sf-batch-rename-row-error {
+    grid-column: 1 / -1;
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    color: var(--danger);
+}
+
+.sf-batch-rename-preview-more {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    text-align: right;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .sf-crumb,
     .sf-address-input,

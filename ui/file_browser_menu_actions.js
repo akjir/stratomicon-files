@@ -47,6 +47,7 @@ export function buildMenuActionHandlers(deps) {
             }
         },
         emptyTrash: () => void fileOps.emptyTrash(),
+        renameEntries: (entries) => void fileOps.renameEntries(entries),
         renameEntry: (entry) => void fileOps.renameEntry(entry),
         restoreTrashEntries: (entries) => {
             restoreSelectedTrashEntries({ adapter, entries, lifecycleSignal, notifyStatus, refreshAllPanes, state });

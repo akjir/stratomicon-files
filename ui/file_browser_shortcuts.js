@@ -316,6 +316,8 @@ function buildExplorerShortcutBindings(context) {
                 const items = selected();
                 if (items.length === 1) {
                     actions.menuActions.renameEntry(items[0]);
+                } else if (items.length > 1) {
+                    actions.menuActions.renameEntries(items);
                 }
             },
             combo: "F2",
