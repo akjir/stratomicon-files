@@ -21,7 +21,7 @@ Audit **every target file in an isolated context window**:
    - **Wave 2 (Models, State & Dialogs, Layers 3-4):** `ui/` DAG Layers 3-4 (model, menus, thumbnail/preview policy & cache, state, session, links, jobs, modals, icons, Vault ops).
    - **Wave 3 (Services, Views & Codecs, Layers 5-6):** `ui/` DAG Layers 5-6 (chrome view, fallback context menu, thumbnails, transfer, workspace state, Vault adapter, inspector preview, menu actions, pane items, shell events, transfer/System-FS codecs).
    - **Wave 4 (Adapters, Clipboard, Views & Actions, Layers 7-9):** `ui/` DAG Layers 7-9 (clipboard, inspector/pane views, Vault bridge, System-FS adapter, ops/ops helpers, actions, loader, settings surface, shortcuts, transfer hit-test).
-   - **Wave 5 (Orchestrators, Entrypoint & CSS, Layers 10-12):** `ui/` DAG Layers 10-12 (`ui/file_browser_controller.js`, `ui/file_browser_interactions.js`, `ui/file_browser_transfer_drag.js`, `ui/file_browser_shell_surfaces.js`, `ui/stratomicon-files.js`) and `ui/stratomicon-files.css`.
+   - **Wave 5 (Orchestrators, Entrypoint & CSS, Layers 10-12):** `ui/` DAG Layers 10-12 (`ui/shell/file_browser_controller.js`, `ui/shell/file_browser_interactions.js`, `ui/shell/file_browser_transfer_drag.js`, `ui/shell/file_browser_shell_surfaces.js`, `ui/stratomicon-files.js`) and `ui/stratomicon-files.css`.
    - **Wave 6 (Tooling & Build Scripts):** `scripts/**`.
 
 ## 2. Five-Pillar Audit (Subagent Rules)

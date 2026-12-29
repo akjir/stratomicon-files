@@ -16,7 +16,7 @@ import {
     resetWindowNavigation,
     serializeWindowNavigation,
     setHistoryState,
-} from "../ui/file_browser_workspace.js";
+} from "../ui/domain/file_browser_workspace.js";
 
 function dirLoc(pathValue, title = pathValue || "Home") {
     return {

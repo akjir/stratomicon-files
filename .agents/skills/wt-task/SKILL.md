@@ -52,7 +52,7 @@ Invest deliberate rigor here rather than rushing through a single superficial ch
      cd "<worktree>" && timeout 60 python3 -B scripts/check-rules.py --audit-diff main...HEAD
      ```
    - Inspect every emitted cue and adversarially audit all changed hunks against `.agents/skills/javascript-standards/references/security-checklist.md`:
-     - Trust boundaries, `origin "external"` and least-privilege permissions (`clipboard:*`, `system_fs:*`, `os:launch`), fail-closed `permission_denied`, `ui/fs_adapter.js` host mediation, zero `fetch()`/`EventSource`/`__TAURI__`.
+     - Trust boundaries, `origin "external"` and least-privilege permissions (`clipboard:*`, `system_fs:*`, `os:launch`), fail-closed `permission_denied`, `ui/adapters/fs_adapter.js` host mediation, zero `fetch()`/`EventSource`/`__TAURI__`.
      - Path containment (`.`, `..`, `\0`, `%2F`, `%5C`, `\`, `:`, `.stratomicon/`, C0/DEL/C1/BiDi), symlink File handling skips, injection/XSS/prototype pollution/ReDoS, data-only `surfaceContext` across iframe boundaries, `.nomp` packaging bounds, secret/PII redaction, and Windows/Linux behavior.
 2. **Pass 5b (Adversarial Performance, Memory, and Disposal Lens):**
    - Audit all changed hunks against `.agents/skills/javascript-standards/references/performance-and-testing.md`:

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 
-import { createContextMenuController } from "../ui/file_browser_context_menu.js";
+import { createContextMenuController } from "../ui/views/file_browser_context_menu.js";
 import { MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 

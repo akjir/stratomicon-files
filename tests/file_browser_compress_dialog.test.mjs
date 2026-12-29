@@ -4,8 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MockDocument } from "./helpers/mock_dom.mjs";
-import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
+import { isSafeSingleSegment } from "../ui/domain/file_browser_path_security.js";
 import {
     ARCHIVE_FORMAT_OPTIONS,
     buildDefaultArchiveName,
@@ -18,8 +17,9 @@ import {
     replaceArchiveExtension,
     selectArchiveNameStem,
     validateCompressCandidate,
-} from "../ui/file_browser_compress_dialog.js";
-import { isSafeSingleSegment } from "../ui/file_browser_model.js";
+} from "../ui/views/file_browser_compress_dialog.js";
+import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 const { createOverlayService } = STRATOMICON_UI.overlays;
 

@@ -4,24 +4,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MockDocument } from "./helpers/mock_dom.mjs";
-import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
-import { normalizeFilePreview } from "../ui/file_browser_preview_cache.js";
 import {
     buildPreviewCacheKey,
     buildThumbnailCacheKey,
-    normalizeCacheBustToken,
-} from "../ui/file_browser_thumbnail_policy.js";
-import {
-    createExplorerThumbnailService,
     formatThumbnailErrorSummary,
     isPreviewInspectableEntry,
     isRetryableThumbnailError,
     isSafeThumbnailUrl,
     isThumbnailEligibleEntry,
+    normalizeCacheBustToken,
     normalizeCacheBustToken as reexportedNormalizeCacheBustToken,
     resolveThumbnailTarget,
-} from "../ui/file_browser_thumbnails.js";
+} from "../ui/domain/file_browser_thumbnail_policy.js";
+import { normalizeFilePreview } from "../ui/ops/file_browser_preview_cache.js";
+import { createExplorerThumbnailService } from "../ui/ops/file_browser_thumbnails.js";
+import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 function createEntry(overrides = {}) {
     const isDir = Boolean(overrides.isDir);

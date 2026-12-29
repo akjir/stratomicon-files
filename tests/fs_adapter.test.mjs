@@ -4,13 +4,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMockPluginContext } from "./helpers/mock_dom.mjs";
-import { createFsAdapter } from "../ui/fs_adapter.js";
+import { createFsAdapter } from "../ui/adapters/fs_adapter.js";
 import {
     normalizeSystemOpenSiblings,
     projectSystemOpenSiblingsToVault,
     resolveArchiveTargetPath,
-} from "../ui/fs_adapter_system_codec.js";
+} from "../ui/adapters/fs_adapter_system_codec.js";
+import { createMockPluginContext } from "./helpers/mock_dom.mjs";
 
 test("fs_adapter in Vault v1 fallback mode projects directories, counts items, and executes vault operations", async () => {
     const harness = createMockPluginContext({
@@ -1459,7 +1459,7 @@ test("fs_adapter Vault mode supports recursive folder copy via context.files.cop
 });
 
 test("fs_adapter_outcome_helpers normalizes conflict error codes and classifies batch outcomes", async () => {
-    const outcomeHelpers = await import("../ui/fs_adapter_outcome_helpers.js");
+    const outcomeHelpers = await import("../ui/adapters/fs_adapter_outcome_helpers.js");
     assert.equal(outcomeHelpers.normalizeTransferErrorCode("already_exists"), "system_fs_conflict");
     assert.equal(outcomeHelpers.normalizeTransferErrorCode("target_path_exists"), "system_fs_conflict");
     assert.equal(outcomeHelpers.normalizeTransferErrorCode("folder_already_exists"), "system_fs_conflict");

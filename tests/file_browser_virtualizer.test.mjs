@@ -5,8 +5,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 
-import { MockDocument } from "./helpers/mock_dom.mjs";
-import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import {
     computeGridColumnCount,
     computeGridVerticalDelta,
@@ -24,7 +22,9 @@ import {
     measureContainerDimensions,
     VIRTUALIZE_OVERSCAN_ROWS,
     VIRTUALIZE_THRESHOLD,
-} from "../ui/file_browser_virtualizer.js";
+} from "../ui/domain/file_browser_virtualizer.js";
+import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 function createMockScrollContainer({ clientHeight = 310, clientWidth = 600, rect = null, scrollTop = 0 } = {}) {
     const documentObject = new MockDocument();

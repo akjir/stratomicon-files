@@ -4,84 +4,94 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MockDocument } from "./helpers/mock_dom.mjs";
-import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
-import { createWindowNavigation } from "../ui/file_browser_workspace.js";
+import {
+    normalizeConfigOptions,
+    normalizeViewMode,
+    VALID_VIEW_MODES,
+} from "../ui/domain/file_browser_config.js";
+import {
+    OPTION_RESTORE_SESSION,
+    OPTION_SESSION_PATH,
+    OPTION_SORT_DIRECTION,
+} from "../ui/domain/file_browser_constants.js";
 import {
     boundOpenSiblingPaths,
-    buildBreadcrumbSegments,
     buildOpenFileOptions,
-    buildUniqueCopyName,
-    classifyFileCategory,
-    cloneExplorerViewState,
-    computeEntryDisplaySubpath,
-    computeSearchRelativePath,
     computeSelectionByteSummary,
-    createExplorerLocation,
-    createExplorerViewState,
-    defaultSortDirectionForField,
-    expandHomeShorthand,
-    extractBasename,
-    extractLocationTitle,
-    extractLowercaseExtension,
     formatDetailedTimestamp,
     formatEntryTimestamp,
     formatFileKindLabel,
     formatFileSize,
     formatFolderItemCount,
     formatPluginError,
+} from "../ui/domain/file_browser_formatters.js";
+import {
+    cloneExplorerViewState,
+    createExplorerLocation,
+    createExplorerViewState,
     getExplorerViewState,
-    getFocusPath,
-    getLocationPath,
-    getParentPath,
+    resolveWindowShellHeaderMeta,
+} from "../ui/domain/file_browser_model.js";
+import {
     isSafeSingleSegment,
     isSafeSystemPath,
     isSafeVaultRelativePath,
-    isSameOrDescendantPath,
     isStrictAbsoluteSystemPath,
     isTildeShorthand,
     isWithinScalarLimit,
-    joinDirectoryPath,
-    matchesSearchFilter,
     measureUtf8ByteLength,
-    normalizeConfigOptions,
     normalizeFileUriToLocalPath,
     normalizeLocalPathLinkTarget,
+    stripControlCharacters,
+} from "../ui/domain/file_browser_path_security.js";
+import * as pathSecurityModule from "../ui/domain/file_browser_path_security.js";
+import {
+    buildBreadcrumbSegments,
+    buildUniqueCopyName,
+    expandHomeShorthand,
+    extractBasename,
+    extractLocationTitle,
+    extractLowercaseExtension,
+    getLocationPath,
+    getParentPath,
+    isSameOrDescendantPath,
+    joinDirectoryPath,
     normalizePathCompareKey,
     normalizePathForCompare,
-    normalizeSortDirection,
-    normalizeSortField,
-    normalizeViewMode,
-    OPTION_RESTORE_SESSION,
-    OPTION_SESSION_PATH,
-    OPTION_SORT_DIRECTION,
-    parseSearchQuery,
     resolveImmediateChildPath,
     resolveSystemPathFromVaultRelativePath,
     resolveVaultDirRelativePathFromSystemPath,
     resolveVaultRelativePathFromSystemPath,
-    resolveWindowShellHeaderMeta,
-    setFocusPath,
+} from "../ui/domain/file_browser_paths.js";
+import * as pathsModule from "../ui/domain/file_browser_paths.js";
+import {
+    classifyFileCategory,
+    computeEntryDisplaySubpath,
+    computeSearchRelativePath,
+    defaultSortDirectionForField,
+    matchesSearchFilter,
+    normalizeSortDirection,
+    normalizeSortField,
+    parseSearchQuery,
     sortEntries,
     splitHighlightSegments,
-    stripControlCharacters,
     toggleSortDirection,
     VALID_SORT_DIRECTIONS,
     VALID_SORT_FIELDS,
-    VALID_VIEW_MODES,
-} from "../ui/file_browser_model.js";
-import * as pathSecurityModule from "../ui/file_browser_path_security.js";
-import * as pathsModule from "../ui/file_browser_paths.js";
-import * as sortModule from "../ui/file_browser_sort.js";
+} from "../ui/domain/file_browser_sort.js";
+import * as sortModule from "../ui/domain/file_browser_sort.js";
 import {
     createInitialExplorerState,
     findVisibleEntry,
     getSelectedEntries,
     getVisibleRowIds,
     indexVisibleRows,
-} from "../ui/file_browser_state.js";
-import { EMPTY_STRING_SET } from "../ui/file_browser_ui_helpers.js";
-import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "../ui/file_icons.js";
+} from "../ui/domain/file_browser_state.js";
+import { EMPTY_STRING_SET } from "../ui/domain/file_browser_ui_helpers.js";
+import { createWindowNavigation, getFocusPath, setFocusPath } from "../ui/domain/file_browser_workspace.js";
+import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "../ui/views/file_icons.js";
+import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 test("path validators block traversal, control/BiDi characters, encoded slashes, and .stratomicon", () => {
     assert.equal(isSafeVaultRelativePath("docs/specs/contract.md"), true);
@@ -1516,17 +1526,18 @@ test("resolveWindowShellHeaderMeta derives current folder title and disambiguati
 });
 
 test("path security split, surrogate-safe control stripping, vault segment byte limit, copy overflow sanitization, immutable EMPTY_STRING_SET, and dead icon cleanup", () => {
-    // Layer-0 path security module exports and re-export identity across paths and model modules.
+    // Layer-0 path security module exports directly without pass-through barrels.
     assert.equal(pathSecurityModule.MAX_SEGMENT_BYTES, 255);
     assert.equal(typeof pathSecurityModule.exceedsUtf8ByteLimit, "function");
     assert.equal(pathSecurityModule.exceedsUtf8ByteLimit("a".repeat(255), 255), false);
     assert.equal(pathSecurityModule.exceedsUtf8ByteLimit("a".repeat(256), 255), true);
-    assert.equal(pathsModule.isSafeSystemPath, pathSecurityModule.isSafeSystemPath);
-    assert.equal(pathsModule.isSafeVaultRelativePath, pathSecurityModule.isSafeVaultRelativePath);
-    assert.equal(pathsModule.isSafeSingleSegment, pathSecurityModule.isSafeSingleSegment);
-    assert.equal(pathsModule.isStrictAbsoluteSystemPath, pathSecurityModule.isStrictAbsoluteSystemPath);
-    assert.equal(pathsModule.isTildeShorthand, pathSecurityModule.isTildeShorthand);
-    assert.equal(pathsModule.stripControlCharacters, pathSecurityModule.stripControlCharacters);
+    assert.equal(typeof pathSecurityModule.isSafeSystemPath, "function");
+    assert.equal(typeof pathSecurityModule.isSafeVaultRelativePath, "function");
+    assert.equal(typeof pathSecurityModule.isSafeSingleSegment, "function");
+    assert.equal(typeof pathSecurityModule.isStrictAbsoluteSystemPath, "function");
+    assert.equal(typeof pathSecurityModule.isTildeShorthand, "function");
+    assert.equal(typeof pathSecurityModule.stripControlCharacters, "function");
+    assert.equal(typeof pathSecurityModule.stripTrailingSystemSeparators, "function");
     assert.equal(isStrictAbsoluteSystemPath, pathSecurityModule.isStrictAbsoluteSystemPath);
     assert.equal(isTildeShorthand, pathSecurityModule.isTildeShorthand);
     assert.equal(typeof pathsModule.stripTrailingSeparatorsPreservingRoot, "function");
@@ -1622,9 +1633,9 @@ test("normalizeFileUriToLocalPath and normalizeLocalPathLinkTarget decode safe l
         "path security must export normalizeFileUriToLocalPath"
     );
     assert.equal(
-        typeof pathsModule.normalizeLocalPathLinkTarget,
+        typeof pathSecurityModule.normalizeLocalPathLinkTarget,
         "function",
-        "paths module must re-export normalizeLocalPathLinkTarget"
+        "path security module must export normalizeLocalPathLinkTarget"
     );
 
     // Valid file:/// URIs (POSIX, Windows drive, percent-encoded spaces and UTF-8).

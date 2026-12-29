@@ -4,19 +4,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { PLUGIN_ID, resolveClipboardCapabilities } from "../ui/domain/file_browser_constants.js";
+import { createExplorerLocation } from "../ui/domain/file_browser_model.js";
+import { createInitialExplorerState } from "../ui/domain/file_browser_state.js";
 import {
     buildClipboardWriteSpec,
     canPasteFromClipboardInfo,
+    resolveClipboardPayloadEntries,
+} from "../ui/domain/file_browser_transfer_codec.js";
+import {
     CLIPBOARD_TYPE_NOM_ENTITIES,
     CLIPBOARD_TYPE_SYSTEM_FS,
     CLIPBOARD_TYPE_TEXT,
     CLIPBOARD_TYPE_VAULT_FILES,
     createExplorerClipboardController,
-    resolveClipboardCapabilities,
-    resolveClipboardPayloadEntries,
-} from "../ui/file_browser_clipboard.js";
-import { createExplorerLocation, PLUGIN_ID } from "../ui/file_browser_model.js";
-import { createInitialExplorerState } from "../ui/file_browser_state.js";
+} from "../ui/ops/file_browser_clipboard.js";
 import { createMockPluginContext } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 

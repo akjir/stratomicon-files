@@ -4,20 +4,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MockDocument } from "./helpers/mock_dom.mjs";
-import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
-import { buildLeftPanelDom } from "../ui/file_browser_chrome_view.js";
-import { createExplorerLocation } from "../ui/file_browser_model.js";
-import { buildPaneDom } from "../ui/file_browser_pane_view.js";
-import { createInitialExplorerState } from "../ui/file_browser_state.js";
+import { createExplorerLocation } from "../ui/domain/file_browser_model.js";
+import { createInitialExplorerState } from "../ui/domain/file_browser_state.js";
+import { resolveIncomingTransferTarget } from "../ui/domain/file_browser_transfer_hit_test.js";
+import { navigateLocation } from "../ui/domain/file_browser_workspace.js";
 import {
     buildEntryDragSpec,
     createExplorerTransferDragController,
-    resolveIncomingTransferTarget,
     TRANSFER_TYPE_SYSTEM_FS,
     TRANSFER_TYPE_VAULT_FILES,
-} from "../ui/file_browser_transfer_drag.js";
-import { navigateLocation } from "../ui/file_browser_workspace.js";
+} from "../ui/shell/file_browser_transfer_drag.js";
+import { buildLeftPanelDom } from "../ui/views/file_browser_chrome_view.js";
+import { buildPaneDom } from "../ui/views/file_browser_pane_view.js";
+import { MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 function makeEntry(overrides = {}) {
     const isDir = Boolean(overrides.isDir);

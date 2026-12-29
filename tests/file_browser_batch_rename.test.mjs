@@ -4,19 +4,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMockPluginContext, MockDocument } from "./helpers/mock_dom.mjs";
-import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
+import { MAX_BATCH_RENAME_ENTRIES } from "../ui/domain/file_browser_constants.js";
+import { createInitialExplorerState } from "../ui/domain/file_browser_state.js";
 import {
-    BATCH_RENAME_MODES,
     computeBatchRenamePlan,
     createBatchRenameUndoAction,
-    createDefaultBatchRenameSpec,
     executeBatchRenameSteps,
-    MAX_BATCH_RENAME_ENTRIES,
+} from "../ui/ops/file_browser_batch_rename.js";
+import {
+    BATCH_RENAME_MODES,
+    createDefaultBatchRenameSpec,
     MAX_SPEC_TEXT_CHARS,
-} from "../ui/file_browser_batch_rename.js";
-import { openBatchRenameModal } from "../ui/file_browser_batch_rename_modal.js";
-import { createInitialExplorerState } from "../ui/file_browser_state.js";
+} from "../ui/ops/file_browser_batch_rename_plan.js";
+import { openBatchRenameModal } from "../ui/views/file_browser_batch_rename_modal.js";
+import { createMockPluginContext, MockDocument } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 function makeEntry(overrides = {}) {
     const name = overrides.name ?? "file.txt";
@@ -53,7 +55,7 @@ function makeEntry(overrides = {}) {
 }
 
 function createInMemoryRenameAdapter(initialEntries, mode = "system") {
-    /** @type {Map<string, import("../ui/fs_adapter.js").ExplorerEntry>} */
+    /** @type {Map<string, import("../ui/adapters/fs_adapter.js").ExplorerEntry>} */
     const entriesByPath = new Map();
     const calls = [];
     const caseInsensitive = mode === "vault";

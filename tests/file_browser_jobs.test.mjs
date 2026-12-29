@@ -4,14 +4,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { JOB_CANCELLED_ERROR_CODE } from "../ui/domain/file_browser_constants.js";
 import {
     createFileOperationTracker,
     formatOperationLabel,
     isJobCancelledError,
-    JOB_CANCELLED_ERROR_CODE,
     OPERATION_REVEAL_DELAY_MS,
     resolveDisplayedOperation,
-} from "../ui/file_browser_jobs.js";
+} from "../ui/ops/file_browser_jobs.js";
 
 test("formatOperationLabel sanitizes control and BiDi characters, enforces bounds, and uses Sentence case", () => {
     const dirtyEntry = { name: "evil\u0000\u202Ereport\n.txt" };

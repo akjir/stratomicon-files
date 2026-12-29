@@ -77,7 +77,7 @@ class ImpactScopeLiveRepoTests(unittest.TestCase):
             "--mode",
             "task",
             "--paths",
-            "ui/file_browser_virtualizer.js",
+            "ui/domain/file_browser_virtualizer.js",
         )
         js_tests = leaf["js_tests"]
         self.assertIsInstance(js_tests, list)
@@ -93,7 +93,7 @@ class ImpactScopeLiveRepoTests(unittest.TestCase):
             "--mode",
             "merge",
             "--paths",
-            "ui/file_browser_virtualizer.js",
+            "ui/domain/file_browser_virtualizer.js",
         )
         self.assertTrue(merge_leaf["pack_plugin"])
         self.assertIn("tests/package_parity.test.mjs", merge_leaf["js_tests"])

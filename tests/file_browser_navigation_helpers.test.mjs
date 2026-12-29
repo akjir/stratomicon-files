@@ -13,7 +13,7 @@ import {
     reorderPinnedPaths,
     resolveLocalPathLinkCandidate,
     resolveSessionRestorePlan,
-} from "../ui/file_browser_navigation_helpers.js";
+} from "../ui/domain/file_browser_navigation_helpers.js";
 
 function makePaneRow(name, path) {
     return {
