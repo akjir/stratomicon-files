@@ -1,6 +1,6 @@
 # Development, Packaging, and Manual Verification Guide
 
-This guide covers testing, `.nomp` packaging, local Stratomicon installation, and manual verification of `stratomicon-files` (`0.10.0`) on Windows and Linux desktop (`STRAT-PLUGIN 0.4.0` Tile App Shell).
+This guide covers testing, `.nomp` packaging, local Stratomicon installation, and manual verification of `stratomicon-files` (`0.11.0`) on Windows and Linux desktop (`STRAT-PLUGIN 0.4.0` Tile App Shell).
 
 ## 1. Prerequisites
 
@@ -11,11 +11,11 @@ This guide covers testing, `.nomp` packaging, local Stratomicon installation, an
 
 ## 2. Packaging a Deterministic `.nomp` Archive
 
-Build `dist/plugins/stratomicon-files-0.10.0.nomp` (or pass a custom output file path as argument 1):
+Build `dist/plugins/stratomicon-files-0.11.0.nomp` (or pass a custom output file path as argument 1):
 
 ```bash
 ./scripts/pack-plugin.sh
-./scripts/pack-plugin.sh /tmp/stratomicon-files-0.10.0.nomp
+./scripts/pack-plugin.sh /tmp/stratomicon-files-0.11.0.nomp
 ```
 
 The packer includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 52 files total), enforces `STRAT-PLUGIN 0.4.0` bounds, excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest. Shared `stratomicon-ui` modules and `.skit-*` styles come directly from Stratomicon (`context.ui` and `stratomicon-ui.css`).
@@ -64,7 +64,7 @@ List active local-only `wt/<slug>` sibling worktrees or install the managed `pre
 
 ```bash
 mkdir -p "<vault>/.stratomicon/plugins"
-cp dist/plugins/stratomicon-files-0.10.0.nomp "<vault>/.stratomicon/plugins/"
+cp dist/plugins/stratomicon-files-0.11.0.nomp "<vault>/.stratomicon/plugins/"
 ```
 
 2. Launch Stratomicon (`STRAT-PLUGIN 0.4.0` Tile App Shell) on Linux or Windows and open `<vault>`:

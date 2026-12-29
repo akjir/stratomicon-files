@@ -3,7 +3,7 @@
 This document specifies the desktop filesystem host capabilities, Tile App Shell window/drawer APIs, external iframe sandbox (`plugin-bridge/1`), and shared 7-namespace UI kit consumed by `stratomicon-files` under Stratomicon `STRAT-PLUGIN 0.4.0`.
 
 > [!NOTE]
-> `stratomicon-files` (`0.10.0`) declares `plugin_spec 0.4.0`, clipboard permissions (`clipboard:read`, `clipboard:write`), and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/fs_adapter.js` operates in Vault mode (`ui/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
+> `stratomicon-files` (`0.11.0`) declares `plugin_spec 0.4.0`, clipboard permissions (`clipboard:read`, `clipboard:write`), and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/fs_adapter.js` operates in Vault mode (`ui/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
 
 ## 1. Scope and Design Goals
 
@@ -165,6 +165,7 @@ Stratomicon provides a host-mediated central thumbnail and non-visual preview pi
 - `shell.notify(message, tone)` emits Shell notifications paired with the plugin's in-window `.sf-status-bar`.
 - `shell.getPlatformCapabilities()`, `shell.getVaultSnapshot()`, `shell.getOpenWindows()`, and `shell.getFocusedWindowId()` are awaited asynchronously (`os` field checked alongside `platform`).
 - `shell.spawnWindow(typeId, options)` supports `launchParams.initialPath` for `Open in new window` and pairs with `shell.closeSettings()` for the Settings card launcher button (`spawnWindow` runs first while `files-settings` is still authorized, then `closeSettings`).
+- Authoritative `link_handler` routing (`shell.openExternalLink("local_path", target, options)`): when `stratomicon-files` is the effective `local_path` handler in **Settings -> File handling**, Stratomicon spawns a `files-browser` window with `launchParams: { kind: "local_path", label, target }` or focuses an existing `files-browser` window and delivers `{ kind, label, newWindow, target, windowId }` over host-only `"shell:open-link"` (external iframes cannot forge `"shell:open-link"` via `shell.emit`).
 - `shell.emit("${pluginId}:...", payload)` synchronizes config changes, filesystem mutations, multi-window state snapshots, and forwarded commands across isolated Window and Settings iframes (always awaited/guarded with `.catch(() => {})` because external `plugin-bridge/1` `shell.emit` returns a Promise).
 
 ### 4.2 Per-Window Host Handle (`windowContext.windowShell`)

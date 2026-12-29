@@ -42,6 +42,8 @@ import {
     joinDirectoryPath,
     matchesSearchFilter,
     normalizeConfigOptions,
+    normalizeFileUriToLocalPath,
+    normalizeLocalPathLinkTarget,
     normalizePathCompareKey,
     normalizePathForCompare,
     normalizeSortDirection,
@@ -1608,4 +1610,109 @@ test("path security split, surrogate-safe control stripping, vault segment byte 
     assert.equal(splitIcon.querySelectorAll("path").length, 1);
     assert.equal(splitVerticalIcon.querySelectorAll("rect").length, 0);
     assert.equal(splitVerticalIcon.querySelectorAll("path").length, 1);
+});
+
+test("normalizeFileUriToLocalPath and normalizeLocalPathLinkTarget decode safe local links and reject unsafe targets", () => {
+    assert.equal(
+        typeof pathSecurityModule.normalizeFileUriToLocalPath,
+        "function",
+        "path security must export normalizeFileUriToLocalPath"
+    );
+    assert.equal(
+        typeof pathsModule.normalizeLocalPathLinkTarget,
+        "function",
+        "paths module must re-export normalizeLocalPathLinkTarget"
+    );
+
+    // Valid file:/// URIs (POSIX, Windows drive, percent-encoded spaces and UTF-8).
+    assert.equal(normalizeFileUriToLocalPath("file:///home/stefan/My%20Docs"), "/home/stefan/My Docs");
+    assert.equal(
+        normalizeFileUriToLocalPath("file:///home/stefan/caf%C3%A9/notes.txt"),
+        "/home/stefan/caf\u00E9/notes.txt"
+    );
+    assert.equal(
+        normalizeFileUriToLocalPath("file:///C:/Users/Stefan/My%20Docs"),
+        "C:/Users/Stefan/My Docs"
+    );
+    assert.equal(normalizeFileUriToLocalPath("file:///C:/"), "C:/");
+    assert.equal(normalizeFileUriToLocalPath("file:///"), "/");
+
+    // Invalid file:// URIs must fail closed.
+    const invalidFileUris = [
+        "",
+        "file://evil.example/share/doc",
+        "file://localhost/home/stefan",
+        "file:////server/share",
+        "file:///%5C%5Cserver%5Cshare",
+        "file:///\\server\\share",
+        "file:///C:",
+        "file:///home/has space",
+        "file:///home/trailing%20",
+        " file:///home/stefan",
+        "file:///home/%2e%2e/etc",
+        "file:///home/./etc",
+        "file:///home/null%00byte",
+        "file:///home/bad%2",
+        "file:///home/bad%ZZ",
+        "file:///home/bad%FF",
+        "file:///home/bidi%E2%80%AEevil",
+        "file:///C:/ads:stream",
+        "FILE:///home/stefan",
+        "/home/stefan",
+    ];
+    for (const candidate of invalidFileUris) {
+        assert.equal(
+            normalizeFileUriToLocalPath(candidate),
+            null,
+            `expected file URI ${JSON.stringify(candidate)} to be rejected`
+        );
+    }
+
+    // Valid local_path link targets (absolute POSIX, Windows, home shorthand, file:/// URI).
+    assert.equal(normalizeLocalPathLinkTarget("/home/stefan/docs/"), "/home/stefan/docs");
+    assert.equal(normalizeLocalPathLinkTarget("/"), "/");
+    assert.equal(normalizeLocalPathLinkTarget("~"), "~");
+    assert.equal(normalizeLocalPathLinkTarget("~/docs/readme.txt"), "~/docs/readme.txt");
+    assert.equal(normalizeLocalPathLinkTarget("~\\docs\\readme.txt"), "~\\docs\\readme.txt");
+    assert.equal(normalizeLocalPathLinkTarget("C:/Users/Stefan/Docs/"), "C:/Users/Stefan/Docs");
+    assert.equal(normalizeLocalPathLinkTarget("C:\\Users\\Stefan\\Docs\\"), "C:\\Users\\Stefan\\Docs");
+    assert.equal(normalizeLocalPathLinkTarget("C:\\"), "C:\\");
+    assert.equal(
+        normalizeLocalPathLinkTarget("  file:///home/stefan/My%20Docs/  "),
+        "/home/stefan/My Docs"
+    );
+
+    // Invalid local_path link targets must fail closed.
+    const invalidTargets = [
+        null,
+        undefined,
+        "",
+        "   ",
+        "relative/path.txt",
+        "https://example.com/path",
+        "javascript:alert(1)",
+        "file://evil.example/share",
+        "//server/share/file.txt",
+        "\\\\server\\share\\file.txt",
+        "/home/stefan/../etc/passwd",
+        "/home/stefan/./notes",
+        "C:\\Users\\..\\Windows",
+        "C:/Users/Stefan/file.txt:ads",
+        "~//etc/passwd",
+        "~\\\\server\\share",
+        "~/C:/Windows",
+        "~\\D:\\Secret",
+        "/home/stefan/\0null",
+        "/home/stefan/\nnewline",
+        "/home/stefan/\u202Ebidi",
+        "/home/\uD800lone",
+        `/${"a".repeat(4097)}`,
+    ];
+    for (const candidate of invalidTargets) {
+        assert.equal(
+            normalizeLocalPathLinkTarget(candidate),
+            null,
+            `expected local_path target ${JSON.stringify(candidate)} to be rejected`
+        );
+    }
 });

@@ -8,6 +8,10 @@
 
 import { buildExplorerActions } from "./file_browser_actions.js";
 import { createExplorerClipboardController } from "./file_browser_clipboard.js";
+import {
+    applyInitialLocalPathTarget, createOpenLinkCoordinationState, notifyLocalPathLinkFeedback,
+    recordPendingLaunchLinkEcho, runOpenLocalPathLink,
+} from "./file_browser_links.js";
 import { createPaneLoader } from "./file_browser_loader.js";
 import {
     createExplorerLocation, formatPluginError, getExplorerViewState, getFocusPath, getLocationPath,
@@ -145,6 +149,7 @@ export function createFileExplorerController(options) {
         locationKey: null,
         snapshot: null,
     };
+    const linkState = createOpenLinkCoordinationState();
     const handleLoaderPaneRendered = () => {
         committedPane.locationKey = buildLoadedLocationKey(state.navigation, state.capabilities.mode);
         committedPane.entriesRef = state.pane.entries;
@@ -161,7 +166,7 @@ export function createFileExplorerController(options) {
     const runtime = {
         clearSelection,
         committedPane,
-        isActiveOwner, lifecycleSignal, loader,
+        isActiveOwner, lifecycleSignal, linkState, loader,
         markHostStateDirty: () => {
             broadcastWindowStateSnapshot(shell, pluginId, state);
             context.state?.markDirty?.();
@@ -189,8 +194,11 @@ export function createFileExplorerController(options) {
     };
 
     const loadConfigOptions = () => loadNormalizedConfigOptions(config, state, pluginId, lifecycleSignal, logWarning);
-    const navigatePane = (nextLocation, navigationOptions = {}) =>
+    const navigatePaneWithOutcome = (nextLocation, navigationOptions = {}) =>
         runNavigatePane(runtime, nextLocation, navigationOptions);
+    const navigatePane = async (nextLocation, navigationOptions = {}) => {
+        await navigatePaneWithOutcome(nextLocation, navigationOptions);
+    };
     const navigateHistory = (direction) => runNavigateHistory(runtime, direction);
     const openNewWindow = (explicitPath = null) => spawnExplorerWindow(runtime, explicitPath);
 
@@ -247,12 +255,13 @@ export function createFileExplorerController(options) {
             }, initOptions),
         isActiveOwner, isInteractionBlocked, loadConfigOptions,
         markSessionStateDirty: () => scheduleSessionPersist(runtime),
+        openLocalPathLink: (payload) => runOpenLocalPathLink(runtime, adapter, payload, navigatePaneWithOutcome),
         refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane,
         registerSessionStateProvider: () =>
             state.hasHostSessionState ? registerExplorerWorkspaceStateProvider(context, runtime, adapter) : () => {},
         resetForVaultChange: (resetOptions = {}) =>
             applyResetForVaultChange(
-                state, loader, clearSelection, clearStatusFeedback, committedPane, resetTypeahead, resetOptions
+                state, loader, clearSelection, clearStatusFeedback, committedPane, linkState, resetTypeahead, resetOptions
             ),
         scheduleRefresh,
         syncAllViews, syncSelectionView, syncShellHeader,
@@ -261,18 +270,21 @@ export function createFileExplorerController(options) {
 }
 
 /**
- * Applies validated `launchParams` (`path` or fallback `initialPath`, `kind`, `viewMode`) when spawned.
+ * Applies validated `launchParams` (`path` or fallback `initialPath`, `kind`, `target`, `viewMode`) when spawned.
  * @param {ControllerRuntime} runtime Controller runtime context.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active FS adapter.
  * @param {Record<string, unknown> | null} launchParams Spawn launch parameters.
- * @returns {Promise<boolean>}
+ * @returns {Promise<{ applied: boolean, feedbackResolution: import("./file_browser_links.js").LocalPathLinkResolution | null }>}
  */
 async function applyLaunchParamsLocation(runtime, adapter, launchParams) {
-    const { lifecycleSignal, state } = runtime;
+    const { lifecycleSignal, linkState, state } = runtime;
     if (!launchParams || typeof launchParams !== "object") {
-        return false;
+        return { applied: false, feedbackResolution: null };
     }
     const { canRecents, canTrash, homeLabel, mode } = state.capabilities;
+    if (launchParams.kind === "local_path" && typeof launchParams.target === "string") {
+        return applyInitialLocalPathTarget(runtime, adapter, launchParams.target, launchParams.viewMode);
+    }
     const candidatePath =
         typeof launchParams.path === "string"
             ? launchParams.path
@@ -307,7 +319,7 @@ async function applyLaunchParamsLocation(runtime, adapter, launchParams) {
                 state.sessionRestoreEpoch !== startRestoreEpoch ||
                 state.historyEpoch !== startHistoryEpoch
             ) {
-                return false;
+                return { applied: false, feedbackResolution: null };
             }
             if (exists) {
                 navigateLocation(
@@ -322,11 +334,12 @@ async function applyLaunchParamsLocation(runtime, adapter, launchParams) {
     if (applied && typeof launchParams.viewMode === "string") {
         getExplorerViewState(state.navigation).viewMode = normalizeViewMode(launchParams.viewMode);
     }
-    return applied;
+    linkState.pendingLaunchLinkEcho = null;
+    return { applied, feedbackResolution: null };
 }
 
 function applyResetForVaultChange(
-    state, loader, clearSelection, clearStatusFeedback, committedPane, resetTypeahead, resetOptions
+    state, loader, clearSelection, clearStatusFeedback, committedPane, linkState, resetTypeahead, resetOptions
 ) {
     const { clearPlaces = true, resetToRoot = true } = resetOptions;
     clearRefreshTimer(state);
@@ -336,6 +349,9 @@ function applyResetForVaultChange(
     committedPane.entriesRef = null;
     committedPane.locationKey = null;
     committedPane.snapshot = null;
+    linkState.openLinkEpoch += 1;
+    linkState.pendingLaunchLinkEcho = null;
+    linkState.pendingOpenLinkTarget = null;
     state.historyEpoch += 1;
     state.placesEpoch += 1;
     state.entryMenuEpoch += 1;
@@ -416,7 +432,9 @@ async function captureInitialVaultIdentity(state, shell, lifecycleSignal) {
  * @param {{ launchParams?: Record<string, unknown> | null, restoredState?: unknown }} [initOptions] Launch or restore params.
  */
 async function initializeExplorer(runtime, context, adapter, loadConfigOptions, markInitialized, initOptions = {}) {
-    const { lifecycleSignal, loader, pluginId, shell, state } = runtime;
+    const { lifecycleSignal, linkState, loader, notifyStatus, pluginId, shell, state } = runtime;
+    const rawLaunchParams = initOptions?.launchParams ?? null;
+    recordPendingLaunchLinkEcho(linkState, rawLaunchParams);
     state.hasHostSessionState = hasHostWorkspaceStateApi(context);
     state.isHostSessionStateEnabled = state.hasHostSessionState
         ? () => Boolean(context.state?.isEnabled?.())
@@ -444,20 +462,34 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
 
     const preLaunchRestoreEpoch = state.sessionRestoreEpoch;
     const preLaunchHistoryEpoch = state.historyEpoch;
-    const appliedLaunch = await applyLaunchParamsLocation(runtime, adapter, initOptions?.launchParams ?? null);
-    if (lifecycleSignal.aborted) {
+    const queuedPreInitTarget = linkState.pendingOpenLinkTarget;
+    linkState.pendingOpenLinkTarget = null;
+    if (queuedPreInitTarget !== null) {
+        linkState.pendingLaunchLinkEcho = null;
+    }
+    const effectiveLaunchParams =
+        queuedPreInitTarget !== null ? { kind: "local_path", target: queuedPreInitTarget } : rawLaunchParams;
+    const launchOutcome = await applyLaunchParamsLocation(runtime, adapter, effectiveLaunchParams);
+    if (lifecycleSignal.aborted || state.sessionRestoreEpoch !== preLaunchRestoreEpoch || state.historyEpoch !== preLaunchHistoryEpoch) {
         return;
     }
-    if (state.sessionRestoreEpoch !== preLaunchRestoreEpoch || state.historyEpoch !== preLaunchHistoryEpoch) {
-        return;
-    }
-    if (appliedLaunch) {
+    const emitLinkFeedback = () => {
+        if (!lifecycleSignal.aborted && launchOutcome.feedbackResolution) {
+            notifyLocalPathLinkFeedback(notifyStatus, launchOutcome.feedbackResolution, {
+                homeLabel,
+                showHidden: state.config.showHidden,
+            });
+        }
+    };
+    if (launchOutcome.applied) {
         state.launchLocationApplied = true;
         runtime.syncShellHeader();
         broadcastWindowStateSnapshot(shell, pluginId, state);
         await loader.refreshAllPanes();
+        emitLinkFeedback();
         return;
     }
+    emitLinkFeedback();
 
     const restoredCloseState = initOptions?.restoredState ?? null;
     if (restoredCloseState && typeof restoredCloseState === "object") {
@@ -492,7 +524,9 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
  * @param {"back" | "forward"} direction History direction.
  */
 async function runNavigateHistory(runtime, direction) {
-    const { state } = runtime;
+    const { linkState, state } = runtime;
+    linkState.openLinkEpoch += 1;
+    linkState.pendingLaunchLinkEcho = null;
     const outcome = await runNavigationWithRollback(runtime, (previousLocation) => {
         const moved = direction === "back" ? goBack(state.navigation) : goForward(state.navigation);
         if (!moved) {
@@ -514,10 +548,15 @@ async function runNavigateHistory(runtime, direction) {
  * Navigates the window to `nextLocation` with automatic snapshot rollback if directory loading fails.
  * @param {ControllerRuntime} runtime Controller runtime context.
  * @param {UiWorkspaceLocationInput} nextLocation Destination location.
- * @param {{ focusPath?: string | null }} [options] Optional navigation focus target override.
+ * @param {{ focusPath?: string | null, fromOpenLink?: boolean }} [options] Optional navigation options.
+ * @returns {Promise<"aborted" | "error" | "ok">}
  */
 async function runNavigatePane(runtime, nextLocation, options = {}) {
-    const { state } = runtime;
+    const { linkState, state } = runtime;
+    if (!options?.fromOpenLink) {
+        linkState.openLinkEpoch += 1;
+    }
+    linkState.pendingLaunchLinkEcho = null;
     const explicitFocusPath =
         typeof options?.focusPath === "string" && options.focusPath.length > 0 ? options.focusPath : null;
     const outcome = await runNavigationWithRollback(runtime, (previousLocation) => {
@@ -542,6 +581,7 @@ async function runNavigatePane(runtime, nextLocation, options = {}) {
     if (outcome === "ok") {
         scheduleSessionPersist(runtime);
     }
+    return outcome;
 }
 
 /**
@@ -704,6 +744,7 @@ function trimExplorerMemory(runtime, documentObject) {
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
  *   committedPane: CommittedPaneTracker,
  *   isActiveOwner: () => boolean,
+ *   linkState: import("./file_browser_links.js").OpenLinkCoordinationState,
  *   pluginId: string,
  *   renderPaneOnly: () => void,
  *   resetTypeahead: () => void,
@@ -730,6 +771,7 @@ function trimExplorerMemory(runtime, documentObject) {
  *   isInteractionBlocked: () => boolean,
  *   loadConfigOptions: () => Promise<void>,
  *   markSessionStateDirty: () => void,
+ *   openLocalPathLink: (payload: unknown) => Promise<void>,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshInspectorApps: () => Promise<boolean>,
  *   refreshInspectorPreview: () => Promise<boolean>,

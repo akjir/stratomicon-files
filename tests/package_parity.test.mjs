@@ -16,7 +16,7 @@ import { resolveStratomiconUiEntryPath } from "./helpers/stratomicon_ui.mjs";
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_PATH = path.join(REPOSITORY_ROOT, "plugin.nom");
 const RULESET_PATH = path.join(REPOSITORY_ROOT, "rulesets", "config.nom");
-const EXPECTED_PLUGIN_VERSION = "0.10.0";
+const EXPECTED_PLUGIN_VERSION = "0.11.0";
 const EXPECTED_RULESET_SCHEMA_VERSION = "0.1.0";
 const DEFAULT_NOMP_PATH = path.join(
     REPOSITORY_ROOT,
@@ -37,6 +37,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/file_browser_inspector_preview.js",
     "ui/file_browser_inspector_view.js",
     "ui/file_browser_interactions.js",
+    "ui/file_browser_links.js",
     "ui/file_browser_loader.js",
     "ui/file_browser_menu_actions.js",
     "ui/file_browser_menus.js",
@@ -236,6 +237,12 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants wit
     assert.match(settingsBlock[0], /\bid\s+files-settings\b/);
     assert.match(settingsBlock[0], /\bregion\s+settings\b/);
     assert.match(settingsBlock[0], /\btitle\s+"Files"/);
+
+    const linkHandlerBlock = manifest.match(/link_handler\s+lh-local-path[\s\S]*?\}/);
+    assert.ok(linkHandlerBlock, "local_path link_handler block must exist");
+    assert.match(linkHandlerBlock[0], /\btargets\s+local_path\b/);
+    assert.match(linkHandlerBlock[0], /\bwindow_slot\s+files-browser\b/);
+    assert.match(linkHandlerBlock[0], /\bpriority\s+100\b/);
 });
 
 test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing", () => {

@@ -3209,3 +3209,274 @@ test("Step 5 command ownership releases commands before window-closed, preserves
     h2.unmountWindow(w2.windowId);
     act2.dispose();
 });
+
+test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink('local_path') to sandboxed stratomicon-files on spawn and reuse", async (t) => {
+    const shellHostPath = path.join(STRATOMICON_REPO_ROOT, "frontend", "shell", "host.js");
+    const mockDomPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "mock_dom.mjs");
+    const shellHarnessPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "shell_harness.mjs");
+    const sandboxBridgePath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "sandbox_bridge.mjs");
+    if (
+        !fs.existsSync(shellHostPath) ||
+        !fs.existsSync(mockDomPath) ||
+        !fs.existsSync(shellHarnessPath) ||
+        !fs.existsSync(sandboxBridgePath)
+    ) {
+        t.skip("Sibling Stratomicon Tile Shell sandbox test harness is not present.");
+        return;
+    }
+
+    const [
+        { createShellHost },
+        { createMockDocumentFromIndexHtml },
+        { createSkeletonTransport },
+        { createSandboxTestHarness, settleSandboxMessages },
+    ] = await Promise.all([
+        import(pathToFileURL(shellHostPath).href),
+        import(pathToFileURL(mockDomPath).href),
+        import(pathToFileURL(shellHarnessPath).href),
+        import(pathToFileURL(sandboxBridgePath).href),
+    ]);
+    const pluginModule = await import("../ui/stratomicon-files.js");
+    let appDocsShell = null;
+    const revealedByOs = [];
+
+    const appDocsStubModule = {
+        activate(context) {
+            appDocsShell = context.shell;
+            const dispose = context.shell.registerWindowType({
+                default: false,
+                icon: "documents",
+                id: "app-docs:editor",
+                mount() {
+                    return () => {};
+                },
+                order: 10,
+                placement: "none",
+                title: "Documents",
+                windowMode: "multi",
+            });
+            return { dispose };
+        },
+    };
+
+    const documentObject = createMockDocumentFromIndexHtml();
+    const stageElement = documentObject.getElementById("tile-stage");
+    if (stageElement) {
+        stageElement.clientWidth = 1156;
+        stageElement.clientHeight = 762;
+        attachRect(stageElement, makeRect(44, 38, 1156, 762));
+    }
+    const sandbox = createSandboxTestHarness({
+        baseGlobal: {
+            addEventListener: documentObject.addEventListener.bind(documentObject),
+            innerHeight: 900,
+            innerWidth: 1400,
+            localStorage: new Map(),
+            navigator: { clipboard: { writeText: async () => {} } },
+            removeEventListener: documentObject.removeEventListener.bind(documentObject),
+        },
+        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        testContext: t,
+    });
+    const sharedVaultFiles = [
+        { documentId: "d1", fileName: "alpha.nom", isNom: true, relativePath: "docs/alpha.nom", sizeBytes: 12 },
+        { documentId: "d2", fileName: "beta.nom", isNom: true, relativePath: "notes/beta.nom", sizeBytes: 24 },
+    ];
+    const sharedVaultFolders = ["docs", "notes"];
+    const baseTransport = createSkeletonTransport({
+        async getConfigSection() {
+            return {};
+        },
+        async listFolders() {
+            return [...sharedVaultFolders];
+        },
+        async listLinkHandlers() {
+            return [
+                {
+                    availablePlugins: [
+                        {
+                            handlerId: `plugin:${PLUGIN_ID}`,
+                            origin: "external",
+                            pluginId: PLUGIN_ID,
+                            pluginName: "Files",
+                            windowSlot: WINDOW_SLOT_ID,
+                        },
+                    ],
+                    configuredHandler: `plugin:${PLUGIN_ID}`,
+                    defaultPluginId: PLUGIN_ID,
+                    effectiveHandler: `plugin:${PLUGIN_ID}`,
+                    target: "local_path",
+                },
+            ];
+        },
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    approvedHostPermissions: [],
+                    enabled: true,
+                    id: "app-docs",
+                    name: "Documents",
+                    origin: "core",
+                    permissions: ["file:read", "file:write"],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs-stub.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            capabilities: [],
+                            default: false,
+                            icon: "documents",
+                            id: "editor",
+                            order: 10,
+                            placement: "none",
+                            region: "window",
+                            title: "Documents",
+                            windowMode: "multi",
+                        },
+                    ],
+                    version: "0.16.0",
+                },
+                {
+                    active: true,
+                    approvedHostPermissions: [],
+                    enabled: true,
+                    id: PLUGIN_ID,
+                    linkHandlers: [{ priority: 100, targets: ["local_path"], windowSlot: WINDOW_SLOT_ID }],
+                    name: "Files",
+                    origin: "external",
+                    packageSha256: "test-sha-files-link-010",
+                    permissions: ["config:read", "config:write", "file:read", "file:write"],
+                    required: false,
+                    riskLevel: "high",
+                    status: "active",
+                    ui: { entry: "ui/stratomicon-files.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            capabilities: [],
+                            default: false,
+                            icon: "folder",
+                            id: WINDOW_SLOT_ID,
+                            minHeight: 260,
+                            minWidth: 360,
+                            order: 35,
+                            placement: "top",
+                            region: "window",
+                            tagName: null,
+                            title: "Files",
+                            windowMode: "multi",
+                        },
+                    ],
+                    version: "0.10.0",
+                    wasmDeclared: false,
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async listVaultFiles() {
+            return [...sharedVaultFiles];
+        },
+        async openLocalPathInFileManager(targetPath) {
+            revealedByOs.push(targetPath);
+        },
+        async openVault(rawPath) {
+            return {
+                entities: [],
+                files: [...sharedVaultFiles],
+                folders: [...sharedVaultFolders],
+                stats: { blockCount: 0, brokenLinkCount: 0, entityCount: 0, entityCountsByDirective: {}, linkCount: 0 },
+                vaultPath: rawPath ?? "/tmp/demo-vault",
+            };
+        },
+    });
+
+    const shell = createShellHost({
+        documentObject,
+        fetchPluginAssetText: sandbox.fetchPluginAssetText,
+        globalObject: sandbox.globalObject,
+        importPluginModule: async (entryUrl) =>
+            String(entryUrl ?? "").includes("app-docs-stub") ? appDocsStubModule : pluginModule,
+        onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
+        sessionStateDebounceMs: 0,
+    });
+    const waitForCondition = async (predicate, maxRounds = 120) => {
+        for (let round = 0; round < maxRounds; round += 1) {
+            const value = predicate();
+            if (value) {
+                return value;
+            }
+            await settleSandboxMessages(2);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return predicate();
+    };
+
+    try {
+        await shell.bootstrap(baseTransport);
+        await settleSandboxMessages(10);
+        assert.ok(appDocsShell !== null, "app-docs shell API must be active");
+
+        // 1. Fresh spawn via shell.openExternalLink("local_path", ...) opens Files iframe and reveals docs/alpha.nom.
+        const spawnedOk = await appDocsShell.openExternalLink(
+            "local_path",
+            "file:///tmp/demo-vault/docs/alpha.nom",
+            { label: "Alpha" }
+        );
+        assert.equal(spawnedOk, true);
+        assert.equal(revealedByOs.length, 0, "plugin link_handler must bypass OS file manager");
+
+        const filesFrame = await waitForCondition(() =>
+            sandbox.frames.find((frame) => frame.initPayload.slotId === WINDOW_SLOT_ID)
+        );
+        assert.ok(filesFrame !== undefined, "Files iframe must mount on local_path link");
+        const alphaRow = await waitForCondition(() =>
+            filesFrame.frameDocument.querySelector('[data-sf-entry-path="docs/alpha.nom"]')
+        );
+        assert.ok(alphaRow !== null, "Files iframe must open parent folder docs/");
+        await waitForCondition(
+            () =>
+                filesFrame.frameDocument
+                    .querySelector('[data-sf-entry-path="docs/alpha.nom"]')
+                    ?.getAttribute("aria-selected") === "true"
+        );
+        assert.equal(
+            filesFrame.frameDocument
+                .querySelector('[data-sf-entry-path="docs/alpha.nom"]')
+                ?.getAttribute("aria-selected"),
+            "true",
+            "Files iframe must select revealed file alpha.nom"
+        );
+
+        // 2. Subsequent local_path link reuses the existing Files iframe via host-only shell:open-link.
+        const reusedOk = await appDocsShell.openExternalLink(
+            "local_path",
+            "/tmp/demo-vault/notes/beta.nom",
+            { label: "Beta" }
+        );
+        assert.equal(reusedOk, true);
+        assert.equal(
+            sandbox.frames.filter((frame) => frame.initPayload.slotId === WINDOW_SLOT_ID).length,
+            1,
+            "second local_path link must reuse existing Files iframe"
+        );
+        const betaRow = await waitForCondition(() =>
+            filesFrame.frameDocument.querySelector('[data-sf-entry-path="notes/beta.nom"]')
+        );
+        assert.ok(betaRow !== null, "existing Files iframe must navigate to notes/ via shell:open-link");
+        await waitForCondition(
+            () =>
+                filesFrame.frameDocument
+                    .querySelector('[data-sf-entry-path="notes/beta.nom"]')
+                    ?.getAttribute("aria-selected") === "true"
+        );
+        assert.equal(
+            filesFrame.frameDocument
+                .querySelector('[data-sf-entry-path="notes/beta.nom"]')
+                ?.getAttribute("aria-selected"),
+            "true"
+        );
+    } finally {
+        shell.dispose();
+    }
+});

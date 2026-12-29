@@ -76,6 +76,11 @@ interface PluginDescriptor {
     hostPermissionsDeclared?: ReadonlyArray<string>;
     id: string;
     isolationLevel?: string;
+    linkHandlers?: Array<{
+        priority: number;
+        targets: Array<"local_path" | "url">;
+        windowSlot: string;
+    }>;
     missingDependencies?: string[];
     name: string;
     origin: string;
@@ -732,6 +737,14 @@ interface ShellCommandSpec {
     shortcut?: string;
     title: string;
     when?: () => boolean;
+}
+
+interface ShellOpenLinkPayload {
+    kind: "local_path" | "url";
+    label: string | null;
+    newWindow: boolean;
+    target: string;
+    windowId: string;
 }
 
 interface ShellOpenWindowInfo {

@@ -17,6 +17,8 @@ import {
     isWithinScalarLimit,
     LEADING_DOUBLE_SEPARATOR_PATTERN,
     MAX_SEGMENT_BYTES,
+    normalizeFileUriToLocalPath,
+    normalizeLocalPathLinkTarget,
     stripControlCharacters,
     TRAILING_DOTS_AND_SPACES_PATTERN,
     UTF8_ENCODER,
@@ -44,6 +46,8 @@ export {
     isTildeShorthand,
     isWithinScalarLimit,
     LEADING_DOUBLE_SEPARATOR_PATTERN,
+    normalizeFileUriToLocalPath,
+    normalizeLocalPathLinkTarget,
     stripControlCharacters,
     WINDOWS_DRIVE_PATTERN,
 };

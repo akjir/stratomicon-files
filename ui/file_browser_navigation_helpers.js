@@ -17,7 +17,9 @@ import {
     joinDirectoryPath,
     LEADING_DOUBLE_SEPARATOR_PATTERN,
     NATURAL_NAME_COLLATOR,
+    normalizeLocalPathLinkTarget,
     normalizePathCompareKey,
+    resolveVaultDirRelativePathFromSystemPath,
     stripControlCharacters,
     stripTrailingSeparatorsPreservingRoot,
     WINDOWS_DRIVE_ONLY_PATTERN,
@@ -256,6 +258,50 @@ export function reorderPinnedPaths(pinnedPaths, draggedPath, targetPath, positio
     const insertIndex = position === "after" ? adjustedTarget + 1 : adjustedTarget;
     nextPaths.splice(insertIndex, 0, movedItem);
     return arraysHaveSameElements(pinnedPaths, nextPaths) ? null : nextPaths;
+}
+
+/**
+ * Resolves an incoming `local_path` link target against the active filesystem mode (`system` or
+ * `vault`), expanding `~` and aligning Windows separators in System-FS mode or mapping strictly
+ * contained in-vault paths in Vault mode.
+ * @param {unknown} rawTarget Raw link target string.
+ * @param {{ homePath?: string, mode?: "system" | "vault", pathSeparator?: "/" | "\\" } | null | undefined} capabilities Active capabilities.
+ * @param {string | null | undefined} activeVaultPath Active Stratomicon vault root path.
+ * @returns {LocalPathLinkCandidate}
+ */
+export function resolveLocalPathLinkCandidate(rawTarget, capabilities, activeVaultPath) {
+    const normalized = normalizeLocalPathLinkTarget(rawTarget);
+    if (normalized === null) {
+        return { kind: "invalid", path: null };
+    }
+    const mode = capabilities?.mode === "system" ? "system" : "vault";
+    if (mode === "vault") {
+        if (isTildeShorthand(normalized)) {
+            return { kind: "outside_vault", path: null };
+        }
+        const vaultRelative = resolveVaultDirRelativePathFromSystemPath(normalized, activeVaultPath);
+        if (vaultRelative === null) {
+            return { kind: "outside_vault", path: null };
+        }
+        return { kind: "vault", path: vaultRelative };
+    }
+    const separator = capabilities?.pathSeparator === "\\" ? "\\" : "/";
+    const homePath = typeof capabilities?.homePath === "string" ? capabilities.homePath : "";
+    const expanded = isTildeShorthand(normalized)
+        ? expandHomeShorthand(normalized, homePath, separator)
+        : normalized;
+    if (isTildeShorthand(expanded)) {
+        return { kind: "invalid", path: null };
+    }
+    const aligned =
+        separator === "\\" && WINDOWS_DRIVE_PATTERN.test(expanded)
+            ? expanded.replace(/\//g, "\\")
+            : expanded;
+    const finalPath = stripTrailingSeparatorsPreservingRoot(aligned);
+    if (!isStrictAbsoluteSystemPath(finalPath)) {
+        return { kind: "invalid", path: null };
+    }
+    return { kind: "system", path: finalPath };
 }
 
 /**
@@ -679,6 +725,7 @@ function splitSystemSeedPath(expandedPath, forceDirectoryRoot) {
  * @typedef {{ parentDir: string, prefix: string, separator: "/" | "\\", useTildePrefix: boolean }} AddressCompletionSeed
  * @typedef {{ candidates: Array<string>, completedValue: string | null, index: number }} AddressCompletionResult
  * @typedef {{ isDir?: boolean, name?: string, path?: string, trashId?: string | null }} CompletionDirectoryEntry
+ * @typedef {{ kind: "invalid" | "outside_vault" | "system" | "vault", path: string | null }} LocalPathLinkCandidate
  * @typedef {{ path: string | null }} SessionRestorePlan
  * @typedef {{
  *   dispose: () => void,

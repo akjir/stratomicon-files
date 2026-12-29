@@ -3266,3 +3266,379 @@ test("Step 5 vault switch clears stale activeVaultPath during async snapshot and
     evAbort.abort();
     for (const d of disposers) d();
 });
+
+test("local_path link_handler opens directories and reveals files via launchParams and shell:open-link with dedup, window scoping, and Vault fallback", async () => {
+    const entriesByDir = new Map([
+        [
+            "/home/stefan",
+            [
+                makeSystemEntry("/home/stefan", "projects", { isDir: true }),
+                makeSystemEntry("/home/stefan", "My Docs", { isDir: true }),
+                makeSystemEntry("/home/stefan", "alpha.txt"),
+            ],
+        ],
+        [
+            "/home/stefan/projects",
+            [
+                makeSystemEntry("/home/stefan/projects", "zebra.txt"),
+                makeSystemEntry("/home/stefan/projects", ".secret.env", { isHidden: true }),
+            ],
+        ],
+        [
+            "/home/stefan/My Docs",
+            [makeSystemEntry("/home/stefan/My Docs", "report.pdf", { mimeType: "application/pdf" })],
+        ],
+    ]);
+    const openAppCalls = [];
+    const statCalls = [];
+    const sys = createSystemHarness({
+        entriesByDir,
+        listDirectoryHook: async (dirPath, listOptions) => {
+            if (!entriesByDir.has(dirPath)) {
+                throw new Error(`Directory not found: ${dirPath}`);
+            }
+            const rawEntries = entriesByDir.get(dirPath) ?? [];
+            const filtered = listOptions?.includeHidden
+                ? rawEntries
+                : rawEntries.filter((entry) => !entry.isHidden);
+            return {
+                entries: [...filtered],
+                parentPath: dirPath === "/" ? null : dirPath.slice(0, dirPath.lastIndexOf("/")) || "/",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+    });
+    sys.harness.context.systemFs.openWithApp = async (targetPath, appId) => {
+        openAppCalls.push({ appId, targetPath });
+        return true;
+    };
+    const origStatPath = sys.harness.context.systemFs.statPath;
+    sys.harness.context.systemFs.statPath = async (targetPath) => {
+        statCalls.push(targetPath);
+        if (targetPath === "/home/stefan") {
+            return makeSystemEntry("/home", "stefan", { isDir: true, path: "/home/stefan" });
+        }
+        return origStatPath(targetPath);
+    };
+
+    const handle = await activate(sys.harness.context);
+
+    // 1. Fresh spawn with launchParams.kind === "local_path" targeting a file (file:/// URI) reveals it in parent without executing.
+    const win1 = sys.harness.mountWindow({
+        launchParams: {
+            kind: "local_path",
+            label: "Report",
+            target: "file:///home/stefan/My%20Docs/report.pdf",
+        },
+        windowId: "win-link-1",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, win1.windowId), "My Docs");
+    const reportRow = getPane(sys.harness, win1.windowId).querySelector(
+        '[data-sf-entry-path="/home/stefan/My Docs/report.pdf"]'
+    );
+    assert.ok(reportRow !== null, "revealed file row must exist in parent directory");
+    assert.equal(
+        reportRow.getAttribute("aria-selected"),
+        "true",
+        "revealed local_path file must be selected and focused"
+    );
+    assert.equal(openAppCalls.length, 0, "local_path link must be reveal-only and never launch OS apps");
+    assert.equal(sys.harness.openedVaultFiles.length, 0, "local_path link must never open vault files");
+
+    // 2. Immediate spawn-echo shell:open-link with identical target is deduplicated (no redundant statPath).
+    const statCountAfterSpawn = statCalls.length;
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        label: "Report",
+        newWindow: false,
+        target: "file:///home/stefan/My%20Docs/report.pdf",
+        windowId: win1.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(statCalls.length, statCountAfterSpawn, "duplicate spawn echo must not re-stat target");
+
+    // 3. Spawn a second window so we verify strict windowId targeting on shell:open-link.
+    const win2 = sys.harness.mountWindow({
+        launchParams: { kind: "local_path", target: "~/projects" },
+        windowId: "win-link-2",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, win2.windowId), "projects");
+
+    // Navigate win1 to a hidden file while showHidden is false: navigates to parent and notifies without mutating show_hidden.
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        label: "Secret",
+        newWindow: false,
+        target: "/home/stefan/projects/.secret.env",
+        windowId: win1.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, win1.windowId), "projects");
+    assert.equal(getCurrentTitle(sys.harness, win2.windowId), "projects");
+    assert.equal(sys.harness.configStore.get("show_hidden"), undefined, "hidden link must not mutate show_hidden");
+    assert.ok(
+        sys.harness.statusHistory.some((entry) => /show hidden/i.test(entry.message)),
+        "hidden file reveal must explain how to show hidden files"
+    );
+
+    // Non-local_path kind ("url") and mismatched windowId must be ignored without mutating win2.
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "url",
+        target: "https://example.com",
+        windowId: win2.windowId,
+    });
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/My Docs",
+        windowId: "win-other-999",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, win2.windowId), "projects");
+
+    // Missing and invalid targets preserve current directory, avoid redundant statPath calls, and emit error/warn status.
+    const statusCountBeforeMissing = sys.harness.statusHistory.length;
+    const statCountBeforeMissing = statCalls.length;
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/does-not-exist.txt",
+        windowId: win2.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, win2.windowId), "projects");
+    assert.equal(
+        statCalls.length - statCountBeforeMissing,
+        1,
+        "missing local_path must call statPath at most once without redundant verifyDirectoryExists stat"
+    );
+    assert.ok(
+        sys.harness.statusHistory
+            .slice(statusCountBeforeMissing)
+            .some((entry) => /not found|inaccessible/i.test(entry.message)),
+        "missing local_path must notify user"
+    );
+
+    const statusCountBeforeInvalid = sys.harness.statusHistory.length;
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/../etc/passwd",
+        windowId: win2.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, win2.windowId), "projects");
+    assert.ok(
+        sys.harness.statusHistory
+            .slice(statusCountBeforeInvalid)
+            .some((entry) => /invalid local path/i.test(entry.message)),
+        "invalid local_path must fail closed with notification"
+    );
+
+    handle.dispose();
+
+    // 4. Vault mode (system_fs:read unapproved): in-vault path opens/reveals; out-of-vault warns cleanly.
+    const vaultHarness = createMockPluginContext({
+        files: [
+            { documentId: "d1", fileName: "guide.nom", isNom: true, relativePath: "docs/guide.nom", sizeBytes: 40 },
+        ],
+        folders: ["docs"],
+        vaultPath: "/home/stefan/Vault",
+    });
+    const vaultHandle = await activate(vaultHarness.context);
+    const vaultWin = vaultHarness.mountWindow({
+        launchParams: { kind: "local_path", target: "/home/stefan/Vault/docs/guide.nom" },
+        windowId: "win-vault-link",
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(vaultHarness, vaultWin.windowId), "docs");
+    const guideRow = getPane(vaultHarness, vaultWin.windowId).querySelector(
+        '[data-sf-entry-path="docs/guide.nom"]'
+    );
+    assert.ok(guideRow !== null, "in-vault local_path file must be revealed in Vault mode");
+    assert.equal(guideRow.getAttribute("aria-selected"), "true");
+    assert.equal(vaultHarness.openedVaultFiles.length, 0, "Vault local_path reveal must not auto-open document");
+
+    const vaultStatusBeforeOutside = vaultHarness.statusHistory.length;
+    vaultHarness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/Outside/secret.txt",
+        windowId: vaultWin.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(vaultHarness, vaultWin.windowId), "docs");
+    assert.ok(
+        vaultHarness.statusHistory
+            .slice(vaultStatusBeforeOutside)
+            .some((entry) => /Settings -> Plugins/i.test(entry.message)),
+        "out-of-vault local_path in Vault mode must guide user to Settings -> Plugins"
+    );
+    vaultHandle.dispose();
+});
+
+test("local_path link_handler coalesces pre-init shell:open-link and settles rapid concurrent links to the latest target", async () => {
+    const entriesByDir = new Map([
+        [
+            "/home/stefan",
+            [
+                makeSystemEntry("/home/stefan", "first", { isDir: true }),
+                makeSystemEntry("/home/stefan", "second", { isDir: true }),
+                makeSystemEntry("/home/stefan", "third", { isDir: true }),
+            ],
+        ],
+        ["/home/stefan/first", [makeSystemEntry("/home/stefan/first", "one.txt")]],
+        ["/home/stefan/second", [makeSystemEntry("/home/stefan/second", "two.txt")]],
+        ["/home/stefan/third", [makeSystemEntry("/home/stefan/third", "three.txt")]],
+    ]);
+    const capsGate = makeDeferred();
+    const slowSecondStat = makeDeferred();
+    const sys = createSystemHarness({ entriesByDir });
+    const origCaps = sys.harness.context.systemFs.getCapabilities;
+    sys.harness.context.systemFs.getCapabilities = async () => {
+        await capsGate.promise;
+        return origCaps();
+    };
+    const origStat = sys.harness.context.systemFs.statPath;
+    sys.harness.context.systemFs.statPath = async (targetPath) => {
+        if (targetPath === "/home/stefan/second") {
+            await slowSecondStat.promise;
+        }
+        return origStat(targetPath);
+    };
+
+    const handle = await activate(sys.harness.context);
+    const win = sys.harness.mountWindow({
+        launchParams: { kind: "local_path", target: "/home/stefan/first" },
+        windowId: "win-race",
+    });
+
+    // While initialize() is still awaiting getCapabilities(), a newer shell:open-link arrives for /home/stefan/third.
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/third",
+        windowId: win.windowId,
+    });
+    capsGate.resolve();
+    await flushMicrotasks();
+    assert.equal(
+        getCurrentTitle(sys.harness, win.windowId),
+        "third",
+        "pre-init shell:open-link must supersede stale launchParams"
+    );
+
+    // Concurrent links: /second stalls while /first resolves immediately; late /second completion must be discarded.
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/second",
+        windowId: win.windowId,
+    });
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/first",
+        windowId: win.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, win.windowId), "first");
+    slowSecondStat.resolve();
+    await flushMicrotasks();
+    assert.equal(
+        getCurrentTitle(sys.harness, win.windowId),
+        "first",
+        "late stale statPath from earlier shell:open-link must not overwrite newer navigation"
+    );
+
+    handle.dispose();
+});
+
+test("Step 5 local_path link hardening: re-selects launched file after selection change and sanitizes untrusted statPath metadata", async () => {
+    const entriesByDir = new Map([
+        [
+            "/home/stefan",
+            [makeSystemEntry("/home/stefan", "docs", { isDir: true })],
+        ],
+        [
+            "/home/stefan/docs",
+            [
+                makeSystemEntry("/home/stefan/docs", "first.txt"),
+                makeSystemEntry("/home/stefan/docs", "second.txt"),
+            ],
+        ],
+    ]);
+    const sys = createSystemHarness({ entriesByDir });
+    const handle = await activate(sys.harness.context);
+    const win = sys.harness.mountWindow({
+        launchParams: { kind: "local_path", target: "/home/stefan/docs/first.txt" },
+        windowId: "win-reselect",
+    });
+    await flushMicrotasks();
+    const paneRoot = getPane(sys.harness, win.windowId);
+    assert.equal(
+        paneRoot.querySelector('[data-sf-entry-path="/home/stefan/docs/first.txt"]')?.getAttribute("aria-selected"),
+        "true"
+    );
+
+    // User clicks another file in the same folder without a prior spawn echo; a later shell:open-link for first.txt must re-select it.
+    paneRoot.querySelector('[data-sf-entry-path="/home/stefan/docs/second.txt"]').dispatchEvent({
+        button: 0,
+        type: "click",
+    });
+    assert.equal(
+        paneRoot.querySelector('[data-sf-entry-path="/home/stefan/docs/second.txt"]')?.getAttribute("aria-selected"),
+        "true"
+    );
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/docs/first.txt",
+        windowId: win.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        paneRoot.querySelector('[data-sf-entry-path="/home/stefan/docs/first.txt"]')?.getAttribute("aria-selected"),
+        "true",
+        "shell:open-link must re-select launched file once user selection has moved away"
+    );
+    handle.dispose();
+
+    // Defensive sanitization of untrusted statPath metadata (unsafe statted.path and BiDi/control filename).
+    const { notifyLocalPathLinkFeedback, resolveLocalPathLinkNavigation } = await import("../ui/file_browser_links.js");
+    const { createInitialExplorerState } = await import("../ui/file_browser_state.js");
+    const mockState = createInitialExplorerState(STRATOMICON_UI, "win-sec");
+    mockState.capabilities = { ...mockState.capabilities, homePath: "/home/stefan", mode: "system", pathSeparator: "/" };
+    const lifecycle = new AbortController();
+    const resolved = await resolveLocalPathLinkNavigation(
+        {
+            async statPath() {
+                return {
+                    isDir: false,
+                    isHidden: true,
+                    name: ".evil\u202E\x07.env",
+                    path: "/home/stefan/../etc/passwd",
+                };
+            },
+        },
+        mockState,
+        "/home/stefan/docs/.env",
+        lifecycle.signal
+    );
+    assert.equal(resolved.status, "file");
+    assert.equal(resolved.directoryPath, "/home/stefan/docs", "unsafe statted.path must fall back to validated targetPath");
+    assert.equal(resolved.focusPath, "/home/stefan/docs/.env");
+    assert.equal(resolved.name, ".evil.env", "BiDi and control characters must be stripped from entry name");
+
+    const notifications = [];
+    notifyLocalPathLinkFeedback(
+        (message, tone) => notifications.push({ message, tone }),
+        {
+            directoryPath: "/home/stefan/docs",
+            focusPath: "/home/stefan/docs/.evil.env",
+            isHidden: true,
+            name: ".evil\u202E\x07.env",
+            status: "file",
+        },
+        { homeLabel: "~", showHidden: false }
+    );
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].tone, "info");
+    assert.equal(notifications[0].message.includes("\u202E"), false);
+    assert.equal(notifications[0].message.includes("\x07"), false);
+});

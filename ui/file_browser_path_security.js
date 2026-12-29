@@ -6,11 +6,20 @@
  * and control/BiDi sanitization for `stratomicon-files`.
  */
 
+const FILE_URI_LOCAL_PREFIX = "file:///";
+const FILE_URI_SCHEME_PREFIX = "file:";
 const INTERNAL_METADATA_DIR = ".stratomicon";
 const MAX_PATH_BYTES = 256;
 const MAX_PATH_SEGMENTS = 32;
 const MAX_SYSTEM_PATH_BYTES = 4096;
+const POSIX_ROOT_ONLY_PATTERN = /^\/+$/;
+const TRAILING_SEPARATORS_PATTERN = /[\\/]+$/;
 const TRAILING_WHITESPACE_PATTERN = /\s$/;
+const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
+const WINDOWS_DRIVE_COLON_PATTERN = /^[A-Za-z]:/;
+const WINDOWS_DRIVE_ROOT_TRAILING_PATTERN = /^[A-Za-z]:[\\/]+$/;
+const WINDOWS_FILE_URI_BARE_DRIVE_PATTERN = /^\/[A-Za-z]:$/;
+const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:[\\/]/;
 const WINDOWS_ILLEGAL_CHARS_PATTERN = /[<>:"|?*]/;
 const WINDOWS_RESERVED_DEVICE_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
@@ -133,6 +142,101 @@ export function isWithinScalarLimit(text, maxScalars) {
 }
 
 /**
+ * Decodes a `file:///...` URI into a validated local OS path string, rejecting non-empty hosts,
+ * UNC or mixed-separator prefixes, bare Windows drives, raw spaces, malformed `%XX` escapes,
+ * NUL bytes, invalid UTF-8, traversal (`..` / `.`), ADS `:`, and control/`BiDi` scalars.
+ * @param {unknown} rawUri Candidate `file:///` URI string.
+ * @returns {string | null}
+ */
+export function normalizeFileUriToLocalPath(rawUri) {
+    if (
+        typeof rawUri !== "string" ||
+        rawUri.length === 0 ||
+        rawUri.trim() !== rawUri ||
+        exceedsUtf8ByteLimit(rawUri, MAX_SYSTEM_PATH_BYTES) ||
+        hasUnpairedSurrogate(rawUri) ||
+        !rawUri.startsWith(FILE_URI_LOCAL_PREFIX)
+    ) {
+        return null;
+    }
+    const encodedPath = rawUri.slice("file://".length);
+    if (
+        encodedPath.length === 0 ||
+        encodedPath.includes(" ") ||
+        hasForbiddenControlOrBidi(encodedPath) ||
+        LEADING_DOUBLE_SEPARATOR_PATTERN.test(encodedPath)
+    ) {
+        return null;
+    }
+    const decoded = decodePercentUtf8Strict(encodedPath);
+    if (
+        decoded === null ||
+        decoded.length === 0 ||
+        exceedsUtf8ByteLimit(decoded, MAX_SYSTEM_PATH_BYTES) ||
+        decoded.trim() !== decoded ||
+        hasUnpairedSurrogate(decoded) ||
+        hasForbiddenControlOrBidi(decoded) ||
+        WINDOWS_FILE_URI_BARE_DRIVE_PATTERN.test(decoded)
+    ) {
+        return null;
+    }
+    const normalized = WINDOWS_FILE_URI_DRIVE_PATTERN.test(decoded) ? decoded.slice(1) : decoded;
+    return isStrictAbsoluteSystemPath(normalized) ? normalized : null;
+}
+
+/**
+ * Validates and normalizes an incoming `local_path` link target (absolute POSIX, Windows drive,
+ * `~` home shorthand, or `file:///` URI), stripping trailing non-root separators and failing closed
+ * on traversal, UNC/network hosts, ADS, lone surrogates, or control/`BiDi` characters.
+ * @param {unknown} rawTarget Raw link target string from `.nom` document or host event.
+ * @returns {string | null}
+ */
+export function normalizeLocalPathLinkTarget(rawTarget) {
+    if (typeof rawTarget !== "string") {
+        return null;
+    }
+    const trimmed = rawTarget.trim();
+    if (
+        trimmed.length === 0 ||
+        exceedsUtf8ByteLimit(trimmed, MAX_SYSTEM_PATH_BYTES) ||
+        hasUnpairedSurrogate(trimmed) ||
+        hasForbiddenControlOrBidi(trimmed)
+    ) {
+        return null;
+    }
+    if (trimmed.toLowerCase().startsWith(FILE_URI_SCHEME_PREFIX)) {
+        const decoded = normalizeFileUriToLocalPath(trimmed);
+        if (decoded === null) {
+            return null;
+        }
+        const cleaned = stripTrailingLinkSeparators(decoded);
+        return isStrictAbsoluteSystemPath(cleaned) ? cleaned : null;
+    }
+    if (isTildeShorthand(trimmed)) {
+        if (trimmed.length > 1) {
+            const tail = trimmed.slice(2);
+            if (
+                tail.startsWith("/") ||
+                tail.startsWith("\\") ||
+                WINDOWS_DRIVE_COLON_PATTERN.test(tail)
+            ) {
+                return null;
+            }
+        }
+        if (!isSafeSystemPath(trimmed)) {
+            return null;
+        }
+        const cleanedTilde = trimmed.replace(TRAILING_SEPARATORS_PATTERN, "");
+        return cleanedTilde.length > 0 ? cleanedTilde : "~";
+    }
+    if (!isStrictAbsoluteSystemPath(trimmed)) {
+        return null;
+    }
+    const cleaned = stripTrailingLinkSeparators(trimmed);
+    return isStrictAbsoluteSystemPath(cleaned) ? cleaned : null;
+}
+
+/**
  * Strips C0/DEL/C1 control and Unicode BiDi override code units from untrusted text,
  * preserving UTF-16 surrogate pairs and stopping early once `maxLength` safe code units are collected.
  * @param {unknown} text Raw text.
@@ -218,6 +322,67 @@ function countUnicodeScalars(text) {
 }
 
 /**
+ * Converts an ASCII hex digit byte to its numeric nibble (`0..15`), or `-1` when invalid.
+ * @param {number} byteValue ASCII byte value.
+ * @returns {number}
+ */
+function decodeHexNibble(byteValue) {
+    if (byteValue >= 0x30 && byteValue <= 0x39) {
+        return byteValue - 0x30;
+    }
+    if (byteValue >= 0x61 && byteValue <= 0x66) {
+        return byteValue - 0x61 + 10;
+    }
+    if (byteValue >= 0x41 && byteValue <= 0x46) {
+        return byteValue - 0x41 + 10;
+    }
+    return -1;
+}
+
+/**
+ * Strictly percent-decodes a URI path component into UTF-8, rejecting malformed `%XX` escapes,
+ * NUL bytes (`0x00`), and invalid UTF-8 byte sequences.
+ * @param {string} raw Encoded path string.
+ * @returns {string | null}
+ */
+function decodePercentUtf8Strict(raw) {
+    const encoded = UTF8_ENCODER.encode(raw);
+    const decodedBytes = new Uint8Array(encoded.length);
+    let outIndex = 0;
+    for (let index = 0; index < encoded.length; index += 1) {
+        const current = encoded[index];
+        if (current === 0) {
+            return null;
+        }
+        if (current === 0x25) {
+            if (index + 2 >= encoded.length) {
+                return null;
+            }
+            const high = decodeHexNibble(encoded[index + 1]);
+            const low = decodeHexNibble(encoded[index + 2]);
+            if (high < 0 || low < 0) {
+                return null;
+            }
+            const byteValue = (high << 4) | low;
+            if (byteValue === 0) {
+                return null;
+            }
+            decodedBytes[outIndex] = byteValue;
+            outIndex += 1;
+            index += 2;
+        } else {
+            decodedBytes[outIndex] = current;
+            outIndex += 1;
+        }
+    }
+    try {
+        return UTF8_DECODER_FATAL.decode(decodedBytes.subarray(0, outIndex));
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Returns true when any code unit in `text` is a forbidden control or BiDi override scalar.
  * @param {string} text Candidate string.
  * @returns {boolean}
@@ -292,4 +457,18 @@ function isWindowsReservedDeviceName(segment) {
     const firstDot = segment.indexOf(".");
     const base = (firstDot >= 0 ? segment.slice(0, firstDot) : segment).trim();
     return WINDOWS_RESERVED_DEVICE_PATTERN.test(base);
+}
+
+/**
+ * Strips trailing separators from a normalized absolute path while preserving `/` and `X:\`/`X:/` roots.
+ * @param {string} rawPath Validated absolute path.
+ * @returns {string}
+ */
+function stripTrailingLinkSeparators(rawPath) {
+    if (POSIX_ROOT_ONLY_PATTERN.test(rawPath)) {
+        return "/";
+    }
+    return WINDOWS_DRIVE_ROOT_TRAILING_PATTERN.test(rawPath)
+        ? rawPath.slice(0, 3)
+        : rawPath.replace(TRAILING_SEPARATORS_PATTERN, "");
 }

@@ -11,6 +11,7 @@ import {
     isPathCompatibleWithMode,
     isPrintableTypeaheadKey,
     reorderPinnedPaths,
+    resolveLocalPathLinkCandidate,
     resolveSessionRestorePlan,
 } from "../ui/file_browser_navigation_helpers.js";
 
@@ -987,5 +988,95 @@ test("navigation helpers harden UNC seeds, safe LCP, astral LCP, control/BiDi ty
             { mode: "system" }
         ),
         { path: "/home/alice" }
+    );
+});
+
+test("resolveLocalPathLinkCandidate resolves Desktop System-FS and Vault local_path targets safely", () => {
+    const linuxSystemCaps = {
+        homePath: "/home/stefan",
+        mode: "system",
+        pathSeparator: "/",
+    };
+    const windowsSystemCaps = {
+        homePath: "C:\\Users\\Stefan",
+        mode: "system",
+        pathSeparator: "\\",
+    };
+    const vaultCaps = {
+        homePath: "",
+        mode: "vault",
+        pathSeparator: "/",
+    };
+
+    // System mode: POSIX, tilde expansion, file:/// decoding, Windows drive normalization.
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("/home/stefan/projects/", linuxSystemCaps, "/home/stefan/Vault"),
+        { kind: "system", path: "/home/stefan/projects" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("~/projects/readme.txt", linuxSystemCaps, "/home/stefan/Vault"),
+        { kind: "system", path: "/home/stefan/projects/readme.txt" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("~", linuxSystemCaps, "/home/stefan/Vault"),
+        { kind: "system", path: "/home/stefan" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("file:///home/stefan/My%20Docs/spec.md", linuxSystemCaps, null),
+        { kind: "system", path: "/home/stefan/My Docs/spec.md" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("file:///C:/Users/Stefan/My%20Docs/", windowsSystemCaps, null),
+        { kind: "system", path: "C:\\Users\\Stefan\\My Docs" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("file:///C:/", windowsSystemCaps, null),
+        { kind: "system", path: "C:\\" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("~/Docs/note.nom", windowsSystemCaps, null),
+        { kind: "system", path: "C:\\Users\\Stefan\\Docs\\note.nom" }
+    );
+
+    // Vault mode: in-vault root, directory, file, and file:/// resolve to vault-relative paths.
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("/home/stefan/Vault", vaultCaps, "/home/stefan/Vault"),
+        { kind: "vault", path: "" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("/home/stefan/Vault/notes/", vaultCaps, "/home/stefan/Vault"),
+        { kind: "vault", path: "notes" }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("file:///home/stefan/Vault/notes/readme.nom", vaultCaps, "/home/stefan/Vault"),
+        { kind: "vault", path: "notes/readme.nom" }
+    );
+
+    // Vault mode: out-of-vault paths, tilde shorthands, hidden .stratomicon, or missing activeVaultPath return outside_vault.
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("/home/stefan/Outside/file.txt", vaultCaps, "/home/stefan/Vault"),
+        { kind: "outside_vault", path: null }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("~/Vault/notes", vaultCaps, "/home/stefan/Vault"),
+        { kind: "outside_vault", path: null }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("/home/stefan/Vault/.stratomicon/config.nom", vaultCaps, "/home/stefan/Vault"),
+        { kind: "outside_vault", path: null }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("/home/stefan/Vault/notes", vaultCaps, null),
+        { kind: "outside_vault", path: null }
+    );
+
+    // Invalid targets always fail closed as invalid in both modes.
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("file://evil.example/share", linuxSystemCaps, "/home/stefan/Vault"),
+        { kind: "invalid", path: null }
+    );
+    assert.deepEqual(
+        resolveLocalPathLinkCandidate("/home/../etc/passwd", vaultCaps, "/home/stefan/Vault"),
+        { kind: "invalid", path: null }
     );
 });

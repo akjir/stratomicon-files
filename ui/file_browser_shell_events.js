@@ -99,6 +99,7 @@ export function subscribeToShellEvents(deps) {
     subscribeCoreTopics(deps);
     subscribeConfigAndSessionEvents(deps);
     subscribeClipboardEvents(deps);
+    subscribeLinkEvents(deps);
     subscribeSiblingWindowEvents(deps);
 }
 
@@ -323,6 +324,25 @@ function subscribeCoreTopics(deps) {
             disposers.push(shell.on(topic, controller.scheduleRefresh));
         }
     }
+}
+
+/**
+ * Subscribes to host-only `"shell:open-link"` deliveries routing validated `local_path` links into
+ * this mounted `files-browser` window.
+ * @param {ShellEventDeps} deps Subscription dependencies.
+ */
+function subscribeLinkEvents(deps) {
+    const { controller, disposers, lifecycleSignal, shell } = deps;
+    if (typeof controller?.openLocalPathLink !== "function") {
+        return;
+    }
+    disposers.push(
+        shell.on("shell:open-link", (payload) => {
+            if (!lifecycleSignal.aborted) {
+                void controller.openLocalPathLink(payload);
+            }
+        })
+    );
 }
 
 /**
