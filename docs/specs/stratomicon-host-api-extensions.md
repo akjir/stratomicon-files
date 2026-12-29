@@ -3,7 +3,7 @@
 This document specifies the desktop filesystem host capabilities, Tile App Shell window/drawer APIs, external iframe sandbox (`plugin-bridge/1`), and shared 7-namespace UI kit consumed by `stratomicon-files` under Stratomicon `STRAT-PLUGIN 0.4.0`.
 
 > [!NOTE]
-> `stratomicon-files` (`0.16.0`) declares `plugin_spec 0.4.0`, clipboard permissions (`clipboard:read`, `clipboard:write`), and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/fs_adapter.js` operates in Vault mode (`ui/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
+> `stratomicon-files` (`0.17.0`) declares `plugin_spec 0.4.0`, clipboard permissions (`clipboard:read`, `clipboard:write`), and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/fs_adapter.js` operates in Vault mode (`ui/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
 
 ## 1. Scope and Design Goals
 
@@ -118,7 +118,7 @@ interface SystemFsCapabilities {
 | `moveEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Moves files and folders across directories (drag-and-drop, cut/paste). Returns per-item outcome list for Undo. |
 | `copyEntries(sourcePaths, targetDir, { conflictPolicy?, jobId? })` | `system_fs:write` | Recursively copies files and folders (`Ctrl+C`/`Ctrl+V`, `Ctrl`-drag). `conflictPolicy`: `"fail" \| "rename" \| "overwrite" \| "skip"`. |
 | `deletePermanently(paths, { jobId? })` | `system_fs:write` | Permanently removes files or folders after explicit user confirmation (`Shift+Delete`). |
-| `compressEntries(paths, targetArchivePath, { format?, jobId? })` | `system_fs:write` | Creates a `.zip` (or `.tar.gz` on Linux) archive from selected entries. |
+| `compressEntries(paths, targetArchivePath, { format?, jobId? })` | `system_fs:write` | Creates a `.zip` or `.tar.gz` archive from selected entries. |
 | `setExecutable(path, executable)` | `system_fs:write` | Toggles POSIX `+x` mode bits on Linux. |
 | `trashEntries(paths)` | `system_fs:trash` | Moves entries to OS Trash / Windows Recycle Bin (`Delete`). |
 | `listTrash()` | `system_fs:trash` | Returns `SystemTrashEntry[]` for the `Trash` view. |

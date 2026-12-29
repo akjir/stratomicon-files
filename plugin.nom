@@ -4,7 +4,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
     plugin_spec 0.4.0
     id stratomicon-files
     name "Files"
-    version 0.16.0
+    version 0.17.0
     description "Multi-window desktop file explorer plugin modeled on Folio and Omafile for Stratomicon's Tile App Shell with cross-window drag and drop."
     origin external
     permissions clipboard:read clipboard:write config:read config:write file:read file:write system_fs:read system_fs:write system_fs:trash os:launch

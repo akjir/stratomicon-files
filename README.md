@@ -1,6 +1,6 @@
 # Stratomicon Files
 
-Stratomicon Files (`0.16.0`) is an external (`origin external`) desktop multi-window file explorer plugin for Stratomicon (`STRAT-PLUGIN 0.4.0` Tile App Shell) on Windows and Linux. Modeled on Folio and Omafile (`omarchy-omafile`), it runs inside Stratomicon's isolated external plugin iframe sandbox (`plugin-bridge/1`) using pure vanilla ES modules (`ui/`), Stratomicon's host-provided 7-namespace `context.ui` (`stratomicon-ui`, see [ADR 0003](docs/decisions/0003-host-provided-stratomicon-ui.md), [ADR 0004](docs/decisions/0004-adopt-tile-shell-040-and-iframe-sandbox.md), [ADR 0005](docs/decisions/0005-multi-window-and-cross-window-transfer.md), and [ADR 0006](docs/decisions/0006-local-path-link-handler.md)), and zero build step or WASM overhead.
+Stratomicon Files (`0.17.0`) is an external (`origin external`) desktop multi-window file explorer plugin for Stratomicon (`STRAT-PLUGIN 0.4.0` Tile App Shell) on Windows and Linux. Modeled on Folio and Omafile (`omarchy-omafile`), it runs inside Stratomicon's isolated external plugin iframe sandbox (`plugin-bridge/1`) using pure vanilla ES modules (`ui/`), Stratomicon's host-provided 7-namespace `context.ui` (`stratomicon-ui`, see [ADR 0003](docs/decisions/0003-host-provided-stratomicon-ui.md), [ADR 0004](docs/decisions/0004-adopt-tile-shell-040-and-iframe-sandbox.md), [ADR 0005](docs/decisions/0005-multi-window-and-cross-window-transfer.md), and [ADR 0006](docs/decisions/0006-local-path-link-handler.md)), and zero build step or WASM overhead.
 
 ## Features
 
@@ -39,7 +39,7 @@ Run impact-scoped or fast inner-loop checks:
 
 ```bash
 mkdir -p "<vault>/.stratomicon/plugins"
-cp dist/plugins/stratomicon-files-0.16.0.nomp "<vault>/.stratomicon/plugins/"
+cp dist/plugins/stratomicon-files-0.17.0.nomp "<vault>/.stratomicon/plugins/"
 ```
 
 Enable **Allow external plugins** under **Settings -> Plugins** in Stratomicon, approve the clipboard and desktop host permissions (`clipboard:read`, `clipboard:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`) for full OS browsing and unified clipboard (or leave unapproved for Vault mode), and launch **Files** from the Top Bar launcher, Command Palette, or Settings.

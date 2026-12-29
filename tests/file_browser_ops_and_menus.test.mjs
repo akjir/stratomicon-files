@@ -1444,8 +1444,13 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
 
     const sysHarness = createOpsHarness({
         adapter: {
-            async compressEntries(entries, archiveName, targetDir) {
-                compressedCalls.push({ archiveName, entries: entries.map((e) => e.path), targetDir });
+            async compressEntries(entries, archiveName, targetDir, options) {
+                compressedCalls.push({
+                    archiveName,
+                    entries: entries.map((e) => e.path),
+                    format: options?.format ?? null,
+                    targetDir,
+                });
             },
             async emptyTrash() {
                 emptiedTrash = true;
@@ -1489,19 +1494,51 @@ test("deletePermanently, trashEntries, emptyTrash, compressEntries, openEntry, c
     await sysHarness.ops.emptyTrash();
     assert.equal(emptiedTrash, true);
 
-    // 3. compressEntries blocks path injection when host prompt ignores validate, and gates canCompress.
-    sysHarness.overlays.prompt = async () => "../../evil.zip";
-    await sysHarness.ops.compressEntries([activeFile, trashedFile]);
-    assert.equal(compressedCalls.length, 0, "unsafe archiveName must be rejected after prompt");
-    sysHarness.overlays.prompt = async () => "  bundle.zip  ";
-    await sysHarness.ops.compressEntries([activeFile, trashedFile]);
+    // 3. compressEntries validates via Compress dialog, supports .zip and .tar.gz format selection, and gates canCompress.
+    const invalidCompressRun = sysHarness.ops.compressEntries([activeFile, trashedFile]);
+    const invalidNameInput = sysHarness.documentObject.body.querySelector('[data-sf-compress-name="true"]');
+    const invalidConfirm = sysHarness.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    const invalidCancel = sysHarness.documentObject.body.querySelector('[data-sf-compress-cancel="true"]');
+    assert.equal(Boolean(invalidNameInput), true);
+    invalidNameInput.value = "../../evil.zip";
+    invalidConfirm.click();
+    assert.equal(compressedCalls.length, 0, "unsafe archiveName must be rejected inline by Compress dialog");
+    assert.equal(sysHarness.overlays.isModalOpen(), true, "dialog stays open after invalid archiveName");
+    invalidCancel.click();
+    await invalidCompressRun;
+    assert.equal(compressedCalls.length, 0);
+
+    const zipCompressRun = sysHarness.ops.compressEntries([activeFile, trashedFile]);
+    const zipNameInput = sysHarness.documentObject.body.querySelector('[data-sf-compress-name="true"]');
+    const zipConfirm = sysHarness.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    zipNameInput.value = "  bundle.zip  ";
+    zipConfirm.click();
+    await zipCompressRun;
     assert.deepEqual(compressedCalls, [
-        { archiveName: "bundle.zip", entries: ["/home/stefan/a.txt"], targetDir: "/home/stefan" },
+        { archiveName: "bundle.zip", entries: ["/home/stefan/a.txt"], format: "zip", targetDir: "/home/stefan" },
     ]);
+    assert.equal(sysHarness.state.pane.pendingFocusPath, "/home/stefan/bundle.zip");
+
+    const tarCompressRun = sysHarness.ops.compressEntries([activeFile, trashedFile]);
+    const tarNameInput = sysHarness.documentObject.body.querySelector('[data-sf-compress-name="true"]');
+    const tarFormatSelect = sysHarness.documentObject.body.querySelector('[data-sf-compress-format="true"]');
+    const tarConfirm = sysHarness.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    tarFormatSelect.value = "tar.gz";
+    tarFormatSelect.dispatchEvent({ type: "change" });
+    assert.equal(tarNameInput.value, "a.txt.tar.gz");
+    tarConfirm.click();
+    await tarCompressRun;
+    assert.deepEqual(compressedCalls[1], {
+        archiveName: "a.txt.tar.gz",
+        entries: ["/home/stefan/a.txt"],
+        format: "tar.gz",
+        targetDir: "/home/stefan",
+    });
+    assert.equal(sysHarness.state.pane.pendingFocusPath, "/home/stefan/a.txt.tar.gz");
 
     sysHarness.state.capabilities.canCompress = false;
     await sysHarness.ops.compressEntries([activeFile]);
-    assert.equal(compressedCalls.length, 1);
+    assert.equal(compressedCalls.length, 2);
 
     // 4. openEntry in System mode gates non-dir on canOpenWith.
     await sysHarness.ops.openEntry(activeFile, null);
@@ -1934,8 +1971,12 @@ test("file operations cover error catches, aborts, empty/read-only guards, Windo
     await failingHarness.ops.emptyTrash();
     assert.equal(failingHarness.statuses[failingHarness.statuses.length - 1].message, "empty boom");
 
-    failingHarness.overlays.prompt = async () => "bad.zip";
-    await failingHarness.ops.compressEntries([doc]);
+    const failingCompressRun = failingHarness.ops.compressEntries([doc]);
+    const failingNameInput = failingHarness.documentObject.body.querySelector('[data-sf-compress-name="true"]');
+    const failingConfirm = failingHarness.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    failingNameInput.value = "bad.zip";
+    failingConfirm.click();
+    await failingCompressRun;
     assert.equal(failingHarness.statuses[failingHarness.statuses.length - 1].message, "zip error");
 
     failingHarness.overlays.prompt = async () => "newdir";
@@ -2769,13 +2810,23 @@ test("operations abort cleanly when state.historyEpoch changes across await (mid
     await harness.ops.deletePermanently([fileA]);
     assert.equal(deleteCalls, 0);
 
-    // 5. compressEntries epoch change during prompt skips adapter.compressEntries.
-    harness.overlays.prompt = async () => {
-        harness.state.historyEpoch += 1;
-        return "pack.zip";
-    };
-    await harness.ops.compressEntries([fileA]);
+    // 5. compressEntries epoch change or mid-modal permission revocation skips adapter.compressEntries.
+    const epochCompressRun = harness.ops.compressEntries([fileA]);
+    const epochConfirm = harness.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    assert.equal(Boolean(epochConfirm), true);
+    harness.state.historyEpoch += 1;
+    epochConfirm.click();
+    await epochCompressRun;
     assert.equal(compressCalls, 0);
+
+    const revokedCompressRun = harness.ops.compressEntries([fileA]);
+    const revokedConfirm = harness.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    assert.equal(Boolean(revokedConfirm), true);
+    harness.state.capabilities.canCompress = false;
+    revokedConfirm.click();
+    await revokedCompressRun;
+    assert.equal(compressCalls, 0, "revoking canCompress mid-modal must skip adapter.compressEntries");
+    harness.state.capabilities.canCompress = true;
 
     // 6. createMoveUndoAction stops between parentDir groups when shouldContinue returns false.
     const undoMoveBatches = [];
@@ -3860,7 +3911,13 @@ test("createFileOperations passes jobId, updates activeOperations, and handles c
                 return Boolean(pending);
             },
             async compressEntries(entries, archiveName, parentDir, options) {
-                captured.push({ archiveName, jobId: options?.jobId ?? null, op: "compress", parentDir });
+                captured.push({
+                    archiveName,
+                    format: options?.format ?? null,
+                    jobId: options?.jobId ?? null,
+                    op: "compress",
+                    parentDir,
+                });
                 await waitGate(options?.jobId);
             },
             async copyEntries(entries, targetDir, options) {
@@ -3914,6 +3971,8 @@ test("createFileOperations passes jobId, updates activeOperations, and handles c
             },
         },
     });
+    const jobOverlays = createOverlayService({ documentObject: harness.documentObject, shell: {} });
+    jobOverlays.confirm = async () => true;
     // Also verify createFileOperations accepts renderChromeOnly via direct construction.
     const directOps = createFileOperations({
         adapter: harness.adapter,
@@ -3924,7 +3983,7 @@ test("createFileOperations passes jobId, updates activeOperations, and handles c
         notifyStatus: (message, tone = "info", undoHandler = null) => {
             harness.statuses.push({ message, tone, undoHandler });
         },
-        overlays: harness.overlays,
+        overlays: jobOverlays,
         refreshAllPanes: async () => {},
         renderChromeOnly: () => {
             chromeRenders += 1;
@@ -3960,11 +4019,15 @@ test("createFileOperations passes jobId, updates activeOperations, and handles c
     assert.equal(harness.statuses.at(-1)?.message, "Move cancelled.");
     assert.equal(harness.statuses.at(-1)?.tone, "info");
 
-    // 3. Compress cancellation passes jobId and emits Compression cancelled info status (not error).
+    // 3. Compress cancellation passes format + jobId and emits Compression cancelled info status (not error).
     const compressTask = directOps.compressEntries([alpha]);
+    const jobCompressConfirm = harness.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    assert.equal(Boolean(jobCompressConfirm), true);
+    jobCompressConfirm.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(harness.state.activeOperations.length, 1);
     assert.equal(captured.at(-1)?.op, "compress");
+    assert.equal(captured.at(-1)?.format, "zip");
     assert.ok(typeof captured.at(-1)?.jobId === "string" && captured.at(-1).jobId.length > 0);
     assert.equal(directOps.cancelActiveOperation(), true);
     await compressTask;
@@ -3985,6 +4048,7 @@ test("createFileOperations passes jobId, updates activeOperations, and handles c
     assert.equal(harness.statuses.at(-1)?.tone, "info");
     assert.equal(cancelledJobIds.length, 4, "each cancelled operation must invoke adapter.cancelJob once");
     assert.ok(chromeRenders >= 4, "operation start/cancel/finish must trigger renderChromeOnly");
+    jobOverlays.dispose();
 });
 
 test("runTransferBatch preserves trashedBeforeFailureCount and stops remaining conflicts when Replace follow-up is cancelled", async () => {

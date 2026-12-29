@@ -3812,9 +3812,9 @@ test("long-running copy, move, compress, and delete show delayed createProgressB
     assert.ok(compressItem !== null, "context menu must expose Compress");
     compressItem.click();
     await flushMicrotasks();
-    const promptConfirmBtn = harness.context.documentObject.body.querySelector("[data-skit-dialog-confirm]");
-    assert.ok(promptConfirmBtn !== null, "Compress must open archive name prompt");
-    promptConfirmBtn.click();
+    const compressConfirmBtn = harness.context.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    assert.ok(compressConfirmBtn !== null, "Compress must open archive dialog");
+    compressConfirmBtn.click();
     await flushMicrotasks();
     assert.equal(pendingJobs.size, 1, "confirmed compress must start host job");
 
@@ -4051,4 +4051,66 @@ test("opening files forwards exact sorted, Search-filtered, and Recents siblings
     });
 
     sysHandle.dispose();
+});
+
+test("Compress context menu opens format selector modal and compresses selection to .tar.gz or .zip", async () => {
+    const directories = new Map([
+        [
+            "/home/stefan",
+            [createShellEntry("/home/stefan", "report.txt", { sizeBytes: 512 })],
+        ],
+    ]);
+    const compressedRequests = [];
+    const mock = createDesktopFsMock({ directories });
+    mock.systemFs.compressEntries = async (sourcePaths, targetArchivePath, options) => {
+        compressedRequests.push({ options, sourcePaths, targetArchivePath });
+        const fileName = targetArchivePath.slice(targetArchivePath.lastIndexOf("/") + 1);
+        const list = directories.get("/home/stefan") ?? [];
+        list.push(createShellEntry("/home/stefan", fileName, { sizeBytes: 256 }));
+        directories.set("/home/stefan", list);
+    };
+    const harness = createMockPluginContext({ systemFs: mock.systemFs });
+    const handle = await activate(harness.context);
+    const win = harness.mountWindow({ windowId: "win-compress" });
+    await flushMicrotasks();
+
+    const row = win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/report.txt"]');
+    assert.equal(Boolean(row), true);
+    row.dispatchEvent({ clientX: 60, clientY: 60, type: "contextmenu" });
+    await flushMicrotasks();
+    const compressItem = findContextMenuButton(harness, "Compress");
+    assert.equal(Boolean(compressItem), true, "context menu must offer Compress");
+    compressItem.click();
+    await flushMicrotasks();
+
+    const nameInput = harness.context.documentObject.body.querySelector('[data-sf-compress-name="true"]');
+    const formatSelect = harness.context.documentObject.body.querySelector('[data-sf-compress-format="true"]');
+    const confirmButton = harness.context.documentObject.body.querySelector('[data-sf-compress-confirm="true"]');
+    assert.equal(Boolean(nameInput), true, "Compress modal name input must open");
+    assert.equal(Boolean(formatSelect), true, "Compress modal format selector must open");
+    assert.equal(nameInput.value, "report.txt.zip");
+    assert.equal(formatSelect.value, "zip");
+
+    formatSelect.value = "tar.gz";
+    formatSelect.dispatchEvent({ type: "change" });
+    assert.equal(nameInput.value, "report.txt.tar.gz");
+    confirmButton.click();
+    await flushMicrotasks();
+
+    assert.equal(compressedRequests.length, 1);
+    assert.deepEqual(compressedRequests[0].sourcePaths, ["/home/stefan/report.txt"]);
+    assert.equal(compressedRequests[0].targetArchivePath, "/home/stefan/report.txt.tar.gz");
+    assert.equal(compressedRequests[0].options?.format, "tar.gz");
+    assert.equal(
+        typeof compressedRequests[0].options?.jobId === "string" && compressedRequests[0].options.jobId.length > 0,
+        true,
+        "Compress must pass an active jobId alongside format"
+    );
+    assert.equal(
+        Boolean(win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/report.txt.tar.gz"]')),
+        true,
+        "pane must refresh and display newly created .tar.gz archive"
+    );
+
+    handle.dispose();
 });

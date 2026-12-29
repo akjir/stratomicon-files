@@ -1988,6 +1988,35 @@ test("fs_adapter System-FS hardens archive targets, rejects tilde entries in cod
     );
     await adapter.compressEntries(sample, "~/Work/ok.zip", undefined);
     assert.equal(systemCalls[0].archivePath, "/home/stefan/Work/ok.zip");
+    assert.equal(systemCalls[0].options.format, "zip");
+
+    // Explicit format normalization: accepts zip, tar.gz, tgz; whitespace falls back to target suffix; rejects unknown formats.
+    await adapter.compressEntries(sample, "bundle.tar.gz", "/home/stefan/Work", { format: "tar.gz" });
+    assert.equal(systemCalls[1].archivePath, "/home/stefan/Work/bundle.tar.gz");
+    assert.equal(systemCalls[1].options.format, "tar.gz");
+
+    await adapter.compressEntries(sample, "bundle.tgz", "/home/stefan/Work", { format: "TGZ" });
+    assert.equal(systemCalls[2].options.format, "tar.gz");
+
+    await adapter.compressEntries(sample, "fallback.tar.gz", "/home/stefan/Work", { format: "   " });
+    assert.equal(systemCalls[3].options.format, "tar.gz");
+
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "bad.rar", "/home/stefan/Work", { format: "rar" }),
+        /Unsupported archive format/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "bad.zip", "/home/stefan/Work", { format: "z\u0000ip" }),
+        /Unsupported archive format/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "bad.zip", "/home/stefan/Work", { format: "\u0000" }),
+        /Unsupported archive format/
+    );
+    await assert.rejects(
+        () => adapter.compressEntries(sample, "bad.tar.gz", "/home/stefan/Work", { format: "tar.gz\u202E" }),
+        /Unsupported archive format/
+    );
 
     // 3. Tilde-prefixed vault entries expand before Vault bridge, and non-vault siblings pass expanded paths to systemFs.
     const tildeCopy = await adapter.copyEntries(

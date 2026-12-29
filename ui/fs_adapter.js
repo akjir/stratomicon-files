@@ -16,7 +16,6 @@ import {
     matchesSearchFilter,
     parseSearchQuery,
     resolveVaultRelativePathFromSystemPath,
-    stripControlCharacters,
 } from "./file_browser_model.js";
 import { createCodedError } from "./fs_adapter_outcome_helpers.js";
 import {
@@ -61,12 +60,20 @@ export function createFsAdapter(context) {
  */
 function buildCompressOptions(targetArchive, options) {
     const lowerTarget = targetArchive.toLowerCase();
-    const format =
-        typeof options?.format === "string" && options.format.length > 0
-            ? stripControlCharacters(options.format, 32).trim()
-            : lowerTarget.endsWith(".tar.gz") || lowerTarget.endsWith(".tgz")
-              ? "tar.gz"
-              : "zip";
+    let format = lowerTarget.endsWith(".tar.gz") || lowerTarget.endsWith(".tgz") ? "tar.gz" : "zip";
+    if (typeof options?.format === "string") {
+        const trimmed = options.format.trim();
+        if (trimmed.length > 0) {
+            const normalized = trimmed.toLowerCase();
+            if (normalized === "zip") {
+                format = "zip";
+            } else if (normalized === "tar.gz" || normalized === "tgz") {
+                format = "tar.gz";
+            } else {
+                throw new Error("Unsupported archive format. Choose ZIP or TAR.GZ.");
+            }
+        }
+    }
     const safeJobId = sanitizeJobId(options?.jobId);
     return safeJobId ? { format, jobId: safeJobId } : { format };
 }

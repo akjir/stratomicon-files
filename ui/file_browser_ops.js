@@ -14,6 +14,9 @@ import {
 } from "./file_browser_batch_rename.js";
 import { openBatchRenameModal } from "./file_browser_batch_rename_modal.js";
 import {
+    DEFAULT_ARCHIVE_FORMAT, isSupportedArchiveFormat, promptCompressArchive,
+} from "./file_browser_compress_dialog.js";
+import {
     createFileOperationTracker, formatOperationLabel, isJobCancelledError,
 } from "./file_browser_jobs.js";
 import {
@@ -400,12 +403,14 @@ function resolveDropTargetDir(runtime, explicitTargetDir) {
 }
 
 /**
- * Prompts for an archive filename and compresses the selected entries inside the active folder.
+ * Prompts for an archive filename and format (`.zip` or `.tar.gz`), then compresses the selection.
  * @param {FileOperationsRuntime} runtime Shared file-operations runtime context.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
  */
 async function runCompressEntries(runtime, entries) {
-    const { adapter, lifecycleSignal, notifyStatus, operations, overlays, refreshAllPanes, state } = runtime;
+    const {
+        adapter, documentObject, lifecycleSignal, notifyStatus, operations, overlays, refreshAllPanes, state,
+    } = runtime;
     const expectedEpoch = state.historyEpoch;
     if (!state.capabilities.canCompress) {
         return;
@@ -416,19 +421,33 @@ async function runCompressEntries(runtime, entries) {
         return;
     }
     const targetDir = getLocationPath(location);
-    const rawArchiveName = await overlays.prompt({
-        confirmLabel: "Compress",
-        defaultValue: `${compressible[0].name}.zip`,
-        selectStem: true,
-        title: "Compress selection",
-        validate: (value) => (isSafeSingleSegment(value) ? null : "Enter a valid archive filename."),
+    const mode = state.capabilities.mode;
+    const caseInsensitive = mode === "vault" || state.capabilities.pathSeparator === "\\";
+    const isSearchActive = getExplorerViewState(state.navigation).searchQuery.trim().length > 0;
+    const existingNames = isSearchActive
+        ? new Set()
+        : buildDirectSiblingNameSet(state.pane.entries, targetDir, mode, caseInsensitive);
+    const selection = await promptCompressArchive({
+        caseInsensitive,
+        defaultFormat: DEFAULT_ARCHIVE_FORMAT,
+        documentObject,
+        entries: compressible,
+        existingNames,
+        lifecycleSignal,
+        overlays,
+        ui: state.ui,
     });
-    if (typeof rawArchiveName !== "string" || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+    if (!selection || !state.capabilities.canCompress || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
         return;
     }
-    const archiveName = rawArchiveName.trim();
+    const archiveName = typeof selection.archiveName === "string" ? selection.archiveName.trim() : "";
+    const format = selection.format;
     if (!isSafeSingleSegment(archiveName)) {
         notifyStatus("Enter a valid archive filename.", "error");
+        return;
+    }
+    if (!isSupportedArchiveFormat(format)) {
+        notifyStatus("Unsupported archive format. Choose ZIP or TAR.GZ.", "error");
         return;
     }
     const operation = operations.beginOperation({
@@ -438,7 +457,7 @@ async function runCompressEntries(runtime, entries) {
     try {
         const jobId = operation.allocateJobId();
         try {
-            await adapter.compressEntries(compressible, archiveName, targetDir, { jobId });
+            await adapter.compressEntries(compressible, archiveName, targetDir, { format, jobId });
         } finally {
             operation.clearCurrentJobId(jobId);
             operation.finish();
@@ -446,6 +465,12 @@ async function runCompressEntries(runtime, entries) {
         if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
+        state.pane.pendingFocusPath = joinDirectoryPath(
+            targetDir,
+            archiveName,
+            mode,
+            state.capabilities.pathSeparator
+        );
         notifyStatus(`Created ${archiveName}.`, "success");
         await refreshAllPanes(targetDir);
     } catch (error) {

@@ -1482,6 +1482,19 @@
     text-align: right;
 }
 
+/* Compress archive dialog */
+.sf-compress-dialog {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-family: var(--font-sans);
+}
+
+.sf-compress-format-select {
+    width: 100%;
+    font-family: var(--font-mono);
+}
+
 @media (prefers-reduced-motion: reduce) {
     .sf-crumb,
     .sf-address-input,
@@ -1494,6 +1507,7 @@
     .sf-btn,
     .sf-inspector-cta,
     .sf-select,
+    .sf-compress-format-select,
     .sf-opens-with-select,
     .sf-context-menu-item {
         transition: none;
