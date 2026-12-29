@@ -8,7 +8,9 @@ import { MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import { createWindowNavigation } from "../ui/file_browser_workspace.js";
 import {
+    boundOpenSiblingPaths,
     buildBreadcrumbSegments,
+    buildOpenFileOptions,
     buildUniqueCopyName,
     classifyFileCategory,
     cloneExplorerViewState,
@@ -41,6 +43,7 @@ import {
     isWithinScalarLimit,
     joinDirectoryPath,
     matchesSearchFilter,
+    measureUtf8ByteLength,
     normalizeConfigOptions,
     normalizeFileUriToLocalPath,
     normalizeLocalPathLinkTarget,
@@ -1715,4 +1718,40 @@ test("normalizeFileUriToLocalPath and normalizeLocalPathLinkTarget decode safe l
             `expected local_path target ${JSON.stringify(candidate)} to be rejected`
         );
     }
+});
+
+test("measureUtf8ByteLength, boundOpenSiblingPaths, and buildOpenFileOptions enforce UTF-8, count, and control bounds", () => {
+    // 1. measureUtf8ByteLength matches TextEncoder across ASCII, multi-byte UTF-8, surrogate pairs, and non-strings.
+    const encoder = new TextEncoder();
+    for (const sample of ["", "abc", "caf\u00E9", "\u20AC\u6F22", "\u{1F600}\u{10400}x"]) {
+        assert.equal(
+            measureUtf8ByteLength(sample),
+            encoder.encode(sample).length,
+            `UTF-8 byte length must match TextEncoder for ${JSON.stringify(sample)}`
+        );
+    }
+    assert.equal(measureUtf8ByteLength(null), 0);
+    assert.equal(measureUtf8ByteLength(undefined), 0);
+
+    // 2. boundOpenSiblingPaths handles null options, invalid indices, tight UTF-8 caps, and oversized single paths.
+    assert.equal(boundOpenSiblingPaths(null, 0), null);
+    assert.equal(boundOpenSiblingPaths(["a.png"], -1), null);
+    assert.equal(boundOpenSiblingPaths(["a.png"], 1), null);
+    assert.deepEqual(boundOpenSiblingPaths(["a.png", "b.png", "c.png"], 1, null), ["a.png", "b.png", "c.png"]);
+    assert.deepEqual(boundOpenSiblingPaths(["a.png", "b.png", "c.png", "d.png"], 2, { maxCount: 2 }), ["b.png", "c.png"]);
+    assert.equal(boundOpenSiblingPaths(["long-path.png"], 0, { maxUtf8Bytes: 4 }), null);
+    assert.deepEqual(
+        boundOpenSiblingPaths(["a.png", "b.png", "c.png", "d.png"], 1, { maxUtf8Bytes: 15 }),
+        ["a.png", "b.png"]
+    );
+
+    // 3. buildOpenFileOptions strips control/BiDi characters from mimeType, bounds MIME length, and omits empty options.
+    assert.equal(buildOpenFileOptions("", null), undefined);
+    assert.equal(buildOpenFileOptions("  \x00\u202E  ", []), undefined);
+    assert.deepEqual(buildOpenFileOptions("image/\x00png\u202E", ["a.png"]), {
+        mimeType: "image/png",
+        siblings: ["a.png"],
+    });
+    const longMime = buildOpenFileOptions(`image/${"x".repeat(200)}`, null);
+    assert.equal(longMime.mimeType.length, 128);
 });

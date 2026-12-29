@@ -7,13 +7,18 @@
  */
 
 import {
+    boundOpenSiblingPaths,
     expandHomeShorthand,
     extractBasename,
     extractLowercaseExtension,
     getParentPath,
     isSafeSingleSegment,
     isSafeSystemPath,
+    isSameOrDescendantPath,
+    isStrictAbsoluteSystemPath,
     joinDirectoryPath,
+    normalizePathCompareKey,
+    resolveVaultRelativePathFromSystemPath,
     stripControlCharacters,
 } from "./file_browser_model.js";
 import { isTildeShorthand } from "./file_browser_paths.js";
@@ -26,6 +31,7 @@ import { resolvePlaceIconName } from "./fs_adapter_vault.js";
 const MAX_JOB_ID_LENGTH = 128;
 const MAX_LABEL_LENGTH = 128;
 const MAX_PERMISSIONS_LENGTH = 64;
+const MAX_RAW_OPEN_SIBLINGS = 20_000;
 const VALID_CONFLICT_POLICIES = Object.freeze(new Set(["fail", "overwrite", "rename", "skip"]));
 const WINDOWS_ABSOLUTE_PATTERN = /^[A-Za-z]:[\\/]/;
 
@@ -175,6 +181,53 @@ export function normalizeSystemEntry(raw) {
 }
 
 /**
+ * Validates, deduplicates, and bounds absolute desktop sibling paths around `activeSystemPath`,
+ * optionally excluding paths residing inside `activeVaultPath` when opening out-of-vault files.
+ * @param {unknown} rawSiblings Candidate desktop sibling path list.
+ * @param {string} activeSystemPath Validated absolute path of the opened file.
+ * @param {{ activeVaultPath?: string, homePath?: string, separator?: "/" | "\\" }} [options] Path context.
+ * @returns {Array<string> | null}
+ */
+export function normalizeSystemOpenSiblings(rawSiblings, activeSystemPath, options = {}) {
+    if (!Array.isArray(rawSiblings) || rawSiblings.length === 0) {
+        return null;
+    }
+    const homePath = typeof options?.homePath === "string" ? options.homePath : "";
+    const separator = options?.separator === "\\" ? "\\" : "/";
+    const excludeVaultRoot = isStrictAbsoluteSystemPath(options?.activeVaultPath)
+        ? /** @type {string} */ (options.activeVaultPath)
+        : "";
+    const activeCompareKey = normalizePathCompareKey(activeSystemPath, "system");
+    const seenKeys = new Set();
+    /** @type {Array<string>} */
+    const validPaths = [];
+    let currentIndex = -1;
+    const cappedLength = Math.min(rawSiblings.length, MAX_RAW_OPEN_SIBLINGS);
+    for (let index = 0; index < cappedLength; index += 1) {
+        const resolved = tryResolveSystemSiblingPath(rawSiblings[index], homePath, separator);
+        if (resolved === null) {
+            continue;
+        }
+        if (
+            excludeVaultRoot.length > 0 &&
+            isSameOrDescendantPath(excludeVaultRoot, resolved, "system", separator)
+        ) {
+            continue;
+        }
+        const compareKey = normalizePathCompareKey(resolved, "system");
+        if (seenKeys.has(compareKey)) {
+            continue;
+        }
+        seenKeys.add(compareKey);
+        if (compareKey === activeCompareKey) {
+            currentIndex = validPaths.length;
+        }
+        validPaths.push(resolved);
+    }
+    return currentIndex >= 0 ? boundOpenSiblingPaths(validPaths, currentIndex) : null;
+}
+
+/**
  * Classifies host `SystemFsBatchOutcome[]` arrays into succeeded, skipped, and failed buckets.
  * Synthesizes `"ok"` outcomes only when `rawOutcomes` is `undefined` or `null`; other non-array
  * values are treated as failed transfers with `errorCode: "transfer_failed"`.
@@ -297,6 +350,55 @@ export function normalizeTrashEntry(item) {
 }
 
 /**
+ * Projects desktop sibling paths residing inside `vaultPath` into deduplicated, bounded vault-relative
+ * paths centered around `activeVaultRelativePath`, skipping out-of-vault, dotfile, and unsafe entries.
+ * @param {unknown} rawSiblings Candidate desktop sibling path list.
+ * @param {string} activeVaultRelativePath Opened file's vault-relative path.
+ * @param {string} vaultPath Active Stratomicon vault root path.
+ * @param {string} homePath Cached absolute home path.
+ * @param {"/" | "\\"} separator Native platform separator.
+ * @returns {Array<string> | null}
+ */
+export function projectSystemOpenSiblingsToVault(
+    rawSiblings,
+    activeVaultRelativePath,
+    vaultPath,
+    homePath,
+    separator
+) {
+    if (!Array.isArray(rawSiblings) || rawSiblings.length === 0 || !isStrictAbsoluteSystemPath(vaultPath)) {
+        return null;
+    }
+    const foldCase = separator === "\\";
+    const activeCompareKey = foldCase ? activeVaultRelativePath.toLowerCase() : activeVaultRelativePath;
+    const seen = new Set();
+    /** @type {Array<string>} */
+    const relativePaths = [];
+    let currentIndex = -1;
+    const cappedLength = Math.min(rawSiblings.length, MAX_RAW_OPEN_SIBLINGS);
+    for (let index = 0; index < cappedLength; index += 1) {
+        const resolved = tryResolveSystemSiblingPath(rawSiblings[index], homePath, separator);
+        if (resolved === null) {
+            continue;
+        }
+        const relativePath = resolveVaultRelativePathFromSystemPath(resolved, vaultPath);
+        if (relativePath === null) {
+            continue;
+        }
+        const dedupKey = foldCase ? relativePath.toLowerCase() : relativePath;
+        if (seen.has(dedupKey)) {
+            continue;
+        }
+        seen.add(dedupKey);
+        if (dedupKey === activeCompareKey) {
+            currentIndex = relativePaths.length;
+        }
+        relativePaths.push(relativePath);
+    }
+    return currentIndex >= 0 ? boundOpenSiblingPaths(relativePaths, currentIndex) : null;
+}
+
+/**
  * Validates and resolves an archive target path from a relative filename or absolute system path.
  * @param {unknown} archiveName User-entered archive filename or absolute path.
  * @param {unknown} parentDir Active directory when `archiveName` is relative.
@@ -415,4 +517,25 @@ export function sanitizeTransferOptions(options) {
         clean.jobId = safeJobId;
     }
     return clean;
+}
+
+/**
+ * Non-throwing sibling path validator expanding `~` when `homePath` is known.
+ * @param {unknown} rawPath Candidate sibling system path.
+ * @param {string} homePath Cached absolute home path.
+ * @param {"/" | "\\"} separator Native platform separator.
+ * @returns {string | null}
+ */
+function tryResolveSystemSiblingPath(rawPath, homePath, separator) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) {
+        return null;
+    }
+    const expanded =
+        homePath.length > 0 && isTildeShorthand(rawPath)
+            ? expandHomeShorthand(rawPath, homePath, separator)
+            : rawPath;
+    if (isTildeShorthand(expanded) || !isSafeSystemPath(expanded)) {
+        return null;
+    }
+    return expanded;
 }

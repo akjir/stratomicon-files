@@ -2724,7 +2724,13 @@ test("System-FS honors Stratomicon File handling across double-click, Enter, con
     assert.ok(externalRow);
     await simulateRealisticDoubleClick(externalRow, hostHarness.context.documentObject);
     assert.deepEqual(openedSystemFiles, [
-        { absolutePath: "/home/stefan/Pictures/sunset.webp", openOptions: { mimeType: "image/webp" } },
+        {
+            absolutePath: "/home/stefan/Pictures/sunset.webp",
+            openOptions: {
+                mimeType: "image/webp",
+                siblings: ["/home/stefan/Pictures/sunset.webp"],
+            },
+        },
     ]);
 
     const symlinkRow = getPane(hostHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/Pictures/link.webp"]');
@@ -3844,4 +3850,205 @@ test("long-running copy, move, compress, and delete show delayed createProgressB
     await flushMicrotasks(15);
     assert.equal(cancelJobCalls.length, 4, "disposing window must cancel active in-flight host job");
     assert.equal(pendingJobs.size, 0);
+});
+
+test("opening files forwards exact sorted, Search-filtered, and Recents siblings in Vault and System-FS modes", async () => {
+    // 1. Vault mode: sort by size (desc), Search filter, and single-match Search forward exact siblings to shell.openVaultFile.
+    const vaultHarness = createMockPluginContext({
+        files: [
+            { documentId: null, fileName: "alpha.png", isNom: false, mimeType: "image/png", relativePath: "photos/alpha.png", sizeBytes: 100 },
+            { documentId: null, fileName: "zeta.webp", isNom: false, mimeType: "image/webp", relativePath: "photos/zeta.webp", sizeBytes: 9000 },
+            { documentId: null, fileName: "mid.jpg", isNom: false, mimeType: "image/jpeg", relativePath: "photos/mid.jpg", sizeBytes: 2500 },
+            { documentId: "doc-1", fileName: "notes.nom", isNom: true, mimeType: "", relativePath: "photos/notes.nom", sizeBytes: 50000 },
+            { documentId: null, fileName: "banner.svg", isNom: false, mimeType: "image/svg+xml", relativePath: "photos/sub/banner.svg", sizeBytes: 6000 },
+        ],
+        folders: ["photos", "photos/sub"],
+        initialConfig: { folders_first: true, sort_by: "size", sort_direction: "desc" },
+    });
+    const vaultHandle = await activate(vaultHarness.context);
+    vaultHarness.mountWindow();
+    await flushMicrotasks();
+
+    // Navigate into photos folder (sorted by size desc, opposite of name asc: zeta.webp, mid.jpg, alpha.png; notes.nom excluded).
+    const photosRow = getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="photos"]');
+    assert.ok(photosRow);
+    await simulateRealisticDoubleClick(photosRow, vaultHarness.context.documentObject);
+    await flushMicrotasks();
+
+    const midRow = getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="photos/mid.jpg"]');
+    assert.ok(midRow);
+    await simulateRealisticDoubleClick(midRow, vaultHarness.context.documentObject);
+    await flushMicrotasks();
+    assert.deepEqual(vaultHarness.openedVaultFileCalls[0], {
+        openOptions: {
+            mimeType: "image/jpeg",
+            siblings: ["photos/zeta.webp", "photos/mid.jpg", "photos/alpha.png"],
+        },
+        relativePath: "photos/mid.jpg",
+    });
+
+    // Search "ext:webp,svg" across photos/ and photos/sub/ (sorted by size desc: zeta.webp [9000], sub/banner.svg [6000]).
+    const searchInput = getPane(vaultHarness, "left").querySelector('[data-sf-search-input="main"]');
+    assert.ok(searchInput);
+    searchInput.value = "ext:webp,svg";
+    searchInput.dispatchEvent({ type: "input" });
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    await flushMicrotasks();
+
+    const bannerRow = getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="photos/sub/banner.svg"]');
+    assert.ok(bannerRow);
+    await simulateRealisticDoubleClick(bannerRow, vaultHarness.context.documentObject);
+    await flushMicrotasks();
+    assert.deepEqual(vaultHarness.openedVaultFileCalls[1], {
+        openOptions: {
+            mimeType: "image/svg+xml",
+            siblings: ["photos/zeta.webp", "photos/sub/banner.svg"],
+        },
+        relativePath: "photos/sub/banner.svg",
+    });
+
+    // Single-match Search still forwards a 1-element siblings array so viewers stay scoped to the filtered match.
+    searchInput.value = "banner";
+    searchInput.dispatchEvent({ type: "input" });
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    await flushMicrotasks();
+    const singleBannerRow = getPane(vaultHarness, "left").querySelector('[data-sf-entry-path="photos/sub/banner.svg"]');
+    assert.ok(singleBannerRow);
+    await simulateRealisticDoubleClick(singleBannerRow, vaultHarness.context.documentObject);
+    await flushMicrotasks();
+    assert.deepEqual(vaultHarness.openedVaultFileCalls[2], {
+        openOptions: {
+            mimeType: "image/svg+xml",
+            siblings: ["photos/sub/banner.svg"],
+        },
+        relativePath: "photos/sub/banner.svg",
+    });
+
+    vaultHandle.dispose();
+
+    // 2. Desktop System-FS mode: Newest sort (opposite of name asc), Recents mixed vault/external view, and in-vault projection.
+    const picOld = createShellEntry("/home/stefan/Pictures", "alpha.png", {
+        extension: "png",
+        mimeType: "image/png",
+        modifiedAtMs: 1700000001000,
+        sizeBytes: 1000,
+    });
+    const picNew = createShellEntry("/home/stefan/Pictures", "zeta.webp", {
+        extension: "webp",
+        mimeType: "image/webp",
+        modifiedAtMs: 1700000009000,
+        sizeBytes: 2000,
+    });
+    const picLink = createShellEntry("/home/stefan/Pictures", "link.png", {
+        extension: "png",
+        isSymlink: true,
+        mimeType: "image/png",
+        modifiedAtMs: 1700000015000,
+        sizeBytes: 100,
+        symlinkTarget: "/home/stefan/Pictures/zeta.webp",
+    });
+    const picNote = createShellEntry("/home/stefan/Pictures", "readme.txt", {
+        extension: "txt",
+        mimeType: "text/plain",
+        modifiedAtMs: 1700000020000,
+        sizeBytes: 300,
+    });
+    const vaultImgA = createShellEntry("/home/stefan/Vault/gallery", "alpha.jpg", {
+        extension: "jpg",
+        mimeType: "image/jpeg",
+        modifiedAtMs: 1700000002000,
+        sizeBytes: 500,
+    });
+    const vaultImgZ = createShellEntry("/home/stefan/Vault/gallery", "zeta.png", {
+        extension: "png",
+        mimeType: "image/png",
+        modifiedAtMs: 1700000012000,
+        sizeBytes: 1500,
+    });
+
+    const sysMock = createDesktopFsMock({
+        directories: new Map([
+            ["/home/stefan", [createShellEntry("/home/stefan", "Pictures", { isDir: true })]],
+            ["/home/stefan/Pictures", [picOld, picNew, picLink, picNote]],
+            ["/home/stefan/Vault/gallery", [vaultImgA, vaultImgZ]],
+        ]),
+        places: [
+            { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+            { icon: "image", id: "pictures", kind: "user_dir", label: "Pictures", path: "/home/stefan/Pictures" },
+            { icon: "folder", id: "vault-gallery", kind: "user_dir", label: "Gallery", path: "/home/stefan/Vault/gallery" },
+        ],
+        recents: [picOld, vaultImgZ, picNew, vaultImgA, picNote],
+    });
+    const openedSystemCalls = [];
+    const sysHarness = createMockPluginContext({
+        initialConfig: { folders_first: true, sort_by: "newest", sort_direction: "desc" },
+        systemFs: sysMock.systemFs,
+        vaultPath: "/home/stefan/Vault",
+    });
+    sysHarness.context.shell.openSystemFile = async (absolutePath, openOptions) => {
+        openedSystemCalls.push({ absolutePath, openOptions });
+        return true;
+    };
+    const sysHandle = await activate(sysHarness.context);
+    sysHarness.mountWindow();
+    await flushMicrotasks();
+
+    // 2a. Out-of-vault Pictures sorted by newest desc forwards [zeta.webp, alpha.png] (excluding symlink and txt).
+    sysHarness.getDrawerHost("left").querySelector('[data-sf-place-path="/home/stefan/Pictures"]').click();
+    await flushMicrotasks();
+    const picOldRow = getPane(sysHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/Pictures/alpha.png"]');
+    assert.ok(picOldRow);
+    await simulateRealisticDoubleClick(picOldRow, sysHarness.context.documentObject);
+    await flushMicrotasks();
+    assert.deepEqual(openedSystemCalls[0], {
+        absolutePath: "/home/stefan/Pictures/alpha.png",
+        openOptions: {
+            mimeType: "image/png",
+            siblings: ["/home/stefan/Pictures/zeta.webp", "/home/stefan/Pictures/alpha.png"],
+        },
+    });
+
+    // 2b. In-vault Gallery sorted by newest desc projects siblings to vault-relative paths [gallery/zeta.png, gallery/alpha.jpg].
+    sysHarness.getDrawerHost("left").querySelector('[data-sf-place-path="/home/stefan/Vault/gallery"]').click();
+    await flushMicrotasks();
+    const vaultAlphaRow = getPane(sysHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/Vault/gallery/alpha.jpg"]');
+    assert.ok(vaultAlphaRow);
+    await simulateRealisticDoubleClick(vaultAlphaRow, sysHarness.context.documentObject);
+    await flushMicrotasks();
+    assert.deepEqual(openedSystemCalls[1], {
+        absolutePath: "/home/stefan/Vault/gallery/alpha.jpg",
+        openOptions: {
+            mimeType: "image/jpeg",
+            siblings: ["gallery/zeta.png", "gallery/alpha.jpg"],
+        },
+    });
+
+    // 2c. Recents view containing mixed vault and out-of-vault images filters cleanly per open target boundary.
+    sysHarness.getDrawerHost("left").querySelector('[data-sf-view-kind="recents"]').click();
+    await flushMicrotasks();
+    const recentExternalRow = getPane(sysHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/Pictures/zeta.webp"]');
+    assert.ok(recentExternalRow);
+    await simulateRealisticDoubleClick(recentExternalRow, sysHarness.context.documentObject);
+    await flushMicrotasks();
+    assert.deepEqual(openedSystemCalls[2], {
+        absolutePath: "/home/stefan/Pictures/zeta.webp",
+        openOptions: {
+            mimeType: "image/webp",
+            siblings: ["/home/stefan/Pictures/zeta.webp", "/home/stefan/Pictures/alpha.png"],
+        },
+    });
+
+    const recentVaultRow = getPane(sysHarness, "left").querySelector('[data-sf-entry-path="/home/stefan/Vault/gallery/zeta.png"]');
+    assert.ok(recentVaultRow);
+    await simulateRealisticDoubleClick(recentVaultRow, sysHarness.context.documentObject);
+    await flushMicrotasks();
+    assert.deepEqual(openedSystemCalls[3], {
+        absolutePath: "/home/stefan/Vault/gallery/zeta.png",
+        openOptions: {
+            mimeType: "image/png",
+            siblings: ["gallery/zeta.png", "gallery/alpha.jpg"],
+        },
+    });
+
+    sysHandle.dispose();
 });

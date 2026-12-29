@@ -21,9 +21,9 @@ import {
     isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, normalizePathCompareKey, PLUGIN_ID,
 } from "./file_browser_model.js";
 import {
-    appendSelfTargetWarning, buildDirectSiblingNameSet, collectCopyPaths, copyPathText,
-    createMoveUndoAction, createUndoHistoryController, deduplicateValidSystemPaths, emptyTransferResult,
-    formatCopyPathToast, openEntryPreviewModal, statPathsInChunks, validateCreateCandidate,
+    appendSelfTargetWarning, buildDirectSiblingNameSet, collectCopyPaths, collectOpenSiblingPaths,
+    copyPathText, createMoveUndoAction, createUndoHistoryController, deduplicateValidSystemPaths,
+    emptyTransferResult, formatCopyPathToast, openEntryPreviewModal, statPathsInChunks, validateCreateCandidate,
 } from "./file_browser_ops_helpers.js";
 import { usesStratomiconFileHandling } from "./file_browser_state.js";
 import {
@@ -185,7 +185,27 @@ export function createFileOperations(deps) {
             return;
         }
         try {
-            await adapter.openEntry(entry, appId);
+            if (canRouteViaFileHandling) {
+                const siblings = collectOpenSiblingPaths(state.pane.visibleRows, entry);
+                const hasSystemVaultPath =
+                    state.capabilities.mode === "system" &&
+                    typeof state.activeVaultPath === "string" &&
+                    state.activeVaultPath.length > 0;
+                /** @type {import("./fs_adapter.js").ExplorerOpenEntryOptions | undefined} */
+                let openOptions;
+                if (hasSystemVaultPath || siblings !== null) {
+                    openOptions = {};
+                    if (hasSystemVaultPath) {
+                        openOptions.activeVaultPath = state.activeVaultPath;
+                    }
+                    if (siblings !== null) {
+                        openOptions.siblings = siblings;
+                    }
+                }
+                await adapter.openEntry(entry, appId, openOptions);
+            } else {
+                await adapter.openEntry(entry, appId);
+            }
         } catch (error) {
             if (!lifecycleSignal.aborted) {
                 notifyStatus(formatPluginError(error), "error");

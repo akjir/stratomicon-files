@@ -23,7 +23,12 @@ import {
 } from "../ui/file_browser_menus.js";
 import { createExplorerLocation, getExplorerViewState } from "../ui/file_browser_model.js";
 import { createFileOperations } from "../ui/file_browser_ops.js";
-import { copyPathText, createMoveUndoAction, deduplicateValidSystemPaths } from "../ui/file_browser_ops_helpers.js";
+import {
+    collectOpenSiblingPaths,
+    copyPathText,
+    createMoveUndoAction,
+    deduplicateValidSystemPaths,
+} from "../ui/file_browser_ops_helpers.js";
 import {
     clearRefreshTimer,
     createPaneRuntimeState,
@@ -4163,5 +4168,91 @@ test("runTransferBatch checks cancellation before trashing target during Replace
 
     assert.equal(outcomeCancelSummary.cancelled, true);
     assert.equal(outcomeCancelSummary.failed.length, 0, "system_fs_job_cancelled outcome must not remain in failed");
+});
+
+test("collectOpenSiblingPaths and fileOps.openEntry forward category-matched visible siblings only for File handling opens", async () => {
+    const dirEntry = makeEntry({ isDir: true, name: "sub", path: "/home/stefan/Pictures/sub" });
+    const nomEntry = makeEntry({ extension: "nom", isNom: true, name: "notes.nom", path: "/home/stefan/Pictures/notes.nom" });
+    const pdfEntry = makeEntry({ extension: "pdf", mimeType: "application/pdf", name: "deck.pdf", path: "/home/stefan/Pictures/deck.pdf" });
+    const imgNew = makeEntry({ extension: "webp", mimeType: "image/webp", name: "newest.webp", path: "/home/stefan/Pictures/newest.webp" });
+    const imgLink = makeEntry({ extension: "png", isSymlink: true, mimeType: "image/png", name: "link.png", path: "/home/stefan/Pictures/link.png" });
+    const imgTreeChild = makeEntry({ extension: "jpg", mimeType: "image/jpeg", name: "nested.jpg", path: "/home/stefan/Pictures/sub/nested.jpg" });
+    const imgMimeOnly = makeEntry({ extension: "qoi", mimeType: "image/qoi", name: "custom.qoi", path: "/home/stefan/Pictures/custom.qoi" });
+    const imgTrash = makeEntry({ extension: "png", mimeType: "image/png", name: "old.png", path: "/trash/old.png", trashId: "t-1" });
+    const genericA = makeEntry({ extension: "xyz", mimeType: "", name: "alpha.xyz", path: "/home/stefan/Pictures/alpha.xyz" });
+    const genericB = makeEntry({ extension: "abc", mimeType: "", name: "beta.abc", path: "/home/stefan/Pictures/beta.abc" });
+
+    const visibleRows = [
+        { depth: 0, entry: dirEntry, expanded: true },
+        { depth: 1, entry: imgTreeChild, expanded: false },
+        { depth: 0, entry: nomEntry, expanded: false },
+        { depth: 0, entry: imgNew, expanded: false },
+        { depth: 0, entry: imgLink, expanded: false },
+        { depth: 0, entry: pdfEntry, expanded: false },
+        { depth: 0, entry: imgMimeOnly, expanded: false },
+        { depth: 0, entry: imgTrash, expanded: false },
+        { depth: 0, entry: genericA, expanded: false },
+        { depth: 0, entry: genericB, expanded: false },
+    ];
+
+    // 1. Image open keeps all regular image formats (extension + image/* MIME) in exact visible order,
+    // excluding folders, symlinks, trash items, and non-image files.
+    assert.deepEqual(collectOpenSiblingPaths(visibleRows, imgNew), [
+        "/home/stefan/Pictures/sub/nested.jpg",
+        "/home/stefan/Pictures/newest.webp",
+        "/home/stefan/Pictures/custom.qoi",
+    ]);
+
+    // 2. Single matching PDF returns 1-element sibling array so viewers honor filtered views.
+    assert.deepEqual(collectOpenSiblingPaths(visibleRows, pdfEntry), ["/home/stefan/Pictures/deck.pdf"]);
+
+    // 3. Generic extension retains all regular non-dir non-symlink non-trash files for unknown third-party handlers.
+    assert.deepEqual(collectOpenSiblingPaths(visibleRows, genericA), [
+        "/home/stefan/Pictures/sub/nested.jpg",
+        "/home/stefan/Pictures/notes.nom",
+        "/home/stefan/Pictures/newest.webp",
+        "/home/stefan/Pictures/deck.pdf",
+        "/home/stefan/Pictures/custom.qoi",
+        "/home/stefan/Pictures/alpha.xyz",
+        "/home/stefan/Pictures/beta.abc",
+    ]);
+
+    // 4. Missing target entry (stale preview after background refresh) returns null so host falls back cleanly.
+    const missingImg = makeEntry({ extension: "png", name: "gone.png", path: "/home/stefan/Pictures/gone.png" });
+    assert.equal(collectOpenSiblingPaths(visibleRows, missingImg), null);
+
+    // 5. fileOps.openEntry passes { activeVaultPath, siblings } for default File handling opens and omits options for explicit appId.
+    const openCalls = [];
+    const harness = createOpsHarness({
+        adapter: {
+            async openEntry(entry, appId, openOptions) {
+                openCalls.push({ appId, openOptions, path: entry.path });
+            },
+        },
+        capabilities: makeCapabilities({ canOpenSystemFile: true, canOpenWith: true }),
+    });
+    harness.state.activeVaultPath = "/home/stefan/Vault";
+    harness.state.pane.visibleRows = visibleRows;
+
+    await harness.ops.openEntry(imgNew, null);
+    assert.deepEqual(openCalls[0], {
+        appId: null,
+        openOptions: {
+            activeVaultPath: "/home/stefan/Vault",
+            siblings: [
+                "/home/stefan/Pictures/sub/nested.jpg",
+                "/home/stefan/Pictures/newest.webp",
+                "/home/stefan/Pictures/custom.qoi",
+            ],
+        },
+        path: "/home/stefan/Pictures/newest.webp",
+    });
+
+    await harness.ops.openEntry(imgNew, "gimp.desktop");
+    assert.deepEqual(openCalls[1], {
+        appId: "gimp.desktop",
+        openOptions: undefined,
+        path: "/home/stefan/Pictures/newest.webp",
+    });
 });
 

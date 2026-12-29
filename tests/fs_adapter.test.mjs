@@ -6,7 +6,11 @@ import test from "node:test";
 
 import { createMockPluginContext } from "./helpers/mock_dom.mjs";
 import { createFsAdapter } from "../ui/fs_adapter.js";
-import { resolveArchiveTargetPath } from "../ui/fs_adapter_system_codec.js";
+import {
+    normalizeSystemOpenSiblings,
+    projectSystemOpenSiblingsToVault,
+    resolveArchiveTargetPath,
+} from "../ui/fs_adapter_system_codec.js";
 
 test("fs_adapter in Vault v1 fallback mode projects directories, counts items, and executes vault operations", async () => {
     const harness = createMockPluginContext({
@@ -2394,4 +2398,311 @@ test("fs_adapter supports cooperative jobId cancellation in Vault fallback and D
         "cancelled desktop vault-bridged move must stop before remaining entries with system_fs_job_cancelled"
     );
     assert.equal(bridgeMoved.length, 1, "bridged move must stop after cancelled first item");
+});
+
+test("fs_adapter forwards validated, bounded siblings on shell.openVaultFile and shell.openSystemFile", async () => {
+    // 1. Vault fallback adapter validates, deduplicates, and bounds siblings around entry.path.
+    const vaultOpenCalls = [];
+    const vaultHarness = createMockPluginContext({
+        files: [
+            { documentId: null, fileName: "z.png", isNom: false, mimeType: "image/png", relativePath: "photos/z.png", sizeBytes: 120 },
+            { documentId: null, fileName: "a.webp", isNom: false, mimeType: "image/webp", relativePath: "photos/a.webp", sizeBytes: 80 },
+            { documentId: null, fileName: "m.jpg", isNom: false, mimeType: "image/jpeg", relativePath: "archive/m.jpg", sizeBytes: 240 },
+        ],
+        folders: ["photos", "archive"],
+    });
+    vaultHarness.context.shell.openVaultFile = async (relativePath, openOptions) => {
+        vaultOpenCalls.push({ openOptions, relativePath });
+        return true;
+    };
+    const vaultAdapter = createFsAdapter(vaultHarness.context);
+    await vaultAdapter.openEntry(
+        { documentId: null, isDir: false, mimeType: "image/png", name: "z.png", path: "photos/z.png" },
+        null,
+        {
+            siblings: [
+                "archive/m.jpg",
+                "../escape.png",
+                ".stratomicon/secret.png",
+                "/abs/bad.png",
+                "photos/z.png",
+                "photos/z.png",
+                "photos/a.webp",
+                "bad\\slash.png",
+            ],
+        }
+    );
+    assert.deepEqual(vaultOpenCalls, [
+        {
+            openOptions: {
+                mimeType: "image/png",
+                siblings: ["archive/m.jpg", "photos/z.png", "photos/a.webp"],
+            },
+            relativePath: "photos/z.png",
+        },
+    ]);
+
+    // Vault adapter omits siblings when opened entry.path is missing from options.siblings.
+    await vaultAdapter.openEntry(
+        { documentId: null, isDir: false, mimeType: "", name: "z.png", path: "photos/z.png" },
+        null,
+        { siblings: ["archive/m.jpg", "photos/a.webp"] }
+    );
+    assert.deepEqual(vaultOpenCalls[1], {
+        openOptions: undefined,
+        relativePath: "photos/z.png",
+    });
+
+    // Vault adapter centers large sibling lists (> 4096 entries) around the opened entry within RPC bounds.
+    const hugeVaultSiblings = Array.from({ length: 5000 }, (_, index) => `gallery/img-${index}.png`);
+    await vaultAdapter.openEntry(
+        { documentId: null, isDir: false, mimeType: "image/png", name: "img-4500.png", path: "gallery/img-4500.png" },
+        null,
+        { siblings: hugeVaultSiblings }
+    );
+    const boundedVaultSiblings = vaultOpenCalls[2].openOptions?.siblings;
+    assert.ok(Array.isArray(boundedVaultSiblings), "bounded vault siblings must be an array");
+    assert.equal(boundedVaultSiblings.length, 4096, "siblings list must be capped at 4096 items");
+    assert.ok(boundedVaultSiblings.includes("gallery/img-4500.png"), "centered window must include opened entry");
+    assert.equal(boundedVaultSiblings[0], "gallery/img-904.png", "centered window near end must preserve trailing neighbors");
+    assert.equal(boundedVaultSiblings[boundedVaultSiblings.length - 1], "gallery/img-4999.png");
+
+    // 2. Desktop System-FS adapter forwards validated absolute siblings on shell.openSystemFile,
+    // projects in-vault opens to vault-relative siblings without extra getVaultSnapshot RPCs,
+    // and excludes in-vault entries from out-of-vault opens.
+    const openedSystemFiles = [];
+    const openedLegacyVaultFiles = [];
+    const launchedApps = [];
+    let snapshotCalls = 0;
+
+    const createDesktopContext = ({ includeOpenSystemFile = true, separator = "/" } = {}) => {
+        const homePath = separator === "\\" ? "C:\\Users\\Stefan" : "/home/stefan";
+        const vaultPath = separator === "\\" ? "C:\\Users\\Stefan\\Vault" : "/home/stefan/Vault";
+        const systemFs = {
+            async getCapabilities() {
+                return {
+                    canChmod: false,
+                    canCompress: false,
+                    canOpenTerminal: false,
+                    canOpenWith: true,
+                    canRead: true,
+                    canRecents: true,
+                    canTrash: false,
+                    canWatch: false,
+                    canWrite: false,
+                    pathSeparator: separator,
+                    platform: separator === "\\" ? "windows" : "linux",
+                };
+            },
+            async listDirectory() {
+                return { entries: [], parentPath: null, path: homePath, truncated: false };
+            },
+            async listPlaces() {
+                return [{ icon: "home", id: "home", kind: "home", label: "Home", path: homePath }];
+            },
+            async openWithApp(entryPath, appId) {
+                launchedApps.push({ appId, entryPath });
+            },
+        };
+        const shell = {
+            async getPlatformCapabilities() {
+                return { externalOpenSupported: true, os: separator === "\\" ? "windows" : "linux" };
+            },
+            async getVaultSnapshot() {
+                snapshotCalls += 1;
+                return { fileCount: 2, vaultName: "Vault", vaultPath };
+            },
+            async openVaultFile(relativePath, openOptions) {
+                openedLegacyVaultFiles.push({ openOptions, relativePath });
+                return true;
+            },
+        };
+        if (includeOpenSystemFile) {
+            shell.openSystemFile = async (absolutePath, openOptions) => {
+                openedSystemFiles.push({ absolutePath, openOptions });
+                return true;
+            };
+        }
+        return { shell, systemFs, transport: { kind: "plugin-bridge/1" }, vaultPath };
+    };
+
+    const sysCtx = createDesktopContext({ includeOpenSystemFile: true });
+    const sysAdapter = createFsAdapter(sysCtx);
+    await sysAdapter.getCapabilities();
+    const snapshotsBefore = snapshotCalls;
+
+    // 2a. Out-of-vault open expands ~, strips unsafe/in-vault entries, deduplicates, and preserves order.
+    await sysAdapter.openEntry(
+        { isDir: false, isSymlink: false, mimeType: "image/webp", name: "second.webp", path: "/home/stefan/Pictures/second.webp" },
+        null,
+        {
+            activeVaultPath: "/home/stefan/Vault",
+            siblings: [
+                "~/Pictures/first.png",
+                "/home/stefan/Vault/photos/inside.png",
+                "/home/stefan/Pictures/../escape.png",
+                "/home/stefan/Pictures/second.webp",
+                "/home/stefan/Pictures/second.webp",
+                "/home/stefan/Downloads/third.jpg",
+            ],
+        }
+    );
+    assert.equal(snapshotCalls, snapshotsBefore, "openSystemFile path must not call getVaultSnapshot");
+    assert.deepEqual(openedSystemFiles[0], {
+        absolutePath: "/home/stefan/Pictures/second.webp",
+        openOptions: {
+            mimeType: "image/webp",
+            siblings: [
+                "/home/stefan/Pictures/first.png",
+                "/home/stefan/Pictures/second.webp",
+                "/home/stefan/Downloads/third.jpg",
+            ],
+        },
+    });
+
+    // 2b. In-vault System-FS open with activeVaultPath projects siblings to vault-relative paths
+    // (dropping out-of-vault, dotfile, and .stratomicon entries) without calling getVaultSnapshot.
+    await sysAdapter.openEntry(
+        { isDir: false, isSymlink: false, mimeType: "image/png", name: "b.png", path: "/home/stefan/Vault/photos/b.png" },
+        null,
+        {
+            activeVaultPath: "/home/stefan/Vault",
+            siblings: [
+                "/home/stefan/Pictures/outside.png",
+                "/home/stefan/Vault/photos/z.jpg",
+                "/home/stefan/Vault/.hidden/secret.png",
+                "/home/stefan/Vault/.stratomicon/cover.png",
+                "/home/stefan/Vault/photos/b.png",
+                "/home/stefan/Vault/photos/a.webp",
+            ],
+        }
+    );
+    assert.equal(snapshotCalls, snapshotsBefore, "in-vault openSystemFile must use synchronous activeVaultPath");
+    assert.deepEqual(openedSystemFiles[1], {
+        absolutePath: "/home/stefan/Vault/photos/b.png",
+        openOptions: {
+            mimeType: "image/png",
+            siblings: ["photos/z.jpg", "photos/b.png", "photos/a.webp"],
+        },
+    });
+
+    // 2c. Explicit appId, openExternally, and symlinks skip File handling and siblings.
+    await sysAdapter.openEntry(
+        { isDir: false, isSymlink: false, mimeType: "image/png", name: "b.png", path: "/home/stefan/Vault/photos/b.png" },
+        "gimp.desktop",
+        { activeVaultPath: "/home/stefan/Vault", siblings: ["/home/stefan/Vault/photos/b.png"] }
+    );
+    await sysAdapter.openEntry(
+        { isDir: false, isSymlink: true, mimeType: "image/png", name: "link.png", path: "/home/stefan/Pictures/link.png" },
+        null,
+        { activeVaultPath: "/home/stefan/Vault", siblings: ["/home/stefan/Pictures/link.png"] }
+    );
+    assert.equal(openedSystemFiles.length, 2);
+    assert.equal(launchedApps.length, 2);
+
+    // 2d. UTF-8 byte budget caps long system paths strictly within 524,288 bytes while keeping opened path.
+    const longDir = `/home/stefan/${"a".repeat(200)}/${"b".repeat(200)}`;
+    const longSiblings = Array.from({ length: 1800 }, (_, index) => `${longDir}/photo-${index}.png`);
+    const targetLongPath = `${longDir}/photo-900.png`;
+    await sysAdapter.openEntry(
+        { isDir: false, isSymlink: false, mimeType: "image/png", name: "photo-900.png", path: targetLongPath },
+        null,
+        { siblings: longSiblings }
+    );
+    const boundedLongSiblings = openedSystemFiles[2].openOptions?.siblings;
+    assert.ok(Array.isArray(boundedLongSiblings));
+    assert.ok(boundedLongSiblings.length < longSiblings.length, "byte-bounded list must trim oversized sibling arrays");
+    assert.ok(boundedLongSiblings.includes(targetLongPath), "byte-bounded window must keep opened entry");
+    const totalUtf8Bytes = boundedLongSiblings.reduce((sum, item) => sum + Buffer.byteLength(item, "utf8") + 2, 0);
+    assert.ok(totalUtf8Bytes <= 524_288, `siblings UTF-8 payload (${totalUtf8Bytes}) must stay <= 524,288 bytes`);
+
+    // 2e. Windows case-insensitive paths deduplicate and match target cleanly.
+    const winCtx = createDesktopContext({ includeOpenSystemFile: true, separator: "\\" });
+    const winAdapter = createFsAdapter(winCtx);
+    await winAdapter.getCapabilities();
+    await winAdapter.openEntry(
+        { isDir: false, isSymlink: false, mimeType: "image/jpeg", name: "Pic.JPG", path: "C:\\Users\\Stefan\\Pictures\\Pic.JPG" },
+        null,
+        {
+            activeVaultPath: "C:\\Users\\Stefan\\Vault",
+            siblings: [
+                "c:\\users\\stefan\\vault\\inside.jpg",
+                "C:\\Users\\Stefan\\Pictures\\First.png",
+                "C:\\Users\\Stefan\\Pictures\\Pic.JPG",
+                "c:/users/stefan/pictures/pic.jpg",
+            ],
+        }
+    );
+    assert.deepEqual(openedSystemFiles[3], {
+        absolutePath: "C:\\Users\\Stefan\\Pictures\\Pic.JPG",
+        openOptions: {
+            mimeType: "image/jpeg",
+            siblings: [
+                "C:\\Users\\Stefan\\Pictures\\First.png",
+                "C:\\Users\\Stefan\\Pictures\\Pic.JPG",
+            ],
+        },
+    });
+
+    // 2f. Legacy host without shell.openSystemFile projects siblings to vault-relative paths via getVaultSnapshot().
+    const legacyCtx = createDesktopContext({ includeOpenSystemFile: false });
+    const legacyAdapter = createFsAdapter(legacyCtx);
+    await legacyAdapter.getCapabilities();
+    await legacyAdapter.openEntry(
+        { isDir: false, isSymlink: false, mimeType: "image/webp", name: "hero.webp", path: "/home/stefan/Vault/images/hero.webp" },
+        null,
+        {
+            siblings: [
+                "/home/stefan/Pictures/ext.webp",
+                "/home/stefan/Vault/images/beta.png",
+                "/home/stefan/Vault/images/hero.webp",
+                "/home/stefan/Vault/.hidden/skip.png",
+            ],
+        }
+    );
+    assert.deepEqual(openedLegacyVaultFiles, [
+        {
+            openOptions: {
+                mimeType: "image/webp",
+                siblings: ["images/beta.png", "images/hero.webp"],
+            },
+            relativePath: "images/hero.webp",
+        },
+    ]);
+
+    // 2g. Codec helpers handle null options, Windows in-vault case deduplication, control-char MIME sanitization,
+    // and raw sibling scan caps (> 20,000 entries).
+    assert.deepEqual(
+        normalizeSystemOpenSiblings(["/tmp/a.png", "/tmp/b.png"], "/tmp/b.png", null),
+        ["/tmp/a.png", "/tmp/b.png"]
+    );
+    assert.deepEqual(
+        projectSystemOpenSiblingsToVault(
+            [
+                "C:\\Users\\Stefan\\Vault\\Photos\\Alpha.PNG",
+                "c:/users/stefan/vault/photos/alpha.png",
+                "C:\\Users\\Stefan\\Vault\\Photos\\Beta.PNG",
+            ],
+            "Photos/Alpha.PNG",
+            "C:\\Users\\Stefan\\Vault",
+            "C:\\Users\\Stefan",
+            "\\"
+        ),
+        ["Photos/Alpha.PNG", "Photos/Beta.PNG"]
+    );
+    const oversizedRawSiblings = Array.from({ length: 20_050 }, (_, index) => `/tmp/img-${index}.png`);
+    assert.equal(
+        normalizeSystemOpenSiblings(oversizedRawSiblings, "/tmp/img-20040.png", null),
+        null,
+        "entries past MAX_RAW_OPEN_SIBLINGS scan cap must not cause unbounded iteration"
+    );
+    await vaultAdapter.openEntry(
+        { documentId: null, isDir: false, mimeType: "image/\x00webp\u202E", name: "z.png", path: "photos/z.png" },
+        null,
+        { siblings: ["photos/z.png"] }
+    );
+    assert.deepEqual(vaultOpenCalls[vaultOpenCalls.length - 1], {
+        openOptions: { mimeType: "image/webp", siblings: ["photos/z.png"] },
+        relativePath: "photos/z.png",
+    });
 });

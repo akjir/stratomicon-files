@@ -12,13 +12,13 @@ Quick-orientation index for documentation, runtime package files, explorer modul
 - `docs/decisions/0004-adopt-tile-shell-040-and-iframe-sandbox.md`: ADR recording adoption of `STRAT-PLUGIN 0.4.0` Tile App Shell (`window` + `settings`), external `IframeSandbox` (`plugin-bridge/1`) lazy isolation, floating context menu, `stratomicon-files::config`, `Ctrl+[`/`Ctrl+]`, and `shell.openVaultFile`.
 - `docs/decisions/0005-multi-window-and-cross-window-transfer.md`: ADR recording migration to `window_mode multi`, removal of internal tabs and vertical split, `STRAT-PLUGIN-024` cross-window drag and drop (including `app-docs` interop), Desktop System-FS <-> Vault bridge (`ui/fs_adapter_vault_bridge.js`), and `version: 2` multi-window `context.state`.
 - `docs/decisions/0006-local-path-link-handler.md`: ADR recording `link_handler` (`local_path`) registration in `plugin.nom`, strict `file:///` and local path validation, reveal-only file navigation, Vault mode in-vault fallback, and `"shell:open-link"` / `launchParams` coordination.
-- `docs/specs/plugin-contract.md`: Normative `0.15.0` contract for `plugin.nom`, `rulesets/config.nom`, path security, Tile App Shell window/drawer/settings integration, and UI behavior.
+- `docs/specs/plugin-contract.md`: Normative `0.16.0` contract for `plugin.nom`, `rulesets/config.nom`, path security, Tile App Shell window/drawer/settings integration, and UI behavior.
 - `docs/specs/stratomicon-host-api-extensions.md`: Reference specification for Stratomicon Core / Tauri Host (`context.systemFs`, `system_fs:*`, `os:launch`, `clipboard:read`/`clipboard:write`) and Tile App Shell (`windowShell`, `STRAT-PLUGIN-024` transfer drag/drop, `STRAT-PLUGIN-025` unified Shell clipboard, `IframeSandbox` `plugin-bridge/1`, `context.state`, 7-namespace `context.ui`) consumed in `STRAT-PLUGIN 0.4.0`.
 - `docs/guides/development.md`: Testing, `.nomp` packaging, local Stratomicon installation, and manual verification walkthrough.
 
 ## 2. Runtime Package Root
 
-- `plugin.nom`: `NOM Base 1.0.0` / `STRAT-PLUGIN 0.4.0` external plugin manifest (`id stratomicon-files`, `name "Files"`, `version 0.15.0`, `origin external`, zero WASM, 2 UI slots: `files-browser` `window` (`window_mode multi`) + `files-settings` `settings`, `link_handler lh-local-path` targeting `local_path`, clipboard + Vault + desktop System-FS permissions).
+- `plugin.nom`: `NOM Base 1.0.0` / `STRAT-PLUGIN 0.4.0` external plugin manifest (`id stratomicon-files`, `name "Files"`, `version 0.16.0`, `origin external`, zero WASM, 2 UI slots: `files-browser` `window` (`window_mode multi`) + `files-settings` `settings`, `link_handler lh-local-path` targeting `local_path`, clipboard + Vault + desktop System-FS permissions).
 - `rulesets/config.nom`: `STRAT-RULESET 0.5.0` schema (independent schema `0.1.0`) for `stratomicon-files::config` (`sort_by`, `sort_direction`, `folders_first`, `view_mode`, `show_hidden`, `restore_session`, `session_path`, `pinned_paths`, `hidden_places`).
 - `ui/`: Pure vanilla ES-module frontend and scoped stylesheet served directly from directory or `.nomp` package (57 runtime files total).
 

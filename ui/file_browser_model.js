@@ -23,6 +23,7 @@ import {
     isTildeShorthand,
     isWithinScalarLimit,
     joinDirectoryPath,
+    measureUtf8ByteLength,
     normalizeFileUriToLocalPath,
     normalizeLocalPathLinkTarget,
     normalizePathCompareKey,
@@ -59,6 +60,9 @@ const DEFAULT_WINDOW_TITLE = "Files";
 const INTERNAL_VIEW_MODES = new Set(["list", "grid"]);
 const MAX_CONFIG_PATH_SCALARS = 512;
 const MAX_ERROR_LENGTH = 240;
+const MAX_OPEN_MIME_TYPE_LENGTH = 128;
+const MAX_OPEN_SIBLINGS = 4096;
+const MAX_OPEN_SIBLINGS_UTF8_BYTES = 524_288;
 const MAX_PINNED_LIST = 64;
 const MAX_WINDOW_HEADER_CHARS = 128;
 
@@ -98,6 +102,7 @@ export {
     isWithinScalarLimit,
     joinDirectoryPath,
     matchesSearchFilter,
+    measureUtf8ByteLength,
     normalizeFileUriToLocalPath,
     normalizeLocalPathLinkTarget,
     normalizePathCompareKey,
@@ -116,6 +121,66 @@ export {
     VALID_SORT_DIRECTIONS,
     VALID_SORT_FIELDS,
 };
+
+/**
+ * Returns a bounded contiguous slice of `paths` centered around `currentIndex` within both item-count
+ * and UTF-8 byte limits so `plugin-bridge/1` file-open RPCs never exceed host payload caps.
+ * @param {ReadonlyArray<string>} paths Deduplicated validated sibling paths in display order.
+ * @param {number} currentIndex Zero-based index of the opened file inside `paths`.
+ * @param {{ maxCount?: number, maxUtf8Bytes?: number }} [options] Optional override limits.
+ * @returns {Array<string> | null}
+ */
+export function boundOpenSiblingPaths(paths, currentIndex, options = {}) {
+    if (!Array.isArray(paths) || !Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= paths.length) {
+        return null;
+    }
+    const maxCount =
+        typeof options?.maxCount === "number" && Number.isInteger(options.maxCount) && options.maxCount >= 1
+            ? options.maxCount
+            : MAX_OPEN_SIBLINGS;
+    const maxUtf8Bytes =
+        typeof options?.maxUtf8Bytes === "number" && Number.isFinite(options.maxUtf8Bytes) && options.maxUtf8Bytes >= 1
+            ? Math.floor(options.maxUtf8Bytes)
+            : MAX_OPEN_SIBLINGS_UTF8_BYTES;
+    if (paths.length <= maxCount) {
+        let totalBytes = 0;
+        for (let index = 0; index < paths.length; index += 1) {
+            totalBytes += measureUtf8ByteLength(paths[index]) + 2;
+            if (totalBytes > maxUtf8Bytes) {
+                return sliceBoundedSiblingWindow(paths, currentIndex, maxCount, maxUtf8Bytes);
+            }
+        }
+        return paths.slice();
+    }
+    return sliceBoundedSiblingWindow(paths, currentIndex, maxCount, maxUtf8Bytes);
+}
+
+/**
+ * Builds the optional `{ mimeType?, siblings? }` payload passed to `shell.openVaultFile` or `shell.openSystemFile`.
+ * Returns `undefined` when neither field is populated.
+ * @param {unknown} rawMimeType Optional entry MIME type string.
+ * @param {ReadonlyArray<string> | null | undefined} siblings Optional validated sibling path list.
+ * @returns {{ mimeType?: string, siblings?: Array<string> } | undefined}
+ */
+export function buildOpenFileOptions(rawMimeType, siblings) {
+    const mimeType =
+        typeof rawMimeType === "string"
+            ? stripControlCharacters(rawMimeType, MAX_OPEN_MIME_TYPE_LENGTH).trim()
+            : "";
+    const hasSiblings = Array.isArray(siblings) && siblings.length > 0;
+    if (mimeType.length === 0 && !hasSiblings) {
+        return undefined;
+    }
+    /** @type {{ mimeType?: string, siblings?: Array<string> }} */
+    const openOptions = {};
+    if (mimeType.length > 0) {
+        openOptions.mimeType = mimeType;
+    }
+    if (hasSiblings) {
+        openOptions.siblings = [...siblings];
+    }
+    return openOptions;
+}
 
 /**
  * Creates a deep defensive copy of `ExplorerViewState` for rollback snapshots.
@@ -636,6 +701,61 @@ function resolveHomePlaceLabel(targetPath, places) {
         }
     }
     return null;
+}
+
+/**
+ * Expands a balanced contiguous window around `currentIndex` within `maxCount` and `maxUtf8Bytes`.
+ * @param {ReadonlyArray<string>} paths Validated sibling paths.
+ * @param {number} currentIndex Opened entry index.
+ * @param {number} maxCount Maximum retained sibling count.
+ * @param {number} maxUtf8Bytes Maximum retained UTF-8 byte budget (including JSON quotes per path).
+ * @returns {Array<string> | null}
+ */
+function sliceBoundedSiblingWindow(paths, currentIndex, maxCount, maxUtf8Bytes) {
+    const currentBytes = measureUtf8ByteLength(paths[currentIndex]) + 2;
+    if (currentBytes > maxUtf8Bytes) {
+        return null;
+    }
+    let start = currentIndex;
+    let end = currentIndex;
+    let usedBytes = currentBytes;
+    let preferLeft = true;
+    while (end - start + 1 < maxCount) {
+        const canStepLeft = start > 0;
+        const canStepRight = end + 1 < paths.length;
+        if (!canStepLeft && !canStepRight) {
+            break;
+        }
+        const firstSideLeft = preferLeft ? canStepLeft : !canStepRight;
+        preferLeft = !preferLeft;
+        const firstIndex = firstSideLeft ? start - 1 : end + 1;
+        const firstBytes = measureUtf8ByteLength(paths[firstIndex]) + 2;
+        if (usedBytes + firstBytes <= maxUtf8Bytes) {
+            if (firstSideLeft) {
+                start -= 1;
+            } else {
+                end += 1;
+            }
+            usedBytes += firstBytes;
+            continue;
+        }
+        const canStepOther = firstSideLeft ? canStepRight : canStepLeft;
+        if (!canStepOther) {
+            break;
+        }
+        const otherIndex = firstSideLeft ? end + 1 : start - 1;
+        const otherBytes = measureUtf8ByteLength(paths[otherIndex]) + 2;
+        if (usedBytes + otherBytes > maxUtf8Bytes) {
+            break;
+        }
+        if (firstSideLeft) {
+            end += 1;
+        } else {
+            start -= 1;
+        }
+        usedBytes += otherBytes;
+    }
+    return paths.slice(start, end + 1);
 }
 
 /**

@@ -1,6 +1,6 @@
 # Stratomicon Files Architecture
 
-This document describes the desktop architecture of `stratomicon-files` (`0.15.0`), its pure vanilla ES-module UI consuming Stratomicon's host-provided 7-namespace `context.ui` (`stratomicon-ui`), its dual-mode filesystem adapter (`context.systemFs` with Vault v1 fallback), and its `STRAT-PLUGIN 0.4.0` Tile App Shell, `local_path` `link_handler`, and isolated external iframe sandbox integration.
+This document describes the desktop architecture of `stratomicon-files` (`0.16.0`), its pure vanilla ES-module UI consuming Stratomicon's host-provided 7-namespace `context.ui` (`stratomicon-ui`), its dual-mode filesystem adapter (`context.systemFs` with Vault v1 fallback), and its `STRAT-PLUGIN 0.4.0` Tile App Shell, `local_path` `link_handler`, and isolated external iframe sandbox integration.
 
 ## 1. Purpose and Desktop Scope
 
@@ -118,7 +118,7 @@ Zero circular ES-module imports exist across `ui/` (enforced automatically by `s
 
 ## 4. Packaging Parity
 
-Runtime files sit at repository root (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 56 files total; `ui/kit/` is never bundled). `./scripts/pack-plugin.sh` builds a deterministic `.nomp` archive (`dist/plugins/stratomicon-files-0.15.0.nomp`) excluding `docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`, hidden dot-entries, and `*.nomp`. Unpacked directory and `.nomp` archive produce identical `stratomicon-plugin-sha256-v1` digests.
+Runtime files sit at repository root (`plugin.nom`, `rulesets/config.nom`, `ui/*`, 56 files total; `ui/kit/` is never bundled). `./scripts/pack-plugin.sh` builds a deterministic `.nomp` archive (`dist/plugins/stratomicon-files-0.16.0.nomp`) excluding `docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`, hidden dot-entries, and `*.nomp`. Unpacked directory and `.nomp` archive produce identical `stratomicon-plugin-sha256-v1` digests.
 
 ## 5. Open Design Boundaries
 

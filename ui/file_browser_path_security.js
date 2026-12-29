@@ -142,6 +142,37 @@ export function isWithinScalarLimit(text, maxScalars) {
 }
 
 /**
+ * Measures the exact UTF-8 byte length of `text` in `O(n)` without allocating a `Uint8Array`.
+ * @param {string} text Candidate string.
+ * @returns {number}
+ */
+export function measureUtf8ByteLength(text) {
+    if (typeof text !== "string" || text.length === 0) {
+        return 0;
+    }
+    let bytes = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+            const nextCode = text.charCodeAt(index + 1);
+            if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+                bytes += 4;
+                index += 1;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+/**
  * Decodes a `file:///...` URI into a validated local OS path string, rejecting non-empty hosts,
  * UNC or mixed-separator prefixes, bare Windows drives, raw spaces, malformed `%XX` escapes,
  * NUL bytes, invalid UTF-8, traversal (`..` / `.`), ADS `:`, and control/`BiDi` scalars.

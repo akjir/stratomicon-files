@@ -1156,8 +1156,8 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
                 vaultPath: rawPath ?? "/tmp/demo-vault",
             };
         },
-        async pluginResolveSystemFileOpen(callerPluginId, filePath, mimeType) {
-            resolvedSystemOpens.push({ callerPluginId, filePath, mimeType });
+        async pluginResolveSystemFileOpen(callerPluginId, filePath, mimeType, siblings = null) {
+            resolvedSystemOpens.push({ callerPluginId, filePath, mimeType, siblings });
             return {
                 displayPath: filePath,
                 fileName: "photo.webp",
@@ -1202,6 +1202,23 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
                         path: "/home/stefan/Pictures/photo.webp",
                         permissionsText: "rw-r--r--",
                         sizeBytes: 4096,
+                        symlinkTarget: null,
+                    },
+                    {
+                        childCount: null,
+                        createdAtMs: 1700000005000,
+                        extension: "webp",
+                        isDir: false,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "image/webp",
+                        modifiedAtMs: 1700000005000,
+                        name: "alpha.webp",
+                        path: "/home/stefan/Pictures/alpha.webp",
+                        permissionsText: "rw-r--r--",
+                        sizeBytes: 2048,
                         symlinkTarget: null,
                     },
                     {
@@ -1331,6 +1348,10 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
             callerPluginId: PLUGIN_ID,
             filePath: "/home/stefan/Pictures/photo.webp",
             mimeType: "image/webp",
+            siblings: [
+                "/home/stefan/Pictures/alpha.webp",
+                "/home/stefan/Pictures/photo.webp",
+            ],
         },
     ]);
     assert.deepEqual(openedSystemImages, [

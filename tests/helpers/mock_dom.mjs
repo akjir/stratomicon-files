@@ -572,6 +572,7 @@ export function createMockPluginContext(options = {}) {
     const deletedDocuments = [];
     const revealedFiles = [];
     const openedExternally = [];
+    const openedVaultFileCalls = [];
     const openedVaultFiles = [];
     const savedRawTextFiles = [];
     const copiedClipboard = [];
@@ -1652,8 +1653,9 @@ export function createMockPluginContext(options = {}) {
         async openSettings() {
             return true;
         },
-        async openVaultFile(relativePath) {
+        async openVaultFile(relativePath, openOptions) {
             openedVaultFiles.push(relativePath);
+            openedVaultFileCalls.push({ openOptions, relativePath });
             return true;
         },
         registerAction(spec) {
@@ -2166,6 +2168,7 @@ export function createMockPluginContext(options = {}) {
         movedFolders,
         openedContextMenus,
         openedExternally,
+        openedVaultFileCalls,
         openedVaultFiles,
         registered,
         renamedFolders,

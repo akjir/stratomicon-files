@@ -8,6 +8,8 @@
 
 import { disposeInspectorThumbnails, renderDetailsInspector } from "./file_browser_inspector_view.js";
 import {
+    boundOpenSiblingPaths,
+    classifyFileCategory,
     extractBasename,
     formatPluginError,
     getParentPath,
@@ -77,6 +79,59 @@ export function buildSiblingNameSet(entries, caseInsensitive) {
         }
     }
     return names;
+}
+
+/**
+ * Collects ordered, deduplicated, bounded sibling file paths from `visibleRows` matching `targetEntry`'s
+ * file category (or all eligible regular files when `targetEntry` has a `"generic"` extension/MIME).
+ * Excludes directories, symlinks, and Trash items, and returns `null` if `targetEntry` is absent.
+ * @param {ReadonlyArray<{ entry?: import("./fs_adapter.js").ExplorerEntry }>} visibleRows Rendered pane rows in display order.
+ * @param {import("./fs_adapter.js").ExplorerEntry | null | undefined} targetEntry Opened file entry.
+ * @returns {Array<string> | null}
+ */
+export function collectOpenSiblingPaths(visibleRows, targetEntry) {
+    if (
+        !Array.isArray(visibleRows) ||
+        !targetEntry ||
+        targetEntry.isDir ||
+        targetEntry.isSymlink ||
+        (targetEntry.trashId !== null && targetEntry.trashId !== undefined) ||
+        typeof targetEntry.path !== "string" ||
+        targetEntry.path.length === 0
+    ) {
+        return null;
+    }
+    const targetGroup = resolveOpenSiblingGroup(targetEntry);
+    const seenPaths = new Set();
+    /** @type {Array<string>} */
+    const siblingPaths = [];
+    let currentIndex = -1;
+    for (const row of visibleRows) {
+        const candidate = row?.entry;
+        if (
+            !candidate ||
+            candidate.isDir ||
+            candidate.isSymlink ||
+            (candidate.trashId !== null && candidate.trashId !== undefined) ||
+            typeof candidate.path !== "string" ||
+            candidate.path.length === 0
+        ) {
+            continue;
+        }
+        const isTarget = candidate.path === targetEntry.path;
+        if (!isTarget && targetGroup !== "generic" && resolveOpenSiblingGroup(candidate) !== targetGroup) {
+            continue;
+        }
+        if (seenPaths.has(candidate.path)) {
+            continue;
+        }
+        seenPaths.add(candidate.path);
+        if (isTarget) {
+            currentIndex = siblingPaths.length;
+        }
+        siblingPaths.push(candidate.path);
+    }
+    return currentIndex >= 0 ? boundOpenSiblingPaths(siblingPaths, currentIndex) : null;
 }
 
 /**
@@ -636,6 +691,32 @@ function resolveEntryCopyPath(entry, homeLabel, maxPathChars) {
         return stripControlCharacters(homeLabel, maxPathChars).trim();
     }
     return stripControlCharacters(entry.path, maxPathChars).trim();
+}
+
+/**
+ * Resolves the sibling grouping category for `entry`, falling back to MIME prefix when extension is unknown.
+ * @param {import("./fs_adapter.js").ExplorerEntry} entry Candidate explorer file entry.
+ * @returns {string}
+ */
+function resolveOpenSiblingGroup(entry) {
+    const category = classifyFileCategory(entry);
+    if (category !== "generic") {
+        return category;
+    }
+    const mimeType = typeof entry.mimeType === "string" ? entry.mimeType.trim().toLowerCase() : "";
+    if (mimeType.startsWith("image/")) {
+        return "image";
+    }
+    if (mimeType.startsWith("audio/")) {
+        return "audio";
+    }
+    if (mimeType.startsWith("video/")) {
+        return "video";
+    }
+    if (mimeType === "application/pdf") {
+        return "pdf";
+    }
+    return "generic";
 }
 
 /**

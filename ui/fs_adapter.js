@@ -8,9 +8,11 @@
  */
 
 import {
+    buildOpenFileOptions,
     getParentPath,
     isSafeSingleSegment,
     isSafeSystemPath,
+    isStrictAbsoluteSystemPath,
     matchesSearchFilter,
     parseSearchQuery,
     resolveVaultRelativePathFromSystemPath,
@@ -23,8 +25,10 @@ import {
     normalizePlacesList,
     normalizeSystemEntries,
     normalizeSystemEntry,
+    normalizeSystemOpenSiblings,
     normalizeTransferOutcomes,
     normalizeTrashEntries,
+    projectSystemOpenSiblingsToVault,
     resolveArchiveTargetPath,
     resolveValidatedEntryPaths,
     resolveValidatedSystemPath,
@@ -348,10 +352,20 @@ function createSystemFsAdapter(context, systemFs) {
             );
             return normalizeTransferOutcomes(rawOutcomes, resolvedEntries, validTargetDir, cachedSeparator);
         },
-        async openEntry(entry, appId = null) {
+        async openEntry(entry, appId = null, options = undefined) {
             const validPath = resolveValidatedSystemPath(entry?.path, cachedHomePath, cachedSeparator);
             const safeAppId = typeof appId === "string" && appId.length > 0 ? appId : null;
-            if (safeAppId === null && (await tryOpenViaStratomiconFileHandling(shell, validPath, entry))) {
+            if (
+                safeAppId === null &&
+                (await tryOpenViaStratomiconFileHandling(
+                    shell,
+                    validPath,
+                    entry,
+                    cachedHomePath,
+                    cachedSeparator,
+                    options
+                ))
+            ) {
                 return;
             }
             if (typeof systemFs.openWithApp === "function") {
@@ -482,19 +496,44 @@ function resolveListingPaths(rawListing, validDirPath) {
 /**
  * Attempts to open desktop `validPath` through Stratomicon File handling (`shell.openSystemFile`
  * first when provided by host so Stratomicon runs authoritative in-vault/out-of-vault routing in
- * one RPC, falling back to `shell.openVaultFile` on older hosts). Skips symlinks cleanly.
+ * one RPC, falling back to `shell.openVaultFile` on older hosts). Skips symlinks cleanly and
+ * forwards validated, bounded `options.siblings` projected into the target routing path space.
  * @param {ShellPluginContext["shell"]} shell Host Shell API.
  * @param {string} validPath Validated absolute desktop file path.
  * @param {ExplorerEntry | null | undefined} entry Target entry metadata.
+ * @param {string} homePath Cached absolute home path.
+ * @param {"/" | "\\"} separator Native platform separator.
+ * @param {ExplorerOpenEntryOptions | undefined} options Optional open options (`activeVaultPath`, `siblings`).
  * @returns {Promise<boolean>}
  */
-async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
+async function tryOpenViaStratomiconFileHandling(shell, validPath, entry, homePath, separator, options) {
     if (entry?.isSymlink) {
         return false;
     }
-    const mimeType = typeof entry?.mimeType === "string" ? entry.mimeType.trim() : "";
-    const openOptions = mimeType.length > 0 ? { mimeType } : undefined;
+    const rawSiblings = options?.siblings;
     if (typeof shell?.openSystemFile === "function") {
+        const activeVaultPath = isStrictAbsoluteSystemPath(options?.activeVaultPath)
+            ? /** @type {string} */ (options.activeVaultPath)
+            : "";
+        const inVaultRelativePath =
+            activeVaultPath.length > 0
+                ? resolveVaultRelativePathFromSystemPath(validPath, activeVaultPath)
+                : null;
+        const siblings =
+            inVaultRelativePath !== null
+                ? projectSystemOpenSiblingsToVault(
+                      rawSiblings,
+                      inVaultRelativePath,
+                      activeVaultPath,
+                      homePath,
+                      separator
+                  )
+                : normalizeSystemOpenSiblings(rawSiblings, validPath, {
+                      activeVaultPath,
+                      homePath,
+                      separator,
+                  });
+        const openOptions = buildOpenFileOptions(entry?.mimeType, siblings);
         const opened = await Promise.resolve(
             openOptions ? shell.openSystemFile(validPath, openOptions) : shell.openSystemFile(validPath)
         );
@@ -506,8 +545,18 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
         const vaultRelativePath =
             vaultPath.length > 0 ? resolveVaultRelativePathFromSystemPath(validPath, vaultPath) : null;
         if (vaultRelativePath !== null) {
+            const siblings = projectSystemOpenSiblingsToVault(
+                rawSiblings,
+                vaultRelativePath,
+                vaultPath,
+                homePath,
+                separator
+            );
+            const openOptions = buildOpenFileOptions(entry?.mimeType, siblings);
             const opened = await Promise.resolve(
-                openOptions ? shell.openVaultFile(vaultRelativePath, openOptions) : shell.openVaultFile(vaultRelativePath)
+                openOptions
+                    ? shell.openVaultFile(vaultRelativePath, openOptions)
+                    : shell.openVaultFile(vaultRelativePath)
             );
             return opened !== false;
         }
@@ -576,6 +625,13 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
 
 /**
  * @typedef {{
+ *   activeVaultPath?: string | null,
+ *   siblings?: ReadonlyArray<string> | null,
+ * }} ExplorerOpenEntryOptions
+ */
+
+/**
+ * @typedef {{
  *   cancelJob: (jobId: string) => Promise<boolean>,
  *   compressEntries: (entries: ReadonlyArray<ExplorerEntry>, archiveName: string, parentDir: string, options?: { format?: string, jobId?: string }) => Promise<void>,
  *   copyEntries: (entries: ReadonlyArray<ExplorerEntry>, targetDir: string, options?: { conflictPolicy?: string, jobId?: string }) => Promise<TransferBatchResult>,
@@ -590,7 +646,7 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry) {
  *   listRecents: () => Promise<Array<ExplorerEntry>>,
  *   listTrash: () => Promise<Array<ExplorerEntry>>,
  *   moveEntries: (entries: ReadonlyArray<ExplorerEntry>, targetDir: string, options?: { conflictPolicy?: string, jobId?: string }) => Promise<TransferBatchResult>,
- *   openEntry: (entry: ExplorerEntry, appId?: string | null) => Promise<void>,
+ *   openEntry: (entry: ExplorerEntry, appId?: string | null, options?: ExplorerOpenEntryOptions) => Promise<void>,
  *   openExternally?: (entry: ExplorerEntry) => Promise<void>,
  *   openTerminal: (dirPath: string) => Promise<void>,
  *   renameEntry: (entry: ExplorerEntry, newName: string) => Promise<ExplorerEntry | null>,

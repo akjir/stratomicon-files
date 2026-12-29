@@ -7,6 +7,8 @@
  */
 
 import {
+    boundOpenSiblingPaths,
+    buildOpenFileOptions,
     extractLowercaseExtension,
     getParentPath,
     isSafeSingleSegment,
@@ -275,13 +277,13 @@ export function createVaultFallbackAdapter(context) {
                     transport,
                 })
             ),
-        async openEntry(entry) {
+        async openEntry(entry, _appId = null, options = undefined) {
             if (!isSafeVaultRelativePath(entry?.path)) {
                 throw new Error("Invalid entry path.");
             }
             if (typeof shell?.openVaultFile === "function") {
-                const mimeType = typeof entry?.mimeType === "string" ? entry.mimeType.trim() : "";
-                const openOptions = mimeType.length > 0 ? { mimeType } : undefined;
+                const siblings = normalizeVaultOpenSiblings(options?.siblings, entry.path);
+                const openOptions = buildOpenFileOptions(entry?.mimeType, siblings);
                 const opened = await Promise.resolve(
                     openOptions ? shell.openVaultFile(entry.path, openOptions) : shell.openVaultFile(entry.path)
                 );
@@ -701,6 +703,40 @@ function normalizeVaultFile(raw, includeHidden) {
         symlinkTarget: null,
         trashId: null,
     };
+}
+
+/**
+ * Validates, deduplicates, and bounds vault-relative sibling paths around `activeRelativePath`.
+ * Returns `null` when empty or when `activeRelativePath` is absent from the validated list.
+ * @param {unknown} rawSiblings Candidate sibling path list.
+ * @param {string} activeRelativePath Opened vault-relative path.
+ * @returns {Array<string> | null}
+ */
+function normalizeVaultOpenSiblings(rawSiblings, activeRelativePath) {
+    if (!Array.isArray(rawSiblings) || rawSiblings.length === 0) {
+        return null;
+    }
+    const seen = new Set();
+    /** @type {Array<string>} */
+    const validPaths = [];
+    let currentIndex = -1;
+    const cappedLength = Math.min(rawSiblings.length, MAX_VAULT_ENTRIES);
+    for (let index = 0; index < cappedLength; index += 1) {
+        const candidate = rawSiblings[index];
+        if (typeof candidate !== "string") {
+            continue;
+        }
+        const trimmed = candidate.trim();
+        if (!isSafeVaultRelativePath(trimmed) || seen.has(trimmed)) {
+            continue;
+        }
+        seen.add(trimmed);
+        if (trimmed === activeRelativePath) {
+            currentIndex = validPaths.length;
+        }
+        validPaths.push(trimmed);
+    }
+    return currentIndex >= 0 ? boundOpenSiblingPaths(validPaths, currentIndex) : null;
 }
 
 /**
