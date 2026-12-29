@@ -51,6 +51,29 @@ export function disposePaneVirtualizer(host) {
 }
 
 /**
+ * Resolves the mounted row or tile element matching `entryPath` in `O(1)` when indexed,
+ * falling back to strict attribute equality when unindexed.
+ * @param {PaneDomRefs | null | undefined} refs Mounted pane DOM refs.
+ * @param {string | null | undefined} entryPath Entry path identifier.
+ * @returns {HTMLElement | null}
+ */
+export function getPaneEntryElement(refs, entryPath) {
+    if (!refs?.contentHost || typeof entryPath !== "string" || entryPath.length === 0) {
+        return null;
+    }
+    const index = getValidContentIndex(refs.contentHost);
+    if (index) {
+        return index.rowNodesByPath.get(entryPath) ?? null;
+    }
+    for (const item of refs.contentHost.querySelectorAll("[data-sf-entry-path]")) {
+        if (item.getAttribute("data-sf-entry-path") === entryPath) {
+            return /** @type {HTMLElement} */ (item);
+        }
+    }
+    return null;
+}
+
+/**
  * Resolves the active Grid column count for `refs`, preferring a live Grid virtualizer when mounted.
  * @param {PaneDomRefs | null | undefined} refs Mounted pane DOM refs.
  * @param {StratomiconUiDomApi["readBoundingRect"] | null | undefined} readBoundingRect Bounding-rect helper.

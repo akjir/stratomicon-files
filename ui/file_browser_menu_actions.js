@@ -64,24 +64,30 @@ export function buildMenuActionHandlers(deps) {
 }
 
 /**
- * Opens the empty-pane background context menu after checking owner and modal guards.
+ * Opens the empty-pane background context menu after checking owner, modal, popover, and address-edit guards.
  * @param {import("./file_browser_actions.js").ControllerActionsDeps} deps Controller action dependencies.
  * @param {import("./file_browser_menus.js").MenuActionHandlers} menuActions Bound menu handlers.
- * @param {MouseEvent} event Triggering contextmenu event.
+ * @param {MouseEvent | { clientX?: number, clientY?: number, preventDefault?: () => void }} event Triggering event or anchor coordinates.
  */
 export function openEmptyContextMenuAction(deps, menuActions, event) {
     const { clipboard = null, contextMenu = null, isActiveOwner, overlays, shell, state } = deps;
-    if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
+    if (
+        !isActiveOwner() ||
+        shell.isModalOpen?.() ||
+        overlays.isModalOpen() ||
+        overlays.isPopoverOpen?.() ||
+        state.pane.editingAddress
+    ) {
         return;
     }
     state.entryMenuEpoch += 1;
-    event.preventDefault();
+    event?.preventDefault?.();
     const location = state.navigation.location;
     showContextMenuItems(
         contextMenu,
         shell,
-        event.clientX ?? 0,
-        event.clientY ?? 0,
+        resolveMenuCoord(event?.clientX),
+        resolveMenuCoord(event?.clientY),
         buildEmptyPaneContextMenu({
             actions: menuActions,
             canOpenTerminal: state.capabilities.canOpenTerminal,
@@ -99,8 +105,8 @@ export function openEmptyContextMenuAction(deps, menuActions, event) {
  * Opens the entry context menu, preloading Open With apps asynchronously when required and epoch-guarded.
  * @param {import("./file_browser_actions.js").ControllerActionsDeps} deps Controller action dependencies.
  * @param {import("./file_browser_menus.js").MenuActionHandlers} menuActions Bound menu handlers.
- * @param {string | null} entryPath Clicked entry path.
- * @param {MouseEvent} event Triggering contextmenu event.
+ * @param {string | null} entryPath Clicked or focused entry path.
+ * @param {MouseEvent | { clientX?: number, clientY?: number, preventDefault?: () => void }} event Triggering event or anchor coordinates.
  */
 export function openEntryContextMenuAction(deps, menuActions, entryPath, event) {
     const {
@@ -116,7 +122,7 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
     ) {
         return;
     }
-    event.preventDefault();
+    event?.preventDefault?.();
     const paneState = state.pane;
     const entry = findVisibleEntry(paneState, entryPath);
     if (!entry) {
@@ -137,8 +143,8 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
             });
         }
     }
-    const clientX = event.clientX ?? 0;
-    const clientY = event.clientY ?? 0;
+    const clientX = resolveMenuCoord(event?.clientX);
+    const clientY = resolveMenuCoord(event?.clientY);
     const openMenuNow = () => {
         if (
             !paneState.selection.selectedIds.has(entryPath) ||
@@ -228,12 +234,12 @@ export function openPlaceContextMenuAction(deps, menuActions, placePath, event) 
         return;
     }
     state.entryMenuEpoch += 1;
-    event.preventDefault();
+    event?.preventDefault?.();
     showContextMenuItems(
         contextMenu,
         shell,
-        event.clientX ?? 0,
-        event.clientY ?? 0,
+        resolveMenuCoord(event?.clientX),
+        resolveMenuCoord(event?.clientY),
         buildSidebarPlaceContextMenu(place, {
             actions: menuActions,
             canTrash: state.capabilities.canTrash,
@@ -449,6 +455,15 @@ function openContainingFolderAction(deps, entry) {
         createExplorerLocation({ kind: "directory", path: parentPath }, state.capabilities.homeLabel),
         { focusPath: entry.path }
     );
+}
+
+/**
+ * Normalizes a menu anchor coordinate to a finite number, defaulting to `0`.
+ * @param {unknown} value Raw coordinate value.
+ * @returns {number}
+ */
+function resolveMenuCoord(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 /**

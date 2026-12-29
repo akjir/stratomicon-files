@@ -8,7 +8,13 @@
 
 import { getExplorerViewState, getLocationPath } from "./file_browser_model.js";
 import { createTypeaheadController, isPrintableTypeaheadKey } from "./file_browser_navigation_helpers.js";
-import { getPaneGridColumnCount, getPanePageStepCount } from "./file_browser_pane_view.js";
+import {
+    getPaneEntryElement,
+    getPaneGridColumnCount,
+    getPanePageStepCount,
+    getPaneScrollContainer,
+    scrollPaneCursorIntoView,
+} from "./file_browser_pane_view.js";
 import {
     findVisibleEntry,
     getSelectedEntries,
@@ -19,6 +25,9 @@ import {
 import { resolveEventElement } from "./file_browser_ui_helpers.js";
 import { computeGridVerticalDelta } from "./file_browser_virtualizer.js";
 
+const CONTEXT_MENU_FALLBACK_INSET_PX = 16;
+const CONTEXT_MENU_HORIZONTAL_INSET_PX = 48;
+const CONTEXT_MENU_PANE_MARGIN_PX = 8;
 const INTERACTIVE_CONTROL_TAGS = Object.freeze(new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]));
 
 /**
@@ -190,8 +199,31 @@ function buildExplorerShortcutBindings(context) {
     const primarySelected = () => resolvePrimarySelectedEntry(state);
     const focusedEntry = () =>
         findVisibleEntry(state.pane, resolveCurrentFocusPath(state.pane.selection));
+    const resolveContextMenuTargetEntry = () => focusedEntry() ?? primarySelected();
     const canActOnSelectedItem = (event) =>
         !isInteractiveControlTarget(resolveShortcutTarget(event, getActiveDocument())) && primarySelected() !== null;
+    const canOpenKeyboardContextMenu = (event) => {
+        if (
+            state.pane.editingAddress ||
+            isInteractiveControlTarget(resolveShortcutTarget(event, getActiveDocument()))
+        ) {
+            return false;
+        }
+        if (resolveContextMenuTargetEntry() !== null) {
+            return typeof actions.openEntryContextMenu === "function";
+        }
+        return typeof actions.openEmptyContextMenu === "function";
+    };
+    const openKeyboardContextMenu = (event) => {
+        const targetEntry = resolveContextMenuTargetEntry();
+        if (targetEntry !== null) {
+            const anchorEvent = resolveKeyboardContextMenuAnchor(state, targetEntry.path, event);
+            actions.openEntryContextMenu(targetEntry.path, anchorEvent);
+            return;
+        }
+        const anchorEvent = resolveKeyboardContextMenuAnchor(state, null, event);
+        actions.openEmptyContextMenu(anchorEvent);
+    };
 
     return [
         { action: () => actions.moveSelection(resolveVerticalDelta(-1), { extend: false }), combo: "ArrowUp", description: "Previous item", section: "MOVING AROUND" },
@@ -300,6 +332,20 @@ function buildExplorerShortcutBindings(context) {
             section: "FILES",
             when: canActOnSelectedItem,
         },
+        {
+            action: openKeyboardContextMenu,
+            combo: "Shift+F10",
+            description: "Open context menu",
+            section: "FILES",
+            when: canOpenKeyboardContextMenu,
+        },
+        {
+            action: openKeyboardContextMenu,
+            combo: "ContextMenu",
+            description: "Open context menu",
+            section: "FILES",
+            when: canOpenKeyboardContextMenu,
+        },
         { action: () => actions.menuActions.trashEntries(selected()), combo: "Delete", description: "Move to Trash", section: "FILES" },
         { action: () => actions.menuActions.trashEntries(selected()), combo: "F8", description: "Move to Trash", section: "FILES" },
         { action: () => actions.menuActions.deleteEntriesPermanently(selected()), combo: "Shift+Delete", description: "Delete permanently", section: "FILES" },
@@ -363,6 +409,36 @@ function buildExplorerShortcutBindings(context) {
 }
 
 /**
+ * Clamps `value` inclusively between `min` and `max`.
+ * @param {number} value Coordinate value.
+ * @param {number} min Minimum inclusive bound.
+ * @param {number} max Maximum inclusive bound.
+ * @returns {number}
+ */
+function clampCoordinate(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Returns true when `rect` has positive finite width and height.
+ * @param {UiBoundingRect | null | undefined} rect Candidate DOM rect.
+ * @returns {rect is UiBoundingRect}
+ */
+function hasPositiveRect(rect) {
+    return Boolean(
+        rect &&
+            Number.isFinite(rect.left) &&
+            Number.isFinite(rect.top) &&
+            Number.isFinite(rect.right) &&
+            Number.isFinite(rect.bottom) &&
+            Number.isFinite(rect.width) &&
+            Number.isFinite(rect.height) &&
+            rect.width > 0 &&
+            rect.height > 0
+    );
+}
+
+/**
  * Returns true when `rawTarget` is or resides inside a native interactive control such as a button or link.
  * @param {EventTarget | null | undefined} rawTarget Event target or active element.
  * @returns {boolean}
@@ -376,6 +452,63 @@ function isInteractiveControlTarget(rawTarget) {
         return true;
     }
     return Boolean(element.closest?.("button, a, select, input, textarea, [role='button']"));
+}
+
+/**
+ * Computes viewport anchor coordinates for a keyboard-triggered context menu, scrolling an
+ * off-screen or virtualized focused entry into view before measuring its bounding rect.
+ * @param {import("./file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ * @param {string | null} entryPath Target entry path, or `null` for empty-pane fallback.
+ * @param {KeyboardEvent | undefined} event Triggering keyboard event.
+ * @returns {{ clientX: number, clientY: number, preventDefault: () => void }}
+ */
+function resolveKeyboardContextMenuAnchor(state, entryPath, event) {
+    const refs = state.pane?.refs ?? null;
+    const hasEntryPath = Boolean(refs && typeof entryPath === "string" && entryPath.length > 0);
+    if (hasEntryPath) {
+        scrollPaneCursorIntoView(refs, entryPath);
+    }
+    const readBoundingRect = state.ui?.dom?.readBoundingRect;
+    const paneRect =
+        refs && typeof readBoundingRect === "function"
+            ? readBoundingRect(getPaneScrollContainer(refs))
+            : null;
+    const itemElement = hasEntryPath ? getPaneEntryElement(refs, entryPath) : null;
+    const itemRect =
+        itemElement && typeof readBoundingRect === "function"
+            ? readBoundingRect(itemElement)
+            : null;
+    const hasPaneRect = hasPositiveRect(paneRect);
+    let clientX = hasPaneRect
+        ? Math.round(paneRect.left + CONTEXT_MENU_FALLBACK_INSET_PX)
+        : CONTEXT_MENU_FALLBACK_INSET_PX;
+    let clientY = hasPaneRect
+        ? Math.round(paneRect.top + CONTEXT_MENU_FALLBACK_INSET_PX)
+        : CONTEXT_MENU_FALLBACK_INSET_PX;
+
+    if (hasPositiveRect(itemRect)) {
+        const rawX = Math.round(
+            itemRect.left + Math.min(CONTEXT_MENU_HORIZONTAL_INSET_PX, itemRect.width / 2)
+        );
+        const rawY = Math.round(itemRect.bottom);
+        if (hasPaneRect) {
+            const minX = Math.round(paneRect.left + CONTEXT_MENU_PANE_MARGIN_PX);
+            const maxX = Math.max(minX, Math.round(paneRect.right - CONTEXT_MENU_PANE_MARGIN_PX));
+            const minY = Math.round(paneRect.top + CONTEXT_MENU_PANE_MARGIN_PX);
+            const maxY = Math.max(minY, Math.round(paneRect.bottom - CONTEXT_MENU_PANE_MARGIN_PX));
+            clientX = clampCoordinate(rawX, minX, maxX);
+            clientY = clampCoordinate(rawY, minY, maxY);
+        } else {
+            clientX = rawX;
+            clientY = rawY;
+        }
+    }
+
+    return {
+        clientX,
+        clientY,
+        preventDefault: () => event?.preventDefault?.(),
+    };
 }
 
 /**

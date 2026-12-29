@@ -516,6 +516,62 @@ test("createContextMenuController synchronizes hover/keyboard submenu state, clo
     controller.dispose();
 });
 
+test("createContextMenuController prevents native contextmenu on Shift+F10, ContextMenu key, and inside-menu contextmenu events", () => {
+    const doc = new MockDocument();
+    const globalObject = {
+        addEventListener: () => {},
+        innerHeight: 600,
+        innerWidth: 800,
+        removeEventListener: () => {},
+    };
+    const controller = createContextMenuController({
+        documentObject: doc,
+        globalObject,
+        ui: STRATOMICON_UI,
+    });
+
+    controller.show({ clientX: 60, clientY: 60 }, [
+        { label: "Open", onSelect: () => {} },
+        {
+            children: [{ label: "Editor", onSelect: () => {} }],
+            label: "Open with",
+        },
+    ]);
+    const menuRoot = doc.body.querySelector('[data-sf-context-menu="true"]');
+    assert.ok(menuRoot !== null);
+
+    assert.equal(
+        doc.dispatchEvent(makeEvent("keydown", { key: "F10", shiftKey: true, target: menuRoot })),
+        false,
+        "Shift+F10 while menu is open must suppress native menu"
+    );
+    assert.equal(controller.isOpen(), true, "Shift+F10 while menu is open must keep menu open");
+
+    assert.equal(
+        doc.dispatchEvent(makeEvent("keydown", { key: "ContextMenu", target: menuRoot })),
+        false,
+        "ContextMenu key while menu is open must suppress native menu"
+    );
+    assert.equal(controller.isOpen(), true);
+
+    assert.equal(
+        doc.dispatchEvent(makeEvent("contextmenu", { bubbles: true, target: menuRoot })),
+        false,
+        "contextmenu inside open menu must suppress native menu"
+    );
+    assert.equal(controller.isOpen(), true);
+
+    const outsideNode = doc.createElement("div");
+    doc.body.appendChild(outsideNode);
+    assert.equal(
+        doc.dispatchEvent(makeEvent("contextmenu", { bubbles: true, target: outsideNode })),
+        true,
+        "contextmenu outside open menu must propagate so pane right-click can re-open on another item"
+    );
+
+    controller.dispose();
+});
+
 test("stratomicon-files.css enforces scrollable context menus, inspector stage flex lock, selected row hover, and search focus ring", () => {
     const css = fs.readFileSync(new URL("../ui/stratomicon-files.css", import.meta.url), "utf8");
 

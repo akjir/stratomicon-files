@@ -2081,6 +2081,9 @@ test("buildShortcutsCatalog includes newly added shortcuts and stays deeply froz
     const openTerminal = findShortcutItem(catalog, "FILES", "Open terminal here");
     assert.deepEqual(openTerminal.keys, ["Ctrl", "Shift", "↵"]);
 
+    const openContextMenu = findShortcutItem(catalog, "FILES", "Open context menu");
+    assert.deepEqual(openContextMenu.keys, ["Shift", "F10", "/", "Menu"]);
+
     const switchView = findShortcutItem(catalog, "VIEW", "Switch between list and grid view");
     assert.deepEqual(switchView.keys, ["Ctrl", "1", "/", "2"]);
 

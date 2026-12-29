@@ -48,6 +48,7 @@ const SHORTCUTS_CATALOG = Object.freeze(
                 { description: "New folder", keys: ["Ctrl", "Shift", "N", "/", "F7"] },
                 { description: "New file", keys: ["Ctrl", "Alt", "N"] },
                 { description: "Preview the selected file", keys: ["Space"] },
+                { description: "Open context menu", keys: ["Shift", "F10", "/", "Menu"] },
                 { description: "Move to Trash", keys: ["Delete", "/", "F8"] },
                 { description: "Delete permanently (asks first)", keys: ["Shift", "Delete"] },
                 { description: "Undo / redo", keys: ["Ctrl", "Z", "/", "Ctrl", "Shift", "Z"] },

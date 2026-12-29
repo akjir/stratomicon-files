@@ -3642,3 +3642,98 @@ test("Step 5 local_path link hardening: re-selects launched file after selection
     assert.equal(notifications[0].message.includes("\u202E"), false);
     assert.equal(notifications[0].message.includes("\x07"), false);
 });
+
+test("Shift+F10 and ContextMenu keyboard shortcuts open anchored entry, multi-select, and empty-pane context menus end-to-end", async (t) => {
+    const entriesByDir = new Map([
+        [
+            "/home/stefan",
+            [
+                makeSystemEntry("/home/stefan", "alpha.txt"),
+                makeSystemEntry("/home/stefan", "beta.txt"),
+                makeSystemEntry("/home/stefan", "empty", { isDir: true }),
+            ],
+        ],
+        ["/home/stefan/empty", []],
+    ]);
+    const sys = createSystemHarness({ entriesByDir });
+    const handle = await activate(sys.harness.context);
+    t.after(() => handle.dispose());
+    sys.harness.mountWindow();
+    await flushMicrotasks();
+
+    const doc = sys.harness.context.documentObject;
+    const paneRoot = getPane(sys.harness, "left");
+    const paneBody = paneRoot.querySelector('[data-sf-pane-body="main"]');
+    assert.ok(paneBody !== null);
+    paneBody.setBoundingRect({ bottom: 420, height: 320, left: 20, right: 620, top: 100, width: 600 });
+
+    const alphaRow = paneRoot.querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    const betaRow = paneRoot.querySelector('[data-sf-entry-path="/home/stefan/beta.txt"]');
+    const emptyFolderRow = paneRoot.querySelector('[data-sf-entry-path="/home/stefan/empty"]');
+    assert.ok(alphaRow !== null && betaRow !== null && emptyFolderRow !== null);
+    alphaRow.setBoundingRect({ bottom: 180, height: 32, left: 32, right: 600, top: 148, width: 568 });
+    betaRow.setBoundingRect({ bottom: 212, height: 32, left: 32, right: 600, top: 180, width: 568 });
+    emptyFolderRow.setBoundingRect({ bottom: 148, height: 32, left: 32, right: 600, top: 116, width: 568 });
+
+    // 1. Shift+F10 opens entry context menu anchored near focused file and supports ArrowDown + Escape.
+    alphaRow.click();
+    await flushMicrotasks();
+    doc.dispatchEvent({ key: "F10", shiftKey: true, type: "keydown" });
+    await flushMicrotasks();
+
+    const alphaMenu = sys.harness.getContextMenuRoot();
+    assert.ok(alphaMenu !== null, "Shift+F10 must open context menu for focused file");
+    assert.equal(alphaMenu.style.left, "80px");
+    assert.equal(alphaMenu.style.top, "180px");
+    const alphaLabels = getContextMenuLabels(sys.harness);
+    assert.equal(alphaLabels.includes("Rename..."), true);
+    assert.equal(alphaLabels.includes("Copy path"), true);
+
+    doc.dispatchEvent({ key: "ArrowDown", target: alphaMenu, type: "keydown" });
+    doc.dispatchEvent({ key: "Escape", target: alphaMenu, type: "keydown" });
+    assert.equal(sys.harness.getContextMenuRoot() === null, true, "Escape must close keyboard-opened context menu");
+
+    // 2. ContextMenu key with cursor moved via Ctrl+ArrowUp targets focused folder (selecting it).
+    doc.dispatchEvent({ ctrlKey: true, key: "ArrowUp", type: "keydown" });
+    await flushMicrotasks();
+    doc.dispatchEvent({ key: "ContextMenu", type: "keydown" });
+    await flushMicrotasks();
+    const folderLabels = getContextMenuLabels(sys.harness);
+    assert.equal(folderLabels.includes("Open folder"), true, "ContextMenu must open folder menu for cursor-focused folder");
+    assert.equal(folderLabels.includes("Open in new window"), true);
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+
+    // 3. Shift+F10 on multi-selection preserves selection and shows multi-item menu ("Copy paths").
+    alphaRow.click();
+    betaRow.dispatchEvent({ button: 0, ctrlKey: true, type: "click" });
+    await flushMicrotasks();
+    doc.dispatchEvent({ key: "F10", shiftKey: true, type: "keydown" });
+    await flushMicrotasks();
+    const multiLabels = getContextMenuLabels(sys.harness);
+    assert.equal(multiLabels.includes("Copy paths"), true, "Shift+F10 must preserve multi-selection");
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+
+    // 4. Interactive controls and inputs are not intercepted by Shift+F10 / ContextMenu.
+    const backButton = paneRoot.querySelector('[data-sf-nav-back="main"]');
+    assert.ok(backButton !== null);
+    let buttonPrevented = false;
+    doc.dispatchEvent({
+        key: "F10",
+        preventDefault() { buttonPrevented = true; },
+        shiftKey: true,
+        target: backButton,
+        type: "keydown",
+    });
+    assert.equal(buttonPrevented, false);
+    assert.equal(sys.harness.getContextMenuRoot() === null, true);
+
+    // 5. Clearing selection with Escape and pressing ContextMenu opens empty-pane context menu.
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    await flushMicrotasks();
+    doc.dispatchEvent({ key: "ContextMenu", type: "keydown" });
+    await flushMicrotasks();
+    const emptyPaneLabels = getContextMenuLabels(sys.harness);
+    assert.equal(emptyPaneLabels.includes("New folder"), true, "ContextMenu with no focused entry must open empty-pane menu");
+    assert.equal(emptyPaneLabels.includes("Refresh"), true);
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+});

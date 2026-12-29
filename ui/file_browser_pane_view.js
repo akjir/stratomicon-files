@@ -11,6 +11,7 @@
 import { buildBreadcrumbSegments, getLocationPath } from "./file_browser_model.js";
 import {
     disposePaneVirtualizer,
+    getPaneEntryElement,
     getPaneGridColumnCount,
     getPanePageStepCount,
     getPaneScrollContainer,
@@ -40,6 +41,7 @@ const PATHBAR_NAVIGATION_BUTTONS = Object.freeze([
 
 export {
     disposePaneVirtualizer,
+    getPaneEntryElement,
     getPaneGridColumnCount,
     getPanePageStepCount,
     getPaneScrollContainer,

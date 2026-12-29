@@ -26,6 +26,7 @@ import {
 } from "../ui/file_browser_interactions.js";
 import {
     buildMenuActionHandlers,
+    openEmptyContextMenuAction,
     openEntryContextMenuAction,
     openPlaceContextMenuAction,
 } from "../ui/file_browser_menu_actions.js";
@@ -33,6 +34,7 @@ import { createExplorerLocation, getExplorerViewState } from "../ui/file_browser
 import {
     buildPaneDom,
     disposePaneVirtualizer,
+    getPaneEntryElement,
     getPaneScrollContainer,
     renderPane,
     scrollPaneCursorIntoView,
@@ -2543,6 +2545,262 @@ test("shortcuts reset type-ahead on shortcuts, clicks, and refreshEpoch changes 
             `removed shortcut ${JSON.stringify(removed)} must not be handled`
         );
     }
+    manager.resetTypeahead();
+});
+
+test("Shift+F10 and ContextMenu open entry or empty-pane context menus with clamped virtualized anchors and strict guards", () => {
+    const documentObject = new MockDocument();
+    const state = createInitialExplorerState(UI_KIT);
+    state.capabilities = createCapabilities({ homeLabel: "~", homePath: "/home/stefan", mode: "system" });
+    state.navigation.location = createExplorerLocation({ kind: "directory", path: "/home/stefan" }, "~");
+
+    const paneRefs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(paneRefs.root);
+    state.pane.refs = paneRefs;
+    paneRefs.body.setBoundingRect({ bottom: 420, height: 320, left: 40, right: 640, top: 100, width: 600 });
+
+    const quoteFile = createEntry({ name: 'report "2026" \\ [1].txt', path: '/home/stefan/report "2026" \\ [1].txt' });
+    const folderEntry = createEntry({ isDir: true, name: "projects", path: "/home/stefan/projects" });
+    const rows = [
+        { depth: 0, entry: quoteFile, expanded: false },
+        { depth: 0, entry: folderEntry, expanded: false },
+    ];
+    indexVisibleRows(state.pane, rows);
+    renderPane(documentObject, UI_KIT, paneRefs, {
+        canGoBack: false,
+        canGoForward: false,
+        canGoUp: true,
+        capabilities: state.capabilities,
+        cursorId: quoteFile.path,
+        cutPaths: EMPTY_STRING_SET,
+        editingAddress: false,
+        location: state.navigation.location,
+        searchOpen: false,
+        searchQuery: "",
+        selectedIds: new Set([quoteFile.path]),
+        truncated: false,
+        viewMode: "list",
+        visibleRows: rows,
+    });
+
+    const quoteNode = getPaneEntryElement(paneRefs, quoteFile.path);
+    const folderNode = getPaneEntryElement(paneRefs, folderEntry.path);
+    assert.equal(getPaneEntryElement(/** @type {any} */ ({}), quoteFile.path) === null, true, "partial refs without contentHost must return null safely");
+    assert.ok(quoteNode !== null, "getPaneEntryElement must resolve filenames with quotes, backslashes, and brackets");
+    assert.ok(folderNode !== null, "getPaneEntryElement must resolve folder rows in O(1)");
+    quoteNode.setBoundingRect({ bottom: 212, height: 32, left: 52, right: 620, top: 180, width: 568 });
+    folderNode.setBoundingRect({ bottom: 520, height: 32, left: 52, right: 620, top: 488, width: 568 });
+
+    const layoutOrder = [];
+    const originalScrollIntoView = quoteNode.scrollIntoView?.bind(quoteNode);
+    quoteNode.scrollIntoView = (scrollOptions) => {
+        layoutOrder.push("scroll");
+        return originalScrollIntoView?.(scrollOptions);
+    };
+    const originalUiDom = state.ui.dom;
+    state.ui = /** @type {any} */ ({
+        ...state.ui,
+        dom: {
+            ...originalUiDom,
+            readBoundingRect(element) {
+                layoutOrder.push("read");
+                return originalUiDom.readBoundingRect(element);
+            },
+        },
+    });
+
+    const entryMenuCalls = [];
+    const emptyMenuCalls = [];
+    const typeaheadSelected = [];
+    let modalOpen = false;
+    let popoverOpen = false;
+    let contextMenuOpen = false;
+
+    const manager = createExplorerShortcutManager({
+        contextMenu: /** @type {any} */ ({ isOpen: () => contextMenuOpen }),
+        controller: /** @type {any} */ ({
+            actions: {
+                menuActions: {},
+                openEmptyContextMenu(anchorEvent) {
+                    anchorEvent?.preventDefault?.();
+                    emptyMenuCalls.push({ clientX: anchorEvent?.clientX, clientY: anchorEvent?.clientY });
+                },
+                openEntryContextMenu(entryPath, anchorEvent) {
+                    anchorEvent?.preventDefault?.();
+                    entryMenuCalls.push({ clientX: anchorEvent?.clientX, clientY: anchorEvent?.clientY, entryPath });
+                },
+                selectByTypeahead(matchedPath) {
+                    typeaheadSelected.push(matchedPath);
+                    UI_KIT.selection.selectSingle(state.pane.selection, matchedPath);
+                },
+            },
+            isActiveOwner: () => true,
+        }),
+        documentObject,
+        overlays: /** @type {any} */ ({ isModalOpen: () => modalOpen, isPopoverOpen: () => popoverOpen }),
+        shell: /** @type {any} */ ({ isContextMenuOpen: () => false, isModalOpen: () => false }),
+        state,
+    });
+
+    // 1. Shift+F10 opens context menu for focused entry anchored near its rect and resets type-ahead.
+    UI_KIT.selection.selectSingle(state.pane.selection, quoteFile.path);
+    assert.equal(manager.handleKeyDown(/** @type {any} */ ({ key: "r", preventDefault() {}, stopPropagation() {} })), true);
+    assert.equal(typeaheadSelected.at(-1), quoteFile.path);
+    let prevented = false;
+    assert.equal(
+        manager.handleKeyDown(
+            /** @type {any} */ ({
+                key: "F10",
+                preventDefault() { prevented = true; },
+                shiftKey: true,
+                stopPropagation() {},
+            })
+        ),
+        true
+    );
+    assert.equal(prevented, true);
+    assert.deepEqual(entryMenuCalls, [{ clientX: 100, clientY: 212, entryPath: quoteFile.path }]);
+    assert.deepEqual(
+        layoutOrder,
+        ["scroll", "read", "read"],
+        "resolveKeyboardContextMenuAnchor must scroll before batching layout reads"
+    );
+
+    // 2. ContextMenu key targets cursor-focused unselected entry and clamps anchor into pane scroll viewport.
+    state.pane.selection.cursorId = folderEntry.path;
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "ContextMenu", preventDefault() {}, stopPropagation() {} })),
+        true
+    );
+    assert.deepEqual(entryMenuCalls.at(-1), { clientX: 100, clientY: 412, entryPath: folderEntry.path });
+
+    // 3. Stale non-visible cursor falls back to primary selected entry.
+    state.pane.selection.cursorId = "/home/stefan/deleted.txt";
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "ContextMenu", preventDefault() {}, stopPropagation() {} })),
+        true
+    );
+    assert.equal(entryMenuCalls.at(-1)?.entryPath, quoteFile.path);
+
+    // 4. Plain F10 without Shift must NOT trigger the context menu.
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "F10", preventDefault() {}, shiftKey: false, stopPropagation() {} })),
+        false
+    );
+
+    // 5. No focused or selected entry falls back to empty-pane context menu anchored inside pane body.
+    UI_KIT.selection.clearSelection(state.pane.selection);
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "F10", preventDefault() {}, shiftKey: true, stopPropagation() {} })),
+        true
+    );
+    assert.deepEqual(emptyMenuCalls, [{ clientX: 56, clientY: 116 }]);
+
+    // 6. Guards block editable targets, interactive controls, address editing, modals, popovers, and open menus.
+    UI_KIT.selection.selectSingle(state.pane.selection, quoteFile.path);
+    const toolbarButton = paneRefs.backButton;
+    const inputElement = paneRefs.searchInput;
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "F10", preventDefault() {}, shiftKey: true, stopPropagation() {}, target: toolbarButton })),
+        false,
+        "Shift+F10 on a focused toolbar button must not be intercepted"
+    );
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "ContextMenu", preventDefault() {}, stopPropagation() {}, target: inputElement })),
+        false,
+        "ContextMenu inside an input must not be intercepted"
+    );
+
+    state.pane.editingAddress = true;
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "F10", preventDefault() {}, shiftKey: true, stopPropagation() {} })),
+        false,
+        "Shift+F10 while editingAddress is true must not open context menu"
+    );
+    state.pane.editingAddress = false;
+
+    modalOpen = true;
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "ContextMenu", preventDefault() {}, stopPropagation() {} })),
+        false
+    );
+    modalOpen = false;
+
+    popoverOpen = true;
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "F10", preventDefault() {}, shiftKey: true, stopPropagation() {} })),
+        false
+    );
+    popoverOpen = false;
+
+    contextMenuOpen = true;
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "ContextMenu", preventDefault() {}, stopPropagation() {} })),
+        false
+    );
+    contextMenuOpen = false;
+
+    // 7. Virtualized list (>200 rows): off-screen focused entry is scrolled into view & mounted before anchor measurement.
+    const virtualCount = VIRTUALIZE_THRESHOLD + 40;
+    const virtualRows = Array.from({ length: virtualCount }, (_unused, index) => ({
+        depth: 0,
+        entry: createEntry({ name: `item-${String(index).padStart(3, "0")}.txt`, path: `/home/stefan/item-${index}.txt` }),
+        expanded: false,
+    }));
+    indexVisibleRows(state.pane, virtualRows);
+    paneRefs.body.clientHeight = 320;
+    paneRefs.body.scrollTop = 0;
+    renderPane(documentObject, UI_KIT, paneRefs, {
+        canGoBack: false,
+        canGoForward: false,
+        canGoUp: true,
+        capabilities: state.capabilities,
+        cursorId: virtualRows[virtualCount - 1].entry.path,
+        cutPaths: EMPTY_STRING_SET,
+        editingAddress: false,
+        location: state.navigation.location,
+        searchOpen: false,
+        searchQuery: "",
+        selectedIds: new Set([virtualRows[virtualCount - 1].entry.path]),
+        truncated: false,
+        viewMode: "list",
+        visibleRows: virtualRows,
+    });
+    const lastPath = virtualRows[virtualCount - 1].entry.path;
+    assert.equal(getPaneEntryElement(paneRefs, lastPath) === null, true, "last virtual row starts unmounted at scrollTop=0");
+    UI_KIT.selection.selectSingle(state.pane.selection, lastPath);
+    assert.equal(
+        manager.handleKeyDown(/** @type {any} */ ({ key: "F10", preventDefault() {}, shiftKey: true, stopPropagation() {} })),
+        true
+    );
+    assert.equal(
+        getPaneEntryElement(paneRefs, lastPath) !== null,
+        true,
+        "Shift+F10 must scroll and mount an off-screen virtualized focused row before opening the menu"
+    );
+    assert.equal(entryMenuCalls.at(-1)?.entryPath, lastPath);
+
+    // 8. openEmptyContextMenuAction respects popover/address-editing guards and tolerates missing preventDefault/non-finite coords.
+    const shownEmpty = [];
+    const emptyDeps = {
+        contextMenu: { show: (anchor, items) => shownEmpty.push({ anchor, count: items.length }) },
+        isActiveOwner: () => true,
+        overlays: { isModalOpen: () => false, isPopoverOpen: () => true },
+        shell: { isModalOpen: () => false },
+        state,
+    };
+    openEmptyContextMenuAction(/** @type {any} */ (emptyDeps), /** @type {any} */ ({}), /** @type {any} */ ({ clientX: 20, clientY: 30 }));
+    assert.equal(shownEmpty.length, 0, "openEmptyContextMenuAction must bail when a popover is open");
+    emptyDeps.overlays.isPopoverOpen = () => false;
+    state.pane.editingAddress = true;
+    openEmptyContextMenuAction(/** @type {any} */ (emptyDeps), /** @type {any} */ ({}), /** @type {any} */ ({ clientX: 20, clientY: 30 }));
+    assert.equal(shownEmpty.length, 0, "openEmptyContextMenuAction must bail while editingAddress is true");
+    state.pane.editingAddress = false;
+    openEmptyContextMenuAction(/** @type {any} */ (emptyDeps), /** @type {any} */ ({}), /** @type {any} */ ({ clientX: Number.NaN, clientY: Number.POSITIVE_INFINITY }));
+    assert.equal(shownEmpty.length, 1);
+    assert.deepEqual(shownEmpty[0].anchor, { clientX: 0, clientY: 0 });
+
+    disposePaneVirtualizer(paneRefs.contentHost);
     manager.resetTypeahead();
 });
 

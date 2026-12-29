@@ -223,11 +223,19 @@ function attachMenuDismissListeners(deps) {
             close(false);
         }
     };
+    const handleContextMenuInside = (event) => {
+        const target = resolveEventElement(event?.target ?? null);
+        if (containsNode(target)) {
+            event.preventDefault?.();
+            event.stopPropagation?.();
+        }
+    };
     const handleKeyDown = (event) => {
         handleMenuKeyDown(event, runtime, { close, closeSubmenu, openSubmenuForItem });
     };
     documentObject.addEventListener("pointerdown", handlePointerOutside, { capture: true, signal });
     documentObject.addEventListener("mousedown", handlePointerOutside, { capture: true, signal });
+    documentObject.addEventListener("contextmenu", handleContextMenuInside, { capture: true, signal });
     documentObject.addEventListener("keydown", handleKeyDown, { capture: true, signal });
     if (typeof globalObject?.addEventListener === "function") {
         globalObject.addEventListener("blur", handleDismiss, { signal });
@@ -453,7 +461,7 @@ function focusMenuButtonAt(buttons, index) {
  * }} actions Menu actions.
  */
 function handleMenuKeyDown(event, runtime, actions) {
-    const key = event?.key ?? "";
+    const key = typeof event?.key === "string" ? event.key : "";
     if (key === "Escape") {
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -466,6 +474,15 @@ function handleMenuKeyDown(event, runtime, actions) {
     }
     if (key === "Tab") {
         actions.close(false);
+        return;
+    }
+    const lowerKey = key.toLowerCase();
+    if (
+        lowerKey === "contextmenu" ||
+        (lowerKey === "f10" && Boolean(event?.shiftKey) && !event?.ctrlKey && !event?.metaKey && !event?.altKey)
+    ) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
         return;
     }
     const inSubmenu = runtime.submenuElement !== null;
