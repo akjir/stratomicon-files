@@ -6,6 +6,7 @@
  * delegated by `file_browser_controller.js` for a single-view `stratomicon-files` window.
  */
 
+import { isJobCancelledError } from "./file_browser_jobs.js";
 import {
     extractLocationTitle, formatPluginError, getExplorerViewState,
     getLocationPath, getParentPath, matchesSearchFilter, normalizePathCompareKey,
@@ -456,19 +457,6 @@ function isAncestryExpanded(dirPath, rootNorm, expandedNormSet, mode) {
         steps += 1;
     }
     return false;
-}
-
-/**
- * Returns true when `error` represents an expected cooperative job cancellation.
- * @param {unknown} error Caught error value.
- * @returns {boolean}
- */
-function isJobCancelledError(error) {
-    if (!error || typeof error !== "object") {
-        return false;
-    }
-    const record = /** @type {Record<string, unknown>} */ (error);
-    return record.code === "system_fs_job_cancelled";
 }
 
 /**

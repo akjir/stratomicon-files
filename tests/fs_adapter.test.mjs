@@ -2262,3 +2262,136 @@ test("Step 5 hardening: resolveArchiveTargetPath rejects ~/ home target, vault b
     assert.equal(opsBatch.succeeded.length, 1, "vault ops second entry must succeed without re-deleting target");
     assert.deepEqual(opsDeletes, ["dest/target.md"]);
 });
+
+test("fs_adapter supports cooperative jobId cancellation in Vault fallback and Desktop Vault-bridge transfers", async () => {
+    // 1. Vault fallback copyEntries and deletePermanently stop cleanly when cancelJob(jobId) is called mid-batch.
+    const copiedFiles = [];
+    const deletedFiles = [];
+    let releaseFirstCopy = null;
+    let releaseFirstDelete = null;
+    const vaultHarness = createMockPluginContext({
+        files: [
+            { documentId: null, fileName: "a.txt", isNom: false, relativePath: "src/a.txt", sizeBytes: 10 },
+            { documentId: null, fileName: "b.txt", isNom: false, relativePath: "src/b.txt", sizeBytes: 10 },
+        ],
+        folders: ["src", "dest"],
+    });
+    vaultHarness.context.files.copyVaultFile = async (source, target) => {
+        copiedFiles.push({ source, target });
+        if (source === "src/a.txt") {
+            await new Promise((resolve) => {
+                releaseFirstCopy = resolve;
+            });
+        }
+    };
+    vaultHarness.context.files.deleteVaultFile = async (rel) => {
+        deletedFiles.push(rel);
+        if (rel === "src/a.txt") {
+            await new Promise((resolve) => {
+                releaseFirstDelete = resolve;
+            });
+        }
+    };
+    const vaultAdapter = createFsAdapter(vaultHarness.context);
+    assert.equal(await vaultAdapter.cancelJob("nonexistent-job"), false, "inactive vault jobId must return false");
+
+    const vaultEntries = [
+        { isDir: false, name: "a.txt", path: "src/a.txt" },
+        { isDir: false, name: "b.txt", path: "src/b.txt" },
+    ];
+    const copyPromise = vaultAdapter.copyEntries(vaultEntries, "dest", {
+        conflictPolicy: "fail",
+        jobId: "vault-copy-1",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(await vaultAdapter.cancelJob("vault-copy-1"), true, "active vault copy jobId must return true");
+    releaseFirstCopy();
+    await assert.rejects(
+        () => copyPromise,
+        (err) => err?.code === "system_fs_job_cancelled",
+        "cancelled vault copy must reject with system_fs_job_cancelled before starting remaining files"
+    );
+    assert.equal(copiedFiles.length, 1, "vault copy must not copy second file after cancelJob");
+    assert.equal(await vaultAdapter.cancelJob("vault-copy-1"), false, "finished vault jobId must be unregistered");
+
+    const deletePromise = vaultAdapter.deletePermanently(vaultEntries, { jobId: "vault-del-1" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(await vaultAdapter.cancelJob("vault-del-1"), true, "active vault delete jobId must return true");
+    releaseFirstDelete();
+    await assert.rejects(
+        () => deletePromise,
+        (err) => err?.code === "system_fs_job_cancelled",
+        "cancelled vault delete must reject with system_fs_job_cancelled before deleting second file"
+    );
+    assert.equal(deletedFiles.length, 1, "vault delete must stop before second entry after cancelJob");
+
+    // 2. Desktop System-FS Vault-bridge transfer cancels cooperatively via adapter.cancelJob(jobId).
+    const bridgeMoved = [];
+    const hostCancelIds = [];
+    let releaseFirstBridgeMove = null;
+    const bridgeHarness = createMockPluginContext({
+        files: [
+            { documentId: null, fileName: "one.md", isNom: false, relativePath: "src/one.md", sizeBytes: 5 },
+            { documentId: null, fileName: "two.md", isNom: false, relativePath: "src/two.md", sizeBytes: 5 },
+        ],
+        folders: ["src", "dest"],
+        vaultPath: "/home/stefan/Vault",
+        systemFs: {
+            async cancelJob(jobId) {
+                hostCancelIds.push(jobId);
+                return false;
+            },
+            getCapabilities() {
+                return {
+                    canChmod: false,
+                    canCompress: true,
+                    canOpenTerminal: false,
+                    canOpenWith: false,
+                    canRead: true,
+                    canRecents: false,
+                    canTrash: true,
+                    canWatch: false,
+                    canWrite: true,
+                    pathSeparator: "/",
+                    platform: "linux",
+                };
+            },
+            async listDirectory(dirPath) {
+                return { entries: [], parentPath: "/home/stefan/Vault", path: dirPath, truncated: false };
+            },
+            async listPlaces() {
+                return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+            },
+            async moveEntries() {
+                return [];
+            },
+        },
+    });
+    bridgeHarness.context.files.moveVaultFile = async (oldRel, newRel) => {
+        bridgeMoved.push({ newRel, oldRel });
+        if (oldRel === "src/one.md") {
+            await new Promise((resolve) => {
+                releaseFirstBridgeMove = resolve;
+            });
+        }
+    };
+    const bridgeAdapter = createFsAdapter(bridgeHarness.context);
+    const bridgeMovePromise = bridgeAdapter.moveEntries(
+        [
+            { isDir: false, name: "one.md", path: "/home/stefan/Vault/src/one.md" },
+            { isDir: false, name: "two.md", path: "/home/stefan/Vault/src/two.md" },
+        ],
+        "/home/stefan/Vault/dest",
+        { conflictPolicy: "fail", jobId: "bridge-move-1" }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(await bridgeAdapter.cancelJob("bridge-move-1"), true, "cancelJob must match active bridged job");
+    assert.deepEqual(hostCancelIds, ["bridge-move-1"], "cancelJob must also forward to host systemFs.cancelJob");
+    releaseFirstBridgeMove();
+    await assert.rejects(
+        () => bridgeMovePromise,
+        (err) => err?.code === "system_fs_job_cancelled",
+        "cancelled desktop vault-bridged move must stop before remaining entries with system_fs_job_cancelled"
+    );
+    assert.equal(bridgeMoved.length, 1, "bridged move must stop after cancelled first item");
+});

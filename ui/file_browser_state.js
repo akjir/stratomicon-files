@@ -100,6 +100,7 @@ export function createExplorerNavigationOptions() {
  */
 export function createInitialExplorerState(ui, windowId = null) {
     return {
+        activeOperations: [],
         activeVaultEpoch: null,
         activeVaultPath: null,
         capabilities: {
@@ -624,6 +625,7 @@ function isVisibleRowIndexCurrent(paneState) {
 
 /**
  * @typedef {{
+ *   activeOperations: Array<import("./file_browser_jobs.js").ActiveOperationRecord>,
  *   activeVaultEpoch: number | null,
  *   activeVaultPath: string | null,
  *   capabilities: import("./fs_adapter.js").ExplorerCapabilities,

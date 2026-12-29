@@ -6,6 +6,7 @@
  * conflict resolution, safe Trash-before-replace execution, and transfer status formatting.
  */
 
+import { isJobCancelledError, JOB_CANCELLED_ERROR_CODE } from "./file_browser_jobs.js";
 import {
     extractBasename,
     extractLocationTitle,
@@ -160,6 +161,7 @@ export function partitionTransferEntries(entries, targetDir, mode, capabilities)
  *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   lifecycleSignal: AbortSignal,
  *   mode: "copy" | "move",
+ *   operation?: import("./file_browser_jobs.js").FileOperationHandle | null,
  *   overlays: UiOverlayService,
  *   sameParentEntries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   targetDir: string,
@@ -175,6 +177,7 @@ export async function runTransferBatch(options) {
         failed: [],
         lifecycleSignal: options.lifecycleSignal,
         mode: options.mode,
+        operation: options.operation ?? null,
         overlays: options.overlays,
         replacedDestinationPaths: new Set(),
         replacedSourcePaths: new Set(),
@@ -190,23 +193,38 @@ export async function runTransferBatch(options) {
     let cancelled = false;
 
     if (options.mode === "copy" && options.sameParentEntries.length > 0) {
-        if (batchContext.lifecycleSignal.aborted) {
+        if (isBatchCancelled(batchContext)) {
             return buildTransferSummary(true, batchContext);
         }
-        const sameResult = await batchContext.adapter.copyEntries(options.sameParentEntries, batchContext.targetDir, {
-            conflictPolicy: "rename",
-        });
-        appendBatchResult(sameResult, batchContext);
+        try {
+            const sameResult = await invokeAdapterTransfer(
+                batchContext.adapter,
+                options.sameParentEntries,
+                batchContext.targetDir,
+                "copy",
+                "rename",
+                batchContext.operation
+            );
+            cancelled = appendNonCancelledOutcomes(sameResult, batchContext) || isBatchCancelled(batchContext);
+        } catch (error) {
+            if (isJobCancelledError(error)) {
+                return buildTransferSummary(true, batchContext);
+            }
+            throw error;
+        }
+        if (cancelled) {
+            return buildTransferSummary(true, batchContext);
+        }
     }
 
     if (options.crossDirEntries.length > 0) {
-        if (batchContext.lifecycleSignal.aborted) {
+        if (isBatchCancelled(batchContext)) {
             return buildTransferSummary(true, batchContext);
         }
         cancelled = await runCrossDirTransfer(batchContext, options.crossDirEntries);
     }
 
-    return buildTransferSummary(cancelled, batchContext);
+    return buildTransferSummary(cancelled || isBatchCancelled(batchContext), batchContext);
 }
 
 /**
@@ -221,6 +239,26 @@ function appendBatchResult(source, batchContext) {
 }
 
 /**
+ * Appends batch outcomes while filtering out `system_fs_job_cancelled` items and reporting cancellation.
+ * @param {{ failed: ReadonlyArray<SystemFsBatchOutcome>, skipped: ReadonlyArray<SystemFsBatchOutcome>, succeeded: ReadonlyArray<SystemFsBatchOutcome> }} source Source batch.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
+ * @returns {boolean}
+ */
+function appendNonCancelledOutcomes(source, batchContext) {
+    batchContext.succeeded.push(...source.succeeded);
+    batchContext.skipped.push(...source.skipped);
+    let sawCancelled = false;
+    for (const item of source.failed) {
+        if (item.errorCode === JOB_CANCELLED_ERROR_CODE) {
+            sawCancelled = true;
+        } else {
+            batchContext.failed.push(item);
+        }
+    }
+    return sawCancelled;
+}
+
+/**
  * Executes one single-item conflict action (`"skip"`, `"rename"`, or `"replace"`).
  * @param {TransferBatchContext} batchContext Shared batch transfer context.
  * @param {string} action Resolved conflict action ID.
@@ -229,7 +267,7 @@ function appendBatchResult(source, batchContext) {
  * @param {string} destinationPath Full colliding destination path.
  * @param {import("./fs_adapter.js").ExplorerEntry | null} existingTarget Existing target metadata when known.
  * @param {boolean} canReplace True when replacing is supported.
- * @returns {Promise<import("./fs_adapter.js").TransferBatchResult>}
+ * @returns {Promise<{ cancelled: boolean, result: import("./fs_adapter.js").TransferBatchResult }>}
  */
 async function applyConflictAction(
     batchContext,
@@ -240,20 +278,37 @@ async function applyConflictAction(
     existingTarget,
     canReplace
 ) {
-    const { adapter, capabilities, mode, replacedDestinationPaths, replacedSourcePaths, targetDir } = batchContext;
+    const {
+        adapter, capabilities, mode, operation, replacedDestinationPaths, replacedSourcePaths, targetDir,
+    } = batchContext;
     if (action === "skip") {
-        return createSingleOutcomeResult("skipped", {
-            destinationPath: null,
-            errorCode: null,
-            sourcePath: entry.path,
-            status: "skipped",
-        });
+        return {
+            cancelled: false,
+            result: createSingleOutcomeResult("skipped", {
+                destinationPath: null,
+                errorCode: null,
+                sourcePath: entry.path,
+                status: "skipped",
+            }),
+        };
     }
     if (action === "rename") {
-        return invokeAdapterTransfer(adapter, [entry], targetDir, mode, "rename");
+        try {
+            const renamed = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "rename", operation);
+            const stripped = stripCancelledBatchOutcomes(renamed);
+            return {
+                cancelled: stripped.cancelled || isBatchCancelled(batchContext),
+                result: stripped.result,
+            };
+        } catch (error) {
+            if (isJobCancelledError(error)) {
+                return { cancelled: true, result: { failed: [], outcomes: [], skipped: [], succeeded: [] } };
+            }
+            throw error;
+        }
     }
     if (action !== "replace" || !canReplace) {
-        return createSingleOutcomeResult("failed", conflictOutcome);
+        return { cancelled: false, result: createSingleOutcomeResult("failed", conflictOutcome) };
     }
     const replaced = await replaceConflictingEntry(
         adapter,
@@ -262,7 +317,8 @@ async function applyConflictAction(
         targetDir,
         destinationPath,
         mode,
-        capabilities
+        capabilities,
+        operation
     );
     if (replaced.trashedBeforeFailure) {
         batchContext.trashedBeforeFailureCount += 1;
@@ -274,7 +330,10 @@ async function applyConflictAction(
             recordReplacedDestination(replacedDestinationPaths, existingTarget.path, capabilities.mode);
         }
     }
-    return replaced.result;
+    return {
+        cancelled: Boolean(replaced.cancelled) || isBatchCancelled(batchContext),
+        result: replaced.result,
+    };
 }
 
 /**
@@ -399,18 +458,31 @@ function formatBaseTransferStatus(verb, result) {
 }
 
 /**
- * Calls `adapter.copyEntries` or `adapter.moveEntries` with the requested `conflictPolicy`.
+ * Calls `adapter.copyEntries` or `adapter.moveEntries` with `conflictPolicy` and an optional tracked `jobId`.
  * @param {import("./fs_adapter.js").ExplorerFsAdapter} adapter Active adapter.
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Source entries.
  * @param {string} targetDir Destination directory.
  * @param {"copy" | "move"} mode Transfer mode.
  * @param {"fail" | "overwrite" | "rename" | "skip"} conflictPolicy Conflict policy.
+ * @param {import("./file_browser_jobs.js").FileOperationHandle | null} [operation] Optional active operation handle.
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult>}
  */
-function invokeAdapterTransfer(adapter, entries, targetDir, mode, conflictPolicy) {
-    return mode === "copy"
-        ? adapter.copyEntries(entries, targetDir, { conflictPolicy })
-        : adapter.moveEntries(entries, targetDir, { conflictPolicy });
+function invokeAdapterTransfer(adapter, entries, targetDir, mode, conflictPolicy, operation = null) {
+    return runTrackedTransferStep(operation, (jobId) => {
+        const transferOptions = jobId ? { conflictPolicy, jobId } : { conflictPolicy };
+        return mode === "copy"
+            ? adapter.copyEntries(entries, targetDir, transferOptions)
+            : adapter.moveEntries(entries, targetDir, transferOptions);
+    });
+}
+
+/**
+ * Returns true when the batch transfer lifecycle or operation handle has been cancelled.
+ * @param {TransferBatchContext} batchContext Shared batch transfer context.
+ * @returns {boolean}
+ */
+function isBatchCancelled(batchContext) {
+    return batchContext.lifecycleSignal.aborted || Boolean(batchContext.operation?.isCancelled());
 }
 
 /**
@@ -495,7 +567,8 @@ function recordReplacedDestination(targetSet, rawPath, mode) {
  * @param {string} destinationPath Full colliding destination path.
  * @param {"copy" | "move"} mode Transfer mode.
  * @param {import("./fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @returns {Promise<{ result: import("./fs_adapter.js").TransferBatchResult, trashedBeforeFailure: boolean }>}
+ * @param {import("./file_browser_jobs.js").FileOperationHandle | null} [operation] Optional active operation handle.
+ * @returns {Promise<{ cancelled?: boolean, result: import("./fs_adapter.js").TransferBatchResult, trashedBeforeFailure: boolean }>}
  */
 async function replaceConflictingEntry(
     adapter,
@@ -504,7 +577,8 @@ async function replaceConflictingEntry(
     targetDir,
     destinationPath,
     mode,
-    capabilities
+    capabilities,
+    operation = null
 ) {
     const entryCompareKey = normalizePathCompareKey(entry.path, capabilities.mode);
     const targetPath = existingTarget?.path || destinationPath;
@@ -519,6 +593,13 @@ async function replaceConflictingEntry(
     try {
         if (capabilities.mode === "system" && capabilities.canTrash) {
             const sourceCheck = await verifySourceExistsBeforeDestroy(adapter, entry.path);
+            if (operation?.isCancelled()) {
+                return {
+                    cancelled: true,
+                    result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
+                    trashedBeforeFailure: false,
+                };
+            }
             if (!sourceCheck.exists) {
                 return buildFailedReplaceOutcome(entry.path, sourceCheck.errorCode ?? "source_not_found");
             }
@@ -526,31 +607,87 @@ async function replaceConflictingEntry(
             const targetName = existingTarget?.name || entry.name;
             await adapter.trashEntries([buildStubEntry(targetPath, targetName, targetIsDir)]);
             trashedExistingTarget = true;
-            const followUpResult = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "fail");
-            return { result: followUpResult, trashedBeforeFailure: followUpResult.succeeded.length === 0 };
+            const followUpRaw = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "fail", operation);
+            const followUp = stripCancelledBatchOutcomes(followUpRaw);
+            return {
+                cancelled: followUp.cancelled,
+                result: followUp.result,
+                trashedBeforeFailure: followUp.result.succeeded.length === 0,
+            };
         }
 
-        const overwriteResult = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "overwrite");
+        const overwriteRaw = await invokeAdapterTransfer(
+            adapter,
+            [entry],
+            targetDir,
+            mode,
+            "overwrite",
+            operation
+        );
+        const overwriteStripped = stripCancelledBatchOutcomes(overwriteRaw);
+        if (overwriteStripped.cancelled) {
+            return {
+                cancelled: true,
+                result: overwriteStripped.result,
+                trashedBeforeFailure: false,
+            };
+        }
+        const overwriteResult = overwriteStripped.result;
         const stillConflicted =
             overwriteResult.succeeded.length === 0 &&
             overwriteResult.failed.some((item) => isConflictErrorCode(item.errorCode));
         if (stillConflicted && capabilities.mode === "system" && capabilities.canDeleteNonNom) {
             const resolvedTarget = existingTarget ?? (await adapter.statPath(destinationPath).catch(() => null));
+            if (operation?.isCancelled()) {
+                return {
+                    cancelled: true,
+                    result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
+                    trashedBeforeFailure: false,
+                };
+            }
             if (resolvedTarget && (resolvedTarget.isDir || entry.isDir !== resolvedTarget.isDir)) {
                 if (normalizePathCompareKey(resolvedTarget.path, capabilities.mode) === entryCompareKey) {
                     return buildFailedReplaceOutcome(entry.path, "self_replace_blocked");
                 }
                 const sourceCheck = await verifySourceExistsBeforeDestroy(adapter, entry.path);
+                if (operation?.isCancelled()) {
+                    return {
+                        cancelled: true,
+                        result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
+                        trashedBeforeFailure: false,
+                    };
+                }
                 if (!sourceCheck.exists) {
                     return buildFailedReplaceOutcome(entry.path, sourceCheck.errorCode ?? "source_not_found");
                 }
-                await adapter.deletePermanently([resolvedTarget]);
-                const retryResult = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "overwrite");
-                return { result: retryResult, trashedBeforeFailure: false };
+                await runTrackedTransferStep(operation, (jobId) =>
+                    adapter.deletePermanently([resolvedTarget], jobId ? { jobId } : undefined)
+                );
+                const retryRaw = await invokeAdapterTransfer(
+                    adapter,
+                    [entry],
+                    targetDir,
+                    mode,
+                    "overwrite",
+                    operation
+                );
+                const retryStripped = stripCancelledBatchOutcomes(retryRaw);
+                return {
+                    cancelled: retryStripped.cancelled,
+                    result: retryStripped.result,
+                    trashedBeforeFailure: false,
+                };
             }
         }
         return { result: overwriteResult, trashedBeforeFailure: false };
     } catch (error) {
+        if (isJobCancelledError(error)) {
+            return {
+                cancelled: true,
+                result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
+                trashedBeforeFailure: trashedExistingTarget,
+            };
+        }
         return buildFailedReplaceOutcome(
             entry.path,
             extractErrorCode(error, "replace_failed"),
@@ -626,6 +763,7 @@ async function resolveConflictsSequentially(batchContext, conflicts) {
             rememberedAction
         );
         if (step.cancelled) {
+            appendBatchResult(step.result, batchContext);
             return true;
         }
         rememberedAction = step.rememberedAction;
@@ -644,9 +782,9 @@ async function resolveConflictsSequentially(batchContext, conflicts) {
  * @returns {Promise<{ cancelled: boolean, rememberedAction: string | null, result: import("./fs_adapter.js").TransferBatchResult }>}
  */
 async function resolveOneConflictStep(batchContext, conflictOutcome, entry, remainingCount, rememberedAction) {
-    const { adapter, capabilities, lifecycleSignal, mode, targetDir } = batchContext;
+    const { adapter, capabilities, mode, targetDir } = batchContext;
     const emptyResult = { failed: [], outcomes: [], skipped: [], succeeded: [] };
-    if (lifecycleSignal.aborted) {
+    if (isBatchCancelled(batchContext)) {
         return { cancelled: true, rememberedAction, result: emptyResult };
     }
     if (!entry) {
@@ -660,7 +798,7 @@ async function resolveOneConflictStep(batchContext, conflictOutcome, entry, rema
     const destinationPath = joinDirectoryPath(targetDir, entry.name, capabilities.mode, capabilities.pathSeparator);
     const needsTargetStat = rememberedAction === null || rememberedAction === "replace";
     const existingTarget = needsTargetStat ? await adapter.statPath(destinationPath).catch(() => null) : null;
-    if (lifecycleSignal.aborted) {
+    if (isBatchCancelled(batchContext)) {
         return { cancelled: true, rememberedAction, result: emptyResult };
     }
     const canReplace = needsTargetStat
@@ -677,7 +815,7 @@ async function resolveOneConflictStep(batchContext, conflictOutcome, entry, rema
             canReplace,
             remainingCount
         );
-        if (!decision || lifecycleSignal.aborted) {
+        if (!decision || isBatchCancelled(batchContext)) {
             return { cancelled: true, rememberedAction: nextRemembered, result: emptyResult };
         }
         action = decision.actionId;
@@ -686,7 +824,7 @@ async function resolveOneConflictStep(batchContext, conflictOutcome, entry, rema
         }
     }
 
-    const result = await applyConflictAction(
+    const outcome = await applyConflictAction(
         batchContext,
         action,
         entry,
@@ -695,7 +833,11 @@ async function resolveOneConflictStep(batchContext, conflictOutcome, entry, rema
         existingTarget,
         canReplace
     );
-    return { cancelled: false, rememberedAction: nextRemembered, result };
+    return {
+        cancelled: outcome.cancelled,
+        rememberedAction: nextRemembered,
+        result: outcome.result,
+    };
 }
 
 /**
@@ -705,31 +847,83 @@ async function resolveOneConflictStep(batchContext, conflictOutcome, entry, rema
  * @returns {Promise<boolean>} True when cancelled or aborted.
  */
 async function runCrossDirTransfer(batchContext, crossDirEntries) {
-    const initialResult = await invokeAdapterTransfer(
-        batchContext.adapter,
-        crossDirEntries,
-        batchContext.targetDir,
-        batchContext.mode,
-        "fail"
-    );
+    /** @type {import("./fs_adapter.js").TransferBatchResult} */
+    let initialResult;
+    try {
+        initialResult = await invokeAdapterTransfer(
+            batchContext.adapter,
+            crossDirEntries,
+            batchContext.targetDir,
+            batchContext.mode,
+            "fail",
+            batchContext.operation
+        );
+    } catch (error) {
+        if (isJobCancelledError(error)) {
+            return true;
+        }
+        throw error;
+    }
     batchContext.succeeded.push(...initialResult.succeeded);
     batchContext.skipped.push(...initialResult.skipped);
 
     const conflicts = [];
+    let sawCancelledOutcome = false;
     for (const item of initialResult.failed) {
-        if (isConflictErrorCode(item.errorCode)) {
+        if (item.errorCode === JOB_CANCELLED_ERROR_CODE) {
+            sawCancelledOutcome = true;
+        } else if (isConflictErrorCode(item.errorCode)) {
             conflicts.push(item);
         } else {
             batchContext.failed.push(item);
         }
     }
+    if (sawCancelledOutcome || isBatchCancelled(batchContext)) {
+        return true;
+    }
     if (conflicts.length === 0) {
         return false;
     }
-    if (batchContext.lifecycleSignal.aborted) {
-        return true;
-    }
     return resolveConflictsSequentially(batchContext, conflicts);
+}
+
+/**
+ * Executes one host adapter RPC step with an allocated `jobId`, clearing `currentJobId` in `finally`.
+ * @template T
+ * @param {import("./file_browser_jobs.js").FileOperationHandle | null} operation Optional active operation handle.
+ * @param {(jobId: string | undefined) => Promise<T>} runner Adapter call receiving optional `jobId`.
+ * @returns {Promise<T>}
+ */
+async function runTrackedTransferStep(operation, runner) {
+    const jobId = operation ? operation.allocateJobId() : undefined;
+    try {
+        return await runner(jobId);
+    } finally {
+        if (operation && jobId) {
+            operation.clearCurrentJobId(jobId);
+        }
+    }
+}
+
+/**
+ * Removes `system_fs_job_cancelled` error outcomes from a single-step `TransferBatchResult`.
+ * @param {import("./fs_adapter.js").TransferBatchResult} result Raw step result.
+ * @returns {{ cancelled: boolean, result: import("./fs_adapter.js").TransferBatchResult }}
+ */
+function stripCancelledBatchOutcomes(result) {
+    const cancelled = result.failed.some((item) => item.errorCode === JOB_CANCELLED_ERROR_CODE);
+    if (!cancelled) {
+        return { cancelled: false, result };
+    }
+    return {
+        cancelled: true,
+        result: {
+            failed: result.failed.filter((item) => item.errorCode !== JOB_CANCELLED_ERROR_CODE),
+            outcomes: result.outcomes.filter((item) => item.errorCode !== JOB_CANCELLED_ERROR_CODE),
+            skipped: result.skipped,
+            succeeded: result.succeeded,
+        },
+    };
 }
 
 /**
@@ -761,6 +955,7 @@ async function verifySourceExistsBeforeDestroy(adapter, entryPath) {
  *   failed: Array<SystemFsBatchOutcome>,
  *   lifecycleSignal: AbortSignal,
  *   mode: "copy" | "move",
+ *   operation: import("./file_browser_jobs.js").FileOperationHandle | null,
  *   overlays: UiOverlayService,
  *   replacedDestinationPaths: Set<string>,
  *   replacedSourcePaths: Set<string>,

@@ -64,7 +64,7 @@ const SHORTCUTS_CATALOG = Object.freeze(
                 { description: "Undo / redo", keys: ["Ctrl", "Z", "/", "Ctrl", "Shift", "Z"] },
                 { description: "Pin or unpin the folder", keys: ["Ctrl", "P"] },
                 { description: "Open terminal here", keys: ["Ctrl", "Shift", "↵"] },
-                { description: "Stop active search or edit", keys: ["Escape"] },
+                { description: "Cancel active operation, search, or edit", keys: ["Escape"] },
             ],
             title: "FILES",
         },

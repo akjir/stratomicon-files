@@ -3833,3 +3833,335 @@ test("resolveVaultActionNavigationTarget validates vault-file, vault-folder, and
     }
 });
 
+test("createFileOperations passes jobId, updates activeOperations, and handles cancellation for copy, move, compress, and deletePermanently", async () => {
+    const captured = [];
+    const cancelledJobIds = [];
+    const gates = new Map();
+    const waitGate = (key) =>
+        new Promise((resolve, reject) => {
+            gates.set(key, { reject, resolve });
+        });
+    let chromeRenders = 0;
+
+    const harness = createOpsHarness({
+        adapter: {
+            async cancelJob(jobId) {
+                cancelledJobIds.push(jobId);
+                const pending = gates.get(jobId);
+                if (pending) {
+                    gates.delete(jobId);
+                    pending.reject(Object.assign(new Error("Job cancelled"), { code: "system_fs_job_cancelled" }));
+                }
+                return Boolean(pending);
+            },
+            async compressEntries(entries, archiveName, parentDir, options) {
+                captured.push({ archiveName, jobId: options?.jobId ?? null, op: "compress", parentDir });
+                await waitGate(options?.jobId);
+            },
+            async copyEntries(entries, targetDir, options) {
+                captured.push({
+                    conflictPolicy: options?.conflictPolicy,
+                    jobId: options?.jobId ?? null,
+                    op: "copy",
+                    targetDir,
+                });
+                await waitGate(options?.jobId);
+                return { failed: [], outcomes: [], skipped: [], succeeded: [] };
+            },
+            async deletePermanently(entries, options) {
+                captured.push({ count: entries.length, jobId: options?.jobId ?? null, op: "delete" });
+                await waitGate(options?.jobId);
+            },
+            async moveEntries(entries, targetDir, options) {
+                captured.push({
+                    conflictPolicy: options?.conflictPolicy,
+                    jobId: options?.jobId ?? null,
+                    op: "move",
+                    targetDir,
+                });
+                await waitGate(options?.jobId);
+                return { failed: [], outcomes: [], skipped: [], succeeded: [] };
+            },
+        },
+        overlays: {
+            async choose() {
+                return null;
+            },
+            closeAll() {},
+            closePopover() {},
+            async confirm() {
+                return true;
+            },
+            dispose() {},
+            isModalOpen: () => false,
+            isPopoverOpen: () => false,
+            async prompt() {
+                return "bundle.zip";
+            },
+            showCustomModal() {
+                return { close() {} };
+            },
+            showPopover() {
+                return { close() {} };
+            },
+            showShortcutsModal() {
+                return { close() {} };
+            },
+        },
+    });
+    // Also verify createFileOperations accepts renderChromeOnly via direct construction.
+    const directOps = createFileOperations({
+        adapter: harness.adapter,
+        documentObject: harness.documentObject,
+        globalObject: undefined,
+        lifecycleSignal: harness.lifecycleController.signal,
+        navigatePane: async () => {},
+        notifyStatus: (message, tone = "info", undoHandler = null) => {
+            harness.statuses.push({ message, tone, undoHandler });
+        },
+        overlays: harness.overlays,
+        refreshAllPanes: async () => {},
+        renderChromeOnly: () => {
+            chromeRenders += 1;
+        },
+        shell: null,
+        state: harness.state,
+    });
+
+    const alpha = makeEntry({ name: "alpha.bin", path: "/home/stefan/alpha.bin" });
+
+    // 1. Copy cancellation passes jobId, returns cancelled: true, clears activeOperations, and emits info status.
+    const copyTask = directOps.executeTransfer([alpha], "/home/stefan/dest", "copy");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(harness.state.activeOperations.length, 1, "active copy must be tracked on state.activeOperations");
+    assert.equal(directOps.hasCancelableOperation(), true);
+    assert.ok(typeof captured.at(-1)?.jobId === "string" && captured.at(-1).jobId.length > 0);
+    assert.equal(directOps.cancelActiveOperation(), true);
+    const copyResult = await copyTask;
+    assert.equal(copyResult.cancelled, true, "cancelled copy must return cancelled: true");
+    assert.equal(harness.state.activeOperations.length, 0, "finished copy must clear activeOperations");
+    assert.equal(harness.statuses.at(-1)?.message, "Copy cancelled.");
+    assert.equal(harness.statuses.at(-1)?.tone, "info");
+
+    // 2. Move cancellation returns cancelled: true and emits Move cancelled info status without pushing Undo.
+    const moveTask = directOps.executeTransfer([alpha], "/home/stefan/dest", "move");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(harness.state.activeOperations.length, 1);
+    assert.ok(typeof captured.at(-1)?.jobId === "string" && captured.at(-1).jobId.length > 0);
+    assert.equal(directOps.cancelActiveOperation(), true);
+    const moveResult = await moveTask;
+    assert.equal(moveResult.cancelled, true, "cancelled move must return cancelled: true");
+    assert.equal(harness.state.undoStack.length, 0, "cancelled move with zero succeeded items must not push Undo");
+    assert.equal(harness.statuses.at(-1)?.message, "Move cancelled.");
+    assert.equal(harness.statuses.at(-1)?.tone, "info");
+
+    // 3. Compress cancellation passes jobId and emits Compression cancelled info status (not error).
+    const compressTask = directOps.compressEntries([alpha]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(harness.state.activeOperations.length, 1);
+    assert.equal(captured.at(-1)?.op, "compress");
+    assert.ok(typeof captured.at(-1)?.jobId === "string" && captured.at(-1).jobId.length > 0);
+    assert.equal(directOps.cancelActiveOperation(), true);
+    await compressTask;
+    assert.equal(harness.state.activeOperations.length, 0);
+    assert.equal(harness.statuses.at(-1)?.message, "Compression cancelled.");
+    assert.equal(harness.statuses.at(-1)?.tone, "info");
+
+    // 4. Permanent delete cancellation passes jobId and emits Deletion cancelled info status without error.
+    const deleteTask = directOps.deletePermanently([alpha]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(harness.state.activeOperations.length, 1);
+    assert.equal(captured.at(-1)?.op, "delete");
+    assert.ok(typeof captured.at(-1)?.jobId === "string" && captured.at(-1).jobId.length > 0);
+    assert.equal(directOps.cancelActiveOperation(), true);
+    await deleteTask;
+    assert.equal(harness.state.activeOperations.length, 0);
+    assert.equal(harness.statuses.at(-1)?.message, "Deletion cancelled.");
+    assert.equal(harness.statuses.at(-1)?.tone, "info");
+    assert.equal(cancelledJobIds.length, 4, "each cancelled operation must invoke adapter.cancelJob once");
+    assert.ok(chromeRenders >= 4, "operation start/cancel/finish must trigger renderChromeOnly");
+});
+
+test("runTransferBatch preserves trashedBeforeFailureCount and stops remaining conflicts when Replace follow-up is cancelled", async () => {
+    const lifecycleController = new AbortController();
+    const conflictA = makeEntry({ name: "a.bin", path: "/home/stefan/src/a.bin" });
+    const conflictB = makeEntry({ name: "b.bin", path: "/home/stefan/src/b.bin" });
+    const chooseCalls = [];
+    const jobIdsSeen = [];
+    let trashedCount = 0;
+
+    const adapter = {
+        async cancelJob() {
+            return true;
+        },
+        async copyEntries(entries, targetDir, options) {
+            jobIdsSeen.push(options?.jobId ?? null);
+            if (entries.length === 2) {
+                const conflicts = entries.map((entry) => ({
+                    destinationPath: null,
+                    errorCode: "system_fs_conflict",
+                    sourcePath: entry.path,
+                    status: "error",
+                }));
+                return { failed: conflicts, outcomes: conflicts, skipped: [], succeeded: [] };
+            }
+            throw Object.assign(new Error("Cancelled during replace"), { code: "system_fs_job_cancelled" });
+        },
+        async statPath(entryPath) {
+            return makeEntry({ name: entryPath.split("/").pop(), path: entryPath });
+        },
+        async trashEntries() {
+            trashedCount += 1;
+        },
+    };
+
+    let stepSeq = 0;
+    const fakeOperation = {
+        allocateJobId() {
+            stepSeq += 1;
+            return `sf-test-replace-${stepSeq}`;
+        },
+        cancel() {},
+        clearCurrentJobId() {},
+        finish() {},
+        isCancelled: () => false,
+    };
+
+    const summary = await runTransferBatch({
+        adapter: /** @type {any} */ (adapter),
+        capabilities: makeCapabilities({ canTrash: true, mode: "system" }),
+        crossDirEntries: [conflictA, conflictB],
+        entryByPath: new Map([
+            [conflictA.path, conflictA],
+            [conflictB.path, conflictB],
+        ]),
+        lifecycleSignal: lifecycleController.signal,
+        mode: "copy",
+        operation: /** @type {any} */ (fakeOperation),
+        overlays: /** @type {any} */ ({
+            async choose(spec) {
+                chooseCalls.push(spec.lead);
+                return { actionId: "replace", applyToAll: false };
+            },
+        }),
+        sameParentEntries: [],
+        targetDir: "/home/stefan/dest",
+    });
+
+    assert.equal(summary.cancelled, true, "cancellation during replace must mark summary cancelled");
+    assert.equal(summary.trashedBeforeFailureCount, 1, "post-trash cancellation must still report previous target trashed");
+    assert.equal(chooseCalls.length, 1, "remaining conflicts must not prompt after cancellation");
+    assert.deepEqual(jobIdsSeen, ["sf-test-replace-1", "sf-test-replace-2"]);
+    assert.equal(trashedCount, 1);
+    const notice = formatTransferStatus("Copied", summary);
+    assert.equal(notice.message.includes("Previous target was moved to Trash."), true);
+});
+
+test("runTransferBatch checks cancellation before trashing target during Replace and filters system_fs_job_cancelled outcomes", async () => {
+    const lifecycleController = new AbortController();
+    const entryA = makeEntry({ name: "a.bin", path: "/home/stefan/src/a.bin" });
+    let cancelled = false;
+    let trashCalls = 0;
+
+    // 1. Cancellation arriving while pre-statting source must abort BEFORE trashEntries runs.
+    const preTrashSummary = await runTransferBatch({
+        adapter: /** @type {any} */ ({
+            async copyEntries() {
+                const conflict = {
+                    destinationPath: null,
+                    errorCode: "system_fs_conflict",
+                    sourcePath: entryA.path,
+                    status: "error",
+                };
+                return { failed: [conflict], outcomes: [conflict], skipped: [], succeeded: [] };
+            },
+            async statPath(entryPath) {
+                if (entryPath === entryA.path) {
+                    cancelled = true;
+                }
+                return makeEntry({ name: "a.bin", path: entryPath });
+            },
+            async trashEntries() {
+                trashCalls += 1;
+            },
+        }),
+        capabilities: makeCapabilities({ canTrash: true, mode: "system" }),
+        crossDirEntries: [entryA],
+        entryByPath: new Map([[entryA.path, entryA]]),
+        lifecycleSignal: lifecycleController.signal,
+        mode: "copy",
+        operation: /** @type {any} */ ({
+            allocateJobId: () => "sf-pre-trash-1",
+            cancel: () => {
+                cancelled = true;
+                return true;
+            },
+            clearCurrentJobId() {},
+            finish() {},
+            isCancelled: () => cancelled,
+        }),
+        overlays: /** @type {any} */ ({
+            async choose() {
+                return { actionId: "replace", applyToAll: false };
+            },
+        }),
+        sameParentEntries: [],
+        targetDir: "/home/stefan/dest",
+    });
+
+    assert.equal(preTrashSummary.cancelled, true);
+    assert.equal(trashCalls, 0, "cancellation during source pre-stat must never trash existing destination");
+    assert.equal(preTrashSummary.trashedBeforeFailureCount, 0);
+
+    // 2. Host returning system_fs_job_cancelled inside failed outcomes during Replace must mark cancelled with 0 failed.
+    let copyStep = 0;
+    const outcomeCancelSummary = await runTransferBatch({
+        adapter: /** @type {any} */ ({
+            async copyEntries() {
+                copyStep += 1;
+                if (copyStep === 1) {
+                    const conflict = {
+                        destinationPath: null,
+                        errorCode: "system_fs_conflict",
+                        sourcePath: entryA.path,
+                        status: "error",
+                    };
+                    return { failed: [conflict], outcomes: [conflict], skipped: [], succeeded: [] };
+                }
+                const cancelledOutcome = {
+                    destinationPath: null,
+                    errorCode: "system_fs_job_cancelled",
+                    sourcePath: entryA.path,
+                    status: "error",
+                };
+                return { failed: [cancelledOutcome], outcomes: [cancelledOutcome], skipped: [], succeeded: [] };
+            },
+            async statPath(entryPath) {
+                return makeEntry({ name: "a.bin", path: entryPath });
+            },
+        }),
+        capabilities: makeCapabilities({ canTrash: false, mode: "system" }),
+        crossDirEntries: [entryA],
+        entryByPath: new Map([[entryA.path, entryA]]),
+        lifecycleSignal: lifecycleController.signal,
+        mode: "copy",
+        operation: /** @type {any} */ ({
+            allocateJobId: () => `sf-outcome-cancel-${copyStep + 1}`,
+            cancel: () => true,
+            clearCurrentJobId() {},
+            finish() {},
+            isCancelled: () => false,
+        }),
+        overlays: /** @type {any} */ ({
+            async choose() {
+                return { actionId: "replace", applyToAll: false };
+            },
+        }),
+        sameParentEntries: [],
+        targetDir: "/home/stefan/dest",
+    });
+
+    assert.equal(outcomeCancelSummary.cancelled, true);
+    assert.equal(outcomeCancelSummary.failed.length, 0, "system_fs_job_cancelled outcome must not remain in failed");
+});
+

@@ -14,6 +14,9 @@ import {
 } from "./file_browser_batch_rename.js";
 import { openBatchRenameModal } from "./file_browser_batch_rename_modal.js";
 import {
+    createFileOperationTracker, formatOperationLabel, isJobCancelledError,
+} from "./file_browser_jobs.js";
+import {
     createExplorerLocation, formatPluginError, getExplorerViewState, getLocationPath, getParentPath,
     isSafeSingleSegment, isSafeSystemPath, joinDirectoryPath, normalizePathCompareKey, PLUGIN_ID,
 } from "./file_browser_model.js";
@@ -40,9 +43,20 @@ const MAX_COPY_TOAST_CHARS = 200;
 export function createFileOperations(deps) {
     const {
         adapter, documentObject, globalObject, lifecycleSignal,
-        navigatePane, notifyStatus, overlays, pluginId = PLUGIN_ID, refreshAllPanes, shell, state,
+        navigatePane, notifyStatus, overlays, pluginId = PLUGIN_ID, refreshAllPanes,
+        renderChromeOnly = () => {}, shell, state,
     } = deps;
     const { clearSelection } = state.ui.selection;
+    if (!Array.isArray(state.activeOperations)) {
+        state.activeOperations = [];
+    }
+    const operations = createFileOperationTracker({
+        activeOperations: state.activeOperations,
+        adapter,
+        lifecycleSignal,
+        onChange: () => renderChromeOnly(),
+        windowId: state.windowId ?? null,
+    });
 
     const notifySiblingsMutated = (targetDir = null) => {
         if (!lifecycleSignal.aborted && typeof shell?.emit === "function") {
@@ -74,7 +88,7 @@ export function createFileOperations(deps) {
     /** @type {FileOperationsRuntime} */
     const runtime = {
         adapter, batchRenameInProgress: false, clearSelection, documentObject, history, lifecycleSignal, notifyStatus,
-        overlays, refreshAllPanes: refreshAndBroadcast, state,
+        operations, overlays, refreshAllPanes: refreshAndBroadcast, state,
     };
 
     const executeTransfer = async (entries, targetDir, mode, options = {}) => {
@@ -102,12 +116,22 @@ export function createFileOperations(deps) {
         }
 
         const entryByPath = new Map(cleanEntries.map((entry) => [entry.path, entry]));
+        const transferEntries = [...partition.sameParentEntries, ...partition.crossDirEntries];
+        const operation = operations.beginOperation({
+            kind: mode,
+            label: formatOperationLabel(mode, transferEntries),
+        });
         try {
-            const aggregate = await runTransferBatch({
-                adapter, capabilities: state.capabilities, crossDirEntries: partition.crossDirEntries,
-                entryByPath, lifecycleSignal, mode, overlays,
-                sameParentEntries: partition.sameParentEntries, targetDir,
-            });
+            let aggregate;
+            try {
+                aggregate = await runTransferBatch({
+                    adapter, capabilities: state.capabilities, crossDirEntries: partition.crossDirEntries,
+                    entryByPath, lifecycleSignal, mode, operation, overlays,
+                    sameParentEntries: partition.sameParentEntries, targetDir,
+                });
+            } finally {
+                operation.finish();
+            }
             if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 return aggregate;
             }
@@ -118,6 +142,7 @@ export function createFileOperations(deps) {
             await refreshAndBroadcast(targetDir);
             return aggregate;
         } catch (error) {
+            operation.finish();
             if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 notifyStatus(formatPluginError(error), "error");
                 await refreshAndBroadcast(targetDir);
@@ -186,6 +211,8 @@ export function createFileOperations(deps) {
     };
 
     return {
+        cancelActiveOperation: () => operations.cancelActive(),
+        cancelAllOperations: (cancelOptions) => operations.cancelAll(cancelOptions),
         compressEntries: (entries) => runCompressEntries(runtime, entries),
         async copyPath(entryOrEntries) {
             if (lifecycleSignal.aborted) {
@@ -209,6 +236,7 @@ export function createFileOperations(deps) {
         deletePermanently: (entries) => runDeletePermanently(runtime, entries),
         emptyTrash: () => runEmptyTrash(runtime),
         executeTransfer,
+        hasCancelableOperation: () => operations.hasCancelable(),
         async importExternalDrop(rawPaths, explicitTargetDir = null) {
             const expectedEpoch = state.historyEpoch;
             const targetDir = resolveDropTargetDir(runtime, explicitTargetDir);
@@ -357,7 +385,7 @@ function resolveDropTargetDir(runtime, explicitTargetDir) {
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
  */
 async function runCompressEntries(runtime, entries) {
-    const { adapter, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const { adapter, lifecycleSignal, notifyStatus, operations, overlays, refreshAllPanes, state } = runtime;
     const expectedEpoch = state.historyEpoch;
     if (!state.capabilities.canCompress) {
         return;
@@ -383,17 +411,34 @@ async function runCompressEntries(runtime, entries) {
         notifyStatus("Enter a valid archive filename.", "error");
         return;
     }
+    const operation = operations.beginOperation({
+        kind: "compress",
+        label: formatOperationLabel("compress", compressible, archiveName),
+    });
     try {
-        await adapter.compressEntries(compressible, archiveName, targetDir);
+        const jobId = operation.allocateJobId();
+        try {
+            await adapter.compressEntries(compressible, archiveName, targetDir, { jobId });
+        } finally {
+            operation.clearCurrentJobId(jobId);
+            operation.finish();
+        }
         if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
         notifyStatus(`Created ${archiveName}.`, "success");
         await refreshAllPanes(targetDir);
     } catch (error) {
-        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
-            notifyStatus(formatPluginError(error), "error");
+        operation.finish();
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+            return;
         }
+        if (isJobCancelledError(error)) {
+            notifyStatus("Compression cancelled.", "info");
+            await refreshAllPanes(targetDir);
+            return;
+        }
+        notifyStatus(formatPluginError(error), "error");
     }
 }
 
@@ -403,7 +448,9 @@ async function runCompressEntries(runtime, entries) {
  * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} entries Candidate entries.
  */
 async function runDeletePermanently(runtime, entries) {
-    const { adapter, clearSelection, lifecycleSignal, notifyStatus, overlays, refreshAllPanes, state } = runtime;
+    const {
+        adapter, clearSelection, lifecycleSignal, notifyStatus, operations, overlays, refreshAllPanes, state,
+    } = runtime;
     const expectedEpoch = state.historyEpoch;
     const deletable = entries.filter((entry) => entry && entry.trashId === null);
     if (deletable.length === 0) {
@@ -434,8 +481,18 @@ async function runDeletePermanently(runtime, entries) {
     if (!confirmed || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
         return;
     }
+    const operation = operations.beginOperation({
+        kind: "delete",
+        label: formatOperationLabel("delete", deletable),
+    });
     try {
-        await adapter.deletePermanently(deletable);
+        const jobId = operation.allocateJobId();
+        try {
+            await adapter.deletePermanently(deletable, { jobId });
+        } finally {
+            operation.clearCurrentJobId(jobId);
+            operation.finish();
+        }
         if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
             return;
         }
@@ -443,10 +500,17 @@ async function runDeletePermanently(runtime, entries) {
         notifyStatus(`Deleted ${label}.`, "success");
         await refreshAllPanes();
     } catch (error) {
-        if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
-            notifyStatus(formatPluginError(error), "error");
-            await refreshAllPanes();
+        operation.finish();
+        if (isOperationStale(lifecycleSignal, state, expectedEpoch)) {
+            return;
         }
+        if (isJobCancelledError(error)) {
+            notifyStatus("Deletion cancelled.", "info");
+            await refreshAllPanes();
+            return;
+        }
+        notifyStatus(formatPluginError(error), "error");
+        await refreshAllPanes();
     }
 }
 
@@ -765,6 +829,7 @@ function validateTransferCapability(capabilities, mode) {
  *   history: ReturnType<typeof createUndoHistoryController>,
  *   lifecycleSignal: AbortSignal,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
+ *   operations: import("./file_browser_jobs.js").FileOperationTracker,
  *   overlays: UiOverlayService,
  *   refreshAllPanes: (targetDir?: string | null) => Promise<void>,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
@@ -782,6 +847,7 @@ function validateTransferCapability(capabilities, mode) {
  *   overlays: UiOverlayService,
  *   pluginId?: string,
  *   refreshAllPanes: () => Promise<void>,
+ *   renderChromeOnly?: () => void,
  *   shell?: Partial<ShellPluginApi> | null,
  *   state: import("./file_browser_state.js").ExplorerRuntimeState,
  * }} FileOperationsDeps
@@ -789,6 +855,8 @@ function validateTransferCapability(capabilities, mode) {
 
 /**
  * @typedef {{
+ *   cancelActiveOperation: () => boolean,
+ *   cancelAllOperations: (options?: { clearList?: boolean }) => boolean,
  *   compressEntries: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   copyPath: (entryOrEntries: import("./fs_adapter.js").ExplorerEntry | ReadonlyArray<import("./fs_adapter.js").ExplorerEntry> | null | undefined) => Promise<void>,
  *   createFile: () => Promise<void>,
@@ -796,6 +864,7 @@ function validateTransferCapability(capabilities, mode) {
  *   deletePermanently: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>) => Promise<void>,
  *   emptyTrash: () => Promise<void>,
  *   executeTransfer: (entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>, targetDir: string, mode: "copy" | "move", options?: { onBeforeRefresh?: (result: import("./file_browser_transfer.js").TransferExecutionSummary) => void }) => Promise<{ cancelled: boolean, failed: Array<SystemFsBatchOutcome>, outcomes: Array<SystemFsBatchOutcome>, skipped: Array<SystemFsBatchOutcome>, succeeded: Array<SystemFsBatchOutcome> }>,
+ *   hasCancelableOperation: () => boolean,
  *   importExternalDrop: (rawPaths: ReadonlyArray<string>, explicitTargetDir?: string | null) => Promise<void>,
  *   openEntry: (entry: import("./fs_adapter.js").ExplorerEntry | null, appId?: string | null) => Promise<void>,
  *   openEntryExternally: (entry: import("./fs_adapter.js").ExplorerEntry | null) => Promise<void>,

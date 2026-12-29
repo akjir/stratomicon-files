@@ -33,25 +33,28 @@ import { normalizeTransferOutcomes, sanitizeTransferOptions } from "./fs_adapter
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult | null>}
  */
 export async function tryRunSystemVaultBridgedTransfer(params) {
-    const { entries, filesApi, mode, options, separator, shell, systemFs, targetDir } = params;
+    const { entries, filesApi, isCancelled, mode, options, separator, shell, systemFs, targetDir } = params;
     if (!filesApi || entries.length === 0) {
         return null;
     }
     const vaultPath = await resolveActiveVaultPath(shell);
+    if (isCancelled?.()) {
+        throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+    }
     if (!vaultPath) {
         return null;
     }
     const targetVaultDir = resolveVaultDirRelativePathFromSystemPath(targetDir, vaultPath);
     if (targetVaultDir !== null) {
         return runInVaultTargetTransfer({
-            entries, filesApi, mode, options, separator, systemFs, targetDir, targetVaultDir, vaultPath,
+            entries, filesApi, isCancelled, mode, options, separator, systemFs, targetDir, targetVaultDir, vaultPath,
         });
     }
     if (mode !== "move") {
         return null;
     }
     return runVaultToExternalMove({
-        entries, filesApi, options, separator, systemFs, targetDir, vaultPath,
+        entries, filesApi, isCancelled, options, separator, systemFs, targetDir, vaultPath,
     });
 }
 
@@ -251,6 +254,7 @@ function resolveBridgeableInVaultSource(entry, mode, vaultPath, filesApi) {
  * @param {{
  *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   filesApi: Readonly<PluginFilesApi>,
+ *   isCancelled?: () => boolean,
  *   mode: "copy" | "move",
  *   options: { conflictPolicy?: string, jobId?: string },
  *   separator: "/" | "\\",
@@ -262,7 +266,7 @@ function resolveBridgeableInVaultSource(entry, mode, vaultPath, filesApi) {
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult | null>}
  */
 async function runInVaultTargetTransfer(args) {
-    const { entries, filesApi, mode, options, separator, systemFs, targetDir, targetVaultDir, vaultPath } = args;
+    const { entries, filesApi, isCancelled, mode, options, separator, systemFs, targetDir, targetVaultDir, vaultPath } = args;
     /** @type {Array<{ entry: import("./fs_adapter.js").ExplorerEntry, sourceRel: string }>} */
     const bridged = [];
     /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
@@ -283,6 +287,9 @@ async function runInVaultTargetTransfer(args) {
     const sanitizedOptions = sanitizeTransferOptions(options);
     const conflictPolicy = sanitizedOptions.conflictPolicy ?? "fail";
     const { existingByLower, siblingNames } = await loadTargetSiblingIndex(systemFs, targetDir);
+    if (isCancelled?.()) {
+        throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+    }
     /** @type {Array<SystemFsBatchOutcome>} */
     const outcomes = [];
     /** @type {Array<SystemFsBatchOutcome>} */
@@ -293,6 +300,9 @@ async function runInVaultTargetTransfer(args) {
     const failed = [];
 
     for (const item of bridged) {
+        if (isCancelled?.()) {
+            throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+        }
         try {
             const outcome = await executeInVaultSingleEntry({
                 conflictPolicy, entry: item.entry, existingByLower, filesApi, mode,
@@ -311,6 +321,9 @@ async function runInVaultTargetTransfer(args) {
     }
 
     if (fallbackEntries.length > 0) {
+        if (isCancelled?.()) {
+            throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+        }
         const fallbackFn = mode === "copy" ? systemFs.copyEntries : systemFs.moveEntries;
         if (typeof fallbackFn === "function") {
             const rawFallback = await fallbackFn(
@@ -334,6 +347,7 @@ async function runInVaultTargetTransfer(args) {
  * @param {{
  *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   filesApi: Readonly<PluginFilesApi>,
+ *   isCancelled?: () => boolean,
  *   options: { conflictPolicy?: string, jobId?: string },
  *   separator: "/" | "\\",
  *   systemFs: Readonly<SystemFsHostApi>,
@@ -343,7 +357,7 @@ async function runInVaultTargetTransfer(args) {
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult | null>}
  */
 async function runVaultToExternalMove(args) {
-    const { entries, filesApi, options, separator, systemFs, targetDir, vaultPath } = args;
+    const { entries, filesApi, isCancelled, options, separator, systemFs, targetDir, vaultPath } = args;
     if (typeof systemFs.copyEntries !== "function") {
         return null;
     }
@@ -392,6 +406,9 @@ async function runVaultToExternalMove(args) {
     const failed = [];
 
     for (const outcome of copyResult.outcomes) {
+        if (isCancelled?.()) {
+            throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+        }
         if (outcome.status !== "ok") {
             appendBatchOutcome(outcome, outcomes, succeeded, skipped, failed);
             continue;
@@ -431,6 +448,9 @@ async function runVaultToExternalMove(args) {
     }
 
     if (otherSources.length > 0 && typeof systemFs.moveEntries === "function") {
+        if (isCancelled?.()) {
+            throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+        }
         const rawOther = await systemFs.moveEntries(
             otherSources.map((item) => item.path),
             targetDir,
@@ -449,6 +469,7 @@ async function runVaultToExternalMove(args) {
  * @typedef {{
  *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   filesApi: Readonly<PluginFilesApi> | undefined,
+ *   isCancelled?: () => boolean,
  *   mode: "copy" | "move",
  *   options: { conflictPolicy?: string, jobId?: string },
  *   separator: "/" | "\\",

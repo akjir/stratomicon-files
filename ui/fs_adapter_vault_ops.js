@@ -67,9 +67,10 @@ export async function deleteSingleVaultEntry(entry, filesApi, transport) {
  * @param {{
  *   entries: ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>,
  *   filesApi: Readonly<PluginFilesApi> | undefined,
+ *   isCancelled?: () => boolean,
  *   loadProjection: (includeHidden: boolean) => Promise<import("./fs_adapter_vault.js").VaultProjection>,
  *   mode: "copy" | "move",
- *   options?: { conflictPolicy?: string },
+ *   options?: { conflictPolicy?: string, jobId?: string },
  *   pruneRecentPath: (path: string, isDir?: boolean) => Promise<void> | void,
  *   targetDir: string,
  *   transport: Readonly<ScopedPluginTransport>,
@@ -77,12 +78,20 @@ export async function deleteSingleVaultEntry(entry, filesApi, transport) {
  * @returns {Promise<import("./fs_adapter.js").TransferBatchResult>}
  */
 export async function runVaultTransferBatch(params) {
-    const { entries, filesApi, loadProjection, mode, options, pruneRecentPath, targetDir, transport } = params;
+    const {
+        entries, filesApi, isCancelled, loadProjection, mode, options, pruneRecentPath, targetDir, transport,
+    } = params;
     if (targetDir !== "" && !isSafeVaultRelativePath(targetDir)) {
         throw new Error("Invalid target folder path.");
     }
+    if (isCancelled?.()) {
+        throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+    }
     const conflictPolicy = normalizeVaultConflictPolicy(options?.conflictPolicy);
     const projection = await loadProjection(true);
+    if (isCancelled?.()) {
+        throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+    }
     const { targetByLowerName, targetSiblings } = buildTargetChildIndex(projection, targetDir);
     const executeEntry = mode === "copy" ? copyVaultEntryWithPolicy : moveVaultEntryWithPolicy;
 
@@ -96,6 +105,9 @@ export async function runVaultTransferBatch(params) {
     const failed = [];
 
     for (const entry of entries) {
+        if (isCancelled?.()) {
+            throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+        }
         try {
             const outcome = await executeEntry({
                 conflictPolicy,

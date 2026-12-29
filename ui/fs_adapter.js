@@ -16,6 +16,7 @@ import {
     resolveVaultRelativePathFromSystemPath,
     stripControlCharacters,
 } from "./file_browser_model.js";
+import { createCodedError } from "./fs_adapter_outcome_helpers.js";
 import {
     isTildeShorthand,
     normalizeOpenWithApps,
@@ -157,16 +158,62 @@ async function buildSystemCapabilities(systemFs, shell, currentHomePath) {
  */
 function createSystemFsAdapter(context, systemFs) {
     const { shell } = context;
+    /** @type {Map<string, { cancelled: boolean }>} */
+    const activeBridgeJobs = new Map();
     let cachedHomePath = "";
     let cachedSeparator = /** @type {"/" | "\\"} */ ("/");
+
+    const runMaybeBridgedTransfer = async (mode, resolvedEntries, validTargetDir, options) => {
+        const safeJobId = sanitizeJobId(options?.jobId);
+        /** @type {{ cancelled: boolean } | null} */
+        let bridgeToken = null;
+        if (safeJobId.length > 0) {
+            bridgeToken = { cancelled: false };
+            activeBridgeJobs.set(safeJobId, bridgeToken);
+        }
+        try {
+            const bridged = await tryRunSystemVaultBridgedTransfer({
+                entries: resolvedEntries,
+                filesApi: context.files,
+                isCancelled: bridgeToken ? () => bridgeToken.cancelled : undefined,
+                mode,
+                options,
+                separator: cachedSeparator,
+                shell,
+                systemFs,
+                targetDir: validTargetDir,
+            });
+            if (bridged !== null) {
+                return bridged;
+            }
+            if (bridgeToken?.cancelled) {
+                throw createCodedError("Transfer cancelled.", "system_fs_job_cancelled");
+            }
+            return null;
+        } finally {
+            if (safeJobId.length > 0 && activeBridgeJobs.get(safeJobId) === bridgeToken) {
+                activeBridgeJobs.delete(safeJobId);
+            }
+        }
+    };
 
     return {
         async cancelJob(jobId) {
             const safeJobId = sanitizeJobId(jobId);
-            if (safeJobId && typeof systemFs.cancelJob === "function") {
-                return Boolean(await systemFs.cancelJob(safeJobId));
+            if (!safeJobId) {
+                return false;
             }
-            return false;
+            const bridgeToken = activeBridgeJobs.get(safeJobId);
+            let cancelledLocal = false;
+            if (bridgeToken) {
+                bridgeToken.cancelled = true;
+                cancelledLocal = true;
+            }
+            let cancelledHost = false;
+            if (typeof systemFs.cancelJob === "function") {
+                cancelledHost = Boolean(await systemFs.cancelJob(safeJobId));
+            }
+            return cancelledLocal || cancelledHost;
         },
         async compressEntries(entries, archiveName, parentDir, options = {}) {
             if (typeof systemFs.compressEntries !== "function") {
@@ -189,16 +236,7 @@ function createSystemFsAdapter(context, systemFs) {
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
             const resolvedEntries = entries.map((entry, index) => ({ ...entry, path: sourcePaths[index] }));
-            const bridged = await tryRunSystemVaultBridgedTransfer({
-                entries: resolvedEntries,
-                filesApi: context.files,
-                mode: "copy",
-                options,
-                separator: cachedSeparator,
-                shell,
-                systemFs,
-                targetDir: validTargetDir,
-            });
+            const bridged = await runMaybeBridgedTransfer("copy", resolvedEntries, validTargetDir, options);
             if (bridged !== null) {
                 return bridged;
             }
@@ -299,16 +337,7 @@ function createSystemFsAdapter(context, systemFs) {
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
             const resolvedEntries = entries.map((entry, index) => ({ ...entry, path: sourcePaths[index] }));
-            const bridged = await tryRunSystemVaultBridgedTransfer({
-                entries: resolvedEntries,
-                filesApi: context.files,
-                mode: "move",
-                options,
-                separator: cachedSeparator,
-                shell,
-                systemFs,
-                targetDir: validTargetDir,
-            });
+            const bridged = await runMaybeBridgedTransfer("move", resolvedEntries, validTargetDir, options);
             if (bridged !== null) {
                 return bridged;
             }

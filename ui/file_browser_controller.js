@@ -210,7 +210,7 @@ export function createFileExplorerController(options) {
     } = loader;
     const fileOps = createFileOperations({
         adapter, documentObject, globalObject, lifecycleSignal, navigatePane,
-        notifyStatus, overlays, pluginId, refreshAllPanes, shell, state,
+        notifyStatus, overlays, pluginId, refreshAllPanes, renderChromeOnly, shell, state,
     });
     const clipboard = createExplorerClipboardController({
         adapter, context, fileOps, getSelectedEntries: getSelected, isInteractionBlocked,
@@ -262,7 +262,15 @@ export function createFileExplorerController(options) {
             state.hasHostSessionState ? registerExplorerWorkspaceStateProvider(context, runtime, adapter) : () => {},
         resetForVaultChange: (resetOptions = {}) =>
             applyResetForVaultChange(
-                state, loader, clearSelection, clearStatusFeedback, committedPane, linkState, resetTypeahead, resetOptions
+                state,
+                loader,
+                clearSelection,
+                clearStatusFeedback,
+                () => fileOps.cancelAllOperations({ clearList: true }),
+                committedPane,
+                linkState,
+                resetTypeahead,
+                resetOptions
             ),
         scheduleRefresh,
         syncAllViews, syncSelectionView, syncShellHeader,
@@ -348,11 +356,12 @@ async function applyLaunchParamsLocation(runtime, adapter, launchParams) {
 }
 
 function applyResetForVaultChange(
-    state, loader, clearSelection, clearStatusFeedback, committedPane, linkState, resetTypeahead, resetOptions
+    state, loader, clearSelection, clearStatusFeedback, cancelOperations, committedPane, linkState, resetTypeahead, resetOptions
 ) {
     const { clearPlaces = true, resetToRoot = true } = resetOptions;
     clearRefreshTimer(state);
     clearStatusFeedback();
+    cancelOperations();
     invalidateSessionPersistEpoch(state);
     resetTypeahead();
     committedPane.entriesRef = null;

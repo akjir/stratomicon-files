@@ -15,11 +15,13 @@ import {
     matchesSearchFilter,
     parseSearchQuery,
 } from "./file_browser_model.js";
+import { createCodedError } from "./fs_adapter_outcome_helpers.js";
 import {
     deleteSingleVaultEntry,
     runVaultTransferBatch,
 } from "./fs_adapter_vault_ops.js";
 
+const MAX_JOB_ID_LENGTH = 128;
 const MAX_RECENTS = 40;
 const MAX_TRACKED_VAULTS = 16;
 const MAX_VAULT_ENTRIES = 20_000;
@@ -39,6 +41,8 @@ const TRAILING_SLASHES_PATTERN = /\/+$/;
  */
 export function createVaultFallbackAdapter(context) {
     const { files, shell, transport } = context;
+    /** @type {Map<string, { cancelled: boolean }>} */
+    const activeVaultJobs = new Map();
     /** @type {Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>} */
     const recentEntriesByVault = new Map();
     /** @type {Promise<{ files: Array<VaultFileEntry>, folders: Array<string> }> | null} */
@@ -122,24 +126,52 @@ export function createVaultFallbackAdapter(context) {
         return buildVaultDirectoryProjection(snapshot.files, snapshot.folders, includeHidden);
     };
 
+    const runTrackedVaultJob = async (rawJobId, executor) => {
+        const jobId = normalizeVaultJobId(rawJobId);
+        if (jobId.length === 0) {
+            return executor(() => false);
+        }
+        const token = { cancelled: false };
+        activeVaultJobs.set(jobId, token);
+        try {
+            return await executor(() => token.cancelled);
+        } finally {
+            if (activeVaultJobs.get(jobId) === token) {
+                activeVaultJobs.delete(jobId);
+            }
+        }
+    };
+
     return {
-        async cancelJob() {
-            return false;
+        async cancelJob(jobId) {
+            const safeJobId = normalizeVaultJobId(jobId);
+            if (safeJobId.length === 0) {
+                return false;
+            }
+            const token = activeVaultJobs.get(safeJobId);
+            if (!token) {
+                return false;
+            }
+            token.cancelled = true;
+            return true;
         },
         async compressEntries() {
             throw new Error("Compress requires Stratomicon desktop system_fs:write host support.");
         },
         copyEntries: (entries, targetDir, options = {}) =>
-            runVaultTransferBatch({
-                entries,
-                filesApi: files,
-                loadProjection: loadVaultProjection,
-                mode: "copy",
-                options,
-                pruneRecentPath,
-                targetDir,
-                transport,
-            }),
+            runTrackedVaultJob(options?.jobId, (isCancelled) =>
+                runVaultTransferBatch({
+                    entries,
+                    filesApi: files,
+                    isCancelled,
+                    loadProjection: loadVaultProjection,
+                    mode: "copy",
+                    options,
+                    pruneRecentPath,
+                    targetDir,
+                    transport,
+                })
+            ),
         async createDirectory(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
                 throw new Error("Enter a valid folder name without slashes or traversal.");
@@ -175,11 +207,16 @@ export function createVaultFallbackAdapter(context) {
             }
             throw new Error("File creation is unavailable in this host.");
         },
-        async deletePermanently(entries) {
-            for (const entry of entries) {
-                await deleteSingleVaultEntry(entry, files, transport);
-                await pruneRecentPath(entry.path, Boolean(entry.isDir));
-            }
+        async deletePermanently(entries, options = {}) {
+            await runTrackedVaultJob(options?.jobId, async (isCancelled) => {
+                for (const entry of entries) {
+                    if (isCancelled()) {
+                        throw createCodedError("Operation cancelled.", "system_fs_job_cancelled");
+                    }
+                    await deleteSingleVaultEntry(entry, files, transport);
+                    await pruneRecentPath(entry.path, Boolean(entry.isDir));
+                }
+            });
         },
         async emptyTrash() {
             throw new Error("OS Trash requires Stratomicon system_fs:trash host support.");
@@ -225,16 +262,19 @@ export function createVaultFallbackAdapter(context) {
             return [];
         },
         moveEntries: (entries, targetDir, options = {}) =>
-            runVaultTransferBatch({
-                entries,
-                filesApi: files,
-                loadProjection: loadVaultProjection,
-                mode: "move",
-                options,
-                pruneRecentPath,
-                targetDir,
-                transport,
-            }),
+            runTrackedVaultJob(options?.jobId, (isCancelled) =>
+                runVaultTransferBatch({
+                    entries,
+                    filesApi: files,
+                    isCancelled,
+                    loadProjection: loadVaultProjection,
+                    mode: "move",
+                    options,
+                    pruneRecentPath,
+                    targetDir,
+                    transport,
+                })
+            ),
         async openEntry(entry) {
             if (!isSafeVaultRelativePath(entry?.path)) {
                 throw new Error("Invalid entry path.");
@@ -593,6 +633,19 @@ async function loadRawVaultSnapshot(transport, shell) {
         files: Array.isArray(snapshot?.files) ? snapshot.files : [],
         folders: Array.isArray(snapshot?.folders) ? snapshot.folders : [],
     };
+}
+
+/**
+ * Normalizes a caller-supplied Vault job identifier into a bounded trimmed string.
+ * @param {unknown} rawJobId Candidate job ID.
+ * @returns {string}
+ */
+function normalizeVaultJobId(rawJobId) {
+    if (typeof rawJobId !== "string") {
+        return "";
+    }
+    const trimmed = rawJobId.trim();
+    return trimmed.length > 0 && trimmed.length <= MAX_JOB_ID_LENGTH ? trimmed : "";
 }
 
 /**

@@ -3737,3 +3737,62 @@ test("Shift+F10 and ContextMenu keyboard shortcuts open anchored entry, multi-se
     assert.equal(emptyPaneLabels.includes("Refresh"), true);
     doc.dispatchEvent({ key: "Escape", type: "keydown" });
 });
+
+test("vault switch cancels active in-flight Vault transfer jobs and hides the operation progress bar cleanly", async () => {
+    const copiedSources = [];
+    const copyGate = makeDeferred();
+    const harness = createMockPluginContext({
+        enableHostClipboard: true,
+        files: [
+            { documentId: null, fileName: "alpha.txt", isNom: false, relativePath: "alpha.txt", sizeBytes: 12 },
+            { documentId: null, fileName: "beta.txt", isNom: false, relativePath: "beta.txt", sizeBytes: 12 },
+        ],
+        folders: ["dest"],
+        vaultPath: "/home/stefan/VaultA",
+    });
+    harness.context.files.copyVaultFile = async (source) => {
+        copiedSources.push(source);
+        if (source === "alpha.txt") {
+            await copyGate.promise;
+        }
+    };
+
+    const handle = await activate(harness.context);
+    const { windowContainer, windowId } = harness.mountWindow();
+    await flushMicrotasks();
+
+    const paneRoot = harness.getPaneRoot(windowId);
+    paneRoot.querySelector('[data-sf-entry-path="alpha.txt"]').click();
+    paneRoot.querySelector('[data-sf-entry-path="beta.txt"]').dispatchEvent({
+        button: 0,
+        ctrlKey: true,
+        type: "click",
+    });
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
+    await flushMicrotasks();
+    paneRoot.querySelector('[data-sf-entry-path="dest"]').dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    assert.deepEqual(copiedSources, ["alpha.txt"], "first vault copy must be in flight");
+
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    const opBar = windowContainer.querySelector('[data-sf-operation-bar="true"]');
+    assert.equal(opBar?.hidden, false, "operation bar must become visible after reveal delay");
+
+    // Switching vault in Vault mode must cancel the active Vault copy job and hide the operation bar immediately.
+    harness.setVaultContext({ vaultEpoch: 2, vaultPath: "/home/stefan/VaultB" });
+    harness.emitEvent("core:vault:opened", { vaultEpoch: 2, vaultPath: "/home/stefan/VaultB" });
+    await flushMicrotasks();
+
+    assert.equal(opBar?.hidden, true, "vault switch must hide operation progress bar immediately");
+    copyGate.resolve();
+    await flushMicrotasks();
+    assert.deepEqual(
+        copiedSources,
+        ["alpha.txt"],
+        "cancelled Vault copy must NOT copy second entry after vault switch"
+    );
+
+    handle.dispose();
+});

@@ -15,6 +15,7 @@ import {
 import { createExplorerCommandManager } from "./file_browser_commands.js";
 import { disposeInspectorThumbnails, renderDetailsInspector } from "./file_browser_inspector_view.js";
 import { bindPaneInteractions } from "./file_browser_interactions.js";
+import { resolveDisplayedOperation } from "./file_browser_jobs.js";
 import {
     computeSelectionByteSummary, formatFileSize, getExplorerViewState,
     PLUGIN_ID, resolveWindowShellHeaderMeta,
@@ -60,6 +61,10 @@ export function mountExplorerWindowSurface(deps) {
     state.windowShell = windowShell;
     state.windowMounted = true;
     state.statusNode = surfaceRefs.statusSummary;
+
+    surfaceRefs.operationCancelButton.addEventListener("click", () => {
+        controller.actions.cancelActiveOperation?.();
+    }, { signal: windowController.signal });
 
     surfaceRefs.statusUndoButton.addEventListener("click", () => {
         const undoHandler = state.statusUndoHandler;
@@ -125,6 +130,7 @@ export function mountExplorerWindowSurface(deps) {
  */
 export function renderChromeViews(documentObject, state) {
     const ui = state.ui;
+    renderOperationBar(state);
     renderStatusBar(state);
     if (state.leftRefs) {
         renderLeftSidebar(documentObject, ui, state.leftRefs, {
@@ -315,6 +321,28 @@ function buildWindowShellDom(documentObject, ui, scope) {
         attrs: { "data-sf-pane-host": "true" },
         className: scope.className("pane-host"),
     });
+    const operationBar = uiDom.createElement(documentObject, "div", {
+        attrs: { "data-sf-operation-bar": "true", role: "status" },
+        className: scope.className("operation-bar"),
+        hidden: true,
+    });
+    const operationProgress = ui.components.createProgressBar(documentObject, {
+        attrs: { "data-sf-operation-progress": "true" },
+        className: scope.className("operation-progress"),
+        label: "",
+        tone: "accent",
+        value: null,
+    });
+    const operationCancelButton = ui.components.createButton(documentObject, {
+        ariaLabel: "Cancel active operation",
+        attrs: { "data-sf-operation-cancel": "true" },
+        className: scope.className("operation-cancel-btn"),
+        label: "Cancel",
+        size: "xs",
+        title: "Cancel operation (Escape)",
+        variant: "default",
+    });
+    operationBar.append(operationProgress.root, operationCancelButton);
     const statusBar = uiDom.createElement(documentObject, "footer", {
         attrs: { "data-sf-status-bar": "true" },
         className: scope.className("status-bar"),
@@ -337,13 +365,20 @@ function buildWindowShellDom(documentObject, ui, scope) {
     });
     statusUndoButton.hidden = true;
     statusBar.append(statusSummary, statusFeedback, statusUndoButton);
-    root.append(paneHost, statusBar);
+    root.append(paneHost, operationBar, statusBar);
     return {
         headerActionsBound: false,
         headerMetaSynced: false,
         lastHeaderBadge: null,
         lastHeaderSubtitle: null,
         lastHeaderTitle: "",
+        lastOperationCancelDisabled: false,
+        lastOperationLabel: "",
+        lastOperationTone: /** @type {"accent" | "warn"} */ ("accent"),
+        lastOperationVisible: false,
+        operationBar,
+        operationCancelButton,
+        operationProgress,
         paneHost,
         root,
         statusBar,
@@ -579,6 +614,37 @@ function registerWindowShellHooks(deps) {
     }
 }
 
+function renderOperationBar(state) {
+    const refs = state.windowSurfaceRefs;
+    if (!refs) {
+        return;
+    }
+    const displayed = resolveDisplayedOperation(state.activeOperations);
+    if (!displayed) {
+        if (refs.lastOperationVisible) {
+            refs.operationBar.hidden = true;
+            refs.lastOperationVisible = false;
+        }
+        return;
+    }
+    if (!refs.lastOperationVisible) {
+        refs.operationBar.hidden = false;
+        refs.lastOperationVisible = true;
+    }
+    if (refs.lastOperationLabel !== displayed.label) {
+        refs.operationProgress.setLabel(displayed.label);
+        refs.lastOperationLabel = displayed.label;
+    }
+    if (refs.lastOperationTone !== displayed.tone) {
+        refs.operationProgress.setTone(displayed.tone);
+        refs.lastOperationTone = displayed.tone;
+    }
+    if (refs.lastOperationCancelDisabled !== displayed.cancelRequested) {
+        refs.operationCancelButton.disabled = displayed.cancelRequested;
+        refs.lastOperationCancelDisabled = displayed.cancelRequested;
+    }
+}
+
 function renderStatusBar(state) {
     const refs = state.windowSurfaceRefs;
     const summaryNode = refs?.statusSummary ?? state.statusNode;
@@ -680,6 +746,13 @@ function trackMountCleanup(state, cleanup) {
  *   lastHeaderBadge: string | null,
  *   lastHeaderSubtitle: string | null,
  *   lastHeaderTitle: string,
+ *   lastOperationCancelDisabled: boolean,
+ *   lastOperationLabel: string,
+ *   lastOperationTone: "accent" | "warn",
+ *   lastOperationVisible: boolean,
+ *   operationBar: HTMLElement,
+ *   operationCancelButton: HTMLButtonElement,
+ *   operationProgress: UiProgressBarHandle,
  *   paneHost: HTMLElement,
  *   root: HTMLElement,
  *   statusBar: HTMLElement,

@@ -532,6 +532,7 @@ function requireStratomiconUi(rawUi) {
         typeof candidate.components?.createCard !== "function" ||
         typeof candidate.components?.createEmptyState !== "function" ||
         typeof candidate.components?.createIconButton !== "function" ||
+        typeof candidate.components?.createProgressBar !== "function" ||
         typeof candidate.components?.createSelect !== "function" ||
         typeof candidate.components?.createSurface !== "function" ||
         typeof candidate.components?.createToggle !== "function" ||

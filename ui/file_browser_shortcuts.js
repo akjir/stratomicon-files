@@ -377,10 +377,21 @@ function buildExplorerShortcutBindings(context) {
         { action: () => actions.menuActions.refreshPane(), combo: "Ctrl+R", description: "Refresh window", section: "VIEW" },
         { action: () => actions.openShortcutsModal(), combo: "?", description: "Keyboard shortcuts", section: "VIEW" },
         {
-            action: () => {
+            action: (event) => {
                 resetTypeahead();
+                const target = resolveShortcutTarget(event, getActiveDocument());
+                if (isEditableTarget(target)) {
+                    if (state.pane.refs && target === state.pane.refs.addressInput) {
+                        actions.cancelAddressEditor();
+                    } else if (state.pane.refs && target === state.pane.refs.searchInput) {
+                        actions.toggleSearch(false);
+                    }
+                    return;
+                }
                 if (state.pane.editingAddress) {
                     actions.cancelAddressEditor();
+                } else if (actions.hasCancelableOperation?.()) {
+                    actions.cancelActiveOperation?.();
                 } else if (getExplorerViewState(state.navigation).searchOpen) {
                     actions.toggleSearch(false);
                 } else if (state.pane.selection.selectedIds.size > 0) {
@@ -389,7 +400,7 @@ function buildExplorerShortcutBindings(context) {
             },
             allowInInput: true,
             combo: "Escape",
-            description: "Cancel search",
+            description: "Cancel active operation, search, or edit",
             section: "FILES",
             when: (event) => {
                 const paneState = state.pane;
@@ -402,6 +413,7 @@ function buildExplorerShortcutBindings(context) {
                 }
                 return Boolean(
                     paneState.editingAddress ||
+                        actions.hasCancelableOperation?.() ||
                         getExplorerViewState(state.navigation).searchOpen ||
                         paneState.selection.selectedIds.size > 0
                 );

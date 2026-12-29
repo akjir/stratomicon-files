@@ -101,6 +101,7 @@ export function buildExplorerActions(deps) {
     const menuActions = buildMenuActionHandlers({ ...deps, setShowHidden });
 
     const actions = {
+        cancelActiveOperation: () => fileOps.cancelActiveOperation(),
         cancelAddressEditor() {
             resetAddressCompletionState(state.pane);
             if (state.pane.editingAddress) {
@@ -138,6 +139,7 @@ export function buildExplorerActions(deps) {
         },
         handleDrop: (dropPayload) => handleDropAction(deps, dropPayload),
         handleExternalFileDrop: (payload) => handleExternalFileDropAction(deps, payload),
+        hasCancelableOperation: () => fileOps.hasCancelableOperation(),
         menuActions,
         moveSelection(delta, modifierOptions) {
             const paneState = state.pane;

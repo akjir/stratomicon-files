@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMockPluginContext } from "./helpers/mock_dom.mjs";
+import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 import { WINDOW_SLOT_ID } from "../ui/file_browser_model.js";
 import { activate } from "../ui/stratomicon-files.js";
 
@@ -1930,6 +1931,20 @@ test("activate rejects cleanly when host-provided context.ui (stratomicon-ui) is
         /^Error: Files received an incomplete context\.ui \(stratomicon-ui\) host namespace\.$/,
         "activate must reject when context.ui lacks STRAT-UIKIT components or theme"
     );
+
+    const missingProgressBarUi = {
+        ...STRATOMICON_UI,
+        components: {
+            ...STRATOMICON_UI.components,
+            createProgressBar: undefined,
+        },
+    };
+    const missingProgressHarness = createMockPluginContext({ ui: missingProgressBarUi });
+    await assert.rejects(
+        () => activate(missingProgressHarness.context),
+        /^Error: Files received an incomplete context\.ui \(stratomicon-ui\) host namespace\.$/,
+        "activate must reject when context.ui.components.createProgressBar is missing"
+    );
 });
 
 function createShellEntry(parentPath, name, overrides = {}) {
@@ -3627,4 +3642,206 @@ test("shell.registerAction registers Open in Files for vault-file, vault-folder,
 
     handle.dispose();
     assert.equal(harness.registered.actions.length, 0, "dispose must unregister contextual actions");
+});
+
+test("long-running copy, move, compress, and delete show delayed createProgressBar with Cancel button, Escape abort, Cut preservation, and dispose cancellation", async () => {
+    const directories = new Map([
+        [
+            "/home/stefan",
+            [
+                createShellEntry("/home/stefan", "dest", { isDir: true }),
+                createShellEntry("/home/stefan", "large.iso", { sizeBytes: 4096 }),
+                createShellEntry("/home/stefan", "notes.txt", { sizeBytes: 128 }),
+            ],
+        ],
+        ["/home/stefan/dest", []],
+    ]);
+    const pendingJobs = new Map();
+    const cancelJobCalls = [];
+    const createJobGate = (jobId) =>
+        new Promise((resolve, reject) => {
+            pendingJobs.set(jobId, { reject, resolve });
+        });
+
+    const mock = createDesktopFsMock({ directories });
+    mock.systemFs.cancelJob = async (jobId) => {
+        cancelJobCalls.push(jobId);
+        const pending = pendingJobs.get(jobId);
+        if (pending) {
+            pendingJobs.delete(jobId);
+            pending.reject(Object.assign(new Error("Job cancelled"), { code: "system_fs_job_cancelled" }));
+            return true;
+        }
+        return false;
+    };
+    let fastCopyMode = true;
+    mock.systemFs.copyEntries = async (sourcePaths, targetDir, options) => {
+        if (fastCopyMode) {
+            return sourcePaths.map((sourcePath) => ({
+                destinationPath: `${targetDir}/${sourcePath.split("/").pop()}`,
+                errorCode: null,
+                sourcePath,
+                status: "ok",
+            }));
+        }
+        await createJobGate(options?.jobId);
+        return [];
+    };
+    mock.systemFs.moveEntries = async (sourcePaths, targetDir, options) => {
+        await createJobGate(options?.jobId);
+        return [];
+    };
+    mock.systemFs.compressEntries = async (paths, archivePath, options) => {
+        await createJobGate(options?.jobId);
+        return createShellEntry("/home/stefan", "archive.zip");
+    };
+    mock.systemFs.deletePermanently = async (paths, options) => {
+        await createJobGate(options?.jobId);
+    };
+
+    const harness = createMockPluginContext({
+        enableHostClipboard: true,
+        systemFs: mock.systemFs,
+    });
+    const handle = await activate(harness.context);
+    const { windowContainer, windowId } = harness.mountWindow({ windowId: "win-ops" });
+    await flushMicrotasks();
+
+    const opBar = windowContainer.querySelector('[data-sf-operation-bar="true"]');
+    const opCancelBtn = windowContainer.querySelector('[data-sf-operation-cancel="true"]');
+    const progressTrack = opBar?.querySelector('[role="progressbar"]') ?? null;
+    assert.ok(opBar !== null && opCancelBtn !== null && progressTrack !== null, "window shell must mount operation progress bar and Cancel button");
+    assert.equal(opBar.hidden, true, "operation bar must stay hidden while idle");
+
+    // 1. Fast copy completes before reveal delay -> operation bar stays hidden (no flicker).
+    const pane = getPane(harness, windowId);
+    pane.querySelector('[data-sf-entry-path="/home/stefan/notes.txt"]').click();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
+    await flushMicrotasks();
+    pane.querySelector('[data-sf-entry-path="/home/stefan/dest"]').dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(opBar.hidden, true, "fast copy must not flash the operation progress bar");
+
+    // Navigate back home for slow operations.
+    pane.querySelector('[data-sf-nav-up="main"]').click();
+    await flushMicrotasks();
+
+    // 2. Slow Cut+Paste move shows delayed indeterminate progress bar; clicking Cancel cancels host job and preserves Cut clipboard.
+    fastCopyMode = false;
+    pane.querySelector('[data-sf-entry-path="/home/stefan/large.iso"]').click();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "x", type: "keydown" });
+    await flushMicrotasks();
+    pane.querySelector('[data-sf-entry-path="/home/stefan/dest"]').dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(pendingJobs.size, 1, "slow move must start host job with jobId");
+    assert.equal(opBar.hidden, true, "operation bar must remain hidden immediately before reveal delay");
+
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.equal(opBar.hidden, false, "slow move must reveal operation progress bar after reveal delay");
+    assert.equal(
+        opBar.querySelector(".skit-progress-indeterminate") !== null,
+        true,
+        "progress bar must render indeterminate fill via context.ui.components.createProgressBar"
+    );
+    assert.equal(
+        progressTrack.getAttribute("aria-label")?.includes("Moving"),
+        true,
+        "progress bar aria-label must describe active move"
+    );
+    assert.equal(opCancelBtn.disabled, false, "Cancel button must be enabled while operation runs");
+
+    opCancelBtn.click();
+    await flushMicrotasks(15);
+    assert.equal(cancelJobCalls.length, 1, "clicking Cancel must invoke systemFs.cancelJob");
+    assert.equal(opBar.hidden, true, "operation bar must hide after cancelled move settles");
+    const feedbackAfterMove = windowContainer.querySelector('[data-sf-status-feedback="true"]');
+    assert.equal(feedbackAfterMove?.textContent, "Move cancelled.");
+    assert.equal(feedbackAfterMove?.getAttribute("data-sf-tone"), "info");
+    assert.equal(
+        harness.context.shell.clipboard.getInfo().effect,
+        "cut",
+        "cancelled move must NOT consume active Cut clipboard"
+    );
+
+    // 3. Slow deletePermanently (with item selected!): pressing Escape cancels operation BEFORE clearing selection.
+    pane.querySelector('[data-sf-nav-up="main"]').click();
+    await flushMicrotasks();
+    pane.querySelector('[data-sf-entry-path="/home/stefan/large.iso"]').click();
+    harness.context.documentObject.dispatchEvent({ key: "Delete", shiftKey: true, type: "keydown" });
+    await flushMicrotasks();
+    const confirmDeleteBtn = harness.context.documentObject.body.querySelector("[data-skit-dialog-confirm]");
+    assert.ok(confirmDeleteBtn !== null, "Shift+Delete must open permanent delete confirmation modal");
+    confirmDeleteBtn.click();
+    await flushMicrotasks();
+    assert.equal(pendingJobs.size, 1, "confirmed deletePermanently must register host jobId");
+    // Press Escape during pre-reveal delay while item is still selected -> must cancel job and keep selection intact!
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    await flushMicrotasks(15);
+    assert.equal(cancelJobCalls.length, 2, "Escape must cancel active delete job before clearing selection");
+    assert.equal(opBar.hidden, true, "operation bar must hide after Escape-cancelled delete settles");
+    assert.equal(
+        windowContainer.querySelector('[data-sf-status-feedback="true"]')?.textContent,
+        "Deletion cancelled."
+    );
+    assert.equal(
+        pane.querySelector('[data-sf-entry-path="/home/stefan/large.iso"]')?.classList.contains("sf-item-selected"),
+        true,
+        "Escape cancelling active operation must not also clear selection"
+    );
+
+    // 4. Slow compress: Escape inside focused addressInput closes address bar without cancelling compress; next Escape cancels compress.
+    pane.querySelector('[data-sf-entry-path="/home/stefan/large.iso"]').dispatchEvent({
+        clientX: 40,
+        clientY: 40,
+        type: "contextmenu",
+    });
+    await flushMicrotasks();
+    const compressItem = [...(harness.getContextMenuRoot()?.querySelectorAll("button") ?? [])].find(
+        (btn) => btn.querySelector(".sf-context-menu-label")?.textContent === "Compress"
+    );
+    assert.ok(compressItem !== null, "context menu must expose Compress");
+    compressItem.click();
+    await flushMicrotasks();
+    const promptConfirmBtn = harness.context.documentObject.body.querySelector("[data-skit-dialog-confirm]");
+    assert.ok(promptConfirmBtn !== null, "Compress must open archive name prompt");
+    promptConfirmBtn.click();
+    await flushMicrotasks();
+    assert.equal(pendingJobs.size, 1, "confirmed compress must start host job");
+
+    // Open address bar and press Escape inside addressInput -> must close address bar, NOT cancel compress!
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
+    await flushMicrotasks();
+    const addrInput = pane.querySelector('[data-sf-address-input="main"]');
+    assert.equal(addrInput?.hidden, false);
+    harness.context.documentObject.dispatchEvent({ key: "Escape", target: addrInput, type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(addrInput?.hidden, true, "Escape in addressInput must close address bar");
+    assert.equal(cancelJobCalls.length, 2, "Escape inside addressInput must NOT cancel running compress job");
+
+    // Next Escape on pane cancels compress cleanly.
+    harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    await flushMicrotasks(15);
+    assert.equal(cancelJobCalls.length, 3, "second Escape must cancel running compress job");
+    assert.equal(
+        windowContainer.querySelector('[data-sf-status-feedback="true"]')?.textContent,
+        "Compression cancelled."
+    );
+
+    // 5. Window dispose cancels any remaining in-flight job cleanly without unhandled rejection.
+    pane.querySelector('[data-sf-entry-path="/home/stefan/large.iso"]').click();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "c", type: "keydown" });
+    await flushMicrotasks();
+    pane.querySelector('[data-sf-entry-path="/home/stefan/dest"]').dispatchEvent({ type: "dblclick" });
+    await flushMicrotasks();
+    harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "v", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(pendingJobs.size, 1, "in-flight copy before dispose must be active");
+    handle.dispose();
+    await flushMicrotasks(15);
+    assert.equal(cancelJobCalls.length, 4, "disposing window must cancel active in-flight host job");
+    assert.equal(pendingJobs.size, 0);
 });

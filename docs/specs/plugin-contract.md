@@ -1,11 +1,11 @@
-# Stratomicon Files Plugin Contract (v0.14.0)
+# Stratomicon Files Plugin Contract (v0.15.0)
 
-This specification defines the `0.14.0` manifest, configuration ruleset, path validation rules, dual-mode filesystem adapter contract, and Tile App Shell UI behavior of `stratomicon-files`. Upstream host contracts live in Stratomicon's `STRAT-PLUGIN 0.4.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.8.0`, `STRAT-UI 0.1.0-draft`, `STRAT-UIKIT 0.1.0-draft`, and `UI Framework 0.3.0-draft`; desktop host capabilities live in [`docs/specs/stratomicon-host-api-extensions.md`](stratomicon-host-api-extensions.md).
+This specification defines the `0.15.0` manifest, configuration ruleset, path validation rules, dual-mode filesystem adapter contract, and Tile App Shell UI behavior of `stratomicon-files`. Upstream host contracts live in Stratomicon's `STRAT-PLUGIN 0.4.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.8.0`, `STRAT-UI 0.1.0-draft`, `STRAT-UIKIT 0.1.0-draft`, and `UI Framework 0.3.0-draft`; desktop host capabilities live in [`docs/specs/stratomicon-host-api-extensions.md`](stratomicon-host-api-extensions.md).
 
 ## 1. Manifest Contract (`plugin.nom`)
 
 - Base framing: `NOM 1.0.0`, root entity `plugin`, `plugin_spec 0.4.0`.
-- Identity and provenance: `id stratomicon-files`, `name "Files"`, `version 0.14.0`, `origin external`.
+- Identity and provenance: `id stratomicon-files`, `name "Files"`, `version 0.15.0`, `origin external`.
 - Forbidden Core-only declarations: MUST NOT declare `required true`, `ribbon_bottom`, `log:read`, or `log:manage`.
 - Zero WASM: Omits any `wasm` block and `wasm:execute` permission (`RiskLevel::High`, `host_access`, `"High (Host access)"` because of desktop host permissions; each desktop permission requires explicit hash-pinned approval in Stratomicon Settings -> Plugins).
 - Permissions: `clipboard:read`, `clipboard:write`, `config:read`, `config:write`, `file:read`, `file:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`.
@@ -61,8 +61,9 @@ This specification defines the `0.14.0` manifest, configuration ruleset, path va
 - **Window Drawers (`windowShell.registerDrawerView`):**
   - Left drawer (`files-places`, `default: true`): Combines scrollable grouped sections `HOME` (user places), `PINNED` (pinned folders supporting drag-to-pin folder drops and drag-reordering, plus `Unpin`), `DEVICES` (OS drives/mounts), and `VIEWS` (`Recents`, `Trash` with drag-to-Trash support) above a sticky `.sf-left-footer` (`?` Keyboard shortcuts modal, View mode toggle `List` <-> `Grid`, and Sort popover toggle trigger).
   - Right drawer (`files-inspector`, `default: true`): Mirrors the window's selection with the central thumbnail stage (`lg`, `ANIM` badge, strict error + `Retry`, or SVG placeholder fallback), Tier B preview metadata chips/excerpts/lists, metadata table (`Created`, `Modified`, `Permissions`, `Symlink target`, `Location`, `Opens with`), and primary open action whose label and launch target update live when `Opens with` changes.
-- **In-Window Status Bar (`.sf-status-bar`) and Notifications:**
-  - Displays the active filesystem mode (`System` or `Vault`), total item count in the window, selected item count with selected file byte totals (`formatFileSize`), transient status feedback, and an actionable `Undo` button for undoable file mutations, paired with `shell.notify(message, tone)`.
+- **In-Window Operation Progress Bar (`.sf-operation-bar`), Status Bar (`.sf-status-bar`), and Notifications:**
+  - Long-running copy, move, compress, and permanent delete operations allocate unique per-step host `jobId`s via `ui/file_browser_jobs.js`, reveal a collapsible `.sf-operation-bar` directly above `.sf-status-bar` after a `180` ms anti-flicker delay using `context.ui.components.createProgressBar` (indeterminate, switching to `"warn"` while cancelling) and an inline `Cancel` button (`context.ui.components.createButton`), and support cooperative cancellation via `Cancel`, non-editable `Escape`, window dispose, and vault switch across Desktop System-FS, Desktop Vault-bridge, and Vault fallback adapters while preserving active Cut clipboards on cancelled moves.
+  - `.sf-status-bar` displays the active filesystem mode (`System` or `Vault`), total item count in the window, selected item count with selected file byte totals (`formatFileSize`), transient status feedback, and an actionable `Undo` button for undoable file mutations, paired with `shell.notify(message, tone)`.
 - **Standalone Settings Section (`files-settings`):**
   - Mounts an isolated card reading/writing `config.nom` via `context.config`, probing filesystem and clipboard capabilities (`createFsAdapter`, `resolveClipboardCapabilities`), reporting approved `Clipboard read` / `Clipboard write` grants, synchronizing bi-directionally with open explorer windows over `core:config:changed` and `${pluginId}:config-updated`, displaying a live host session-state note (or legacy `Restore last session` switch), and providing an `Open Files` launcher button (`spawnWindow("stratomicon-files:files-browser")` before `closeSettings()`).
 - **Selection, Unified Clipboard, Copy/Move Conflict Resolution, Cross-Window Drag-and-Drop, and Shortcuts:**
