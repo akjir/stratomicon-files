@@ -94,6 +94,7 @@ HASH_HEADER_EXTENSIONS = {".sh", ".py"}
 MAX_AGENTS_MD_BYTES = 24_000
 ADVISORY_PROD_LINE_LIMIT = 800
 MAX_PLUGIN_Z_INDEX = 1200
+MAX_CSS_SELECTOR_LOOKAHEAD = 256
 
 SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 NOM_FIELD_RE = re.compile(r"^([a-z_]+)\s+(.+)$")
@@ -121,6 +122,44 @@ JS_TRANSPORT_LEAKS = (
     (re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() in plugin UI"),
     (re.compile(r"\bEventSource\b"), "direct EventSource in plugin UI"),
 )
+JS_REMOVED_HOST_TOKENS = (
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])data-density(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "removed Stratomicon interface density attribute 'data-density'",
+    ),
+    (
+        re.compile(r"\.dataset\.density(?![A-Za-z0-9_$])"),
+        "removed Stratomicon interface density property '.dataset.density'",
+    ),
+    (
+        re.compile(r"\buiDensity\b"),
+        "removed Stratomicon interface density identifier 'uiDensity'",
+    ),
+    (
+        re.compile(r"\bui_density\b"),
+        "removed Stratomicon interface density identifier 'ui_density'",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])--header-height(?![A-Za-z0-9_-])"),
+        "removed Stratomicon CSS token '--header-height' (use '--topbar-height')",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])--surface-2(?![A-Za-z0-9_-])"),
+        "non-canonical Stratomicon CSS token '--surface-2' (use '--surface-alt')",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])skit-card-compact(?![A-Za-z0-9_-])"),
+        "retired Stratomicon UI kit class 'skit-card-compact' (use 'skit-card-sm')",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])field-stack-compact(?![A-Za-z0-9_-])"),
+        "retired Stratomicon class 'field-stack-compact' (use 'field-stack-sm')",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])btn-subtle(?![A-Za-z0-9_-])"),
+        "removed Stratomicon ghost class 'btn-subtle'",
+    ),
+)
 JS_COMMENT_OR_STRING_RE = re.compile(
     r"""'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?|`(?:\\[\s\S]|[^`\\])*`?|//[^\n]*|/\*[\s\S]*?(?:\*/|$)"""
 )
@@ -134,12 +173,41 @@ JS_URL_PATHNAME_RE = re.compile(r"\bnew\s+URL\s*\([^)]*import\.meta\.url[^)]*\)\
 SH_BARE_PYTHON3_RE = re.compile(r"(?m)^\s*python3\s+")
 
 CSS_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+CSS_COMMENT_OR_STRING_RE = re.compile(
+    r"""/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\\n])*"?|'(?:\\[\s\S]|[^'\\\n])*'?"""
+)
 CSS_HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 CSS_COLOR_FN_RE = re.compile(r"\b(?:rgb|rgba|hsl|hsla|oklch)\s*\(", re.IGNORECASE)
 CSS_ROOT_RE = re.compile(r":root\b")
 CSS_IMPORTANT_RE = re.compile(r"!important\b", re.IGNORECASE)
 CSS_REDUCED_MOTION_RE = re.compile(r"@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)")
+CSS_HTML_REDUCED_MOTION_RE = re.compile(
+    r"""\bhtml\s*\[\s*data-motion\s*=\s*(?:"reduce"|'reduce'|reduce)\s*\]""",
+    re.IGNORECASE,
+)
 CSS_Z_INDEX_RE = re.compile(r"z-index\s*:\s*(-?\d+)", re.IGNORECASE)
+CSS_RETIRED_HOST_TOKENS = (
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])--header-height(?![A-Za-z0-9_-])"),
+        "removed Stratomicon CSS token --header-height (use --topbar-height)",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])--surface-2(?![A-Za-z0-9_-])"),
+        "non-canonical Stratomicon CSS token --surface-2 (use --surface-alt)",
+    ),
+    (
+        re.compile(r"\.skit-card-compact(?![A-Za-z0-9_-])"),
+        "retired Stratomicon UI kit class .skit-card-compact (use .skit-card-sm)",
+    ),
+    (
+        re.compile(r"\.field-stack-compact(?![A-Za-z0-9_-])"),
+        "retired Stratomicon class .field-stack-compact (use .field-stack-sm)",
+    ),
+    (
+        re.compile(r"\.btn-subtle(?![A-Za-z0-9_-])"),
+        "removed Stratomicon ghost class .btn-subtle",
+    ),
+)
 
 NOMP_ARCHIVE_RE = re.compile(r"stratomicon-files-(\d+\.\d+\.\d+)\.nomp")
 README_TITLE_VER_RE = re.compile(r"Stratomicon Files \(`(\d+\.\d+\.\d+)`\)")
@@ -638,6 +706,10 @@ def check_js_rules(
                 if pattern.search(code):
                     errors.append(f"{rel}:{idx}: {reason}")
         stripped_text = strip_js_comments(text)
+        for idx, stripped_line in enumerate(stripped_text.splitlines(), 1):
+            for pattern, reason in JS_REMOVED_HOST_TOKENS:
+                if pattern.search(stripped_line):
+                    errors.append(f"{rel}:{idx}: {reason}")
         seen_targets: set[pathlib.Path] = set()
         for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
             for match in pattern.finditer(stripped_text):
@@ -649,8 +721,164 @@ def check_js_rules(
     find_cycles(graph, errors, "JS ES-module", root=root)
 
 
+def mask_css_comments_and_strings(text: str) -> str:
+    """Blanks CSS block comments and quoted string interiors while preserving newlines."""
+    def replace_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        newlines = "\n" * token.count("\n")
+        if token.startswith("/*"):
+            return newlines
+        quote = token[0]
+        return f"{quote}{newlines}{quote}"
+
+    return CSS_COMMENT_OR_STRING_RE.sub(replace_token, text)
+
+
+def _skip_css_block_comment(text: str, index: int, limit: int) -> tuple[int, int]:
+    """Advances past a CSS `/* ... */` block comment within `text[:limit]` and returns `(next_index, newlines)`."""
+    end = text.find("*/", index, limit)
+    if end == -1:
+        return limit, text.count("\n", index, limit)
+    next_index = end + 2
+    return next_index, text.count("\n", index, next_index)
+
+
+def _skip_css_quoted_string(text: str, index: int, quote: str, limit: int) -> tuple[int, int]:
+    """Advances past a CSS quoted string literal within `text[:limit]` and returns `(next_index, newlines)`."""
+    cursor = index + 1
+    newlines = 0
+    while cursor < limit:
+        ch = text[cursor]
+        if ch == "\\":
+            if cursor + 1 < limit and text[cursor + 1] == "\n":
+                newlines += 1
+            cursor += 2
+            continue
+        if ch == "\n":
+            newlines += 1
+        if ch == quote:
+            return cursor + 1, newlines
+        cursor += 1
+    return limit, newlines
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    """Returns True for ASCII letters and digits."""
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9")
+
+
+def _match_root_selector_prefix(text: str, offset: int) -> int | None:
+    """Returns `4` (`html`) or `5` (`:root`) when `text[offset:]` starts a root selector on clean boundaries."""
+    if offset > 0:
+        prev = text[offset - 1]
+        if _is_ascii_alnum(prev) or prev in "-_.#:":
+            return None
+    for candidate in ("html", ":root"):
+        end = offset + len(candidate)
+        if text[offset:end].lower() != candidate:
+            continue
+        if end < len(text) and (_is_ascii_alnum(text[end]) or text[end] in "-_"):
+            continue
+        return len(candidate)
+    return None
+
+
+def _matches_data_density_attr_start(text: str, offset: int, limit: int) -> bool:
+    """Returns True when `text[offset:limit]` starts a `data-density` attribute name inside `[...]`."""
+    cursor = offset
+    while cursor < limit and text[cursor] in " \t\r\n\f":
+        cursor += 1
+    attr_end = cursor + 12
+    if attr_end > limit or text[cursor:attr_end].lower() != "data-density":
+        return False
+    cursor = attr_end
+    while cursor < limit and text[cursor] in " \t\r\n\f":
+        cursor += 1
+    return cursor < limit and text[cursor] in "]=~|^$*"
+
+
+def _matches_removed_host_density_selector(text: str, offset: int) -> int | None:
+    """Returns root prefix length when `text[offset:]` starts a compound `html`/`:root` selector matching `data-density`."""
+    prefix_len = _match_root_selector_prefix(text, offset)
+    if prefix_len is None:
+        return None
+    start = offset + prefix_len
+    limit = min(len(text), start + MAX_CSS_SELECTOR_LOOKAHEAD)
+    cursor = start
+    bracket_depth = 0
+    paren_depth = 0
+    in_has_paren = False
+    paren_targets_non_root = False
+
+    while cursor < limit:
+        ch = text[cursor]
+        if ch == "/" and cursor + 1 < limit and text[cursor + 1] == "*":
+            cursor, _ = _skip_css_block_comment(text, cursor + 2, limit)
+            continue
+        if ch in ("\"", "'"):
+            cursor, _ = _skip_css_quoted_string(text, cursor, ch, limit)
+            continue
+        if bracket_depth == 0 and paren_depth == 0 and (ch in "{};,>+~" or ch in " \t\r\n\f"):
+            return None
+        if ch == "[":
+            if (
+                bracket_depth == 0
+                and (paren_depth == 0 or (not in_has_paren and not paren_targets_non_root))
+                and _matches_data_density_attr_start(text, cursor + 1, limit)
+            ):
+                return prefix_len
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif ch == "(":
+            if paren_depth == 0:
+                in_has_paren = cursor >= 4 and text[cursor - 4 : cursor].lower() == ":has"
+                paren_targets_non_root = in_has_paren
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            if paren_depth == 0:
+                in_has_paren = False
+                paren_targets_non_root = False
+        elif paren_depth > 0 and bracket_depth == 0:
+            if ch == ",":
+                paren_targets_non_root = in_has_paren
+            elif ch in ".#>+~" or _is_ascii_alnum(ch):
+                paren_targets_non_root = True
+        cursor += 1
+    return None
+
+
+def find_removed_host_density_selectors(source: str) -> list[int]:
+    """Returns 1-based line numbers for retired `html[data-density]` / `:root[data-density]` selectors."""
+    lines: list[int] = []
+    length = len(source)
+    index = 0
+    line_no = 1
+    while index < length:
+        ch = source[index]
+        if ch == "/" and index + 1 < length and source[index + 1] == "*":
+            index, newlines = _skip_css_block_comment(source, index + 2, length)
+            line_no += newlines
+            continue
+        if ch in ("\"", "'"):
+            index, newlines = _skip_css_quoted_string(source, index, ch, length)
+            line_no += newlines
+            continue
+        if ch in ("h", "H", ":"):
+            prefix_len = _matches_removed_host_density_selector(source, index)
+            if prefix_len is not None:
+                lines.append(line_no)
+                index += prefix_len
+                continue
+        if ch == "\n":
+            line_no += 1
+        index += 1
+    return lines
+
+
 def check_css_rules(errors: list[str], root: pathlib.Path = ROOT) -> None:
-    """Enforces STRAT-UIKIT token, scoping, layering, and reduced-motion rules on ui/stratomicon-files.css."""
+    """Enforces STRAT-UIKIT token, scoping, layering, single-scale, and reduced-motion rules on ui/stratomicon-files.css."""
     css_path = root / "ui" / "stratomicon-files.css"
     if css_path.is_symlink() or not css_path.is_file():
         errors.append("ui/stratomicon-files.css: missing plugin stylesheet")
@@ -658,6 +886,7 @@ def check_css_rules(errors: list[str], root: pathlib.Path = ROOT) -> None:
 
     raw = css_path.read_text(encoding="utf-8")
     stripped = CSS_BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
+    masked = mask_css_comments_and_strings(raw)
 
     for match in CSS_HEX_COLOR_RE.finditer(stripped):
         line_no = stripped.count("\n", 0, match.start()) + 1
@@ -669,22 +898,36 @@ def check_css_rules(errors: list[str], root: pathlib.Path = ROOT) -> None:
         errors.append(
             f"ui/stratomicon-files.css:{line_no}: forbidden literal color function {match.group(0).strip()}"
         )
-    for match in CSS_ROOT_RE.finditer(stripped):
-        line_no = stripped.count("\n", 0, match.start()) + 1
+    for match in CSS_ROOT_RE.finditer(masked):
+        line_no = masked.count("\n", 0, match.start()) + 1
         errors.append(f"ui/stratomicon-files.css:{line_no}: plugin CSS must not override :root")
-    for match in CSS_IMPORTANT_RE.finditer(stripped):
-        line_no = stripped.count("\n", 0, match.start()) + 1
+    for match in CSS_IMPORTANT_RE.finditer(masked):
+        line_no = masked.count("\n", 0, match.start()) + 1
         errors.append(f"ui/stratomicon-files.css:{line_no}: plugin CSS must not use !important")
-    for match in CSS_Z_INDEX_RE.finditer(stripped):
+    for match in CSS_Z_INDEX_RE.finditer(masked):
         value = int(match.group(1))
         if value > MAX_PLUGIN_Z_INDEX:
-            line_no = stripped.count("\n", 0, match.start()) + 1
+            line_no = masked.count("\n", 0, match.start()) + 1
             errors.append(
                 f"ui/stratomicon-files.css:{line_no}: z-index {value} exceeds ceiling {MAX_PLUGIN_Z_INDEX}"
             )
+    for line_no in find_removed_host_density_selectors(raw):
+        errors.append(
+            f"ui/stratomicon-files.css:{line_no}: css_removed_host_density: "
+            "Stratomicon uses a single fixed interface scale; removed host selector "
+            "html[data-density] / :root[data-density] is never emitted"
+        )
+    for pattern, reason in CSS_RETIRED_HOST_TOKENS:
+        for match in pattern.finditer(masked):
+            line_no = masked.count("\n", 0, match.start()) + 1
+            errors.append(f"ui/stratomicon-files.css:{line_no}: {reason}")
     if CSS_REDUCED_MOTION_RE.search(stripped) is None:
         errors.append(
             "ui/stratomicon-files.css: missing @media (prefers-reduced-motion: reduce) block"
+        )
+    if CSS_HTML_REDUCED_MOTION_RE.search(stripped) is None:
+        errors.append(
+            'ui/stratomicon-files.css: missing html[data-motion="reduce"] reduced-motion rules'
         )
 
 

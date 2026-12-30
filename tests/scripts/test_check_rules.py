@@ -281,5 +281,145 @@ class CheckRulesAuditDiffTests(unittest.TestCase):
         self.assertIn("Audit diff clean", completed.stdout)
 
 
+class CheckRulesCssAndRemovedHostTokensTests(unittest.TestCase):
+    """Verifies single-scale CSS density, reduced-motion, and retired host token checks."""
+
+    def test_css_rules_reject_removed_host_density_selectors_without_false_positives(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-css-density-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            css_path = root / "ui" / "stratomicon-files.css"
+            css_path.parent.mkdir(parents=True, exist_ok=True)
+
+            allowed_css = (
+                '/* html[data-density="compact"] --header-height --surface-2 .skit-card-compact in comments */\n'
+                'html[data-theme="light"] .sf-card {\n'
+                "    background: var(--surface);\n"
+                "}\n"
+                'html[data-motion="reduce"] .sf-card {\n'
+                "    transition: none;\n"
+                "}\n"
+                "@media (prefers-reduced-motion: reduce) {\n"
+                "    .sf-card {\n"
+                "        transition: none;\n"
+                "    }\n"
+                "}\n"
+                'html[data-theme="light"] .sf-chart[data-density="high"] {\n'
+                "    gap: 4px;\n"
+                "}\n"
+                'html:has(.sf-chart[data-density="high"]) .sf-panel,\n'
+                'html:not(.sf-chart[data-density="high"]) .sf-panel {\n'
+                "    gap: 4px;\n"
+                "}\n"
+                ".sf-card::after {\n"
+                '    content: "html[data-density=\'compact\'] --header-height --surface-2 .btn-subtle";\n'
+                "}\n"
+            )
+            css_path.write_text(allowed_css, encoding="utf-8", newline="\n")
+            errors: list[str] = []
+            CHECK_RULES.check_css_rules(errors, root=root)
+            self.assertEqual(errors, [], f"unexpected errors on allowed CSS: {errors}")
+
+            forbidden_css = (
+                'html[data-motion="reduce"] .sf-row { transition: none; }\n'
+                "@media (prefers-reduced-motion: reduce) { .sf-row { transition: none; } }\n"
+                'html[data-density="compact"] .sf-row { gap: 4px; }\n'
+                ":root[data-density] .sf-toolbar { padding: 4px; }\n"
+                'html[data-theme="light"][data-density="compact"] .sf-panel { gap: 2px; }\n'
+                'html:not([data-density="comfortable"]) .sf-item { padding: 2px; }\n'
+                "@media (min-width: 600px) {\n"
+                "    .sf-other:hover,\n"
+                '    HTML[DATA-DENSITY="compact"] .sf-nested { gap: 2px; }\n'
+                '    :root[data-density="compact"] .sf-nested-root { gap: 2px; }\n'
+                "}\n"
+            )
+            css_path.write_text(forbidden_css, encoding="utf-8", newline="\n")
+            errors.clear()
+            CHECK_RULES.check_css_rules(errors, root=root)
+            density_errors = [err for err in errors if "css_removed_host_density" in err]
+            self.assertEqual(
+                len(density_errors),
+                6,
+                f"expected 6 css_removed_host_density errors, got {density_errors}",
+            )
+            self.assertEqual(
+                [int(err.split(":", 2)[1]) for err in density_errors],
+                [3, 4, 5, 6, 9, 10],
+            )
+
+    def test_css_rules_reject_retired_tokens_and_missing_html_reduced_motion(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-css-tokens-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            css_path = root / "ui" / "stratomicon-files.css"
+            css_path.parent.mkdir(parents=True, exist_ok=True)
+            css_path.write_text(
+                "@media (prefers-reduced-motion: reduce) { .sf-row { transition: none; } }\n"
+                ".sf-top { height: var(--header-height); background: var(--surface-2); }\n"
+                ".skit-card-compact { padding: 4px; }\n"
+                ".field-stack-compact { gap: 4px; }\n"
+                ".btn-subtle { opacity: 0.8; }\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            CHECK_RULES.check_css_rules(errors, root=root)
+            joined = "\n".join(errors)
+            self.assertIn("--header-height", joined)
+            self.assertIn("--surface-2", joined)
+            self.assertIn(".skit-card-compact", joined)
+            self.assertIn(".field-stack-compact", joined)
+            self.assertIn(".btn-subtle", joined)
+            self.assertIn('html[data-motion="reduce"]', joined)
+
+    def test_js_rules_reject_removed_host_density_and_css_tokens_but_ignore_comments(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-js-tokens-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            ui_dir = root / "ui"
+            ui_dir.mkdir(parents=True, exist_ok=True)
+
+            clean_js = ui_dir / "clean.js"
+            clean_js.write_text(
+                '// Stratomicon removed data-density, uiDensity, skit-card-compact, --header-height\n'
+                '/* Also removed: dataset.density, ui_density, field-stack-compact, btn-subtle, --surface-2 */\n'
+                'export const okClass = "skit-card-sm";\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            advisories: list[str] = []
+            CHECK_RULES.check_js_rules([clean_js], errors, advisories, root=root)
+            self.assertEqual(errors, [], f"comments should not trigger errors: {errors}")
+
+            bad_js = ui_dir / "bad.js"
+            bad_js.write_text(
+                'export function bad(el, cfg) {\n'
+                '    const a = el.getAttribute("data-density");\n'
+                '    const b = el.dataset.density;\n'
+                '    const c = cfg.uiDensity ?? cfg.ui_density;\n'
+                '    el.className = "skit-card-compact field-stack-compact btn-subtle";\n'
+                '    el.style.setProperty("--header-height", "var(--surface-2)");\n'
+                '    return [a, b, c];\n'
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors.clear()
+            CHECK_RULES.check_js_rules([bad_js], errors, advisories, root=root)
+            joined = "\n".join(errors)
+            self.assertIn("data-density", joined)
+            self.assertIn(".dataset.density", joined)
+            self.assertIn("uiDensity", joined)
+            self.assertIn("ui_density", joined)
+            self.assertIn("skit-card-compact", joined)
+            self.assertIn("field-stack-compact", joined)
+            self.assertIn("btn-subtle", joined)
+            self.assertIn("--header-height", joined)
+            self.assertIn("--surface-2", joined)
+
+    def test_live_repo_passes_css_rules(self) -> None:
+        errors: list[str] = []
+        CHECK_RULES.check_css_rules(errors, root=REPO_ROOT)
+        self.assertEqual(errors, [], f"unexpected live CSS rule errors: {errors}")
+
+
 if __name__ == "__main__":
     unittest.main()
