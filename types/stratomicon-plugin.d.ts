@@ -4,7 +4,7 @@
 /**
  * Ambient TypeScript type contracts for Stratomicon external plugin UI modules.
  * Mirrors Stratomicon `types/frontend/*.d.ts` (`STRAT-PLUGIN 0.4.0`, Tile App Shell
- * `UI Framework 0.3.0-draft`, isolated `plugin-bridge/1` external iframe sandbox, 7-namespace
+ * `UI Framework`, isolated `plugin-bridge/1` external iframe sandbox, 7-namespace
  * `STRAT-UI` kit, per-vault workspace session state, and desktop System-FS host APIs).
  */
 
@@ -21,6 +21,7 @@ interface PlatformCapabilities {
     os?: string;
     platform?: string;
     revealInExplorerSupported?: boolean;
+    vaultWatcherSupported?: boolean;
 }
 
 interface VaultFileEntry {
@@ -841,6 +842,7 @@ interface ShellPopoverSpec {
     anchor: HTMLElement;
     ariaLabel?: string;
     mount: (container: HTMLElement, close: () => void) => (() => void) | void;
+    onClose?: () => void;
     placement?: "top" | "bottom";
 }
 

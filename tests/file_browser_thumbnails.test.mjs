@@ -1791,3 +1791,135 @@ test("PaneThumbnailScope.unregisterSlot unobserves targets, releases acquired UR
     scope.dispose();
     service.dispose();
 });
+
+test("restoreTrimmed({ requireVisible: true }) gates reload on connected non-hidden non-inert thumbnail containers", async () => {
+    const documentObject = new MockDocument();
+    const lifecycle = new AbortController();
+    const { FakeIntersectionObserver, instances, trigger } = createFakeIntersectionObserverClass();
+    let rpcSeq = 0;
+
+    const service = createExplorerThumbnailService({
+        context: {
+            thumbnails: {
+                async request() {
+                    rpcSeq += 1;
+                    return {
+                        animated: false,
+                        cacheHit: false,
+                        contentType: "image/png",
+                        etag: `"vis-${rpcSeq}"`,
+                        height: 64,
+                        providerId: "native",
+                        release() {},
+                        sourceHeight: 64,
+                        sourceWidth: 64,
+                        status: "ready",
+                        url: `blob:vis-${rpcSeq}`,
+                        width: 64,
+                    };
+                },
+            },
+        },
+        globalObject: { IntersectionObserver: FakeIntersectionObserver },
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    // 1. Inspector stage inside a hidden drawer container must stay trimmed until unhidden and connected.
+    const drawerShell = documentObject.createElement("div");
+    const stageElement = documentObject.createElement("div");
+    const stagePlaceholder = documentObject.createElement("div");
+    stageElement.appendChild(stagePlaceholder);
+    drawerShell.appendChild(stageElement);
+    documentObject.body.appendChild(drawerShell);
+
+    const inspectorBinding = service.bindInspectorStage({
+        documentObject,
+        entry: createEntry({ name: "hero.png", path: "/home/stefan/hero.png" }),
+        mode: "system",
+        placeholderElement: stagePlaceholder,
+        size: "lg",
+        stageElement,
+    });
+    await flushMicrotasks();
+    assert.equal(rpcSeq, 1);
+
+    // Pane scope mounted inside a tile container.
+    const tileWrapper = documentObject.createElement("div");
+    const scrollContainer = documentObject.createElement("div");
+    const tile = documentObject.createElement("div");
+    const img = documentObject.createElement("img");
+    const placeholder = documentObject.createElement("span");
+    tile.append(placeholder, img);
+    scrollContainer.appendChild(tile);
+    tileWrapper.appendChild(scrollContainer);
+    documentObject.body.appendChild(tileWrapper);
+
+    const paneScope = service.createPaneScope({
+        documentObject,
+        globalObject: { IntersectionObserver: FakeIntersectionObserver },
+        scrollContainer,
+    });
+    paneScope.registerSlot({
+        entry: createEntry({ name: "card.png", path: "/home/stefan/card.png" }),
+        imageElement: img,
+        mode: "system",
+        placeholderElement: placeholder,
+        size: "md",
+        tileElement: tile,
+    });
+    paneScope.observeAll();
+    trigger(tile, true);
+    await flushMicrotasks();
+    assert.equal(rpcSeq, 2);
+
+    // Trim memory, then hide drawer via [hidden] and background tile via .is-hidden-tile.
+    service.trimMemory();
+    const observersBeforeHiddenRestore = instances.length;
+    drawerShell.hidden = true;
+    tileWrapper.classList.add("is-hidden-tile");
+    service.restoreTrimmed({ requireVisible: true });
+    await flushMicrotasks();
+    assert.equal(rpcSeq, 2, "hidden inspector stage must not reload on visibility restore");
+    assert.equal(
+        instances.length,
+        observersBeforeHiddenRestore,
+        "hidden tile pane scope must not re-observe on visibility restore"
+    );
+
+    // Verify aria-hidden="true", inert, and detached containers also stay trimmed.
+    drawerShell.hidden = false;
+    drawerShell.setAttribute("aria-hidden", "true");
+    tileWrapper.classList.remove("is-hidden-tile");
+    tileWrapper.setAttribute("inert", "");
+    service.restoreTrimmed({ requireVisible: true });
+    await flushMicrotasks();
+    assert.equal(rpcSeq, 2, "aria-hidden inspector stage must stay trimmed");
+    assert.equal(instances.length, observersBeforeHiddenRestore, "inert pane scope must stay trimmed");
+
+    drawerShell.removeAttribute("aria-hidden");
+    drawerShell.remove();
+    tileWrapper.removeAttribute("inert");
+    tileWrapper.remove();
+    service.restoreTrimmed({ requireVisible: true });
+    await flushMicrotasks();
+    assert.equal(rpcSeq, 2, "detached inspector stage must stay trimmed");
+    assert.equal(instances.length, observersBeforeHiddenRestore, "detached pane scope must stay trimmed");
+
+    // Reconnecting visible containers allows restoreTrimmed({ requireVisible: true }) to reload both cleanly.
+    documentObject.body.append(drawerShell, tileWrapper);
+    service.restoreTrimmed({ requireVisible: true });
+    await flushMicrotasks();
+    assert.equal(rpcSeq, 3, "visible connected inspector stage must reload once restored");
+    assert.equal(
+        instances.length,
+        observersBeforeHiddenRestore + 1,
+        "visible connected pane scope must re-observe once restored"
+    );
+    trigger(tile, true);
+    await flushMicrotasks();
+    assert.equal(rpcSeq, 4, "restored pane slot must reload when intersecting");
+
+    inspectorBinding.dispose();
+    paneScope.dispose();
+    service.dispose();
+});

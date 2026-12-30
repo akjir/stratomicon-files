@@ -588,6 +588,7 @@ function registerWindowShellHooks(deps) {
                 id: RIGHT_DRAWER_VIEW_ID,
                 mount: (drawerContainer) =>
                     mountRightInspectorSurface(drawerContainer, documentObject, state, controller, renderChromeOnly),
+                onActivate: () => state.thumbnailService?.restoreTrimmed({ requireVisible: true }),
                 order: 10,
                 title: "Details",
             })

@@ -98,6 +98,8 @@
 }
 
 .sf-crumb:focus-visible,
+.sf-icon-btn:focus-visible,
+.sf-footer-btn:focus-visible,
 .sf-chevron-btn:focus-visible,
 .sf-sidebar-item:focus-visible,
 .sf-sort-item:focus-visible {
@@ -470,7 +472,7 @@
 }
 
 .sf-item-cut {
-    opacity: 0.48;
+    opacity: 0.5;
 }
 
 .sf-item-hidden .sf-row-name,
@@ -906,10 +908,6 @@
     padding: 10px 14px;
     font-family: var(--font-mono);
     font-size: 13px;
-}
-
-.sf-inspector-cta:hover:not(:disabled) {
-    filter: brightness(1.08);
 }
 
 .sf-inspector-empty,
@@ -1493,6 +1491,24 @@
 .sf-compress-format-select {
     width: 100%;
     font-family: var(--font-mono);
+}
+
+html[data-motion="reduce"] .sf-crumb,
+html[data-motion="reduce"] .sf-address-input,
+html[data-motion="reduce"] .sf-icon-btn,
+html[data-motion="reduce"] .sf-footer-btn,
+html[data-motion="reduce"] .sf-chevron-btn,
+html[data-motion="reduce"] .sf-list-header-btn,
+html[data-motion="reduce"] .sf-sidebar-item,
+html[data-motion="reduce"] .sf-sort-item,
+html[data-motion="reduce"] .sf-btn,
+html[data-motion="reduce"] .sf-inspector-cta,
+html[data-motion="reduce"] .sf-select,
+html[data-motion="reduce"] .sf-compress-format-select,
+html[data-motion="reduce"] .sf-opens-with-select,
+html[data-motion="reduce"] .sf-context-menu-item {
+    transition: none;
+    animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

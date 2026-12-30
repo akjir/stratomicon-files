@@ -331,7 +331,7 @@ function bindVisibilityMemoryTrim(documentObject, state, trimMemory, onVisibleRe
                     trimMemory();
                 }, VISIBILITY_TRIM_DELAY_MS);
             } else {
-                state.thumbnailService?.restoreTrimmed();
+                state.thumbnailService?.restoreTrimmed({ requireVisible: true });
                 if (state.dirtyWhileInactive) {
                     state.dirtyWhileInactive = false;
                     onVisibleReturn();

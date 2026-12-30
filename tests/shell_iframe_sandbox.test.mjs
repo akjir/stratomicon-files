@@ -2296,3 +2296,437 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
     await settleSandboxMessages(5);
     sandbox.dispose();
 });
+
+test("real Stratomicon Tile Shell enforces external systemFs activation/focus guards and restores onCaptureCloseState via layout Undo", async (t) => {
+    const shellHostPath = path.join(STRATOMICON_REPO_ROOT, "frontend", "shell", "host.js");
+    const mockDomPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "mock_dom.mjs");
+    const shellHarnessPath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "shell_harness.mjs");
+    const sandboxBridgePath = path.join(STRATOMICON_REPO_ROOT, "tests", "frontend", "helpers", "sandbox_bridge.mjs");
+    if (
+        !fs.existsSync(shellHostPath) ||
+        !fs.existsSync(mockDomPath) ||
+        !fs.existsSync(shellHarnessPath) ||
+        !fs.existsSync(sandboxBridgePath)
+    ) {
+        t.skip("Sibling Stratomicon Tile Shell sandbox test harness is not present.");
+        return;
+    }
+
+    const [
+        { createShellHost },
+        { createMockDocumentFromIndexHtml },
+        { createSkeletonTransport },
+        { createSandboxTestHarness, settleSandboxMessages },
+    ] = await Promise.all([
+        import(pathToFileURL(shellHostPath).href),
+        import(pathToFileURL(mockDomPath).href),
+        import(pathToFileURL(shellHarnessPath).href),
+        import(pathToFileURL(sandboxBridgePath).href),
+    ]);
+    const pluginModule = await import("../ui/stratomicon-files.js");
+
+    const vaultRoot = "/home/stefan/Vault";
+    const userActivation = { isActive: true };
+    const openedTerminals = [];
+    const chmodCalls = [];
+    let appDocsShell = null;
+    let appDocsWindowId = null;
+
+    const appDocsStubModule = {
+        activate(context) {
+            appDocsShell = context.shell;
+            const dispose = context.shell.registerWindowType({
+                default: true,
+                icon: "documents",
+                id: "app-docs:workspace",
+                mount: (winCtx) => {
+                    appDocsWindowId = winCtx.windowId;
+                    return () => {};
+                },
+                order: 10,
+                placement: "top",
+                title: "Docs",
+                windowMode: "multi",
+            });
+            return { dispose };
+        },
+    };
+
+    const documentObject = createMockDocumentFromIndexHtml();
+    const sandbox = createSandboxTestHarness({
+        baseGlobal: {
+            addEventListener: documentObject.addEventListener.bind(documentObject),
+            innerHeight: 900,
+            innerWidth: 1400,
+            localStorage: new Map(),
+            navigator: { clipboard: { writeText: async () => {} }, userActivation },
+            removeEventListener: documentObject.removeEventListener.bind(documentObject),
+        },
+        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        testContext: t,
+    });
+
+    const baseTransport = createSkeletonTransport({
+        async getConfigSection() {
+            return {};
+        },
+        async getVaultSnapshot() {
+            return {
+                documents: [],
+                fileCount: 0,
+                files: [],
+                folders: ["docs"],
+                vaultName: "Vault",
+                vaultPath: vaultRoot,
+            };
+        },
+        async listFolders() {
+            return ["docs"];
+        },
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    approvedHostPermissions: [],
+                    enabled: true,
+                    id: "app-docs",
+                    name: "Docs",
+                    origin: "core",
+                    permissions: ["config:read", "file:read", "file:write"],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+                    uiSlots: [{ default: true, icon: "documents", id: "workspace", order: 10, placement: "top", region: "window", title: "Docs", windowMode: "multi" }],
+                    version: "0.1.0",
+                    wasmMode: "none",
+                },
+                {
+                    active: true,
+                    approvedHostPermissions: [
+                        "clipboard:read",
+                        "clipboard:write",
+                        "os:launch",
+                        "system_fs:read",
+                        "system_fs:trash",
+                        "system_fs:write",
+                    ],
+                    enabled: true,
+                    id: PLUGIN_ID,
+                    name: "Files",
+                    origin: "external",
+                    permissions: [
+                        "clipboard:read",
+                        "clipboard:write",
+                        "config:read",
+                        "config:write",
+                        "file:read",
+                        "file:write",
+                        "os:launch",
+                        "system_fs:read",
+                        "system_fs:trash",
+                        "system_fs:write",
+                    ],
+                    required: false,
+                    riskLevel: "high",
+                    status: "active",
+                    ui: { entry: "ui/stratomicon-files.js", styles: "ui/stratomicon-files.css", tagName: null },
+                    uiSlots: [
+                        {
+                            default: false,
+                            icon: "folder",
+                            id: WINDOW_SLOT_ID,
+                            minHeight: 260,
+                            minWidth: 360,
+                            order: 35,
+                            placement: "top",
+                            region: "window",
+                            title: "Files",
+                            windowMode: "multi",
+                        },
+                    ],
+                    version: "0.18.0",
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async listVaultFiles() {
+            return [];
+        },
+        async openVault() {
+            return {
+                entities: [],
+                files: [],
+                folders: ["docs"],
+                stats: { blockCount: 0, brokenLinkCount: 0, entityCount: 0, entityCountsByDirective: {}, linkCount: 0 },
+                vaultPath: vaultRoot,
+            };
+        },
+        async pluginSystemFsGetCapabilities() {
+            return {
+                canChmod: true,
+                canCompress: true,
+                canOpenTerminal: true,
+                canOpenWith: true,
+                canRead: true,
+                canRecents: true,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async pluginSystemFsListDirectory(_callerPluginId, dirPath) {
+            if (dirPath === `${vaultRoot}/docs`) {
+                return {
+                    entries: [
+                        {
+                            childCount: null,
+                            createdAtMs: 1_700_000_000_000,
+                            extension: "sh",
+                            isDir: false,
+                            isExecutable: false,
+                            isHidden: false,
+                            isReadonly: false,
+                            isSymlink: false,
+                            mimeType: "text/x-shellscript",
+                            modifiedAtMs: 1_700_000_000_000,
+                            name: "run.sh",
+                            path: `${vaultRoot}/docs/run.sh`,
+                            permissionsText: "-rw-r--r--",
+                            sizeBytes: 64,
+                            symlinkTarget: null,
+                        },
+                    ],
+                    parentPath: vaultRoot,
+                    path: `${vaultRoot}/docs`,
+                    truncated: false,
+                };
+            }
+            return {
+                entries: [
+                    {
+                        childCount: 1,
+                        createdAtMs: 1_700_000_000_000,
+                        extension: "",
+                        isDir: true,
+                        isExecutable: false,
+                        isHidden: false,
+                        isReadonly: false,
+                        isSymlink: false,
+                        mimeType: "inode/directory",
+                        modifiedAtMs: 1_700_000_000_000,
+                        name: "docs",
+                        path: `${vaultRoot}/docs`,
+                        permissionsText: "drwxr-xr-x",
+                        sizeBytes: 0,
+                        symlinkTarget: null,
+                    },
+                ],
+                parentPath: "/home/stefan",
+                path: vaultRoot,
+                truncated: false,
+            };
+        },
+        async pluginSystemFsListOpenWithApps() {
+            return [];
+        },
+        async pluginSystemFsListPlaces() {
+            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: vaultRoot }];
+        },
+        async pluginSystemFsOpenTerminal(_callerPluginId, directoryPath) {
+            openedTerminals.push(directoryPath);
+            return null;
+        },
+        async pluginSystemFsSetExecutable(_callerPluginId, filePath, executable) {
+            chmodCalls.push({ executable, filePath });
+            return null;
+        },
+        async pluginSystemFsStatPath(_callerPluginId, targetPath) {
+            if (targetPath === vaultRoot || targetPath === `${vaultRoot}/docs`) {
+                return {
+                    childCount: 1,
+                    createdAtMs: 1_700_000_000_000,
+                    extension: "",
+                    isDir: true,
+                    isExecutable: false,
+                    isHidden: false,
+                    isReadonly: false,
+                    isSymlink: false,
+                    mimeType: "inode/directory",
+                    modifiedAtMs: 1_700_000_000_000,
+                    name: path.posix.basename(targetPath),
+                    path: targetPath,
+                    permissionsText: "drwxr-xr-x",
+                    sizeBytes: 0,
+                    symlinkTarget: null,
+                };
+            }
+            return null;
+        },
+    });
+
+    const stage = documentObject.getElementById("tile-stage");
+    stage.clientWidth = 1200;
+    stage.clientHeight = 800;
+    stage.getBoundingClientRect = () => ({ bottom: 800, height: 800, left: 0, right: 1200, top: 0, width: 1200 });
+
+    const waitForCondition = async (predicate, maxRounds = 120) => {
+        for (let round = 0; round < maxRounds; round += 1) {
+            const value = predicate();
+            if (value) {
+                return value;
+            }
+            await settleSandboxMessages(2);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        return predicate();
+    };
+
+    const shell = createShellHost({
+        documentObject,
+        fetchPluginAssetText: sandbox.fetchPluginAssetText,
+        globalObject: sandbox.globalObject,
+        importPluginModule: async (entryUrl) =>
+            String(entryUrl).includes("app-docs") ? appDocsStubModule : pluginModule,
+        onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
+        sessionStateDebounceMs: 0,
+    });
+    t.after(() => {
+        shell.dispose();
+        sandbox.dispose();
+    });
+
+    await shell.bootstrap(baseTransport);
+    await settleSandboxMessages(10);
+    assert.ok(appDocsShell !== null);
+    const filesWindowId = appDocsShell.spawnWindow(WINDOW_TYPE_ID);
+    assert.ok(typeof filesWindowId === "string" && filesWindowId.length > 0);
+    const frame = await waitForCondition(() =>
+        sandbox.frames.find((entry) => entry.initPayload.windowId === filesWindowId)
+    );
+    assert.ok(frame !== null);
+    const docsRow = await waitForCondition(() =>
+        frame.frameDocument.querySelector(`[data-sf-entry-path="${vaultRoot}/docs"]`)
+    );
+    assert.ok(docsRow !== null);
+
+    // Navigate into docs/.
+    docsRow.dispatchEvent({ bubbles: true, type: "dblclick" });
+    const runScriptRow = await waitForCondition(() =>
+        frame.frameDocument.querySelector(`[data-sf-entry-path="${vaultRoot}/docs/run.sh"]`)
+    );
+    assert.ok(runScriptRow !== null);
+
+    // 1. Focused + active userActivation -> systemFs.openTerminal and systemFs.setExecutable succeed.
+    shell.workspaceStore.focusWindow(filesWindowId);
+    await settleSandboxMessages(5);
+    frame.frameDocument.dispatchEvent({
+        ctrlKey: true,
+        key: "Enter",
+        shiftKey: true,
+        type: "keydown",
+    });
+    await waitForCondition(() => openedTerminals.length === 1, 80);
+    assert.deepEqual(openedTerminals, [`${vaultRoot}/docs`]);
+
+    runScriptRow.dispatchEvent({
+        altKey: false,
+        buttons: 2,
+        clientX: 40,
+        clientY: 60,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        type: "contextmenu",
+    });
+    const hostMenu = await waitForCondition(() => {
+        const candidate = documentObject.body.querySelector(".context-menu");
+        return candidate && !candidate.hidden ? candidate : null;
+    }, 80);
+    assert.ok(hostMenu !== null);
+    const makeExecBtn = hostMenu
+        .querySelectorAll(".context-menu-item")
+        .find((btn) => btn.querySelector(".context-menu-label")?.textContent === "Make executable");
+    assert.ok(makeExecBtn !== undefined);
+    makeExecBtn.click();
+    await waitForCondition(() => chmodCalls.length === 1, 80);
+    assert.deepEqual(chmodCalls[0], { executable: true, filePath: `${vaultRoot}/docs/run.sh` });
+
+    // 2. Without active userActivation, external systemFs.openTerminal is rejected with permission_denied and surfaces error cleanly.
+    userActivation.isActive = false;
+    frame.frameDocument.dispatchEvent({
+        ctrlKey: true,
+        key: "Enter",
+        shiftKey: true,
+        type: "keydown",
+    });
+    const activationErr = await waitForCondition(() => {
+        const feedback = frame.frameDocument.querySelector("[data-sf-status-feedback]");
+        return feedback?.getAttribute("data-sf-tone") === "error" ? feedback.textContent : null;
+    }, 80);
+    assert.ok(
+        typeof activationErr === "string" && activationErr.includes("active user interaction"),
+        `expected user activation error in status bar, got ${JSON.stringify(activationErr)}`
+    );
+    assert.equal(openedTerminals.length, 1, "rejected openTerminal must not reach backend transport");
+
+    // 3. When focus leaves Files to app-docs, external systemFs.openTerminal is rejected on missing interactive focus.
+    userActivation.isActive = true;
+    if (appDocsWindowId) {
+        shell.workspaceStore.focusWindow(appDocsWindowId);
+        await settleSandboxMessages(5);
+    }
+    frame.frameDocument.dispatchEvent({
+        ctrlKey: true,
+        key: "Enter",
+        shiftKey: true,
+        type: "keydown",
+    });
+    const focusErr = await waitForCondition(() => {
+        const feedback = frame.frameDocument.querySelector("[data-sf-status-feedback]");
+        return feedback?.getAttribute("data-sf-tone") === "error" &&
+            feedback.textContent.includes("active focus")
+            ? feedback.textContent
+            : null;
+    }, 80);
+    assert.ok(
+        typeof focusErr === "string" && focusErr.includes("active focus"),
+        `expected active-focus error in status bar, got ${JSON.stringify(focusErr)}`
+    );
+    assert.equal(openedTerminals.length, 1);
+
+    // 4. Closing Files window captures onCaptureCloseState over plugin-bridge/1, and shell:undo-layout restores docs/.
+    shell.workspaceStore.focusWindow(filesWindowId);
+    await settleSandboxMessages(5);
+    const filesTile = documentObject.querySelector(`[data-window-id="${filesWindowId}"]`);
+    const closeBtn = filesTile?.querySelector(".tile-window-close-btn") ?? null;
+    assert.ok(closeBtn !== null, "mounted Files tile must expose close button");
+    const framesBeforeClose = sandbox.frames.length;
+    closeBtn.click();
+    await waitForCondition(() => shell.workspaceStore.getWindow(filesWindowId) === null, 120);
+
+    const undone = shell.commandRegistry.executeCommand("shell:undo-layout");
+    assert.equal(undone, true, "shell:undo-layout must restore closed Files window");
+    const restoredFrame = await waitForCondition(
+        () =>
+            sandbox.frames
+                .slice(framesBeforeClose)
+                .find((entry) => entry.initPayload.slotId === WINDOW_SLOT_ID) ?? null,
+        120
+    );
+    assert.ok(restoredFrame !== null, "undo-layout must spawn a restored Files iframe");
+    const restoredRunScript = await waitForCondition(() =>
+        restoredFrame.frameDocument.querySelector(`[data-sf-entry-path="${vaultRoot}/docs/run.sh"]`),
+        120
+    );
+    assert.ok(
+        restoredRunScript !== null,
+        "restored Files iframe must reopen directly inside docs/ captured via onCaptureCloseState"
+    );
+
+    shell.dispose();
+    await settleSandboxMessages(5);
+    sandbox.dispose();
+});

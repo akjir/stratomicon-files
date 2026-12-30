@@ -177,6 +177,8 @@ export class MockElement extends MockNode {
         this.attributes = new Map();
         this.dataset = {};
         this.listeners = new Map();
+        this.captureListeners = new Map();
+        this.bubbleListeners = new Map();
         this.style = {};
         this.hidden = false;
         this.disabled = false;
@@ -231,6 +233,15 @@ export class MockElement extends MockNode {
     }
 
     addEventListener(eventName, handler, options) {
+        const isCapture =
+            options === true || Boolean(options && typeof options === "object" && options.capture);
+        const phaseMap = isCapture ? this.captureListeners : this.bubbleListeners;
+        let phaseBucket = phaseMap.get(eventName);
+        if (!phaseBucket) {
+            phaseBucket = new Set();
+            phaseMap.set(eventName, phaseBucket);
+        }
+        phaseBucket.add(handler);
         let bucket = this.listeners.get(eventName);
         if (!bucket) {
             bucket = new Set();
@@ -239,18 +250,30 @@ export class MockElement extends MockNode {
         bucket.add(handler);
         if (options && typeof options === "object" && options.signal) {
             const signal = options.signal;
+            const removeBound = () => this.removeEventListener(eventName, handler, isCapture);
             if (signal.aborted) {
-                bucket.delete(handler);
+                removeBound();
             } else {
-                signal.addEventListener("abort", () => bucket.delete(handler), { once: true });
+                signal.addEventListener("abort", removeBound, { once: true });
             }
         }
     }
 
-    removeEventListener(eventName, handler) {
-        const bucket = this.listeners.get(eventName);
-        if (bucket) {
-            bucket.delete(handler);
+    removeEventListener(eventName, handler, options) {
+        if (options === undefined) {
+            this.captureListeners.get(eventName)?.delete(handler);
+            this.bubbleListeners.get(eventName)?.delete(handler);
+            this.listeners.get(eventName)?.delete(handler);
+            return;
+        }
+        const isCapture =
+            options === true || Boolean(options && typeof options === "object" && options.capture);
+        const phaseMap = isCapture ? this.captureListeners : this.bubbleListeners;
+        phaseMap.get(eventName)?.delete(handler);
+        const stillInCapture = this.captureListeners.get(eventName)?.has(handler) ?? false;
+        const stillInBubble = this.bubbleListeners.get(eventName)?.has(handler) ?? false;
+        if (!stillInCapture && !stillInBubble) {
+            this.listeners.get(eventName)?.delete(handler);
         }
     }
 
@@ -269,27 +292,55 @@ export class MockElement extends MockNode {
                 this.defaultPrevented = true;
             },
             shiftKey: false,
+            stopImmediatePropagation() {
+                this._immediateStopped = true;
+                this._stopped = true;
+            },
             stopPropagation() {
                 this._stopped = true;
             },
             target: this,
             ...event,
         };
-        let current = this;
-        while (current) {
-            if (current.listeners) {
-                const bucket = current.listeners.get(eventObject.type);
-                if (bucket) {
-                    eventObject.currentTarget = current;
-                    for (const handler of [...bucket]) {
-                        handler(eventObject);
+        const path = [];
+        let cursor = this;
+        while (cursor) {
+            path.push(cursor);
+            cursor = cursor.parentNode;
+        }
+        // Capture phase: outermost ancestor down to target.
+        for (let index = path.length - 1; index >= 0; index -= 1) {
+            const current = path[index];
+            const captureBucket = current.captureListeners?.get(eventObject.type);
+            if (captureBucket && captureBucket.size > 0) {
+                eventObject.currentTarget = current;
+                for (const handler of [...captureBucket]) {
+                    handler(eventObject);
+                    if (eventObject._immediateStopped) {
+                        break;
+                    }
+                }
+            }
+            if (eventObject._stopped) {
+                return !eventObject.defaultPrevented;
+            }
+        }
+        // Bubble phase: target up to outermost ancestor.
+        for (let index = 0; index < path.length; index += 1) {
+            const current = path[index];
+            const bubbleBucket = current.bubbleListeners?.get(eventObject.type);
+            if (bubbleBucket && bubbleBucket.size > 0) {
+                eventObject.currentTarget = current;
+                for (const handler of [...bubbleBucket]) {
+                    handler(eventObject);
+                    if (eventObject._immediateStopped) {
+                        break;
                     }
                 }
             }
             if (eventObject._stopped) {
                 break;
             }
-            current = current.parentNode;
         }
         return !eventObject.defaultPrevented;
     }
@@ -438,8 +489,8 @@ export class MockDocument {
         this.body.addEventListener(eventName, handler, options);
     }
 
-    removeEventListener(eventName, handler) {
-        this.body.removeEventListener(eventName, handler);
+    removeEventListener(eventName, handler, options) {
+        this.body.removeEventListener(eventName, handler, options);
     }
 
     dispatchEvent(event) {

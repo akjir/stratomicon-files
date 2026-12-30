@@ -185,8 +185,11 @@ export function createManagedInspectorThumbnailBinding(options) {
             imgElement.remove();
             activeInspectorBindings.delete(binding);
         },
-        restoreIfTrimmed() {
+        restoreIfTrimmed(restoreOptions = {}) {
             if (disposed || !trimmed || isServiceDead()) {
+                return;
+            }
+            if (restoreOptions?.requireVisible && !isThumbnailHostVisibleForRestore(stageElement)) {
                 return;
             }
             trimmed = false;
@@ -480,9 +483,17 @@ export function createManagedPaneThumbnailScope(options) {
                 }
             }
         },
-        restoreIfTrimmed() {
+        restoreIfTrimmed(restoreOptions = {}) {
             if (disposed || !trimmed || isServiceDead()) {
                 return;
+            }
+            if (restoreOptions?.requireVisible) {
+                const hostVisible = scrollContainer
+                    ? isThumbnailHostVisibleForRestore(scrollContainer)
+                    : slots.some((slot) => isThumbnailHostVisibleForRestore(slot.observeTarget));
+                if (!hostVisible) {
+                    return;
+                }
             }
             trimmed = false;
             if (observed) {
@@ -553,6 +564,35 @@ function clearThumbnailStateAttrs(element) {
     element.removeAttribute("data-sf-thumb-error-code");
 }
 
+/**
+ * Returns true when `element` is connected and not inside a `[hidden]`, `[inert]`,
+ * `aria-hidden="true"`, or `.is-hidden-tile` ancestor subtree.
+ * @param {Element | null | undefined} element Target thumbnail host element.
+ * @returns {boolean}
+ */
+function isThumbnailHostVisibleForRestore(element) {
+    if (!element || element.isConnected === false) {
+        return false;
+    }
+    let current = /** @type {any} */ (element);
+    while (current !== null && current !== undefined) {
+        const hasAttr = typeof current.getAttribute === "function";
+        if (
+            current.hidden ||
+            current.inert ||
+            (hasAttr &&
+                (current.getAttribute("hidden") !== null ||
+                    current.getAttribute("inert") !== null ||
+                    current.getAttribute("aria-hidden") === "true")) ||
+            current.classList?.contains?.("is-hidden-tile")
+        ) {
+            return false;
+        }
+        current = current.parentNode ?? null;
+    }
+    return true;
+}
+
 /** @typedef {import("../adapters/fs_adapter.js").ExplorerEntry} ExplorerEntry */
 
 /**
@@ -604,10 +644,16 @@ function clearThumbnailStateAttrs(element) {
 
 /**
  * @typedef {{
+ *   requireVisible?: boolean,
+ * }} ThumbnailRestoreOptions
+ */
+
+/**
+ * @typedef {{
  *   dispose: () => void,
  *   observeAll: () => void,
  *   registerSlot: (slotSpec: PaneThumbnailSlotSpec) => void,
- *   restoreIfTrimmed: () => void,
+ *   restoreIfTrimmed: (options?: ThumbnailRestoreOptions) => void,
  *   trimMemory: () => void,
  *   unregisterSlot: (observeTarget: Element | null | undefined) => void,
  * }} PaneThumbnailScope
@@ -616,7 +662,7 @@ function clearThumbnailStateAttrs(element) {
 /**
  * @typedef {{
  *   dispose: () => void,
- *   restoreIfTrimmed: () => void,
+ *   restoreIfTrimmed: (options?: ThumbnailRestoreOptions) => void,
  *   retry: () => void,
  *   trimMemory: () => void,
  * }} InspectorThumbnailBinding

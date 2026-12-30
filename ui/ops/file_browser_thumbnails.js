@@ -122,15 +122,15 @@ export function createExplorerThumbnailService(options) {
         clearCache();
     };
 
-    const restoreTrimmed = () => {
+    const restoreTrimmed = (restoreOptions = {}) => {
         if (isDead()) {
             return;
         }
         for (const scope of [...runtime.activePaneScopes]) {
-            scope.restoreIfTrimmed();
+            scope.restoreIfTrimmed(restoreOptions);
         }
         for (const binding of [...runtime.activeInspectorBindings]) {
-            binding.restoreIfTrimmed();
+            binding.restoreIfTrimmed(restoreOptions);
         }
     };
 
@@ -766,7 +766,7 @@ function storeCacheRecord(runtime, cacheKey, record) {
  *   hasThumbnails: boolean,
  *   inspectEntryPreview: (entry: ExplorerEntry, mode: "system" | "vault", options?: { force?: boolean, signal?: AbortSignal | null }) => Promise<FilePreview | null>,
  *   requestThumbnail: (request: ThumbnailRequestParams) => Promise<ThumbnailClientResult>,
- *   restoreTrimmed: () => void,
+ *   restoreTrimmed: (options?: import("../views/file_browser_thumbnail_bindings.js").ThumbnailRestoreOptions) => void,
  *   trimMemory: () => void,
  * }} ExplorerThumbnailService
  */
