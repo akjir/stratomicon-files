@@ -1,11 +1,11 @@
 # Mode 4: `all [push]` (Autonomous Sequential Batch Merge)
 
-Load when `/wt-merge all` or `/wt-merge all push` is invoked. Merges strictly `WT: MERGE: <Title>` ready `wt/*` worktrees one after another without follow-up questions while excluding `WTC: MERGE:` campaigns, active `WT:`/`WTC:` tasks, `WT(C): MERGE: RUN:` merges, empty-base prefixes, running conversations, and unbound/dirty worktrees, isolating OOM blast radius, and keeping every conversation title accurate.
+Load when `/wt-merge all` or `/wt-merge all push` is invoked. Modeled on `.agents/skills/autonomous-campaign/SKILL.md` and `.agents/skills/wt-campaign/SKILL.md`: merges strictly `WT: MERGE: <Title>` ready `wt/*` worktrees one after another without follow-up questions while excluding `WTC: MERGE:` campaigns, active `WT:`/`WTC:` tasks, `WT(C): MERGE: RUN:` merges, empty-base prefixes, running conversations, and unbound/dirty worktrees, isolating OOM blast radius, and keeping every conversation title accurate.
 
 ## Autonomous Guardrails
 - Never call `ask_question` or pause for approval mid-batch. Decide unambiguous mechanical conflicts and repairs autonomously within `AGENTS.md`; on any fundamental architectural, contract, security, dependency, or UX ambiguity, roll back `main`, leave that worktree intact, restore its originating conversation to `WT: MERGE:`, record the blocker, and continue to the next queued worktree.
 - Execute strictly sequentially (`1` worktree at a time; never run overlapping merges).
-- Wrap verification runs (`./scripts/verify.sh --changed --since main`, `./scripts/verify.sh --changed --mode merge`, `./scripts/verify.sh --push`) in `systemd-run --user --scope -p MemoryMax=4G --` on Linux hosts where `systemd-run --user --scope` is available, always with OS `timeout` and `NotificationTimeoutSeconds`.
+- Wrap heavy verification runs (`./scripts/verify.sh --changed --since main`, `./scripts/verify.sh --changed --mode merge`, `./scripts/verify.sh --push`) in `systemd-run --user --scope -p MemoryMax=4G --` on Linux hosts where `systemd-run --user --scope` is available, always with OS `timeout` and `NotificationTimeoutSeconds`.
 
 ## Procedure
 
@@ -27,7 +27,7 @@ Load when `/wt-merge all` or `/wt-merge all push` is invoked. Merges strictly `W
    3. **Squash-Merge, Rebase, Bump, Verify, and Commit (Mode 3 Steps 2 to 5 in [SKILL.md](../SKILL.md), Local Gate):**
       - Run `scripts/wt.sh merge-squash <slug>`. On conflict, execute Mode 3 Step 2 automatic rebase, conflict resolution, bidirectional post-rebase semantic drift check (`main...HEAD`), and OOM-isolated `<worktree>` verification (`./scripts/verify.sh --changed --since main`, max `2` bounded passes).
       - If the squashed diff is empty or `wt/<slug>` has `0` commits ahead after rebase: do not auto-discard; ensure `main` is clean, run `scripts/wt.sh title ready --slug <slug> --origin-only`, record `<slug>` as blocked (`already on main; run /wt-merge discard <slug>`), and continue to the next item.
-      - Preview `python3 -B scripts/bump-versions.py --staged`, verify behavioral changes, then run `--apply` in a separate turn before verification.
+      - Preview `python3 -B scripts/bump-versions.py --staged`, verify behavioral production changes (`plugin.nom`, `rulesets/`, `ui/`, `assets/`), then run `--apply` when warranted in a separate turn before verification (leaving `rulesets/config.nom` schema `0.1.0` untouched unless the schema changed).
       - Run OOM-isolated local merge verification on `main`:
         ```bash
         systemd-run --user --scope -p MemoryMax=4G -- timeout 180 ./scripts/verify.sh --changed --mode merge
