@@ -44,7 +44,7 @@ export function buildErrorBatchOutcome(sourcePath, error, destinationPath = null
  * @param {Array<SystemFsBatchOutcome>} skipped Skipped bucket.
  * @param {Array<SystemFsBatchOutcome>} failed Failed bucket.
  */
-export function classifyBatchOutcome(outcome, succeeded, skipped, failed) {
+function classifyBatchOutcome(outcome, succeeded, skipped, failed) {
     if (outcome.status === "ok") {
         succeeded.push(outcome);
     } else if (outcome.status === "skipped") {

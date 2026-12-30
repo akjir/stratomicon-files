@@ -25,10 +25,11 @@ Load when editing `scripts/*.{py,sh,mjs}`, `tests/scripts/*.py`, `.github/workfl
   - Guard post-`wait` log reads with `[[ -f "$log" ]]`, respect `QUIET_MODE != "true"` (`--verbose`), strip trailing `\r` (`${var%$'\r'}`) from hook stdin and pipe records, and launch POSIX Python `unittest` shards with `start_new_session=True` plus `os.killpg` cleanup.
 
 ## 3. Workspace, CI Parity, and Parallel Multi-Agent Waves
-- **Workspace and CI parity (`scripts/check-rules.py`):**
+- **Workspace and CI parity (`scripts/check-rules.py`) and `strat-plugin check`:**
+  - `scripts/verify.sh` automatically runs `strat-plugin check .` (manifest, CSS/JS lint, and test DOM-assertion hygiene) whenever `strat-plugin` is resolved via `STRAT_PLUGIN_BIN`, `PATH`, or sibling `../stratomicon` build directories (`STRAT_PLUGIN_BIN=none` skips it; invalid explicit `STRAT_PLUGIN_BIN` fails closed).
   - Every top-level `scripts/*.{sh,py}` file not listed in `HELPER_SCRIPTS` (`scripts/wt-title.py`, `scripts/impact-scope.py`) MUST be referenced by a task in `stratomicon-files.code-workspace` (consistent across Linux and Windows without relying on `os.X_OK`).
   - Keep workspace task path tokens as literal repository files (avoid glob tokens like `-p test_*.py`).
   - Keep `.github/workflows/ci.yml` pinned (`typescript@X.Y.Z`, Node 24 v7+ actions, explicit `timeout-minutes`, `./scripts/verify.sh --full`) and keep `scripts/impact-scope.py` reaching every `tests/*.test.mjs` file automatically.
 - **Parallel multi-agent wave barriers (`P-SUBAGENT-ISOLATION`, `P-ANTI-HANG`):**
   - Assign strictly disjoint `Write Set`s per concurrent write subagent, set a `schedule` watchdog timer while waiting, and terminate completed or wedged subagents.
-  - Have disjoint JS/UI write subagents report any cross-boundary string, CSS token, `types/stratomicon-plugin.d.ts`, or manifest/mirror updates outside their write set in their completion message so the parent reconciles them before running `tsc`, `node --test`, and the single full wave-barrier verification gate.
+  - Have disjoint JS/UI write subagents report any cross-boundary string, CSS token, `types/stratomicon-plugin-sdk.d.ts`, `types/stratomicon-files-local.d.ts`, or manifest/mirror updates outside their write set in their completion message so the parent reconciles them before running `tsc`, `node --test`, and the single full wave-barrier verification gate.

@@ -33,7 +33,11 @@ import {
     renderGridView,
     renderListView,
 } from "../ui/views/file_browser_pane_content.js";
-import { createMockPluginContext, MockDocument } from "./helpers/mock_dom.mjs";
+import {
+    createMockPluginContext,
+    createMockThumbnailsApi,
+    MockDocument,
+} from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -119,6 +123,22 @@ test("dynamic import splitting isolates entrypoint, Settings iframe, and deferre
     assert.equal(browserClosure.has("ui/ops/file_browser_batch_rename.js"), false);
     assert.equal(browserClosure.has("ui/ops/file_browser_batch_rename_plan.js"), false);
     assert.equal(browserClosure.has("ui/views/file_browser_batch_rename_modal.js"), false);
+
+    // STRAT-PLUGIN 0.5.0 per-slot entrypoints isolate settings and window iframes statically.
+    const settingsEntryClosure = collectStaticImportClosure("ui/entries/files_settings_entry.js");
+    assert.equal(
+        settingsEntryClosure.size <= 11,
+        true,
+        `expected <= 11 static files_settings_entry files, got ${settingsEntryClosure.size}`
+    );
+    assert.equal(settingsEntryClosure.has("ui/shell/file_browser_window_runtime.js"), false);
+    assert.equal(settingsEntryClosure.has("ui/shell/file_browser_controller.js"), false);
+
+    const windowEntryClosure = collectStaticImportClosure("ui/entries/files_window_entry.js");
+    assert.equal(windowEntryClosure.has("ui/shell/file_browser_window_runtime.js"), true);
+    assert.equal(windowEntryClosure.has("ui/shell/file_browser_settings_surface.js"), false);
+    assert.equal(windowEntryClosure.has("ui/views/file_browser_settings_view.js"), false);
+    assert.equal(windowEntryClosure.has("ui/views/file_browser_context_menu.js"), false);
 });
 
 test("activate awaits synchronous IframeSandbox-style slot mounts and cleans up cleanly on dispose", async () => {
@@ -179,11 +199,11 @@ test("renderListView reuses virtualizer, root DOM, and IntersectionObserver acro
     const thumbnailService = createExplorerThumbnailService({
         context: {
             globalObject,
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request() {
                     return { animated: false, mimeType: "image/png", release() {}, status: "ready", url: "blob:test" };
                 },
-            },
+            }),
         },
         globalObject,
         lifecycleSignal: abortController.signal,
@@ -247,8 +267,9 @@ test("renderListView reuses virtualizer, root DOM, and IntersectionObserver acro
         "descending",
         "sticky list header must update sort indicator in place"
     );
+    const refreshedBetaRow = host.querySelector('[data-sf-entry-path="/home/stefan/photos/beta-0000.png"]');
     assert.equal(
-        Boolean(host.querySelector('[data-sf-entry-path="/home/stefan/photos/beta-0000.png"]')),
+        refreshedBetaRow !== null,
         true,
         "reused virtualizer must render refreshed row dataset"
     );
@@ -280,13 +301,14 @@ test("centralized event helper, lightweight capability probe, and state mutators
             return Promise.reject(new Error("bridge closed"));
         },
     };
+    assert.deepEqual(Object.keys(PLUGIN_EVENT_TOPICS), ["FS_MUTATED"]);
     assert.equal(buildPluginEventTopic("", PLUGIN_EVENT_TOPICS.FS_MUTATED), `${PLUGIN_ID}:fs-mutated`);
     assert.doesNotThrow(() =>
-        emitPluginEvent(rejectingShell, PLUGIN_ID, PLUGIN_EVENT_TOPICS.CONFIG_UPDATED, { key: "sort_by" })
+        emitPluginEvent(rejectingShell, PLUGIN_ID, PLUGIN_EVENT_TOPICS.FS_MUTATED, { sourceWindowId: "win-1" })
     );
     await Promise.resolve();
     assert.equal(emitted.length, 1);
-    assert.equal(emitted[0].topic, `${PLUGIN_ID}:config-updated`);
+    assert.equal(emitted[0].topic, `${PLUGIN_ID}:fs-mutated`);
 
     const vaultCaps = await probeExplorerCapabilities({
         files: { copyFolder: async () => {}, copyVaultFile: async () => {} },
@@ -599,11 +621,11 @@ test("tryReuseVirtualizedView does not reuse stale globalObject observers across
     const abortController = new AbortController();
     const thumbnailService = createExplorerThumbnailService({
         context: {
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request() {
                     return { animated: false, mimeType: "image/png", release() {}, status: "ready", url: "blob:test" };
                 },
-            },
+            }),
         },
         lifecycleSignal: abortController.signal,
     });

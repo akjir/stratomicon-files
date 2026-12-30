@@ -38,7 +38,7 @@ const LIST_HEADER_COLUMNS = Object.freeze([
  * @param {string} text Raw text content.
  * @param {string} rawQuery Raw search query string.
  */
-export function appendHighlightedText(documentObject, uiDom, targetElement, text, rawQuery) {
+function appendHighlightedText(documentObject, uiDom, targetElement, text, rawQuery) {
     const segments = hasActiveSearchQuery(rawQuery) ? splitHighlightSegments(text, rawQuery) : [];
     if (segments.length === 0) {
         targetElement.textContent = text;
@@ -65,7 +65,7 @@ export function appendHighlightedText(documentObject, uiDom, targetElement, text
  * @param {PaneThumbnailScope | null} thumbnailScope Active pane thumbnail scope.
  * @returns {Element | null}
  */
-export function bindGridTileThumbnail(documentObject, thumb, placeholder, entry, model, thumbnailScope) {
+function bindGridTileThumbnail(documentObject, thumb, placeholder, entry, model, thumbnailScope) {
     if (!thumbnailScope || !isThumbnailEligibleEntry(entry)) {
         return null;
     }
@@ -151,7 +151,7 @@ export function buildEmptyNote(documentObject, ui, model) {
  * @param {string} [className] Wrapper CSS class name.
  * @returns {HTMLElement | null}
  */
-export function buildEntryFlags(documentObject, uiDom, entry, className = "sf-entry-flags") {
+function buildEntryFlags(documentObject, uiDom, entry, className = "sf-entry-flags") {
     /** @type {Array<readonly [string, string, string, string]>} */
     const badges = [];
     if (entry.isSymlink === true) {
@@ -330,7 +330,7 @@ export function buildListRow(documentObject, uiDom, row, model, nowMs, thumbnail
  * @param {PaneRenderModel} model Pane state snapshot.
  * @returns {HTMLElement}
  */
-export function buildNameWrap(documentObject, uiDom, entry, nameClassName, nameTitle, model) {
+function buildNameWrap(documentObject, uiDom, entry, nameClassName, nameTitle, model) {
     const wrap = uiDom.createElement(documentObject, "div", { className: "sf-row-name-wrap" });
     const nameElement = uiDom.createElement(documentObject, "span", { className: nameClassName, title: nameTitle });
     appendHighlightedText(documentObject, uiDom, nameElement, entry.name, model.searchQuery);
@@ -361,7 +361,7 @@ export function buildNameWrap(documentObject, uiDom, entry, nameClassName, nameT
  * @param {PaneThumbnailScope | null} thumbnailScope Active pane thumbnail scope.
  * @returns {Element}
  */
-export function buildRowLeadingVisual(documentObject, uiDom, entry, model, thumbnailScope) {
+function buildRowLeadingVisual(documentObject, uiDom, entry, model, thumbnailScope) {
     const icon = createEntryRowIcon(documentObject, uiDom, entry, "sf-row-icon");
     if (!thumbnailScope || !isThumbnailEligibleEntry(entry)) {
         return icon;

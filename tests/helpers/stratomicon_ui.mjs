@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Resolves and imports Stratomicon's built-in `stratomicon-ui` package (`context.ui`)
- * for Node tests from `STRATOMICON_UI_PATH`, a sibling `../stratomicon` checkout,
+ * Resolves and imports Stratomicon's built-in `stratomicon-ui` package (`context.ui`) and
+ * official Plugin Dev SDK test host (`createPluginTestHost`, `loadPluginDescriptorFromDir`)
+ * from `STRATOMICON_SDK_DIR`, `STRATOMICON_UI_PATH`, a sibling `../stratomicon` checkout,
  * or a linked worktree's primary checkout sibling.
  */
 
@@ -12,23 +13,13 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const STRATOMICON_SDK_TEST_HOST_SEGMENTS = ["stratomicon", "sdk", "plugin-test-host", "index.mjs"];
 const STRATOMICON_UI_RELATIVE_SEGMENTS = ["stratomicon", "frontend", "stratomicon-ui", "index.js"];
 
-/**
- * Checks whether a filesystem path exists and refers to a regular file.
- * @param {string} targetPath
- * @returns {boolean}
- */
 function isRegularFile(targetPath) {
     return fs.existsSync(targetPath) && fs.statSync(targetPath).isFile();
 }
 
-/**
- * Resolves the primary repository root when `repoRoot` is a linked Git worktree.
- * Returns `null` for standard checkouts or unreadable `.git` pointers.
- * @param {string} repoRoot
- * @returns {string | null}
- */
 function resolvePrimaryRootFromLinkedWorktree(repoRoot) {
     const dotGitPath = path.join(repoRoot, ".git");
     if (!isRegularFile(dotGitPath)) {
@@ -50,6 +41,52 @@ function resolvePrimaryRootFromLinkedWorktree(repoRoot) {
     }
     const commonGitDir = path.resolve(gitDir, commonDirRaw);
     return path.dirname(commonGitDir);
+}
+
+/**
+ * Resolves the filesystem path to Stratomicon's official Plugin Dev SDK test host module
+ * (`sdk/plugin-test-host/index.mjs` or extracted `<sdkDir>/test-host/index.mjs`), or `null`
+ * when unavailable.
+ * @param {{ env?: Record<string, string | undefined>, repoRoot?: string }} [options]
+ * @returns {string | null}
+ */
+export function resolveStratomiconSdkTestHostPath(options = {}) {
+    const env = options.env ?? process.env;
+    const repoRoot = options.repoRoot ?? REPOSITORY_ROOT;
+    const sdkOverride = env.STRATOMICON_SDK_DIR?.trim() ?? "";
+    const candidates = [];
+
+    if (sdkOverride.length > 0) {
+        const resolvedSdk = path.resolve(sdkOverride);
+        candidates.push(
+            path.join(resolvedSdk, "test-host", "index.mjs"),
+            path.join(resolvedSdk, "plugin-test-host", "index.mjs")
+        );
+    }
+
+    const uiOverride = env.STRATOMICON_UI_PATH?.trim() ?? "";
+    if (uiOverride.length > 0) {
+        const resolvedUi = path.resolve(uiOverride);
+        const uiDir =
+            fs.existsSync(resolvedUi) && fs.statSync(resolvedUi).isDirectory()
+                ? resolvedUi
+                : path.dirname(resolvedUi);
+        candidates.push(path.resolve(uiDir, "..", "..", "sdk", "plugin-test-host", "index.mjs"));
+    }
+
+    candidates.push(path.resolve(repoRoot, "..", ...STRATOMICON_SDK_TEST_HOST_SEGMENTS));
+    const primaryRoot = resolvePrimaryRootFromLinkedWorktree(repoRoot);
+    if (primaryRoot) {
+        candidates.push(path.resolve(primaryRoot, "..", ...STRATOMICON_SDK_TEST_HOST_SEGMENTS));
+    }
+    candidates.push(path.resolve(repoRoot, "..", "..", ...STRATOMICON_SDK_TEST_HOST_SEGMENTS));
+
+    for (const candidatePath of candidates) {
+        if (isRegularFile(candidatePath)) {
+            return candidatePath;
+        }
+    }
+    return null;
 }
 
 /**
@@ -77,7 +114,17 @@ export function resolveStratomiconUiEntryPath(options = {}) {
         return candidatePath;
     }
 
-    const candidates = [path.resolve(repoRoot, "..", ...STRATOMICON_UI_RELATIVE_SEGMENTS)];
+    const candidates = [];
+    const sdkOverride = env.STRATOMICON_SDK_DIR?.trim() ?? "";
+    if (sdkOverride.length > 0) {
+        const resolvedSdk = path.resolve(sdkOverride);
+        candidates.push(
+            path.join(resolvedSdk, "stratomicon-ui", "index.js"),
+            path.resolve(resolvedSdk, "..", "frontend", "stratomicon-ui", "index.js")
+        );
+    }
+
+    candidates.push(path.resolve(repoRoot, "..", ...STRATOMICON_UI_RELATIVE_SEGMENTS));
     const primaryRoot = resolvePrimaryRootFromLinkedWorktree(repoRoot);
     if (primaryRoot) {
         candidates.push(path.resolve(primaryRoot, "..", ...STRATOMICON_UI_RELATIVE_SEGMENTS));
@@ -96,6 +143,18 @@ export function resolveStratomiconUiEntryPath(options = {}) {
     );
 }
 
+/**
+ * Dynamically imports Stratomicon's official Plugin Dev SDK test host when present, or returns `null`.
+ * @returns {Promise<Record<string, any> | null>}
+ */
+export async function loadStratomiconPluginTestHost() {
+    if (!STRATOMICON_SDK_TEST_HOST_PATH) {
+        return null;
+    }
+    return import(pathToFileURL(STRATOMICON_SDK_TEST_HOST_PATH).href);
+}
+
+export const STRATOMICON_SDK_TEST_HOST_PATH = resolveStratomiconSdkTestHostPath();
 export const STRATOMICON_UI_ENTRY_PATH = resolveStratomiconUiEntryPath();
 
 const loadedModule = await import(pathToFileURL(STRATOMICON_UI_ENTRY_PATH).href);

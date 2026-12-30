@@ -64,6 +64,7 @@ jobs:
         working-directory: stratomicon-files
         shell: bash
         env:
+          STRATOMICON_SDK_DIR: ${{ github.workspace }}/stratomicon/sdk
           STRATOMICON_UI_PATH: ${{ github.workspace }}/stratomicon/frontend/stratomicon-ui/index.js
           STRATOMICON_NODE_TEST_CONCURRENCY: ${{ runner.os == 'Windows' && '2' || '' }}
         run: ./scripts/verify.sh --full

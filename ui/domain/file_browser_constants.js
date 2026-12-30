@@ -27,13 +27,7 @@ export const OPTION_SORT_BY = "sort_by";
 export const OPTION_SORT_DIRECTION = "sort_direction";
 export const OPTION_VIEW_MODE = "view_mode";
 export const PLUGIN_EVENT_TOPICS = Object.freeze({
-    CLIPBOARD_CUT: "clipboard-cut",
-    CONFIG_UPDATED: "config-updated",
     FS_MUTATED: "fs-mutated",
-    RUN_COMMAND: "run-command",
-    WINDOW_CLOSED: "window-closed",
-    WINDOW_STATE: "window-state",
-    WINDOW_STATE_REQUEST: "window-state-request",
 });
 export const PLUGIN_ID = "stratomicon-files";
 export const RIGHT_DRAWER_VIEW_ID = "files-inspector";
@@ -109,44 +103,22 @@ export function emitPluginEvent(shell, pluginId, topicSuffix, payload) {
 }
 
 /**
- * Returns true when Stratomicon provides `context.state` session persistence APIs.
+ * Returns true when Stratomicon provides `context.state` session status/persistence APIs.
  * @param {Partial<ShellPluginContext> | null | undefined} context Plugin activation context.
  * @returns {boolean}
  */
 export function hasHostWorkspaceStateApi(context) {
     const hostState = context?.state;
-    return Boolean(
-        typeof hostState?.registerProvider === "function" &&
-            typeof hostState?.markDirty === "function" &&
-            typeof hostState?.isEnabled === "function"
-    );
+    return Boolean(typeof hostState?.isEnabled === "function");
 }
 
 /**
- * Returns true when a `core:config:changed` envelope could affect `pluginId` (matching plugin
- * scope, empty key list indicating raw `config.nom` save, or unscoped legacy payload).
- * @param {unknown} rawEnvelope Core event envelope or payload.
- * @param {string} pluginId Plugin identifier.
+ * Returns true when `windowShell` exposes Stratomicon `0.5.0` per-window state persistence.
+ * @param {Partial<WindowShellApi> | null | undefined} windowShell Mounted window mini-shell API.
  * @returns {boolean}
  */
-export function isRelevantConfigChange(rawEnvelope, pluginId) {
-    if (!rawEnvelope || typeof rawEnvelope !== "object") {
-        return true;
-    }
-    const envelopeRecord = /** @type {Record<string, any>} */ (rawEnvelope);
-    const event =
-        envelopeRecord.event && typeof envelopeRecord.event === "object"
-            ? envelopeRecord.event
-            : envelopeRecord;
-    const keys = Array.isArray(event.keys) ? event.keys : null;
-    if (!keys || keys.length === 0) {
-        return true;
-    }
-    const scope = event.scope;
-    if (!scope || typeof scope !== "object") {
-        return true;
-    }
-    return scope.kind === "plugin" && scope.name === pluginId;
+export function hasWindowStateProvider(windowShell) {
+    return typeof windowShell?.registerStateProvider === "function";
 }
 
 /**
@@ -157,6 +129,47 @@ export function isRelevantConfigChange(rawEnvelope, pluginId) {
  */
 export function readOwnValue(record, key) {
     return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/**
+ * Validates that Stratomicon injected the complete frozen 7-namespace `context.ui` (`stratomicon-ui`).
+ * @param {unknown} rawUi Candidate `context.ui` value.
+ * @returns {Readonly<StratomiconUiApi>}
+ */
+export function requireStratomiconUi(rawUi) {
+    if (!rawUi || typeof rawUi !== "object") {
+        throw new Error("Files requires host-provided context.ui (stratomicon-ui).");
+    }
+    const candidate = /** @type {Record<string, any>} */ (rawUi);
+    if (
+        typeof candidate.version !== "string" ||
+        candidate.version.length === 0 ||
+        typeof candidate.components?.createButton !== "function" ||
+        typeof candidate.components?.createCard !== "function" ||
+        typeof candidate.components?.createEmptyState !== "function" ||
+        typeof candidate.components?.createIconButton !== "function" ||
+        typeof candidate.components?.createProgressBar !== "function" ||
+        typeof candidate.components?.createSelect !== "function" ||
+        typeof candidate.components?.createSurface !== "function" ||
+        typeof candidate.components?.createToggle !== "function" ||
+        typeof candidate.dom?.createDisposableScope !== "function" ||
+        typeof candidate.dom?.createElement !== "function" ||
+        typeof candidate.dom?.createSvgIcon !== "function" ||
+        typeof candidate.dom?.observeTileVisibility !== "function" ||
+        typeof candidate.overlays?.createOverlayService !== "function" ||
+        typeof candidate.pointerDrag?.createPointerDragController !== "function" ||
+        typeof candidate.selection?.createSelectionState !== "function" ||
+        typeof candidate.selection?.getSelectedIds !== "function" ||
+        typeof candidate.shortcuts?.createShortcutManager !== "function" ||
+        typeof candidate.theme?.createStyleScope !== "function" ||
+        !candidate.theme?.UI_TOKENS ||
+        !candidate.theme?.UI_Z_INDEX
+    ) {
+        throw new Error(
+            "Files received an incomplete context.ui (stratomicon-ui) host namespace."
+        );
+    }
+    return /** @type {Readonly<StratomiconUiApi>} */ (rawUi);
 }
 
 /**

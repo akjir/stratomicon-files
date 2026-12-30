@@ -353,7 +353,7 @@ function createSystemHarness(options = {}) {
 }
 
 test("activate rolls back registrations on throw and window mount cleans up listeners if initialize rejects", async () => {
-    // 1. Mid-registration throw in registerSettingsSection disposes earlier registerWindowType registration.
+    // 1. Mid-registration throw in registerSettingsSection disposes earlier mountWindowSlot registration.
     const failingActivate = createSystemHarness();
     failingActivate.harness.context.shell.registerSettingsSection = () => {
         throw new Error("Simulated settings registration failure");
@@ -538,8 +538,8 @@ test("legacy start_split config stays ignored and background core events defer w
     const handle = await activate(sys.harness.context);
     sys.harness.mountWindow();
     await flushMicrotasks();
-    assert.equal(sys.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]'), null);
-    assert.equal(sys.harness.getWindowContainer().querySelector(".sf-tabbar"), null);
+    assert.equal(sys.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]') === null, true);
+    assert.equal(sys.harness.getWindowContainer().querySelector(".sf-tabbar") === null, true);
 
     // Hide document (workspace switch / background) -> core events defer without RPCs.
     sys.harness.context.documentObject.visibilityState = "hidden";
@@ -559,7 +559,7 @@ test("legacy start_split config stays ignored and background core events defer w
     sys.harness.context.documentObject.visibilityState = "visible";
     sys.harness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
     await flushMicrotasks();
-    assert.equal(sys.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]'), null);
+    assert.equal(sys.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]') === null, true);
     assert.ok(
         sys.listDirCalls.length > listCallsWhileHiddenBefore,
         "deferred dirty state must refresh when window returns to visible"
@@ -683,9 +683,12 @@ test("shortcut guards protect focused buttons, selects, and Trash pinning; addre
     addressInput.value = "/invalid/partial";
     addressInput.dispatchEvent({ type: "blur" });
     assert.equal(addressInput.hidden, true, "blur must hide address input");
+    const rowNodeAfterBlur = getPane(sys.harness, "left").querySelector(
+        '[data-sf-entry-path="/home/stefan/alpha.txt"]'
+    );
     assert.equal(
-        getPane(sys.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]'),
-        rowNodeBeforeBlur,
+        rowNodeAfterBlur === rowNodeBeforeBlur,
+        true,
         "address blur must not detach file row DOM nodes before click fires"
     );
     assert.equal(
@@ -810,9 +813,10 @@ test("async entry context menu race, place rename basename/pinned sync, unbound 
 
     sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "3", type: "keydown" });
     await flushMicrotasks();
+    const columnsViewAfterCtrl3 = getPane(sys.harness, "left").querySelector(".sf-columns-view");
     assert.equal(
-        getPane(sys.harness, "left").querySelector(".sf-columns-view"),
-        null,
+        columnsViewAfterCtrl3 === null,
+        true,
         "Ctrl+3 must remain unbound and never mount a Columns view"
     );
     assert.ok(
@@ -942,8 +946,8 @@ test("out-of-order drawer remount cleanup, toolbar New window, and folder Open i
     assert.ok(secondLeftHost.textContent.includes("Home"), "stale unmount callback must not clobber active drawer mount");
 
     // 2. Single-view window omits tabbar and split gutter; toolbar New window spawns an independent sibling window.
-    assert.equal(sys.harness.getWindowContainer(win1).querySelector(".sf-tabbar"), null);
-    assert.equal(sys.harness.getWindowContainer(win1).querySelector('[data-sf-split-gutter="true"]'), null);
+    assert.equal(sys.harness.getWindowContainer(win1).querySelector(".sf-tabbar") === null, true);
+    assert.equal(sys.harness.getWindowContainer(win1).querySelector('[data-sf-split-gutter="true"]') === null, true);
     const newWinBtn = getPane(sys.harness, win1).querySelector('[data-sf-new-window="main"]');
     assert.ok(newWinBtn);
     newWinBtn.click();
@@ -1035,7 +1039,7 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     assert.equal(hiddenToggle.getAttribute("aria-checked"), "false");
     hiddenToggle.click();
     assert.equal(hiddenToggle.getAttribute("aria-checked"), "true");
-    assert.equal(settingsHost.querySelector("[data-sf-settings-split]"), null, "removed split toggle must not render");
+    assert.equal(settingsHost.querySelector("[data-sf-settings-split]") === null, true, "removed split toggle must not render");
     await flushMicrotasks();
     assert.equal(sys.harness.configStore.get("view_mode"), "grid");
     assert.equal(sys.harness.configStore.get("folders_first"), false);
@@ -1972,8 +1976,8 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
     singleRestored.harness.mountWindow();
     await flushImmediate();
     assert.equal(
-        singleRestored.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]'),
-        null,
+        singleRestored.harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]') === null,
+        true,
         "legacy start_split must never render an internal split"
     );
     assert.ok(getPane(singleRestored.harness, "left").textContent.includes("zebra.txt"));

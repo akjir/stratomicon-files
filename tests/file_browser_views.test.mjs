@@ -41,7 +41,7 @@ import {
 } from "../ui/views/file_browser_pane_content.js";
 import { buildPaneDom, renderPane } from "../ui/views/file_browser_pane_view.js";
 import { buildSettingsDom, renderSettingsState } from "../ui/views/file_browser_settings_view.js";
-import { MockDocument } from "./helpers/mock_dom.mjs";
+import { createMockThumbnailsApi, MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 const CHEVRON_DOWN_POINTS = "6 9 12 15 18 9";
@@ -133,8 +133,8 @@ function createPaneModel(overrides = {}) {
     };
 }
 function assertNoInjectedMarkup(root) {
-    assert.equal(root.querySelector("img"), null, "untrusted filename must not inject <img> element");
-    assert.equal(root.querySelector("script"), null, "untrusted filename must not inject <script> element");
+    assert.equal(root.querySelector("img") === null, true, "untrusted filename must not inject <img> element");
+    assert.equal(root.querySelector("script") === null, true, "untrusted filename must not inject <script> element");
     for (const node of root.querySelectorAll("svg")) {
         assert.equal(node.getAttribute("onload"), null, "SVG node must not carry inline onload handler");
         assert.equal(node.getAttribute("onerror"), null, "SVG node must not carry inline onerror handler");
@@ -258,8 +258,8 @@ function assertSearchHighlightAndSubpathForMode(documentObject, viewMode) {
     assert.equal(nestedSubpath.textContent, "docs/specs");
     assert.equal(nestedSubpath.title, "docs/specs");
     assert.equal(
-        rootItem.querySelector(subpathClass),
-        null,
+        rootItem.querySelector(subpathClass) === null,
+        true,
         `${viewMode} direct child search hit must omit empty subpath`
     );
 
@@ -428,7 +428,8 @@ function assertEntryStateIndicatorsForMode(documentObject, viewMode) {
         true,
         `${viewMode} directories must never render executable badge`
     );
-    assert.equal(folderItem.querySelector('[data-sf-flag="readonly"]')?.title, "Read-only");
+    const readonlyFlag = folderItem.querySelector('[data-sf-flag="readonly"]');
+    assert.equal(readonlyFlag?.title, "Read-only");
 
     assert.equal(
         plainItem.querySelector(flagsWrapperClass) === null,
@@ -494,8 +495,8 @@ function assertVirtualizationForMode(documentObject, viewMode) {
         `${viewMode} bottom spacer (${scrolledBottomSpacer}) must shrink from ${initialBottomSpacer}`
     );
     assert.equal(
-        refs.contentHost.querySelector(`[data-sf-entry-path="${rows[0].entry.path}"]`),
-        null,
+        refs.contentHost.querySelector(`[data-sf-entry-path="${rows[0].entry.path}"]`) === null,
+        true,
         `${viewMode} row 0 must unmount after scrolling deep into list`
     );
 
@@ -512,8 +513,8 @@ function assertVirtualizationForMode(documentObject, viewMode) {
     scrollContainer.scrollTop = 0;
     scrollContainer.dispatchEvent({ type: "scroll" });
     assert.equal(
-        refs.contentHost.querySelector(`[data-sf-entry-path="${rows[390].entry.path}"]`),
-        null,
+        refs.contentHost.querySelector(`[data-sf-entry-path="${rows[390].entry.path}"]`) === null,
+        true,
         `${viewMode} entry 390 must be unmounted at top before scrollPaneCursorIntoView`
     );
 
@@ -591,7 +592,7 @@ test("inspector disables primary CTA for trashed folders, trashed files, and Sys
     assert.ok(normalFolderCta);
     assert.equal(normalFolderCta.disabled, false, "non-trashed folder CTA must remain enabled");
     assert.ok(normalFolderCta.textContent.includes("Open folder"));
-    assert.equal(container.querySelector("[data-sf-opens-with]"), null);
+    assert.equal(container.querySelector("[data-sf-opens-with]") === null, true);
 
     // Trashed file disables both CTA and Opens With selector.
     const trashedFile = createEntry({
@@ -701,7 +702,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.ok(originalButton.textContent.includes("Open with Neovim"));
 
     originalSelect.focus();
-    assert.equal(documentObject.activeElement, originalSelect);
+    assert.equal(documentObject.activeElement === originalSelect, true);
 
     // Changing only selectedAppId must update select & CTA in place without rebuilding DOM or losing focus.
     renderDetailsInspector(documentObject, UI_KIT, container, {
@@ -786,7 +787,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
         selectedEntries: [fileEntry],
         showPrimaryButton: false,
     });
-    assert.equal(container.querySelector("[data-sf-inspector-open]"), null);
+    assert.equal(container.querySelector("[data-sf-inspector-open]") === null, true);
     const noCtaSelect = container.querySelector("[data-sf-opens-with]");
     assert.ok(noCtaSelect);
     renderDetailsInspector(documentObject, UI_KIT, container, {
@@ -818,7 +819,7 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
         selectedEntries: [dirEntry],
         showPrimaryButton: false,
     });
-    assert.equal(container.querySelector("[data-sf-inspector-open]"), null);
+    assert.equal(container.querySelector("[data-sf-inspector-open]") === null, true);
     assert.ok(container.querySelector(".sf-inspector-stage"));
     const foreignNode = documentObject.createElement("span");
     container.replaceChildren(foreignNode);
@@ -1012,7 +1013,7 @@ test("renderLeftSidebar normalizes active-place paths, preserves DOM on unchange
         places,
         showTrash: false,
     });
-    assert.equal(sidebarRefs.viewsList.querySelector('[data-sf-view-kind="trash"]'), null);
+    assert.equal(sidebarRefs.viewsList.querySelector('[data-sf-view-kind="trash"]') === null, true);
     assert.equal(
         sidebarRefs.viewsList.querySelector('[data-sf-view-kind="recents"]')?.classList.contains("sf-sidebar-item-active"),
         true
@@ -1189,7 +1190,7 @@ test("pane view treats whitespace-only searchQuery as inactive across list chevr
             visibleRows: [{ depth: 0, entry: folder, expanded: false }],
         })
     );
-    assert.equal(refs.contentHost.querySelector('[data-sf-expand-dir="/home/stefan/docs"]'), null);
+    assert.equal(refs.contentHost.querySelector('[data-sf-expand-dir="/home/stefan/docs"]') === null, true);
     assert.equal(refs.searchCount.textContent, "1 match");
 
     renderPane(
@@ -1303,7 +1304,7 @@ test("renderPane falls back to List view for legacy columns viewMode and resets 
         })
     );
     assert.ok(refs.contentHost.querySelector(".sf-list-view"), "legacy columns viewMode must fall back to List view");
-    assert.equal(refs.contentHost.querySelector(".sf-columns-view"), null);
+    assert.equal(refs.contentHost.querySelector(".sf-columns-view") === null, true);
     assert.equal(refs.body.classList.contains("sf-pane-body-columns"), false);
 
     refs.body.scrollTop = 88;
@@ -1509,13 +1510,13 @@ test("UI micro-helpers cache style scopes per host UI instance and resolve pane 
 
     const documentObject = new MockDocument();
     const host = documentObject.createElement("div");
-    assert.equal(getFirstElementChild(host), null);
+    assert.equal(getFirstElementChild(host) === null, true);
     const child = documentObject.createElement("span");
     host.appendChild(child);
-    assert.equal(getFirstElementChild(host), child);
-    assert.equal(resolveEventElement(child), child);
-    assert.equal(resolveEventElement({ nodeType: 3, parentNode: child }), child);
-    assert.equal(resolveEventElement(null), null);
+    assert.equal(getFirstElementChild(host) === child, true);
+    assert.equal(resolveEventElement(child) === child, true);
+    assert.equal(resolveEventElement({ nodeType: 3, parentNode: child }) === child, true);
+    assert.equal(resolveEventElement(null) === null, true);
 
     assert.equal(isPointInPositiveRect({ bottom: 20, height: 10, left: 5, right: 15, top: 10, width: 10 }, 10, 15), true);
     assert.equal(isPointInPositiveRect({ bottom: 10, height: 0, left: 5, right: 15, top: 10, width: 10 }, 10, 10), false);
@@ -1571,7 +1572,7 @@ test("renderLeftSidebar groups HOME, PINNED, DEVICES, and VIEWS with cache prese
         places: homePlaces,
     });
     assert.equal(sidebarRefs.placesList.children.length, 2);
-    assert.equal(sidebarRefs.placesList.querySelector("[data-sf-pinned-path]"), null);
+    assert.equal(sidebarRefs.placesList.querySelector("[data-sf-pinned-path]") === null, true);
     assert.equal(sidebarRefs.pinnedList.children.length, 1);
     const emptyHintNode = sidebarRefs.pinnedList.querySelector(".sf-sidebar-pin-hint");
     assert.ok(emptyHintNode, "empty PINNED section must show drop hint");
@@ -1610,7 +1611,7 @@ test("renderLeftSidebar groups HOME, PINNED, DEVICES, and VIEWS with cache prese
         places: allPlaces,
     });
     assert.equal(sidebarRefs.placesList.children.length, 2);
-    assert.equal(sidebarRefs.pinnedList.querySelector(".sf-sidebar-pin-hint"), null);
+    assert.equal(sidebarRefs.pinnedList.querySelector(".sf-sidebar-pin-hint") === null, true);
     const pinnedButton = sidebarRefs.pinnedList.querySelector('[data-sf-pinned-path="/home/stefan/Work"]');
     assert.ok(pinnedButton, "PINNED section must render button with data-sf-pinned-path");
     assert.equal(pinnedButton.getAttribute("data-sf-place-path"), "/home/stefan/Work");
@@ -1838,7 +1839,7 @@ test("list view renders clickable sortable column headers with aria-sort, active
     }
 
     renderPane(documentObject, UI_KIT, refs, createPaneModel({ viewMode: "grid" }));
-    assert.equal(refs.contentHost.querySelector(".sf-list-header"), null, "grid mode must omit list header");
+    assert.equal(refs.contentHost.querySelector(".sf-list-header") === null, true, "grid mode must omit list header");
 });
 
 test("search and Recents render relative subpaths and safe-DOM <mark> highlighting across List and Grid", () => {
@@ -1881,7 +1882,7 @@ test("renderDetailsInspector caches empty and multi-selection DOM across identic
         openWithApps: [],
         selectedEntries: [],
     });
-    assert.equal(container.children[0], emptyRoot, "identical empty inspector render must preserve DOM node identity");
+    assert.equal(container.children[0] === emptyRoot, true, "identical empty inspector render must preserve DOM node identity");
 
     container.replaceChildren(documentObject.createElement("span"));
     renderDetailsInspector(documentObject, UI_KIT, container, {
@@ -1912,13 +1913,13 @@ test("renderDetailsInspector caches empty and multi-selection DOM across identic
         selectedEntries: [{ ...fileA }, { ...fileB }],
     });
     assert.equal(
-        container.querySelector(".sf-inspector-title"),
-        multiTitle,
+        container.querySelector(".sf-inspector-title") === multiTitle,
+        true,
         "identical multi-selection re-render must preserve title DOM identity"
     );
     assert.equal(
-        container.querySelector(".sf-inspector-subtitle"),
-        multiSubtitle,
+        container.querySelector(".sf-inspector-subtitle") === multiSubtitle,
+        true,
         "identical multi-selection re-render must preserve subtitle DOM identity"
     );
 
@@ -2019,8 +2020,8 @@ test("virtualized spacers subtract exact CSS row gap across List and Grid and di
         "external replaceChildren must dispose orphaned virtualizer on next scroll"
     );
     assert.equal(
-        externalRefs.contentHost.children[0],
-        foreignRoot,
+        externalRefs.contentHost.children[0] === foreignRoot,
+        true,
         "orphaned virtualizer must not overwrite externally replaced contentHost"
     );
 });
@@ -2166,7 +2167,7 @@ test("List and Grid views render central thumbnails for eligible files and clean
     const lifecycle = new AbortController();
     const thumbnailService = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     requests.push({
                         path: options.target.path,
@@ -2199,7 +2200,7 @@ test("List and Grid views render central thumbnails for eligible files and clean
                         width: 192,
                     };
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
     });
@@ -2334,7 +2335,7 @@ test("Details Inspector renders Tier B excerpts, archive/folder samples, .nom co
     const lifecycle = new AbortController();
     const thumbnailService = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     requestedTargets.push({ size: options.size, target: options.target });
                     return {
@@ -2352,7 +2353,7 @@ test("Details Inspector renders Tier B excerpts, archive/folder samples, .nom co
                         width: 256,
                     };
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
     });
@@ -2580,7 +2581,7 @@ test("inspector blocks 0-byte and .nom stage thumbnails even when preview.thumbn
     const lifecycle = new AbortController();
     const thumbnailService = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     requestedTargets.push(options.target);
                     return {
@@ -2598,7 +2599,7 @@ test("inspector blocks 0-byte and .nom stage thumbnails even when preview.thumbn
                         width: 256,
                     };
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
     });

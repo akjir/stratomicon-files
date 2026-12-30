@@ -69,7 +69,7 @@ export function buildDirectSiblingNameSet(entries, targetDir, mode, caseInsensit
  * @param {boolean} caseInsensitive Whether names are compared case-insensitively.
  * @returns {Set<string>}
  */
-export function buildSiblingNameSet(entries, caseInsensitive) {
+function buildSiblingNameSet(entries, caseInsensitive) {
     const names = new Set();
     for (const item of entries) {
         if (typeof item?.name === "string" && item.name.length > 0) {

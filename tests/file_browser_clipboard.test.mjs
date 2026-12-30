@@ -11,6 +11,7 @@ import {
     buildClipboardWriteSpec,
     canPasteFromClipboardInfo,
     resolveClipboardPayloadEntries,
+    sanitizeSiblingCutPaths,
 } from "../ui/domain/file_browser_transfer_codec.js";
 import {
     CLIPBOARD_TYPE_NOM_ENTITIES,
@@ -422,18 +423,20 @@ test("createExplorerClipboardController coordinates cross-window Cut dimming, co
             ctrlA.handleClipboardConsumed(event);
             ctrlB.handleClipboardConsumed(event);
         }),
-        harness.context.shell.on(`${PLUGIN_ID}:clipboard-cut`, (payload) => {
-            ctrlA.handleSiblingCutSync(payload);
-            ctrlB.handleSiblingCutSync(payload);
+        harness.context.shell.clipboard.onCutStateChange((cutState) => {
+            ctrlA.handleCutStateChanged(cutState);
+            ctrlB.handleCutStateChanged(cutState);
         }),
     ];
 
     try {
-        // 1. Cut in Window A dims both Window A and sibling Window B.
+        // 1. Cut in Window A dims both Window A and sibling Window B via host cutKeys + onCutStateChange.
         const cutOk = await ctrlA.cutEntries([makeEntry({ name: "a.txt", path: "/home/stefan/Vault/docs/a.txt" })]);
         assert.equal(cutOk, true);
         assert.equal(stateA.clipboard.mode, "cut");
         assert.deepEqual(stateA.clipboard.paths, ["/home/stefan/Vault/docs/a.txt"]);
+        assert.equal(harness.getHostCutState().active, true);
+        assert.deepEqual([...harness.getHostCutState().keys], ["/home/stefan/Vault/docs/a.txt"]);
         assert.equal(stateB.clipboard.mode, "cut", "Sibling window must mirror active cut paths");
         assert.deepEqual(stateB.clipboard.paths, ["/home/stefan/Vault/docs/a.txt"]);
         assert.equal(ctrlB.canPaste(), true);
@@ -459,6 +462,7 @@ test("createExplorerClipboardController coordinates cross-window Cut dimming, co
         assert.equal(pasted.accepted, true);
         assert.equal(pasted.consumeCut, true);
         assert.equal(harness.getHostClipboardInfo().hasContent, false);
+        assert.equal(harness.getHostCutState().active, false);
         assert.equal(stateA.clipboard.mode, "copy");
         assert.deepEqual(stateA.clipboard.paths, []);
         assert.equal(stateB.clipboard.mode, "copy");
@@ -466,20 +470,29 @@ test("createExplorerClipboardController coordinates cross-window Cut dimming, co
         assert.ok(refreshCountA >= 1, "Source window must refresh when cut item is consumed");
         assert.equal(transfers.at(-1).mode, "move");
 
-        // 3b. Late committed sibling cut broadcast after clipboard cleared must not resurrect stale dimming.
-        ctrlB.handleSiblingCutSync({
-            clear: false,
-            clipboardId: "clip-stale-99",
-            mode: "system",
-            paths: ["/home/stefan/Vault/docs/a.txt"],
-            sourceWindowId: "win-a",
+        // 3b. Inactive host cut state update keeps clipboard clear; long >256B local cut paths stay intact in originating window.
+        ctrlB.handleCutStateChanged({
+            active: false,
+            itemId: null,
+            keys: [],
+            revision: 99,
+            sourceWindowId: null,
         });
-        assert.equal(
-            stateB.clipboard.mode,
-            "copy",
-            "Committed cut broadcast must be ignored when host clipboard is empty"
-        );
+        assert.equal(stateB.clipboard.mode, "copy");
         assert.deepEqual(stateB.clipboard.paths, []);
+
+        const longPath = `/home/stefan/Vault/${"deep-folder-segment/".repeat(16)}long.txt`;
+        assert.ok(Buffer.byteLength(longPath, "utf8") > 256);
+        const longSpec = buildClipboardWriteSpec(stateA, [makeEntry({ name: "long.txt", path: longPath })], "cut");
+        assert.equal(longSpec.spec.cutKeys, undefined, "paths > 256 UTF-8 bytes must be excluded from host cutKeys");
+        await ctrlA.cutEntries([makeEntry({ name: "long.txt", path: longPath })]);
+        assert.equal(stateA.clipboard.mode, "cut");
+        assert.deepEqual(
+            stateA.clipboard.paths,
+            [longPath],
+            "originating window must retain local cut dimming for >256B paths when host echoes empty cutKeys"
+        );
+        await harness.context.shell.clipboard.clear();
 
         // 3c. Out-of-order clipboard:consumed after clipboard:changed still refreshes the originating window.
         const refreshBeforeOutOfOrder = refreshCountA;
@@ -585,14 +598,14 @@ test("clipboard builders, payload hydration, and sibling cut sync reject tilde s
         state: sysState,
         syncSelectionView: () => {},
     });
-    ctrl.handleSiblingCutSync({
-        clear: false,
-        clipboardId: "clip-tilde",
-        mode: "system",
-        paths: ["~", "~/secret.txt", "~\\win.txt"],
+    ctrl.handleCutStateChanged({
+        active: true,
+        itemId: "clip-tilde",
+        keys: ["~", "~/secret.txt", "~\\win.txt"],
+        revision: 1,
         sourceWindowId: "win-other",
     });
-    assert.equal(sysState.clipboard.mode, "copy", "tilde-only sibling cut sync must be ignored");
+    assert.equal(sysState.clipboard.mode, "copy", "tilde-only host cut state must be ignored");
     assert.deepEqual(sysState.clipboard.paths, []);
     abort.abort();
 });
@@ -728,14 +741,15 @@ test("registerWindowClipboardTarget defers cut/copy broadcast and toast until ma
     });
     assert.ok(registeredTarget !== null);
 
-    // 1. onCut returns spec WITHOUT premature dimming, broadcast, or toast before host commits.
+    // 1. onCut returns spec (including host cutKeys) WITHOUT premature dimming or toast before host commits.
     const cutSpec = registeredTarget.onCut();
     assert.ok(cutSpec !== null);
+    assert.deepEqual(cutSpec.cutKeys, ["/home/stefan/Vault/docs/report.md"]);
     assert.equal(state.clipboard.mode, "copy", "must not dim cut state before host clipboard:changed");
-    assert.equal(emitted.length, 0, "must not broadcast sibling cut before host clipboard:changed");
+    assert.equal(emitted.length, 0, "must not emit legacy plugin clipboard-cut broadcast");
     assert.equal(statuses.length, 0, "must not toast Cut before host clipboard:changed");
 
-    // 2. Host commits and fires matching clipboard:changed -> now dimming, broadcast (with id), and toast fire.
+    // 2. Host commits and fires matching clipboard:changed -> now dimming and toast fire without plugin event gossip.
     currentInfo = {
         effect: "cut",
         hasContent: true,
@@ -748,8 +762,7 @@ test("registerWindowClipboardTarget defers cut/copy broadcast and toast until ma
     assert.equal(state.clipboard.mode, "cut");
     assert.equal(state.clipboard.clipboardId, "clip-50");
     assert.deepEqual(state.clipboard.paths, ["/home/stefan/Vault/docs/report.md"]);
-    assert.equal(emitted.length, 1);
-    assert.equal(emitted[0].payload.clipboardId, "clip-50");
+    assert.equal(emitted.length, 0, "host tracks cut state natively without plugin clipboard-cut broadcast");
     assert.equal(statuses.length, 1);
     assert.equal(statuses[0].message, "Cut 1 item.");
 
@@ -759,7 +772,7 @@ test("registerWindowClipboardTarget defers cut/copy broadcast and toast until ma
     assert.equal(state.clipboard.mode, "cut", "uncommitted onCopy must not clear cut state prematurely");
     assert.equal(statuses.length, 1, "uncommitted onCopy must not toast before clipboard:changed");
 
-    // 4. Matching copy clipboard:changed commits copy clear + broadcast + toast.
+    // 4. Matching copy clipboard:changed commits copy clear + toast.
     currentInfo = {
         effect: "copy",
         hasContent: true,
@@ -770,8 +783,7 @@ test("registerWindowClipboardTarget defers cut/copy broadcast and toast until ma
     };
     ctrl.handleClipboardChanged(currentInfo);
     assert.equal(state.clipboard.mode, "copy");
-    assert.equal(emitted.length, 2);
-    assert.equal(emitted[1].payload.clear, true);
+    assert.equal(emitted.length, 0);
     assert.equal(statuses.length, 2);
     assert.equal(statuses[1].message, "Copied 1 item to clipboard.");
 
@@ -818,7 +830,7 @@ test("registerWindowClipboardTarget defers cut/copy broadcast and toast until ma
     });
     assert.ok(writeOnlyTarget.onCut() !== null);
     assert.equal(writeOnlyState.clipboard.mode, "cut");
-    assert.equal(writeOnlyEmitted.length, 1);
+    assert.equal(writeOnlyEmitted.length, 0);
     assert.equal(writeOnlyStatuses.length, 1);
     abort.abort();
 });
@@ -864,7 +876,7 @@ test("legacy local paste broadcasts narrowed sibling cut paths on partial Cut an
     await ctrl.cutEntries([entryA, entryB]);
     emitted.length = 0;
 
-    // 1. Partial Cut completion moves only entryA -> broadcasts narrowed [entryB.path] to siblings.
+    // 1. Partial Cut completion moves only entryA -> narrows local remaining cut paths to [entryB.path].
     nextResult = {
         cancelled: false,
         failed: [{ destinationPath: null, errorCode: "eacces", sourcePath: entryB.path, status: "error" }],
@@ -876,9 +888,7 @@ test("legacy local paste broadcasts narrowed sibling cut paths on partial Cut an
     assert.equal(partial.accepted, true);
     assert.equal(partial.consumeCut, false);
     assert.deepEqual(state.clipboard.paths, [entryB.path]);
-    assert.equal(emitted.length, 1, "partial legacy cut paste must broadcast narrowed sibling paths");
-    assert.equal(emitted[0].payload.clear, false);
-    assert.deepEqual(emitted[0].payload.paths, [entryB.path]);
+    assert.equal(emitted.length, 0, "legacy local paste keeps remaining cut paths locally without plugin event gossip");
 
     // 2. Failed paste where clipboard was cleared mid-await must report consumeCut: false (gated on accepted).
     mutateClipboardDuringTransfer = () => {
@@ -990,6 +1000,19 @@ test("staged registerWindowClipboardTarget survives unrelated clipboard:changed 
     assert.equal(state.clipboard.clipboardId, "clip-new");
     assert.deepEqual(state.clipboard.paths, [entryB.path]);
     assert.equal(statuses.length, 1);
-    assert.equal(emitted.length, 1);
+    assert.equal(emitted.length, 0);
+
+    // 4. Malformed non-array cutState.keys fails closed without throwing.
+    assert.deepEqual(sanitizeSiblingCutPaths(null, "system"), []);
+    assert.deepEqual(sanitizeSiblingCutPaths(undefined, "vault"), []);
+    assert.doesNotThrow(() => {
+        ctrl.handleCutStateChanged({
+            active: true,
+            itemId: "clip-malformed",
+            keys: null,
+            sourceWindowId: "win-2",
+        });
+    });
+    assert.equal(state.clipboard.mode, "copy", "malformed cutState from another item must clear stale cut state");
     abort.abort();
 });

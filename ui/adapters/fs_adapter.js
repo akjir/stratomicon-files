@@ -56,8 +56,15 @@ export function createFsAdapter(context) {
  * @param {{ format?: string, jobId?: string }} [options] Caller options.
  * @returns {{ format: string, jobId?: string }}
  */
+/**
+ * Resolves validated archive compression options (`format: "tar.gz" | "zip"` and optional `jobId`).
+ * @param {string} targetArchive Validated archive output path.
+ * @param {{ format?: string, jobId?: string } | null | undefined} options Raw caller options.
+ * @returns {SystemCompressOptions}
+ */
 function buildCompressOptions(targetArchive, options) {
     const lowerTarget = targetArchive.toLowerCase();
+    /** @type {"tar.gz" | "zip"} */
     let format = lowerTarget.endsWith(".tar.gz") || lowerTarget.endsWith(".tgz") ? "tar.gz" : "zip";
     if (typeof options?.format === "string") {
         const trimmed = options.format.trim();

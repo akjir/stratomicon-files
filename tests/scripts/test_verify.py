@@ -534,6 +534,56 @@ class VerifyScriptTests(unittest.TestCase):
         self.assertIn("Node tests PASSED:", payload["passOut"])
         self.assertNotIn("QUIET_PASS_DIAG", payload["passOut"])
 
+    def test_strat_plugin_cli_check_integration_and_fail_closed_override(self) -> None:
+        """verify.sh runs strat-plugin check when available, fails closed on bad STRAT_PLUGIN_BIN, and skips on none."""
+        (self.repo_dir / "plugin.nom").write_text("NOM 1.0.0\n", encoding="utf-8", newline="\n")
+        (self.repo_dir / "docs" / "note.md").write_text("# Trigger static check\n", encoding="utf-8", newline="\n")
+        stub_dir = self._make_stub_bin(
+            {
+                "strat-plugin-ok": (
+                    "#!/usr/bin/env bash\n"
+                    'echo "Check passed: stub-plugin ($1 $2)"\n'
+                ),
+                "strat-plugin-fail": (
+                    "#!/usr/bin/env bash\n"
+                    'echo "Check failed with 1 error(s): [hygiene_unsafe_dom_assert]" >&2\n'
+                    "exit 1\n"
+                ),
+            }
+        )
+
+        ok_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRAT_PLUGIN_BIN": str(stub_dir / "strat-plugin-ok")},
+        )
+        self.assertIn("Check passed: stub-plugin (check ", ok_res.stdout)
+
+        fail_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRAT_PLUGIN_BIN": str(stub_dir / "strat-plugin-fail")},
+            check=False,
+        )
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertIn("hygiene_unsafe_dom_assert", f"{fail_res.stdout}\n{fail_res.stderr}")
+
+        bad_bin_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRAT_PLUGIN_BIN": str(stub_dir / "missing-strat-plugin")},
+            check=False,
+        )
+        self.assertNotEqual(bad_bin_res.returncode, 0)
+        self.assertIn("STRAT_PLUGIN_BIN is not an executable file", f"{bad_bin_res.stdout}\n{bad_bin_res.stderr}")
+
+        skip_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRAT_PLUGIN_BIN": "none"},
+        )
+        self.assertNotIn("Check passed: stub-plugin", skip_res.stdout)
+
 
 class ResolveBashExecutableTests(unittest.TestCase):
     """Verifies Windows Bash lookup skips System32/WindowsApps WSL stubs in favor of Git Bash."""

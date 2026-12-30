@@ -22,12 +22,14 @@ import {
 } from "./file_browser_paths.js";
 import { buildStubEntry } from "./file_browser_transfer_summary.js";
 
+const MAX_CLIPBOARD_CUT_KEY_BYTES = 256;
+const MAX_CLIPBOARD_CUT_KEYS = 256;
 const MAX_CLIPBOARD_TEXT_CHARS = 262_144;
 const MAX_CLIPBOARD_META_BYTES = 24_000;
 
 export const CLIPBOARD_MIME_NOM_ENTITIES = "stratomicon/nom-entities";
 export const CLIPBOARD_MIME_TEXT = "text/plain";
-export const DEFAULT_STAT_CONCURRENCY = 8;
+const DEFAULT_STAT_CONCURRENCY = 8;
 export const MAX_TRANSFER_CANDIDATES = 256;
 export const TRANSFER_MIME_SYSTEM_FS = "stratomicon/system-fs-entries";
 export const TRANSFER_MIME_VAULT_FILES = "stratomicon/vault-files";
@@ -62,8 +64,10 @@ export function buildClipboardWriteSpec(state, entries, effect) {
     }
     const allDirs = cleanEntries.every((entry) => entry.isDir);
     const hasFolders = cleanEntries.some((entry) => entry.isDir);
+    const cutKeys = effect === "cut" ? buildBoundedCutKeys(cleanEntries) : null;
     /** @type {ClipboardWriteSpec} */
     const spec = {
+        ...(cutKeys !== null && cutKeys.length > 0 ? { cutKeys } : {}),
         dataByType,
         effect,
         hints: { hasFolders, mode },
@@ -76,6 +80,30 @@ export function buildClipboardWriteSpec(state, entries, effect) {
         types,
     };
     return { entries: cleanEntries, spec };
+}
+
+/**
+ * Extracts bounded UTF-8 cut keys (`<= 256` keys, each `<= 256` UTF-8 bytes) for Stratomicon's
+ * host-tracked `shell.clipboard.getCutState()` / `onCutStateChange()` API.
+ * @param {ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>} entries Validated cut entries.
+ * @returns {Array<string>}
+ */
+function buildBoundedCutKeys(entries) {
+    /** @type {Array<string>} */
+    const keys = [];
+    for (const entry of entries) {
+        if (keys.length >= MAX_CLIPBOARD_CUT_KEYS) {
+            break;
+        }
+        if (typeof entry.path !== "string" || entry.path.length === 0) {
+            continue;
+        }
+        const byteLength = UTF8_ENCODER ? UTF8_ENCODER.encode(entry.path).byteLength : entry.path.length * 3;
+        if (byteLength <= MAX_CLIPBOARD_CUT_KEY_BYTES) {
+            keys.push(entry.path);
+        }
+    }
+    return keys;
 }
 
 /**
@@ -295,7 +323,7 @@ export async function resolveClipboardPayloadEntries(adapter, state, payload, li
  * @param {CandidateResolutionOptions} options Active backend mode and vault-bridge options.
  * @returns {string | null}
  */
-export function resolveIncomingCandidatePath(record, options) {
+function resolveIncomingCandidatePath(record, options) {
     if (options.mode === "vault") {
         const candidate =
             typeof record.relativePath === "string"
@@ -335,6 +363,9 @@ export function resolveIncomingCandidatePath(record, options) {
  * @returns {Array<string>}
  */
 export function sanitizeSiblingCutPaths(rawPaths, mode) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+        return [];
+    }
     /** @type {Array<string>} */
     const valid = [];
     const seen = new Set();

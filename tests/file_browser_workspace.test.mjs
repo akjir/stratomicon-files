@@ -90,7 +90,7 @@ test("navigateLocation, goBack, goForward, resetWindowNavigation, and historySta
     assert.equal(navigation.location.key, "dir:/root");
 });
 
-test("serializeWindowNavigation and hydrateWindowNavigation round-trip v2 state, migrate legacy v1 split payloads, and reject malformed input", () => {
+test("serializeWindowNavigation and hydrateWindowNavigation round-trip v2 state and reject legacy v1 split or malformed input", () => {
     const navigation = createWindowNavigation(dirLoc("/a", "a"), {
         createViewState: () => ({ searchOpen: false, viewMode: "list" }),
     });
@@ -114,7 +114,7 @@ test("serializeWindowNavigation and hydrateWindowNavigation round-trip v2 state,
     assert.equal(hydrated.history.length, 1, "unverified history entry pruned");
     assert.equal(hydrated.state.viewMode, "grid");
 
-    // Legacy v1 split-workspace payload migrates cleanly from its focused pane's active tab.
+    // Retired pre-0.10.0 v1 split-workspace payload fails closed without hydrating.
     const legacyV1 = {
         focusedPaneId: "right",
         panes: {
@@ -130,13 +130,7 @@ test("serializeWindowNavigation and hydrateWindowNavigation round-trip v2 state,
         split: true,
         version: 1,
     };
-    const migrated = hydrateWindowNavigation(legacyV1, dirLoc("/home", "Home"), {
-        createViewState: () => ({ searchOpen: false, viewMode: null }),
-        hydrateViewState: (raw) => ({ searchOpen: false, viewMode: raw.viewMode ?? null }),
-    });
-    assert.ok(migrated);
-    assert.equal(migrated.location.key, "dir:/right");
-    assert.equal(migrated.state.viewMode, "grid");
+    assert.equal(hydrateWindowNavigation(legacyV1, dirLoc("/home", "Home")), null);
 
     assert.equal(hydrateWindowNavigation(null, dirLoc("/home")), null);
     assert.equal(hydrateWindowNavigation({ version: 99 }, dirLoc("/home")), null);
@@ -324,59 +318,4 @@ test("navigateLocation with replaceHistory collapses adjacent duplicates and kee
     assert.equal(bothNav.location.title, "a-merged");
     assert.equal(canGoBack(bothNav), false);
     assert.equal(canGoForward(bothNav), false);
-});
-
-test("legacy v1 split migration falls back to opposite pane when preferredPane has no valid tabs", () => {
-    const emptyLeftPayload = {
-        focusedPaneId: "left",
-        panes: {
-            left: { activeTabIndex: 0, tabs: [] },
-            right: {
-                activeTabIndex: 0,
-                tabs: [{ history: [dirLoc("/right", "right")], historyIndex: 0, state: { viewMode: "grid" } }],
-            },
-        },
-        split: true,
-        version: 1,
-    };
-    const fromRightFallback = hydrateWindowNavigation(emptyLeftPayload, dirLoc("/home"), {
-        createViewState: () => ({ viewMode: null }),
-        hydrateViewState: (raw) => ({ viewMode: raw.viewMode ?? null }),
-    });
-    assert.ok(fromRightFallback);
-    assert.equal(fromRightFallback.location.key, "dir:/right");
-    assert.equal(fromRightFallback.state.viewMode, "grid");
-
-    const emptyRightPayload = {
-        focusedPaneId: "right",
-        panes: {
-            left: {
-                activeTabIndex: 0,
-                tabs: [{ history: [dirLoc("/left", "left")], historyIndex: 0, state: { viewMode: "list" } }],
-            },
-            right: { activeTabIndex: 0, tabs: [] },
-        },
-        split: true,
-        version: 1,
-    };
-    const fromLeftFallback = hydrateWindowNavigation(emptyRightPayload, dirLoc("/home"), {
-        createViewState: () => ({ viewMode: null }),
-        hydrateViewState: (raw) => ({ viewMode: raw.viewMode ?? null }),
-    });
-    assert.ok(fromLeftFallback);
-    assert.equal(fromLeftFallback.location.key, "dir:/left");
-    assert.equal(fromLeftFallback.state.viewMode, "list");
-
-    const invalidPreferredTabPayload = {
-        focusedPaneId: "left",
-        panes: {
-            left: { activeTabIndex: 0, tabs: [{ history: [] }] },
-            right: { activeTabIndex: 0, tabs: [{ location: dirLoc("/right-valid") }] },
-        },
-        split: true,
-        version: 1,
-    };
-    const fromInvalidPreferred = hydrateWindowNavigation(invalidPreferredTabPayload, dirLoc("/home"));
-    assert.ok(fromInvalidPreferred);
-    assert.equal(fromInvalidPreferred.location.key, "dir:/right-valid");
 });

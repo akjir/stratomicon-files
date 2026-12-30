@@ -1,10 +1,10 @@
 NOM 1.0.0
 
 plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id stratomicon-files
     name "Files"
-    version 0.19.0
+    version 0.20.0
     description "Multi-window desktop file explorer plugin modeled on Folio and Omafile for Stratomicon's Tile App Shell with cross-window drag and drop."
     origin external
     permissions clipboard:read clipboard:write config:read config:write file:read file:write system_fs:read system_fs:write system_fs:trash os:launch
@@ -25,6 +25,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
         min_height 260
         default false
         order 35
+        entry "ui/entries/files_window_entry.js"
     }
 
     ui_slot slot-settings 2026-12-06T00:00:00Z {
@@ -32,6 +33,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
         region settings
         title "Files"
         order 40
+        entry "ui/entries/files_settings_entry.js"
     }
 
     link_handler lh-local-path 2026-12-29T00:00:00Z {

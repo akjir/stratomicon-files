@@ -5,14 +5,43 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { PLUGIN_ID, WINDOW_SLOT_ID, WINDOW_TYPE_ID } from "../ui/domain/file_browser_constants.js";
 import { EXPLORER_WORKSPACE_STATE_VERSION } from "../ui/shell/file_browser_workspace_state.js";
-import { activate } from "../ui/stratomicon-files.js";
-import { STRATOMICON_UI_ENTRY_PATH } from "./helpers/stratomicon_ui.mjs";
+import {
+    loadStratomiconPluginTestHost,
+    STRATOMICON_UI_ENTRY_PATH,
+} from "./helpers/stratomicon_ui.mjs";
 
+const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STRATOMICON_REPO_ROOT = path.resolve(path.dirname(STRATOMICON_UI_ENTRY_PATH), "..", "..");
+const FILES_MODULE_CACHE = new Map();
+
+async function resolveFilesEntryModule(initPayload) {
+    const entryRel =
+        typeof initPayload?.entryPath === "string" && initPayload.entryPath.length > 0
+            ? initPayload.entryPath
+            : "ui/stratomicon-files.js";
+    const fullPath = path.resolve(REPOSITORY_ROOT, ...entryRel.split("/"));
+    const href = pathToFileURL(fullPath).href;
+    if (!FILES_MODULE_CACHE.has(href)) {
+        FILES_MODULE_CACHE.set(href, import(href));
+    }
+    return FILES_MODULE_CACHE.get(href);
+}
+
+async function loadRealFilesDescriptor(approvedHostPermissions = []) {
+    const sdkHost = await loadStratomiconPluginTestHost();
+    if (!sdkHost?.loadPluginDescriptorFromDir) {
+        throw new Error("Stratomicon Dev SDK loadPluginDescriptorFromDir is unavailable.");
+    }
+    return sdkHost.loadPluginDescriptorFromDir(REPOSITORY_ROOT, {
+        approvedHostPermissions,
+        devMode: false,
+        enabled: true,
+    }).descriptor;
+}
 function makeRect(left, top, width, height) {
     return {
         bottom: top + height,
@@ -53,7 +82,7 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
         import(pathToFileURL(shellHarnessPath).href),
         import(pathToFileURL(sandboxBridgePath).href),
     ]);
-    const pluginModule = await import("../ui/stratomicon-files.js");
+    const filesDescriptor = await loadRealFilesDescriptor([]);
     const sharedWorkspaceState = new Map();
     const sharedVaultFiles = [
         { documentId: "d1", fileName: "alpha.nom", isNom: true, relativePath: "docs/alpha.nom", sizeBytes: 12 },
@@ -62,78 +91,14 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
     const sharedVaultFolders = ["docs", "notes"];
     const movedVaultFiles = [];
 
-    const makePluginDescriptor = () => ({
-        active: true,
-        approvedHostPermissions: [],
-        enabled: true,
-        id: PLUGIN_ID,
-        name: "Files",
-        origin: "external",
-        packageSha256: "test-sha-files-010",
-        permissions: [
-            "config:read",
-            "config:write",
-            "file:read",
-            "file:write",
-            "system_fs:read",
-            "system_fs:write",
-            "system_fs:trash",
-            "os:launch",
-        ],
-        required: false,
-        riskLevel: "high",
-        status: "active",
-        ui: { entry: "ui/stratomicon-files.js", styles: null, tagName: null },
-        uiSlots: [
-            {
-                capabilities: [],
-                default: false,
-                icon: "folder",
-                id: WINDOW_SLOT_ID,
-                minHeight: 260,
-                minWidth: 360,
-                order: 35,
-                placement: "top",
-                region: "window",
-                tagName: null,
-                title: "Files",
-                windowMode: "multi",
-            },
-            {
-                capabilities: [],
-                default: false,
-                icon: null,
-                id: "files-settings",
-                minHeight: null,
-                minWidth: null,
-                order: 40,
-                placement: "none",
-                region: "settings",
-                tagName: null,
-                title: "Files",
-                windowMode: "single",
-            },
-        ],
-        version: "0.10.0",
-        wasmDeclared: false,
-        wasmMode: "none",
-    });
+    const makePluginDescriptor = () => ({ ...filesDescriptor });
 
     const coreWindows = new Map();
     const appDocsStubModule = {
         activate(context) {
-            const dispose = context.shell.registerWindowType({
-                default: false,
-                icon: "documents",
-                id: "app-docs:editor",
-                mount(windowContext) {
-                    coreWindows.set(windowContext.windowId, windowContext);
-                    return () => coreWindows.delete(windowContext.windowId);
-                },
-                order: 10,
-                placement: "none",
-                title: "Documents",
-                windowMode: "multi",
+            const dispose = context.shell.mountWindowSlot("editor", (windowContext) => {
+                coreWindows.set(windowContext.windowId, windowContext);
+                return () => coreWindows.delete(windowContext.windowId);
             });
             return { dispose };
         },
@@ -156,7 +121,7 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
                 navigator: { clipboard: { writeText: async () => {} } },
                 removeEventListener: documentObject.removeEventListener.bind(documentObject),
             },
-            modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+            resolveModule: resolveFilesEntryModule,
             testContext: t,
         });
         const baseTransport = createSkeletonTransport({
@@ -240,7 +205,7 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
             fetchPluginAssetText: sandbox.fetchPluginAssetText,
             globalObject: sandbox.globalObject,
             importPluginModule: async (entryUrl) =>
-                String(entryUrl ?? "").includes("app-docs-stub") ? appDocsStubModule : pluginModule,
+                String(entryUrl ?? "").includes("app-docs-stub") ? appDocsStubModule : resolveFilesEntryModule({}),
             onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
             sessionStateDebounceMs: 0,
         });
@@ -285,6 +250,8 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
         first.sandbox.frames.find((frame) => frame.initPayload.windowId === win2.windowId)
     );
     assert.ok(frame1 && frame2);
+    assert.equal(frame1.initPayload.entryPath, "ui/entries/files_window_entry.js");
+    assert.equal(frame2.initPayload.entryPath, "ui/entries/files_window_entry.js");
     const doc1 = frame1.frameDocument;
     const doc2 = frame2.frameDocument;
 
@@ -328,14 +295,15 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
     );
     first.documentObject.querySelector(".tile-switcher-header .tile-win-btn")?.click();
 
-    // Wait for per-window context.state (version 2) to persist BOTH windows.
+    // Wait for per-window windowShell.registerStateProvider (version 2) to persist BOTH windows.
     await waitForCondition(() => {
         const persisted = first.transport.workspaceStateByVault.get("/tmp/demo-vault")?.plugins?.[PLUGIN_ID];
-        const windows = persisted?.data?.windows ?? {};
+        const winStates = persisted?.data?.__stratomiconWindowStates ?? {};
         return (
-            persisted?.version === EXPLORER_WORKSPACE_STATE_VERSION &&
-            windows[win1.windowId]?.location?.data?.path === "docs" &&
-            windows[win2.windowId]?.location?.data?.path === "notes"
+            winStates[win1.windowId]?.version === EXPLORER_WORKSPACE_STATE_VERSION &&
+            winStates[win1.windowId]?.data?.window?.location?.data?.path === "docs" &&
+            winStates[win2.windowId]?.version === EXPLORER_WORKSPACE_STATE_VERSION &&
+            winStates[win2.windowId]?.data?.window?.location?.data?.path === "notes"
         );
     }, 140);
     first.syncBack();
@@ -476,7 +444,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
         import(pathToFileURL(shellHarnessPath).href),
         import(pathToFileURL(sandboxBridgePath).href),
     ]);
-    const pluginModule = await import("../ui/stratomicon-files.js");
+    const filesDescriptor = await loadRealFilesDescriptor(["system_fs:read", "os:launch"]);
     const grantTokenWebp = "W".repeat(44);
     const resolvedSystemOpens = [];
     const openedSystemImages = [];
@@ -484,9 +452,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
 
     const appImagesModule = {
         activate(context) {
-            const dispose = context.shell.registerWindowType({
-                icon: "image",
-                id: "app-images:viewer",
+            const dispose = context.shell.mountWindowSlot("viewer", {
                 mount: () => () => {},
                 onOpenSystemFile: (payload) => {
                     openedSystemImages.push({
@@ -496,10 +462,6 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
                         mimeType: payload?.systemFile?.mimeType ?? null,
                     });
                 },
-                order: 20,
-                placement: "none",
-                title: "Image viewer",
-                windowMode: "multi",
             });
             return { dispose };
         },
@@ -515,7 +477,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
             navigator: { clipboard: { writeText: async () => {} }, userActivation: { isActive: true } },
             removeEventListener: documentObject.removeEventListener.bind(documentObject),
         },
-        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        resolveModule: resolveFilesEntryModule,
         testContext: t,
     });
     const baseTransport = createSkeletonTransport({
@@ -563,62 +525,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
                     ],
                     version: "0.16.0",
                 },
-                {
-                    active: true,
-                    approvedHostPermissions: ["system_fs:read", "os:launch"],
-                    enabled: true,
-                    id: PLUGIN_ID,
-                    name: "Files",
-                    origin: "external",
-                    packageSha256: "test-sha-files-010",
-                    permissions: [
-                        "config:read",
-                        "config:write",
-                        "file:read",
-                        "file:write",
-                        "system_fs:read",
-                        "system_fs:write",
-                        "system_fs:trash",
-                        "os:launch",
-                    ],
-                    required: false,
-                    riskLevel: "high",
-                    status: "active",
-                    ui: { entry: "ui/stratomicon-files.js", styles: null, tagName: null },
-                    uiSlots: [
-                        {
-                            capabilities: [],
-                            default: false,
-                            icon: "folder",
-                            id: WINDOW_SLOT_ID,
-                            minHeight: 260,
-                            minWidth: 360,
-                            order: 35,
-                            placement: "top",
-                            region: "window",
-                            tagName: null,
-                            title: "Files",
-                            windowMode: "multi",
-                        },
-                        {
-                            capabilities: [],
-                            default: false,
-                            icon: null,
-                            id: "files-settings",
-                            minHeight: null,
-                            minWidth: null,
-                            order: 40,
-                            placement: "none",
-                            region: "settings",
-                            tagName: null,
-                            title: "Files",
-                            windowMode: "single",
-                        },
-                    ],
-                    version: "0.10.0",
-                    wasmDeclared: false,
-                    wasmMode: "none",
-                },
+                filesDescriptor,
             ];
         },
         async listVaultFiles() {
@@ -752,7 +659,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
         fetchPluginAssetText: sandbox.fetchPluginAssetText,
         globalObject: sandbox.globalObject,
         importPluginModule: async (entryUrl) =>
-            String(entryUrl ?? "").includes("app-images") ? appImagesModule : pluginModule,
+            String(entryUrl ?? "").includes("app-images") ? appImagesModule : resolveFilesEntryModule({}),
         onSandboxIframeMounted(info) {
             sandbox.onSandboxIframeMounted(info);
             const mountedFrame = sandbox.frames.at(-1);
@@ -794,6 +701,7 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
         sandbox.frames.find((frame) => frame.surface === "settings" && frame.pluginId === PLUGIN_ID)
     );
     assert.ok(settingsFrame, "Settings tab must mount isolated settings iframe");
+    assert.equal(settingsFrame.initPayload.entryPath, "ui/entries/files_settings_entry.js");
     const settingsIframeEl = shell.elements.settingsPluginPanes.querySelector("iframe.plugin-sandbox-iframe-settings");
     assert.ok(settingsIframeEl, "Settings host must apply plugin-sandbox-iframe-settings class");
     await waitForCondition(() => settingsIframeEl.style.height === "412px", 120);
@@ -898,7 +806,12 @@ test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges
         import(pathToFileURL(shellHarnessPath).href),
         import(pathToFileURL(sandboxBridgePath).href),
     ]);
-    const pluginModule = await import("../ui/stratomicon-files.js");
+    const filesDescriptor = await loadRealFilesDescriptor([
+        "clipboard:read",
+        "clipboard:write",
+        "system_fs:read",
+        "system_fs:write",
+    ]);
 
     const diskFiles = new Map([
         ["/home/stefan/Vault/docs/spec.nom", "NOM 1.0.0\n"],
@@ -916,16 +829,7 @@ test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges
     const appDocsStub = {
         activate(context) {
             coreShell = context.shell;
-            const dispose = context.shell.registerWindowType({
-                default: false,
-                icon: "documents",
-                id: "app-docs:editor",
-                mount() {},
-                order: 10,
-                placement: "none",
-                title: "Documents",
-                windowMode: "multi",
-            });
+            const dispose = context.shell.mountWindowSlot("editor", () => () => {});
             return { dispose };
         },
     };
@@ -946,7 +850,7 @@ test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges
             navigator: { clipboard: { writeText: async () => {} }, userActivation: { isActive: true } },
             removeEventListener: documentObject.removeEventListener.bind(documentObject),
         },
-        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        resolveModule: resolveFilesEntryModule,
         testContext: t,
     });
 
@@ -1011,32 +915,7 @@ test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges
                     uiSlots: [{ capabilities: [], default: false, icon: "documents", id: "editor", order: 10, placement: "none", region: "window", title: "Documents", windowMode: "multi" }],
                     version: "0.37.0",
                 },
-                {
-                    active: true,
-                    approvedHostPermissions: ["clipboard:read", "clipboard:write", "system_fs:read", "system_fs:write"],
-                    enabled: true,
-                    id: PLUGIN_ID,
-                    name: "Files",
-                    origin: "external",
-                    permissions: [
-                        "clipboard:read",
-                        "clipboard:write",
-                        "config:read",
-                        "config:write",
-                        "file:read",
-                        "file:write",
-                        "system_fs:read",
-                        "system_fs:write",
-                    ],
-                    required: false,
-                    riskLevel: "high",
-                    status: "active",
-                    ui: { entry: "ui/stratomicon-files.js", styles: "ui/stratomicon-files.css", tagName: null },
-                    uiSlots: [{ capabilities: [], default: false, icon: "folder", id: "files-browser", minHeight: 260, minWidth: 360, order: 35, placement: "top", region: "window", title: "Files", windowMode: "multi" }],
-                    version: "0.10.0",
-                    wasmDeclared: false,
-                    wasmMode: "none",
-                },
+                filesDescriptor,
             ];
         },
         async listVaultFiles() {
@@ -1151,7 +1030,7 @@ test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges
         fetchPluginAssetText: sandbox.fetchPluginAssetText,
         globalObject: sandbox.globalObject,
         importPluginModule: async (entryUrl) =>
-            String(entryUrl ?? "").includes("app-docs") ? appDocsStub : pluginModule,
+            String(entryUrl ?? "").includes("app-docs") ? appDocsStub : resolveFilesEntryModule({}),
         onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
         sessionStateDebounceMs: 0,
     });
@@ -1536,25 +1415,14 @@ test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink(
         import(pathToFileURL(shellHarnessPath).href),
         import(pathToFileURL(sandboxBridgePath).href),
     ]);
-    const pluginModule = await import("../ui/stratomicon-files.js");
+    const filesDescriptor = await loadRealFilesDescriptor([]);
     let appDocsShell = null;
     const revealedByOs = [];
 
     const appDocsStubModule = {
         activate(context) {
             appDocsShell = context.shell;
-            const dispose = context.shell.registerWindowType({
-                default: false,
-                icon: "documents",
-                id: "app-docs:editor",
-                mount() {
-                    return () => {};
-                },
-                order: 10,
-                placement: "none",
-                title: "Documents",
-                windowMode: "multi",
-            });
+            const dispose = context.shell.mountWindowSlot("editor", () => () => {});
             return { dispose };
         },
     };
@@ -1575,7 +1443,7 @@ test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink(
             navigator: { clipboard: { writeText: async () => {} } },
             removeEventListener: documentObject.removeEventListener.bind(documentObject),
         },
-        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        resolveModule: resolveFilesEntryModule,
         testContext: t,
     });
     const sharedVaultFiles = [
@@ -1638,40 +1506,7 @@ test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink(
                     ],
                     version: "0.16.0",
                 },
-                {
-                    active: true,
-                    approvedHostPermissions: [],
-                    enabled: true,
-                    id: PLUGIN_ID,
-                    linkHandlers: [{ priority: 100, targets: ["local_path"], windowSlot: WINDOW_SLOT_ID }],
-                    name: "Files",
-                    origin: "external",
-                    packageSha256: "test-sha-files-link-010",
-                    permissions: ["config:read", "config:write", "file:read", "file:write"],
-                    required: false,
-                    riskLevel: "high",
-                    status: "active",
-                    ui: { entry: "ui/stratomicon-files.js", styles: null, tagName: null },
-                    uiSlots: [
-                        {
-                            capabilities: [],
-                            default: false,
-                            icon: "folder",
-                            id: WINDOW_SLOT_ID,
-                            minHeight: 260,
-                            minWidth: 360,
-                            order: 35,
-                            placement: "top",
-                            region: "window",
-                            tagName: null,
-                            title: "Files",
-                            windowMode: "multi",
-                        },
-                    ],
-                    version: "0.13.0",
-                    wasmDeclared: false,
-                    wasmMode: "none",
-                },
+                filesDescriptor,
             ];
         },
         async listVaultFiles() {
@@ -1696,7 +1531,7 @@ test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink(
         fetchPluginAssetText: sandbox.fetchPluginAssetText,
         globalObject: sandbox.globalObject,
         importPluginModule: async (entryUrl) =>
-            String(entryUrl ?? "").includes("app-docs-stub") ? appDocsStubModule : pluginModule,
+            String(entryUrl ?? "").includes("app-docs-stub") ? appDocsStubModule : resolveFilesEntryModule({}),
         onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
         sessionStateDebounceMs: 0,
     });
@@ -1807,7 +1642,14 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
         import(pathToFileURL(shellHarnessPath).href),
         import(pathToFileURL(sandboxBridgePath).href),
     ]);
-    const pluginModule = await import("../ui/stratomicon-files.js");
+    const filesDescriptor = await loadRealFilesDescriptor([
+        "clipboard:read",
+        "clipboard:write",
+        "os:launch",
+        "system_fs:read",
+        "system_fs:trash",
+        "system_fs:write",
+    ]);
 
     let contextMenuMode = "classic";
     let appDocsShell = null;
@@ -1822,16 +1664,7 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
     const appDocsStubModule = {
         activate(context) {
             appDocsShell = context.shell;
-            const dispose = context.shell.registerWindowType({
-                default: true,
-                icon: "documents",
-                id: "app-docs:workspace",
-                mount: () => () => {},
-                order: 10,
-                placement: "top",
-                title: "Docs",
-                windowMode: "multi",
-            });
+            const dispose = context.shell.mountWindowSlot("workspace", () => () => {});
             return { dispose };
         },
     };
@@ -1846,7 +1679,7 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
             navigator: { clipboard: { writeText: async () => {} }, userActivation: { isActive: true } },
             removeEventListener: documentObject.removeEventListener.bind(documentObject),
         },
-        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        resolveModule: resolveFilesEntryModule,
         testContext: t,
     });
 
@@ -1891,53 +1724,7 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
                     version: "0.1.0",
                     wasmMode: "none",
                 },
-                {
-                    active: true,
-                    approvedHostPermissions: [
-                        "clipboard:read",
-                        "clipboard:write",
-                        "os:launch",
-                        "system_fs:read",
-                        "system_fs:trash",
-                        "system_fs:write",
-                    ],
-                    enabled: true,
-                    id: PLUGIN_ID,
-                    name: "Files",
-                    origin: "external",
-                    permissions: [
-                        "clipboard:read",
-                        "clipboard:write",
-                        "config:read",
-                        "config:write",
-                        "file:read",
-                        "file:write",
-                        "os:launch",
-                        "system_fs:read",
-                        "system_fs:trash",
-                        "system_fs:write",
-                    ],
-                    required: false,
-                    riskLevel: "high",
-                    status: "active",
-                    ui: { entry: "ui/stratomicon-files.js", styles: "ui/stratomicon-files.css", tagName: null },
-                    uiSlots: [
-                        {
-                            default: false,
-                            icon: "folder",
-                            id: "files-browser",
-                            minHeight: 260,
-                            minWidth: 360,
-                            order: 35,
-                            placement: "top",
-                            region: "window",
-                            title: "Files",
-                            windowMode: "multi",
-                        },
-                    ],
-                    version: "0.13.0",
-                    wasmMode: "none",
-                },
+                filesDescriptor,
             ];
         },
         async listVaultFiles() {
@@ -2117,7 +1904,7 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
         fetchPluginAssetText: sandbox.fetchPluginAssetText,
         globalObject: sandbox.globalObject,
         importPluginModule: async (entryUrl) =>
-            String(entryUrl).includes("app-docs") ? appDocsStubModule : pluginModule,
+            String(entryUrl).includes("app-docs") ? appDocsStubModule : resolveFilesEntryModule({}),
         onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
         sessionStateDebounceMs: 0,
     });
@@ -2323,7 +2110,14 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
         import(pathToFileURL(shellHarnessPath).href),
         import(pathToFileURL(sandboxBridgePath).href),
     ]);
-    const pluginModule = await import("../ui/stratomicon-files.js");
+    const filesDescriptor = await loadRealFilesDescriptor([
+        "clipboard:read",
+        "clipboard:write",
+        "os:launch",
+        "system_fs:read",
+        "system_fs:trash",
+        "system_fs:write",
+    ]);
 
     const vaultRoot = "/home/stefan/Vault";
     const userActivation = { isActive: true };
@@ -2335,18 +2129,9 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
     const appDocsStubModule = {
         activate(context) {
             appDocsShell = context.shell;
-            const dispose = context.shell.registerWindowType({
-                default: true,
-                icon: "documents",
-                id: "app-docs:workspace",
-                mount: (winCtx) => {
-                    appDocsWindowId = winCtx.windowId;
-                    return () => {};
-                },
-                order: 10,
-                placement: "top",
-                title: "Docs",
-                windowMode: "multi",
+            const dispose = context.shell.mountWindowSlot("workspace", (winCtx) => {
+                appDocsWindowId = winCtx.windowId;
+                return () => {};
             });
             return { dispose };
         },
@@ -2362,7 +2147,7 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
             navigator: { clipboard: { writeText: async () => {} }, userActivation },
             removeEventListener: documentObject.removeEventListener.bind(documentObject),
         },
-        modulesByPluginId: { [PLUGIN_ID]: pluginModule },
+        resolveModule: resolveFilesEntryModule,
         testContext: t,
     });
 
@@ -2401,53 +2186,7 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
                     version: "0.1.0",
                     wasmMode: "none",
                 },
-                {
-                    active: true,
-                    approvedHostPermissions: [
-                        "clipboard:read",
-                        "clipboard:write",
-                        "os:launch",
-                        "system_fs:read",
-                        "system_fs:trash",
-                        "system_fs:write",
-                    ],
-                    enabled: true,
-                    id: PLUGIN_ID,
-                    name: "Files",
-                    origin: "external",
-                    permissions: [
-                        "clipboard:read",
-                        "clipboard:write",
-                        "config:read",
-                        "config:write",
-                        "file:read",
-                        "file:write",
-                        "os:launch",
-                        "system_fs:read",
-                        "system_fs:trash",
-                        "system_fs:write",
-                    ],
-                    required: false,
-                    riskLevel: "high",
-                    status: "active",
-                    ui: { entry: "ui/stratomicon-files.js", styles: "ui/stratomicon-files.css", tagName: null },
-                    uiSlots: [
-                        {
-                            default: false,
-                            icon: "folder",
-                            id: WINDOW_SLOT_ID,
-                            minHeight: 260,
-                            minWidth: 360,
-                            order: 35,
-                            placement: "top",
-                            region: "window",
-                            title: "Files",
-                            windowMode: "multi",
-                        },
-                    ],
-                    version: "0.18.0",
-                    wasmMode: "none",
-                },
+                filesDescriptor,
             ];
         },
         async listVaultFiles() {
@@ -2589,7 +2328,7 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
         fetchPluginAssetText: sandbox.fetchPluginAssetText,
         globalObject: sandbox.globalObject,
         importPluginModule: async (entryUrl) =>
-            String(entryUrl).includes("app-docs") ? appDocsStubModule : pluginModule,
+            String(entryUrl).includes("app-docs") ? appDocsStubModule : resolveFilesEntryModule({}),
         onSandboxIframeMounted: sandbox.onSandboxIframeMounted,
         sessionStateDebounceMs: 0,
     });
@@ -2729,4 +2468,111 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
     shell.dispose();
     await settleSandboxMessages(5);
     sandbox.dispose();
+});
+
+test("official Stratomicon Plugin Dev SDK createPluginTestHost boots stratomicon-files per-slot entries, host-routed commands, and config.watch", async (t) => {
+    const sdkHost = await loadStratomiconPluginTestHost();
+    if (!sdkHost?.createPluginTestHost) {
+        t.skip("Official Stratomicon Plugin Dev SDK test host is not present.");
+        return;
+    }
+
+    const host = await sdkHost.createPluginTestHost({
+        pluginDir: REPOSITORY_ROOT,
+        testContext: t,
+        vaultFiles: [
+            { documentId: "d1", fileName: "alpha.nom", isNom: true, relativePath: "docs/alpha.nom", sizeBytes: 12 },
+            { documentId: "d2", fileName: ".hidden.md", isNom: false, relativePath: ".hidden.md", sizeBytes: 8 },
+        ],
+    });
+    assert.equal(host.descriptor.id, PLUGIN_ID);
+    assert.equal(host.descriptor.origin, "external");
+
+    // 1. Mount two Files windows via manifest-driven per-slot window entry.
+    const win1 = await host.mountWindow("files-browser");
+    const win2 = await host.mountWindow("files-browser");
+    assert.equal(win1.frame.initPayload.entryPath, "ui/entries/files_window_entry.js");
+    assert.equal(win2.frame.initPayload.entryPath, "ui/entries/files_window_entry.js");
+    await sdkHost.waitForSandboxCondition(
+        () => win1.frame.frameDocument.querySelector('[data-sf-entry-path="docs"]') !== null,
+        3000,
+        "win1 must render Vault root folders"
+    );
+    await sdkHost.waitForSandboxCondition(
+        () => win2.frame.frameDocument.querySelector('[data-sf-entry-path="docs"]') !== null,
+        3000,
+        "win2 must render Vault root folders"
+    );
+
+    // 2. Host-routed Command Palette command (`routing: "focused_window"`) switches only focused win2 to grid,
+    // and SDK `host.runCommand` executes contextual `open-in-files` action (`routing: "spawn_or_focus"`).
+    host.shellHost.workspaceStore.focusWindow(win2.windowId);
+    await host.settle();
+    const executed = await host.shellHost.commandRegistry.executeCommand(`${PLUGIN_ID}:cycle-view-mode`);
+    assert.equal(executed, true);
+    await sdkHost.waitForSandboxCondition(
+        () => win2.frame.frameDocument.querySelector(".sf-grid-view") !== null,
+        3000,
+        "focused win2 must switch to grid view via host-routed cycle-view-mode"
+    );
+    assert.equal(
+        win1.frame.frameDocument.querySelector(".sf-list-view") !== null,
+        true,
+        "unfocused win1 must remain in list view"
+    );
+    const openedInFiles = await host.runCommand(`${PLUGIN_ID}:open-in-files`, {
+        data: { relativePath: "docs/alpha.nom" },
+        kind: "vault-file",
+    });
+    assert.equal(openedInFiles, true);
+    await sdkHost.waitForSandboxCondition(
+        () => win2.frame.frameDocument.querySelector('[data-sf-entry-path="docs/alpha.nom"]') !== null,
+        3000,
+        "host.runCommand(open-in-files) must navigate focused win2 into docs/ and show alpha.nom"
+    );
+    // Return win2 to Vault root before checking root-level .hidden.md visibility below.
+    const backBtn = win2.frame.frameDocument.querySelector("[data-sf-nav-back]");
+    assert.equal(backBtn !== null, true);
+    backBtn.click();
+    await sdkHost.waitForSandboxCondition(
+        () => win2.frame.frameDocument.querySelector('[data-sf-entry-path="docs"]') !== null,
+        3000,
+        "win2 must navigate back to Vault root"
+    );
+
+    // 3. Open isolated Settings slot (`ui/entries/files_settings_entry.js`), toggle show_hidden,
+    // and verify watchVault / config.watch + observeTileVisibility across real plugin-bridge/1.
+    const settings = await host.openSettings();
+    assert.equal(settings.frame.initPayload.entryPath, "ui/entries/files_settings_entry.js");
+    await sdkHost.waitForSandboxCondition(
+        () => settings.frame.frameDocument.querySelector(".sf-settings-heading")?.textContent === "Files options",
+        3000,
+        "Settings iframe must render Files options card"
+    );
+    win1.container.dispatchEvent({ detail: { hidden: true, visible: false }, type: "stratomicon:tile-visibility" });
+    await host.settle();
+    const showHiddenButton = settings.frame.frameDocument.querySelector("[data-sf-settings-hidden]");
+    assert.equal(showHiddenButton !== null, true, "Settings iframe must render Show hidden files toggle");
+    showHiddenButton.click();
+    await sdkHost.waitForSandboxCondition(
+        () => win2.frame.frameDocument.querySelector('[data-sf-entry-path=".hidden.md"]') !== null,
+        3000,
+        "visible win2 must reveal .hidden.md via config.watch after Settings iframe toggle"
+    );
+    assert.equal(
+        win1.frame.frameDocument.querySelector('[data-sf-entry-path=".hidden.md"]') === null,
+        true,
+        "hidden stacked win1 must defer pane reload until visible again"
+    );
+    win1.container.dispatchEvent({ detail: { hidden: false, visible: true }, type: "stratomicon:tile-visibility" });
+    await sdkHost.waitForSandboxCondition(
+        () => win1.frame.frameDocument.querySelector('[data-sf-entry-path=".hidden.md"]') !== null,
+        3000,
+        "returning stacked win1 to visible must flush deferred reload over plugin-bridge/1"
+    );
+
+    await settings.close();
+    await win2.close();
+    await win1.close();
+    await host.dispose();
 });

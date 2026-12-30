@@ -2,15 +2,16 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Minimal Tile App Shell UI entrypoint for `stratomicon-files` (`window_mode multi`).
- * Validates host-provided 7-namespace `context.ui` (`stratomicon-ui`) and dynamically imports
- * either `file_browser_window_runtime.js` for mounted `files-browser` windows or
- * `file_browser_settings_surface.js` for standalone `files-settings` iframes, avoiding parsing
- * explorer runtime modules inside Settings iframes and vice versa.
+ * Combined root fallback entrypoint (`ui.entry`) for `stratomicon-files` (`STRAT-PLUGIN 0.5.0`).
+ * Sandboxed external slots load `ui/entries/files_window_entry.js` and
+ * `ui/entries/files_settings_entry.js` directly via `plugin.nom`; this root entry serves
+ * combined in-process harnesses by lazily importing each surface on demand via
+ * `shell.mountWindowSlot` and `shell.registerSettingsSection`.
  */
 
 import {
     PLUGIN_ID,
+    requireStratomiconUi,
     SETTINGS_SECTION_ID,
     WINDOW_SLOT_ID,
 } from "./domain/file_browser_constants.js";
@@ -28,9 +29,9 @@ let pendingSettingsSurfacePromise = null;
 let pendingWindowRuntimePromise = null;
 
 /**
- * Activates `stratomicon-files` inside Stratomicon's Tile App Shell (`STRAT-PLUGIN 0.4.0`).
- * Awaits any dynamic surface chunk whose mount begins synchronously during slot registration
- * (such as external `IframeSandbox` single-surface mounts) before resolving `activate()`.
+ * Activates `stratomicon-files` inside Stratomicon's Tile App Shell (`STRAT-PLUGIN 0.5.0`).
+ * Awaits any dynamic surface chunk whose mount starts synchronously during slot registration
+ * before resolving `activate()`.
  * @param {ShellPluginContext} context Frozen host-supplied plugin activation context.
  * @returns {Promise<{ dispose: () => void, trimMemory: () => void }>}
  */
@@ -40,9 +41,7 @@ export async function activate(context) {
     const globalObject = context.globalObject ?? globalThis;
     const shell = context.shell;
     const pluginId = typeof context.plugin?.id === "string" ? context.plugin.id : PLUGIN_ID;
-    const lifecycleController = new AbortController();
-    /** @type {Array<() => void>} */
-    const disposers = [];
+    const scope = ui.dom.createDisposableScope(context.signal ?? null);
     /** @type {Set<() => void>} */
     const activeWindowCleanups = new Set();
     /** @type {Set<() => void>} */
@@ -50,10 +49,9 @@ export async function activate(context) {
     /** @type {Array<Promise<void>>} */
     const pendingInitialMounts = [];
     let activating = true;
-    let disposed = false;
 
     const trimMemory = () => {
-        if (disposed || lifecycleController.signal.aborted) {
+        if (!scope.isAlive()) {
             return;
         }
         for (const handler of [...instanceTrimHandlers]) {
@@ -65,32 +63,23 @@ export async function activate(context) {
         }
     };
 
-    const dispose = () => {
-        if (disposed) {
-            return;
-        }
-        disposed = true;
+    const dispose = () => scope.dispose();
+    if (!scope.isAlive()) {
+        return { dispose, trimMemory };
+    }
+
+    ACTIVE_TRIM_HANDLERS.add(trimMemory);
+    scope.add(() => {
         ACTIVE_TRIM_HANDLERS.delete(trimMemory);
-        lifecycleController.abort();
         for (const cleanup of [...activeWindowCleanups]) {
             cleanup();
         }
         activeWindowCleanups.clear();
         instanceTrimHandlers.clear();
-        for (const disposeEntry of disposers) {
-            disposeEntry();
-        }
-        disposers.length = 0;
-    };
-
-    const hostSignal = context.signal;
-    if (hostSignal?.aborted) {
-        dispose();
-        return { dispose, trimMemory };
-    }
+    });
 
     const mountWindowSurface = (windowContext) => {
-        if (disposed || lifecycleController.signal.aborted || windowContext.signal?.aborted) {
+        if (!scope.isAlive() || windowContext.signal?.aborted) {
             return () => {};
         }
         const bootDeps = {
@@ -99,7 +88,7 @@ export async function activate(context) {
             documentObject,
             globalObject,
             instanceTrimHandlers,
-            parentSignal: lifecycleController.signal,
+            parentSignal: scope.signal,
             pluginId,
             ui,
             windowContext,
@@ -121,12 +110,11 @@ export async function activate(context) {
         };
         activeWindowCleanups.add(cleanup);
         const bootPromise = loadWindowRuntimeModule().then((runtimeModule) => {
-            if (mountAborted || disposed || lifecycleController.signal.aborted || windowContext.signal?.aborted) {
+            if (mountAborted || !scope.isAlive() || windowContext.signal?.aborted) {
                 activeWindowCleanups.delete(cleanup);
                 return;
             }
             mountedCleanup = runtimeModule.bootExplorerWindowRuntime(bootDeps);
-            // `bootExplorerWindowRuntime` registers its own window-scoped cleanup in `activeWindowCleanups`.
             activeWindowCleanups.delete(cleanup);
         });
         if (activating) {
@@ -140,7 +128,7 @@ export async function activate(context) {
     };
 
     const mountSettingsSurface = (container) => {
-        if (disposed || lifecycleController.signal.aborted) {
+        if (!scope.isAlive()) {
             return () => {};
         }
         if (cachedSettingsSurfaceModule !== null) {
@@ -176,7 +164,7 @@ export async function activate(context) {
         };
         activeWindowCleanups.add(cleanup);
         const mountPromise = loadSettingsSurfaceModule().then((settingsModule) => {
-            if (mountAborted || disposed || lifecycleController.signal.aborted) {
+            if (mountAborted || !scope.isAlive()) {
                 activeWindowCleanups.delete(cleanup);
                 return;
             }
@@ -193,30 +181,12 @@ export async function activate(context) {
     };
 
     try {
-        ACTIVE_TRIM_HANDLERS.add(trimMemory);
-        if (typeof hostSignal?.addEventListener === "function") {
-            hostSignal.addEventListener("abort", dispose, { once: true, signal: lifecycleController.signal });
-        }
-
-        if (typeof shell?.registerWindowType === "function") {
-            disposers.push(
-                shell.registerWindowType({
-                    default: false,
-                    icon: "folder",
-                    id: WINDOW_SLOT_ID,
-                    minHeight: 260,
-                    minWidth: 360,
-                    mount: mountWindowSurface,
-                    order: 35,
-                    placement: "top",
-                    title: "Files",
-                    windowMode: "multi",
-                })
-            );
+        if (typeof shell?.mountWindowSlot === "function") {
+            scope.add(shell.mountWindowSlot(WINDOW_SLOT_ID, mountWindowSurface));
         }
 
         if (typeof shell?.registerSettingsSection === "function") {
-            disposers.push(
+            scope.add(
                 shell.registerSettingsSection({
                     id: SETTINGS_SECTION_ID,
                     mount: mountSettingsSurface,
@@ -241,7 +211,6 @@ export async function activate(context) {
 
 /**
  * Trims transient caches across all active `stratomicon-files` plugin instances.
- * Safe for Stratomicon's lazy plugin runtime to invoke during idle memory pressure.
  */
 export function trimPluginMemory() {
     for (const handler of [...ACTIVE_TRIM_HANDLERS]) {
@@ -253,10 +222,6 @@ export function trimPluginMemory() {
     }
 }
 
-/**
- * Loads and caches the standalone Settings surface module on demand.
- * @returns {Promise<typeof import("./shell/file_browser_settings_surface.js")>}
- */
 function loadSettingsSurfaceModule() {
     if (cachedSettingsSurfaceModule !== null) {
         return Promise.resolve(cachedSettingsSurfaceModule);
@@ -274,10 +239,6 @@ function loadSettingsSurfaceModule() {
     return pendingSettingsSurfacePromise;
 }
 
-/**
- * Loads and caches the explorer window runtime module on demand.
- * @returns {Promise<typeof import("./shell/file_browser_window_runtime.js")>}
- */
 function loadWindowRuntimeModule() {
     if (cachedWindowRuntimeModule !== null) {
         return Promise.resolve(cachedWindowRuntimeModule);
@@ -293,43 +254,4 @@ function loadWindowRuntimeModule() {
             });
     }
     return pendingWindowRuntimePromise;
-}
-
-/**
- * Validates that Stratomicon injected the complete frozen 7-namespace `context.ui` (`stratomicon-ui`).
- * @param {unknown} rawUi Candidate `context.ui` value.
- * @returns {Readonly<StratomiconUiApi>}
- */
-function requireStratomiconUi(rawUi) {
-    if (!rawUi || typeof rawUi !== "object") {
-        throw new Error("Files requires host-provided context.ui (stratomicon-ui).");
-    }
-    const candidate = /** @type {Record<string, any>} */ (rawUi);
-    if (
-        typeof candidate.version !== "string" ||
-        candidate.version.length === 0 ||
-        typeof candidate.components?.createButton !== "function" ||
-        typeof candidate.components?.createCard !== "function" ||
-        typeof candidate.components?.createEmptyState !== "function" ||
-        typeof candidate.components?.createIconButton !== "function" ||
-        typeof candidate.components?.createProgressBar !== "function" ||
-        typeof candidate.components?.createSelect !== "function" ||
-        typeof candidate.components?.createSurface !== "function" ||
-        typeof candidate.components?.createToggle !== "function" ||
-        typeof candidate.dom?.createElement !== "function" ||
-        typeof candidate.dom?.createSvgIcon !== "function" ||
-        typeof candidate.overlays?.createOverlayService !== "function" ||
-        typeof candidate.pointerDrag?.createPointerDragController !== "function" ||
-        typeof candidate.selection?.createSelectionState !== "function" ||
-        typeof candidate.selection?.getSelectedIds !== "function" ||
-        typeof candidate.shortcuts?.createShortcutManager !== "function" ||
-        typeof candidate.theme?.createStyleScope !== "function" ||
-        !candidate.theme?.UI_TOKENS ||
-        !candidate.theme?.UI_Z_INDEX
-    ) {
-        throw new Error(
-            "Files received an incomplete context.ui (stratomicon-ui) host namespace."
-        );
-    }
-    return /** @type {Readonly<StratomiconUiApi>} */ (rawUi);
 }

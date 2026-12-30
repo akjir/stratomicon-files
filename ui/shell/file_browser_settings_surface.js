@@ -15,11 +15,8 @@ import {
     persistConfigOption,
 } from "../domain/file_browser_config.js";
 import {
-    buildPluginEventTopic,
     createDefaultVaultCapabilities,
-    emitPluginEvent,
     hasHostWorkspaceStateApi,
-    isRelevantConfigChange,
     OPTION_FOLDERS_FIRST,
     OPTION_HIDDEN_PLACES,
     OPTION_RESTORE_SESSION,
@@ -27,7 +24,6 @@ import {
     OPTION_SHOW_HIDDEN,
     OPTION_SORT_BY,
     OPTION_VIEW_MODE,
-    PLUGIN_EVENT_TOPICS,
     resolveClipboardCapabilities,
     WINDOW_TYPE_ID,
 } from "../domain/file_browser_constants.js";
@@ -46,21 +42,27 @@ import { buildSettingsDom, renderSettingsState } from "../views/file_browser_set
  */
 export function mountStandaloneSettingsSurface(container, context, ui, pluginId) {
     const documentObject = context.documentObject ?? globalThis.document;
-    const viewController = new AbortController();
-    const signal = viewController.signal;
+    const scope = ui.dom.createDisposableScope(context.signal ?? null);
+    const signal = scope.signal;
     const hasHostState = hasHostWorkspaceStateApi(context);
     const localState = {
         capabilities: createDefaultVaultCapabilities(),
         config: normalizeConfigOptions({}),
         configEpoch: 0,
+        pendingConfigWrites: 0,
     };
 
     const refs = buildSettingsDom(documentObject, ui);
     appendOpenFilesLauncherRow(refs.root, documentObject, context, ui, signal);
     container.replaceChildren(refs.root);
+    scope.add(() => {
+        if (refs.root.parentNode === container) {
+            container.replaceChildren();
+        }
+    });
 
     const renderNow = () => {
-        if (!signal.aborted) {
+        if (scope.isAlive()) {
             renderSettingsState(refs, {
                 capabilities: /** @type {import("../adapters/fs_adapter.js").ExplorerCapabilities} */ (localState.capabilities),
                 clipboardCapabilities: resolveClipboardCapabilities(context),
@@ -80,13 +82,13 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
         const currentProbeEpoch = ++probeEpoch;
         try {
             const caps = await probeExplorerCapabilities(context);
-            if (!signal.aborted && currentProbeEpoch === probeEpoch) {
+            if (scope.isAlive() && currentProbeEpoch === probeEpoch) {
                 localState.capabilities = caps;
             }
         } catch {
             // Keep default vault capability summary on probe failure.
         }
-        if (signal.aborted || currentProbeEpoch !== probeEpoch) {
+        if (!scope.isAlive() || currentProbeEpoch !== probeEpoch) {
             return;
         }
         await loadNormalizedConfigOptions(
@@ -96,62 +98,86 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
             signal,
             logWarning
         );
-        if (!signal.aborted && currentProbeEpoch === probeEpoch) {
+        if (scope.isAlive() && currentProbeEpoch === probeEpoch) {
             renderNow();
         }
     };
 
-    const emitConfigUpdated = (key) => {
-        if (!signal.aborted) {
-            emitPluginEvent(context.shell, pluginId, PLUGIN_EVENT_TOPICS.CONFIG_UPDATED, {
-                key,
-                source: "settings",
-            });
+    let deferredConfigWatch = false;
+    const flushDeferredConfigWatch = () => {
+        if (deferredConfigWatch && localState.pendingConfigWrites === 0 && scope.isAlive()) {
+            deferredConfigWatch = false;
+            applyWatchedConfig();
         }
     };
 
     const updateOption = async (key, value, applyLocal) => {
         localState.configEpoch += 1;
+        localState.pendingConfigWrites += 1;
         applyLocal();
         renderNow();
-        await persistConfigOption(context.config, key, value, logWarning);
-        emitConfigUpdated(key);
+        try {
+            await persistConfigOption(context.config, key, value, logWarning);
+        } finally {
+            localState.pendingConfigWrites = Math.max(0, localState.pendingConfigWrites - 1);
+            flushDeferredConfigWatch();
+        }
     };
 
     const updateRestoreSessionOption = async (next) => {
         const enabled = Boolean(next);
         localState.configEpoch += 1;
+        localState.pendingConfigWrites += 1;
         const writeEpoch = localState.configEpoch;
         localState.config.restoreSession = enabled;
         renderNow();
-        await persistConfigOption(context.config, OPTION_RESTORE_SESSION, enabled, logWarning);
-        if (signal.aborted || localState.configEpoch !== writeEpoch || localState.config.restoreSession !== enabled) {
-            return;
-        }
-        if (!enabled && !hasHostState) {
-            await persistConfigOption(context.config, OPTION_SESSION_PATH, null, logWarning);
-        }
-        if (!signal.aborted && localState.configEpoch === writeEpoch) {
-            emitConfigUpdated(OPTION_RESTORE_SESSION);
+        try {
+            await persistConfigOption(context.config, OPTION_RESTORE_SESSION, enabled, logWarning);
+            if (!scope.isAlive() || localState.configEpoch !== writeEpoch || localState.config.restoreSession !== enabled) {
+                return;
+            }
+            if (!enabled && !hasHostState) {
+                await persistConfigOption(context.config, OPTION_SESSION_PATH, null, logWarning);
+            }
+        } finally {
+            localState.pendingConfigWrites = Math.max(0, localState.pendingConfigWrites - 1);
+            flushDeferredConfigWatch();
         }
     };
 
-    bindSettingsControlListeners(refs, localState, updateOption, updateRestoreSessionOption, signal);
-    const unsubscribers = subscribeSettingsShellEvents(context, pluginId, refreshFromHost, renderNow);
+    const applyWatchedConfig = (rawSection) => {
+        if (!scope.isAlive()) {
+            return;
+        }
+        if (localState.pendingConfigWrites > 0) {
+            deferredConfigWatch = true;
+            return;
+        }
+        deferredConfigWatch = false;
+        if (rawSection && typeof rawSection === "object" && !Array.isArray(rawSection)) {
+            localState.configEpoch += 1;
+            localState.config = normalizeConfigOptions(rawSection);
+            renderNow();
+            return;
+        }
+        void loadNormalizedConfigOptions(
+            context.config,
+            /** @type {any} */ (localState),
+            pluginId,
+            signal,
+            logWarning
+        ).then(() => {
+            renderNow();
+        });
+    };
+
+    bindSettingsControlListeners(refs, localState, updateOption, updateRestoreSessionOption, scope);
+    subscribeSettingsShellEvents(context, applyWatchedConfig, refreshFromHost, renderNow, scope);
 
     renderNow();
     void refreshFromHost();
 
-    return () => {
-        viewController.abort();
-        for (const disposeEntry of unsubscribers) {
-            disposeEntry();
-        }
-        unsubscribers.length = 0;
-        if (refs.root.parentNode === container) {
-            container.replaceChildren();
-        }
-    };
+    return () => scope.dispose();
 }
 
 /**
@@ -195,103 +221,76 @@ function appendOpenFilesLauncherRow(cardRoot, documentObject, context, ui, signa
  * @param {{ config: import("../domain/file_browser_config.js").NormalizedPluginConfig }} localState Local settings state.
  * @param {(key: string, value: ConfigValue | null, applyLocal: () => void) => Promise<void>} updateOption Option updater.
  * @param {(next: boolean) => Promise<void>} updateRestoreSessionOption Restore-session updater.
- * @param {AbortSignal} signal Surface abort signal.
+ * @param {Readonly<UiDisposableScope>} scope Surface disposable scope.
  */
-function bindSettingsControlListeners(refs, localState, updateOption, updateRestoreSessionOption, signal) {
-    const listenerOptions = { signal };
-    refs.sortSelect.addEventListener(
-        "change",
-        () => {
-            const nextSort = normalizeSortField(refs.sortSelect.value);
-            void updateOption(OPTION_SORT_BY, nextSort, () => {
-                localState.config.sortBy = nextSort;
-            });
-        },
-        listenerOptions
-    );
-    refs.viewModeSelect.addEventListener(
-        "change",
-        () => {
-            const nextMode = normalizeViewMode(refs.viewModeSelect.value);
-            void updateOption(OPTION_VIEW_MODE, nextMode, () => {
-                localState.config.viewMode = nextMode;
-            });
-        },
-        listenerOptions
-    );
-    refs.foldersFirstToggle.button.addEventListener(
-        "click",
-        () => {
-            const next = refs.foldersFirstToggle.isChecked();
-            void updateOption(OPTION_FOLDERS_FIRST, next, () => {
-                localState.config.foldersFirst = next;
-            });
-        },
-        listenerOptions
-    );
-    refs.hiddenToggle.button.addEventListener(
-        "click",
-        () => {
-            const next = refs.hiddenToggle.isChecked();
-            void updateOption(OPTION_SHOW_HIDDEN, next, () => {
-                localState.config.showHidden = next;
-            });
-        },
-        listenerOptions
-    );
-    refs.restoreSessionToggle.button.addEventListener(
-        "click",
-        () => {
-            const next = refs.restoreSessionToggle.isChecked();
-            void updateRestoreSessionOption(next);
-        },
-        listenerOptions
-    );
-    refs.resetHiddenButton.addEventListener(
-        "click",
-        () => {
-            void updateOption(OPTION_HIDDEN_PLACES, [], () => {
-                localState.config.hiddenPlaces = [];
-            });
-        },
-        listenerOptions
-    );
+function bindSettingsControlListeners(refs, localState, updateOption, updateRestoreSessionOption, scope) {
+    scope.on(refs.sortSelect, "change", () => {
+        const nextSort = normalizeSortField(refs.sortSelect.value);
+        void updateOption(OPTION_SORT_BY, nextSort, () => {
+            localState.config.sortBy = nextSort;
+        });
+    });
+    scope.on(refs.viewModeSelect, "change", () => {
+        const nextMode = normalizeViewMode(refs.viewModeSelect.value);
+        void updateOption(OPTION_VIEW_MODE, nextMode, () => {
+            localState.config.viewMode = nextMode;
+        });
+    });
+    scope.on(refs.foldersFirstToggle.button, "click", () => {
+        const next = refs.foldersFirstToggle.isChecked();
+        void updateOption(OPTION_FOLDERS_FIRST, next, () => {
+            localState.config.foldersFirst = next;
+        });
+    });
+    scope.on(refs.hiddenToggle.button, "click", () => {
+        const next = refs.hiddenToggle.isChecked();
+        void updateOption(OPTION_SHOW_HIDDEN, next, () => {
+            localState.config.showHidden = next;
+        });
+    });
+    scope.on(refs.restoreSessionToggle.button, "click", () => {
+        const next = refs.restoreSessionToggle.isChecked();
+        void updateRestoreSessionOption(next);
+    });
+    scope.on(refs.resetHiddenButton, "click", () => {
+        void updateOption(OPTION_HIDDEN_PLACES, [], () => {
+            localState.config.hiddenPlaces = [];
+        });
+    });
 }
 
 /**
- * Subscribes the Settings card to config, plugin-permission, and host session-state events.
+ * Subscribes the Settings card to `context.config.watch`, plugin-permission, and host session-state events.
  * @param {ShellPluginContext} context Plugin activation context.
- * @param {string} pluginId Active plugin identifier.
+ * @param {(rawSection?: unknown) => void} applyWatchedConfig Config update handler.
  * @param {() => Promise<void>} refreshFromHost Capability and config reload callback.
  * @param {() => void} renderNow Immediate card re-render callback.
- * @returns {Array<() => void>}
+ * @param {Readonly<UiDisposableScope>} scope Surface disposable scope.
  */
-function subscribeSettingsShellEvents(context, pluginId, refreshFromHost, renderNow) {
-    /** @type {Array<() => void>} */
-    const unsubscribers = [];
-    if (typeof context.shell?.on !== "function") {
-        return unsubscribers;
+function subscribeSettingsShellEvents(context, applyWatchedConfig, refreshFromHost, renderNow, scope) {
+    if (typeof context.config?.watch === "function") {
+        scope.add(
+            context.config.watch((rawSection) => {
+                if (scope.isAlive()) {
+                    applyWatchedConfig(rawSection);
+                }
+            })
+        );
     }
-    unsubscribers.push(
-        context.shell.on("core:config:changed", (envelope) => {
-            if (isRelevantConfigChange(envelope, pluginId)) {
-                void refreshFromHost();
-            }
-        })
-    );
-    unsubscribers.push(
-        context.shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.CONFIG_UPDATED), (payload) => {
-            const source = /** @type {Record<string, unknown> | null | undefined} */ (payload)?.source;
-            if (source !== "settings") {
-                void refreshFromHost();
-            }
-        })
-    );
-    unsubscribers.push(
-        context.shell.on("core:plugins:changed", () => {
-            void refreshFromHost();
-        })
-    );
-    unsubscribers.push(context.shell.on("session-state:changed", renderNow));
-    return unsubscribers;
+    if (typeof context.shell?.on === "function") {
+        scope.add(
+            context.shell.on("core:plugins:changed", () => {
+                if (scope.isAlive()) {
+                    void refreshFromHost();
+                }
+            })
+        );
+        scope.add(
+            context.shell.on("session-state:changed", () => {
+                if (scope.isAlive()) {
+                    renderNow();
+                }
+            })
+        );
+    }
 }

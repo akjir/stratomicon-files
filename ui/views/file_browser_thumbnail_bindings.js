@@ -112,8 +112,10 @@ export function createManagedInspectorThumbnailBinding(options) {
         stageElement.setAttribute("data-sf-thumb-state", "loading");
         stageElement.removeAttribute("data-sf-thumb-error-code");
         try {
+            const revisionToken = targetOverride ? null : buildEntryRevisionToken(entry);
             const result = await requestThumbnail({
                 bypassErrorCache,
+                ...(revisionToken !== null ? { cacheBustToken: revisionToken } : {}),
                 entry: targetOverride ? undefined : entry,
                 mode,
                 preserveAnimation,
@@ -292,7 +294,9 @@ export function createManagedPaneThumbnailScope(options) {
         hostNode.setAttribute("data-sf-thumb-state", "loading");
         hostNode.removeAttribute("data-sf-thumb-error-code");
         try {
+            const revisionToken = buildEntryRevisionToken(slot.entry);
             const result = await requestThumbnail({
+                ...(revisionToken !== null ? { cacheBustToken: revisionToken } : {}),
                 entry: slot.entry,
                 mode: slot.mode,
                 preserveAnimation: slot.preserveAnimation,
@@ -552,6 +556,23 @@ function buildInspectorErrorOverlay(documentObject, ui, helpers, code, message, 
         overlay.appendChild(retryButton);
     }
     return overlay;
+}
+
+/**
+ * Derives a compact revision token from `entry`'s size and mtime so disk edits bust host thumbnail pools.
+ * @param {ExplorerEntry | null | undefined} entry Explorer entry metadata.
+ * @returns {string | null}
+ */
+function buildEntryRevisionToken(entry) {
+    if (!entry || typeof entry !== "object") {
+        return null;
+    }
+    const hasSize = typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes);
+    const hasMtime = typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs);
+    if (!hasSize && !hasMtime) {
+        return null;
+    }
+    return `${hasSize ? entry.sizeBytes : "na"}:${hasMtime ? entry.modifiedAtMs : "na"}`;
 }
 
 /**

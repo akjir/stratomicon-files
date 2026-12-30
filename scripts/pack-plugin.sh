@@ -18,6 +18,136 @@ if [[ -L "${MANIFEST_PATH}" || ! -f "${MANIFEST_PATH}" ]]; then
 fi
 
 OUTPUT_PATH="${1:-}"
+BIN_EXT=""
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        BIN_EXT=".exe"
+        ;;
+esac
+
+to_host_path() {
+    local raw_path="$1"
+    if [[ -n "${raw_path}" ]] && command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "${raw_path}" | tr -d '\r'
+    else
+        printf '%s\n' "${raw_path}"
+    fi
+}
+
+check_zero_wasm_guard() {
+    if find "${REPOSITORY_ROOT}" -maxdepth 1 -type f -iname '*.wasm' | grep -q .; then
+        echo "Zero-WASM invariant violated: stray .wasm file at package root" >&2
+        exit 1
+    fi
+    local dir_name
+    for dir_name in assets rulesets ui; do
+        if [[ -d "${REPOSITORY_ROOT}/${dir_name}" && ! -L "${REPOSITORY_ROOT}/${dir_name}" ]]; then
+            if find "${REPOSITORY_ROOT}/${dir_name}" -type f -iname '*.wasm' | grep -q .; then
+                echo "Zero-WASM invariant violated: .wasm file inside ${dir_name}/" >&2
+                exit 1
+            fi
+        fi
+    done
+    if grep -Eq '^[[:space:]]*wasm[[:space:]]+' "${MANIFEST_PATH}"; then
+        echo "Zero-WASM invariant violated: wasm block declared in plugin.nom" >&2
+        exit 1
+    fi
+}
+
+resolve_primary_repo_root() {
+    local dot_git="${REPOSITORY_ROOT}/.git"
+    if [[ -f "${dot_git}" && ! -L "${dot_git}" ]]; then
+        local git_dir_line
+        git_dir_line="$(sed -n 's/^[Gg][Ii][Tt][Dd][Ii][Rr]:[[:space:]]*//p' "${dot_git}" | head -n 1 | tr -d '\r')"
+        if [[ -n "${git_dir_line}" ]]; then
+            local resolved_git_dir
+            if [[ "${git_dir_line}" == /* || "${git_dir_line}" =~ ^[A-Za-z]:[\\/] ]]; then
+                resolved_git_dir="${git_dir_line}"
+            else
+                resolved_git_dir="${REPOSITORY_ROOT}/${git_dir_line}"
+            fi
+            if [[ -f "${resolved_git_dir}/commondir" ]]; then
+                local common_rel
+                common_rel="$(head -n 1 "${resolved_git_dir}/commondir" | tr -d '\r')"
+                if [[ -n "${common_rel}" && -d "${resolved_git_dir}/${common_rel}" ]]; then
+                    local common_dir
+                    common_dir="$(cd "${resolved_git_dir}/${common_rel}" && pwd)"
+                    dirname "${common_dir}"
+                    return 0
+                fi
+            fi
+        fi
+    fi
+    return 1
+}
+
+resolve_strat_plugin_bin() {
+    if [[ "${STRAT_PLUGIN_BIN:-}" == "none" ]]; then
+        return 1
+    fi
+    if [[ -n "${STRAT_PLUGIN_BIN:-}" ]]; then
+        printf '%s\n' "${STRAT_PLUGIN_BIN}"
+        return 0
+    fi
+
+    local candidates=()
+    local from_path=""
+    if from_path="$(command -v "strat-plugin${BIN_EXT}" 2>/dev/null || true)" && [[ -n "${from_path}" ]]; then
+        candidates+=("${from_path}")
+    fi
+
+    local search_roots=("$(dirname "${REPOSITORY_ROOT}")")
+    local primary_root=""
+    if primary_root="$(resolve_primary_repo_root 2>/dev/null || true)" && [[ -n "${primary_root}" ]]; then
+        search_roots+=("$(dirname "${primary_root}")")
+    fi
+    search_roots+=("$(dirname "$(dirname "${REPOSITORY_ROOT}")")")
+
+    local parent_dir
+    for parent_dir in "${search_roots[@]}"; do
+        local stratomicon_root="${parent_dir}/stratomicon"
+        if [[ -d "${stratomicon_root}" ]]; then
+            candidates+=(
+                "${stratomicon_root}/build/cargo/release/strat-plugin${BIN_EXT}"
+                "${stratomicon_root}/build/cargo/debug/strat-plugin${BIN_EXT}"
+                "${stratomicon_root}/target/release/strat-plugin${BIN_EXT}"
+                "${stratomicon_root}/target/debug/strat-plugin${BIN_EXT}"
+            )
+        fi
+    done
+
+    local candidate
+    for candidate in "${candidates[@]}"; do
+        if [[ -x "${candidate}" && ! -d "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_zero_wasm_guard
+
+if [[ -n "${STRAT_PLUGIN_BIN:-}" && "${STRAT_PLUGIN_BIN}" != "none" ]]; then
+    if [[ ! -x "${STRAT_PLUGIN_BIN}" || -d "${STRAT_PLUGIN_BIN}" ]]; then
+        echo "STRAT_PLUGIN_BIN is not an executable file: ${STRAT_PLUGIN_BIN}" >&2
+        exit 1
+    fi
+fi
+
+if STRAT_PLUGIN_RESOLVED="$(resolve_strat_plugin_bin)"; then
+    HOST_REPOSITORY_ROOT="$(to_host_path "${REPOSITORY_ROOT}")"
+    PACK_ARGS=(pack "${HOST_REPOSITORY_ROOT}")
+    if [[ -n "${OUTPUT_PATH}" ]]; then
+        HOST_OUTPUT_PATH="$(to_host_path "${OUTPUT_PATH}")"
+        PACK_ARGS+=(--out "${HOST_OUTPUT_PATH}")
+    else
+        HOST_OUT_DIR="$(to_host_path "${REPOSITORY_ROOT}/dist/plugins")"
+        PACK_ARGS+=(--out-dir "${HOST_OUT_DIR}")
+    fi
+    exec "${STRAT_PLUGIN_RESOLVED}" "${PACK_ARGS[@]}"
+fi
+
 PYTHON_CMD=()
 
 resolve_python_cmd() {
@@ -37,17 +167,8 @@ resolve_python_cmd() {
     elif command -v py >/dev/null 2>&1 && py -3 -c "${probe}" >/dev/null 2>&1; then
         PYTHON_CMD=(py -3)
     else
-        echo "Python 3.9+ is required to run scripts/pack-plugin.sh." >&2
+        echo "Python 3.9+ or strat-plugin CLI is required to run scripts/pack-plugin.sh." >&2
         return 1
-    fi
-}
-
-to_host_path() {
-    local raw_path="$1"
-    if [[ -n "${raw_path}" ]] && command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "${raw_path}" | tr -d '\r'
-    else
-        printf '%s\n' "${raw_path}"
     fi
 }
 
@@ -131,7 +252,7 @@ def count_nom_braces(code: str) -> tuple[int, int]:
 
 
 plugin_open_pattern = re.compile(r"^plugin\s+[0-9A-Za-z]{10}\s+\S+\s*\{$")
-spec_pattern = re.compile(r"^plugin_spec\s+0\.4\.0$")
+spec_pattern = re.compile(r"^plugin_spec\s+0\.5\.0$")
 id_pattern = re.compile(r"^id\s+([a-z][a-z0-9-]{0,31})$")
 version_pattern = re.compile(
     r"^version\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$"
@@ -195,7 +316,7 @@ for raw_line in manifest_text.splitlines():
 
 if not saw_nom_header or not in_plugin or not has_spec or plugin_id is None or plugin_version is None:
     sys.stderr.write(
-        "Could not extract STRAT-PLUGIN 0.4.0 plugin_spec, id, and version from plugin.nom\n"
+        "Could not extract STRAT-PLUGIN 0.5.0 plugin_spec, id, and version from plugin.nom\n"
     )
     sys.exit(1)
 
@@ -261,6 +382,9 @@ for full_path, rel_path in files_to_pack:
     packed_set.add(rel_path)
 
     file_size = os.path.getsize(full_path)
+    if file_size > MAX_ARCHIVE_FILE_BYTES:
+        sys.stderr.write(f"Archive file exceeds 32 MiB limit: {rel_path}\n")
+        sys.exit(1)
     planned_uncompressed_bytes += file_size
     if planned_uncompressed_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
         sys.stderr.write("Uncompressed archive contents exceed 64 MiB limit\n")

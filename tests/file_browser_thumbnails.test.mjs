@@ -18,7 +18,7 @@ import {
 } from "../ui/domain/file_browser_thumbnail_policy.js";
 import { normalizeFilePreview } from "../ui/ops/file_browser_preview_cache.js";
 import { createExplorerThumbnailService } from "../ui/ops/file_browser_thumbnails.js";
-import { MockDocument } from "./helpers/mock_dom.mjs";
+import { createMockThumbnailsApi, MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 function createEntry(overrides = {}) {
@@ -243,7 +243,7 @@ test("thumbnail service enforces bounded concurrency, high priority ordering, si
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 request(options) {
                     const key = options.target.path;
                     callOrder.push(key);
@@ -264,7 +264,7 @@ test("thumbnail service enforces bounded concurrency, high priority ordering, si
                         activeCount -= 1;
                     });
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
         maxConcurrent: 2,
@@ -363,7 +363,7 @@ test("ref-counted LRU cache keeps referenced blobs alive, revokes evicted unrefe
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     rpcCalls += 1;
                     const targetPath = options.target.path;
@@ -408,7 +408,7 @@ test("ref-counted LRU cache keeps referenced blobs alive, revokes evicted unrefe
                         width: 64,
                     };
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
         logWarning: (eventName, error) => loggedWarnings.push({ code: error?.code, eventName }),
@@ -482,7 +482,7 @@ test("pane thumbnail scope observes post-mount via IntersectionObserver, trims o
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     rpcSeq += 1;
                     const url = `blob:pane-${rpcSeq}`;
@@ -503,7 +503,7 @@ test("pane thumbnail scope observes post-mount via IntersectionObserver, trims o
                         width: 192,
                     };
                 },
-            },
+            }),
         }),
         globalObject: { IntersectionObserver: FakeIntersectionObserver },
         lifecycleSignal: lifecycle.signal,
@@ -599,7 +599,7 @@ test("bindInspectorStage supports strict error caption + manual Retry and inspec
                     };
                 },
             },
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request() {
                     if (failThumb) {
                         const err = new Error("Thumbnailer failed");
@@ -621,7 +621,7 @@ test("bindInspectorStage supports strict error caption + manual Retry and inspec
                         width: 384,
                     };
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
     });
@@ -654,7 +654,8 @@ test("bindInspectorStage supports strict error caption + manual Retry and inspec
     await flushMicrotasks();
     assert.equal(stage.getAttribute("data-sf-thumb-state"), "ready");
     assert.equal(stage.querySelector("[data-sf-thumb-retry]") === null, true);
-    assert.equal(stage.querySelector("img")?.src, "blob:inspector-ok");
+    const stageImage = stage.querySelector("img");
+    assert.equal(stageImage?.src, "blob:inspector-ok");
     assert.equal(placeholder.hidden, true);
     binding.dispose();
 
@@ -686,7 +687,7 @@ test("LRU overflow never revokes a newly settled thumbnail when existing entries
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request() {
                     sequence += 1;
                     const url = `blob:overflow-${sequence}`;
@@ -707,7 +708,7 @@ test("LRU overflow never revokes a newly settled thumbnail when existing entries
                         width: 64,
                     };
                 },
-            },
+            }),
         }),
         globalObject: { IntersectionObserver: FakeIntersectionObserver },
         lifecycleSignal: lifecycle.signal,
@@ -808,7 +809,7 @@ test("archive/folder previews retain up to 20 sample items, plugin_unloaded stay
                     };
                 },
             },
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request() {
                     const err = new Error("Plugin sandbox is disposed.");
                     err.code = "plugin_unloaded";
@@ -817,7 +818,7 @@ test("archive/folder previews retain up to 20 sample items, plugin_unloaded stay
                 trimMemory() {
                     hostTrimCalls += 1;
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
         logWarning(eventName, error) {
@@ -877,7 +878,7 @@ test("cacheBustToken is normalized once before cache keying and host RPC forward
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     rpcCount += 1;
                     capturedOptions.push({
@@ -899,7 +900,7 @@ test("cacheBustToken is normalized once before cache keying and host RPC forward
                         width: 64,
                     };
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
     });
@@ -976,7 +977,7 @@ test("release() immediately evicts excess unreferenced cache entries when thumbn
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request() {
                     sequence += 1;
                     const url = `blob:immediate-${sequence}`;
@@ -997,7 +998,7 @@ test("release() immediately evicts excess unreferenced cache entries when thumbn
                         width: 64,
                     };
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
         maxCacheEntries: 2,
@@ -1050,7 +1051,7 @@ test("cacheEpoch guards clearCache races across inflight thumbnails, inflight pr
                     return deferred.promise;
                 },
             },
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 request(options) {
                     const deferred = createDeferred();
                     const callRecord = { deferred, released: false, signal: options.signal };
@@ -1066,7 +1067,7 @@ test("cacheEpoch guards clearCache races across inflight thumbnails, inflight pr
                     );
                     return deferred.promise;
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
         maxConcurrent: 4,
@@ -1074,49 +1075,23 @@ test("cacheEpoch guards clearCache races across inflight thumbnails, inflight pr
 
     const entry = createEntry({ name: "race.png", path: "/home/stefan/race.png" });
 
-    // 1. Pre-clear thumbnail request cannot be joined by post-clear requests, cannot delete post-clear inflight
-    //    entries, and cannot pollute the post-clear thumbnailCache.
+    // 1. clearCache disposes the previous host pool (aborting pre-clear inflight RPCs) and allocates a fresh pool.
     const preThumbPromise = service.requestThumbnail({ entry, mode: "system", size: "md" });
     await flushMicrotasks();
     assert.equal(thumbCalls.length, 1);
 
     service.clearCache();
+    assert.equal(thumbCalls[0].signal.aborted, true, "clearCache must dispose prior pool and abort pre-clear inflight RPC");
+    await assert.rejects(() => preThumbPromise, (error) => error?.code === "aborted");
 
     const postThumbPromiseA = service.requestThumbnail({ entry, mode: "system", size: "md" });
     await flushMicrotasks();
-    assert.equal(thumbCalls.length, 2, "post-clear request must NOT join pre-clear inflight job");
+    assert.equal(thumbCalls.length, 2, "post-clear request must start fresh RPC in recreated pool");
 
-    // Pre-clear RPC #1 resolves first -> must not overwrite/delete RPC #2 or store into thumbnailCache.
-    thumbCalls[0].deferred.resolve({
-        animated: false,
-        cacheHit: false,
-        contentType: "image/png",
-        etag: '"old"',
-        height: 64,
-        providerId: "os:linux:glycin",
-        release() {
-            thumbCalls[0].released = true;
-        },
-        sourceHeight: 64,
-        sourceWidth: 64,
-        status: "ready",
-        url: "blob:stale-pre-clear",
-        width: 64,
-    });
-    const preThumbResult = await preThumbPromise;
-    assert.equal(preThumbResult.status, "ready");
-    assert.equal(preThumbResult.url, "blob:stale-pre-clear");
-    preThumbResult.release();
-    assert.equal(
-        thumbCalls[0].released,
-        true,
-        "stale pre-clear result skipped from cache must revoke immediately once waiter releases"
-    );
-
-    // Another post-clear waiter MUST still dedup onto RPC #2 (proving RPC #1 did not delete RPC #2).
+    // Another post-clear waiter MUST dedup onto RPC #2 in the new pool.
     const postThumbPromiseB = service.requestThumbnail({ entry, mode: "system", size: "md" });
     await flushMicrotasks();
-    assert.equal(thumbCalls.length, 2, "pre-clear completion must not delete post-clear inflight singleflight job");
+    assert.equal(thumbCalls.length, 2, "post-clear requests must singleflight dedup onto RPC #2");
 
     thumbCalls[1].deferred.resolve({
         animated: false,
@@ -1284,7 +1259,7 @@ test("pane thumbnail scope handles observeAll while trimmed, late registerSlot w
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     rpcSeq += 1;
                     requestedPaths.push(options.target.path);
@@ -1306,7 +1281,7 @@ test("pane thumbnail scope handles observeAll while trimmed, late registerSlot w
                         width: 64,
                     };
                 },
-            },
+            }),
         }),
         globalObject: { IntersectionObserver: FakeIntersectionObserver },
         lifecycleSignal: lifecycle.signal,
@@ -1463,7 +1438,7 @@ test("extracted thumbnail policy and preview cache helpers enforce normalization
                     return deferred.promise;
                 },
             },
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 request(options) {
                     const deferred = createDeferred();
                     thumbCalls.push({ deferred, signal: options.signal });
@@ -1478,7 +1453,7 @@ test("extracted thumbnail policy and preview cache helpers enforce normalization
                     );
                     return deferred.promise;
                 },
-            },
+            }),
         }),
         lifecycleSignal: lifecycle.signal,
         maxConcurrent: 4,
@@ -1488,21 +1463,16 @@ test("extracted thumbnail policy and preview cache helpers enforce normalization
     const preErrPromise = service.requestThumbnail({ entry: errEntry, mode: "system", size: "md" });
     await flushMicrotasks();
     service.clearCache();
+    await assert.rejects(() => preErrPromise, (error) => error?.code === "aborted");
 
     const postErrPromiseA = service.requestThumbnail({ entry: errEntry, mode: "system", size: "md" });
     await flushMicrotasks();
     assert.equal(thumbCalls.length, 2);
 
-    // Pre-clear RPC #1 rejects -> must NOT delete RPC #2 or cache the stale error.
-    const staleErr = new Error("Stale timeout");
-    staleErr.code = "thumbnail_timeout";
-    thumbCalls[0].deferred.reject(staleErr);
-    await assert.rejects(() => preErrPromise, (error) => error?.code === "thumbnail_timeout");
-
-    // Joining post-clear request must still dedup onto RPC #2 (proving identity check preserved RPC #2).
+    // Joining post-clear request must dedup onto RPC #2 cleanly after pre-clear pool disposal.
     const postErrPromiseB = service.requestThumbnail({ entry: errEntry, mode: "system", size: "md" });
     await flushMicrotasks();
-    assert.equal(thumbCalls.length, 2, "pre-clear settleJobError must not evict post-clear inflight job");
+    assert.equal(thumbCalls.length, 2, "post-clear requests must dedup onto recreated pool job");
 
     thumbCalls[1].deferred.resolve({
         animated: false,
@@ -1650,7 +1620,7 @@ test("PaneThumbnailScope.unregisterSlot unobserves targets, releases acquired UR
 
     const service = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 request(options) {
                     const targetPath = options.target.path;
                     seq += 1;
@@ -1686,7 +1656,7 @@ test("PaneThumbnailScope.unregisterSlot unobserves targets, releases acquired UR
                         width: 64,
                     });
                 },
-            },
+            }),
         }),
         globalObject: { IntersectionObserver: FakeIntersectionObserver },
         lifecycleSignal: lifecycle.signal,
@@ -1800,7 +1770,7 @@ test("restoreTrimmed({ requireVisible: true }) gates reload on connected non-hid
 
     const service = createExplorerThumbnailService({
         context: {
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request() {
                     rpcSeq += 1;
                     return {
@@ -1818,7 +1788,7 @@ test("restoreTrimmed({ requireVisible: true }) gates reload on connected non-hid
                         width: 64,
                     };
                 },
-            },
+            }),
         },
         globalObject: { IntersectionObserver: FakeIntersectionObserver },
         lifecycleSignal: lifecycle.signal,
@@ -1921,5 +1891,90 @@ test("restoreTrimmed({ requireVisible: true }) gates reload on connected non-hid
 
     inspectorBinding.dispose();
     paneScope.dispose();
+    service.dispose();
+});
+
+test("thumbnail service composes lifecycleSignal with caller signal and releases stale-epoch handles after clearCache", async () => {
+    const lifecycle = new AbortController();
+    const requestAbort = new AbortController();
+    const observedSignals = [];
+    const pendingResolvers = [];
+    let staleHandleReleased = false;
+
+    const context = {
+        thumbnails: {
+            createPool() {
+                return {
+                    acquire(_request, options) {
+                        observedSignals.push(options?.signal ?? null);
+                        return new Promise((resolve) => {
+                            pendingResolvers.push(resolve);
+                        });
+                    },
+                    dispose() {},
+                    trimMemory() {},
+                };
+            },
+            trimMemory() {},
+        },
+    };
+    const service = createExplorerThumbnailService({
+        context,
+        lifecycleSignal: lifecycle.signal,
+    });
+    const entry = createEntry({ name: "stale.png", path: "/home/stefan/stale.png" });
+
+    // 1. Custom pool that resolves a handle AFTER clearCache must have that handle released and reject as aborted.
+    const stalePromise = service.requestThumbnail({
+        entry,
+        mode: "system",
+        signal: requestAbort.signal,
+        size: "md",
+    });
+    await flushMicrotasks();
+    assert.equal(observedSignals.length, 1);
+    assert.equal(observedSignals[0] !== null, true, "pool.acquire must receive composed signal");
+    assert.equal(observedSignals[0].aborted, false);
+
+    service.clearCache();
+    pendingResolvers[0]({
+        key: "stale",
+        release() {
+            staleHandleReleased = true;
+        },
+        result: {
+            animated: false,
+            cacheHit: false,
+            contentType: "image/png",
+            etag: '"stale"',
+            height: 64,
+            providerId: "os:linux:glycin",
+            release() {},
+            sourceHeight: 64,
+            sourceWidth: 64,
+            status: "ready",
+            url: "blob:stale-epoch",
+            width: 64,
+        },
+        url: "blob:stale-epoch",
+    });
+    await assert.rejects(() => stalePromise, (error) => error?.code === "aborted");
+    assert.equal(staleHandleReleased, true, "stale-epoch resolved handle must be released before throwing aborted");
+
+    // 2. Aborting lifecycleSignal aborts the composed signal propagated to pool.acquire.
+    const livePromise = service.requestThumbnail({
+        entry,
+        mode: "system",
+        signal: requestAbort.signal,
+        size: "md",
+    });
+    await flushMicrotasks();
+    assert.equal(observedSignals.length, 2);
+    assert.equal(observedSignals[1].aborted, false);
+    lifecycle.abort();
+    assert.equal(observedSignals[1].aborted, true, "aborting lifecycleSignal must abort composed acquire signal");
+    pendingResolvers[1](null);
+    await assert.rejects(() => livePromise, (error) => error?.code === "aborted");
+
     service.dispose();
 });

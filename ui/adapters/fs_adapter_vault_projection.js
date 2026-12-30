@@ -308,11 +308,12 @@ function normalizeVaultFile(raw, includeHidden) {
     const name =
         typeof raw.fileName === "string" && isSafeSingleSegment(raw.fileName) ? raw.fileName : basename;
     const extension = extractLowercaseExtension(name);
+    const legacyDocumentId = /** @type {{ documentId?: unknown }} */ (raw).documentId;
     const entityId =
         typeof raw.entityId === "string" && raw.entityId.length > 0
             ? raw.entityId
-            : typeof raw.documentId === "string" && raw.documentId.length > 0
-              ? raw.documentId
+            : typeof legacyDocumentId === "string" && legacyDocumentId.length > 0
+              ? legacyDocumentId
               : null;
     return {
         childCount: null,

@@ -27,7 +27,7 @@ const EDGE_SCROLL_STEP_PX = 16;
  * @param {boolean} hasFolders True when any dragged item is a folder.
  * @returns {boolean}
  */
-export function canAcceptDirectoryTransfer(capabilities, effect, hasFolders) {
+function canAcceptDirectoryTransfer(capabilities, effect, hasFolders) {
     if (effect === "copy") {
         return capabilities.canCopy && (!hasFolders || supportsFolderCopy(capabilities));
     }

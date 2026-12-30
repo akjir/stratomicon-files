@@ -121,8 +121,8 @@ test("activate registers Tile Window and Settings slots, mounts drawers and Foli
     assert.ok(leftDrawer && rightDrawer);
 
     // Verify single-view breadcrumbs, header metadata, sidebar views, and zero tab/split chrome.
-    assert.equal(harness.getWindowContainer().querySelector(".sf-tabbar"), null);
-    assert.equal(harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]'), null);
+    assert.equal(harness.getWindowContainer().querySelector(".sf-tabbar") === null, true);
+    assert.equal(harness.getWindowContainer().querySelector('[data-sf-split-gutter="true"]') === null, true);
     assert.equal(getCurrentTitle(harness), "Vault");
     assert.ok(getPane(harness, "left").textContent.includes("docs"));
     assert.ok(getPane(harness, "left").textContent.includes("readme.md"));
@@ -153,7 +153,7 @@ test("activate registers Tile Window and Settings slots, mounts drawers and Foli
     viewCycleBtn.click();
     await flushMicrotasks();
     assert.ok(getPane(harness, "left").querySelector(".sf-list-view"));
-    assert.equal(getPane(harness, "left").querySelector(".sf-columns-view"), null);
+    assert.equal(getPane(harness, "left").querySelector(".sf-columns-view") === null, true);
     assert.equal(viewCycleBtn.title, "Show as grid");
 
     // Open Sort popover and select Size.
@@ -170,7 +170,7 @@ test("activate registers Tile Window and Settings slots, mounts drawers and Foli
     helpBtn.click();
     assert.ok(harness.context.documentObject.body.textContent.includes("Keyboard shortcuts"));
     harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
-    assert.equal(harness.context.documentObject.body.querySelector(".skit-modal-backdrop"), null);
+    assert.equal(harness.context.documentObject.body.querySelector(".skit-modal-backdrop") === null, true);
 
     // Dispose unmounts everything and removes registrations.
     handle.dispose();
@@ -199,7 +199,7 @@ test("multi-window Files explorer supports cross-window drag-and-drop moves acro
     // Ctrl+\ must no longer split a Files window.
     harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "\\", type: "keydown" });
     await flushMicrotasks();
-    assert.equal(harness.getWindowContainer(win1).querySelector('[data-sf-split-gutter="true"]'), null);
+    assert.equal(harness.getWindowContainer(win1).querySelector('[data-sf-split-gutter="true"]') === null, true);
 
     // Open a sibling Files window via toolbar New window button.
     const newWindowBtn = getPane(harness, win1).querySelector('[data-sf-new-window="main"]');
@@ -1520,7 +1520,7 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
     const skipBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="skip"]');
     const keepBothBtn = harness.context.documentObject.body.querySelector('[data-skit-choice="rename"]');
     assert.ok(replaceBtn && skipBtn && keepBothBtn);
-    assert.equal(harness.context.documentObject.activeElement, keepBothBtn, "Keep both must be default focused");
+    assert.equal(harness.context.documentObject.activeElement === keepBothBtn, true, "Keep both must be default focused");
 
     replaceBtn.click();
     await flushMicrotasks();
@@ -1598,8 +1598,8 @@ test("copying and moving colliding items opens Replace/Skip/Keep both dialog and
     assert.equal(fileContents.get("/home/stefan/plugins/a.nomp"), "new-a");
     assert.equal(fileContents.get("/home/stefan/plugins/b.nomp"), "new-b");
     assert.equal(
-        harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]'),
-        null,
+        harness.context.documentObject.body.querySelector('[data-skit-choice="replace"]') === null,
+        true,
         "Apply to remaining must resolve remaining batch items without prompting again"
     );
 
@@ -1791,14 +1791,14 @@ test("display and handling fixes cover shifted shortcuts, local context menu sus
     harness.context.documentObject.dispatchEvent({ key: "?", shiftKey: true, type: "keydown" });
     assert.ok(harness.context.documentObject.body.textContent.includes("Keyboard shortcuts"));
     harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
-    assert.equal(harness.context.documentObject.body.querySelector(".skit-modal-backdrop"), null);
+    assert.equal(harness.context.documentObject.body.querySelector(".skit-modal-backdrop") === null, true);
 
     // 2. Sort popover toggles closed when clicking Sort button a second time.
     const sortBtn = leftDrawer.querySelector("[data-sf-footer-sort]");
     sortBtn.click();
     assert.ok(harness.context.documentObject.body.querySelector(".skit-popover"));
     sortBtn.click();
-    assert.equal(harness.context.documentObject.body.querySelector(".skit-popover"), null);
+    assert.equal(harness.context.documentObject.body.querySelector(".skit-popover") === null, true);
 
     // 3. Clicking empty pane clears selection; Ctrl+C on empty selection does not toast "0 items".
     const alphaRow = getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');

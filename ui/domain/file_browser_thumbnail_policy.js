@@ -147,31 +147,6 @@ export function clampPositiveInteger(value, fallback) {
 }
 
 /**
- * Builds a normalized, ref-counted ready thumbnail cache record from a validated host response.
- * @param {Extract<ThumbnailClientResult, { status: "ready" }>} rawResult Validated ready host payload.
- * @param {boolean} pendingRelease Whether the record must revoke immediately on last release.
- * @returns {CachedReadyThumbnailRecord}
- */
-export function createCachedReadyRecord(rawResult, pendingRelease) {
-    return {
-        animated: Boolean(rawResult.animated),
-        cacheHit: Boolean(rawResult.cacheHit),
-        contentType: String(rawResult.contentType ?? "image/png"),
-        etag: String(rawResult.etag ?? ""),
-        height: normalizePositiveDimension(rawResult.height),
-        kind: "ready",
-        pendingRelease,
-        providerId: String(rawResult.providerId ?? ""),
-        rawRelease: typeof rawResult.release === "function" ? rawResult.release : null,
-        refCount: 0,
-        sourceHeight: normalizeNullableDimension(rawResult.sourceHeight),
-        sourceWidth: normalizeNullableDimension(rawResult.sourceWidth),
-        url: rawResult.url,
-        width: normalizePositiveDimension(rawResult.width),
-    };
-}
-
-/**
  * Constructs an `Error` instance stamped with a typed Stratomicon `.code` property.
  * @param {string} code Canonical machine error code.
  * @param {string} message Human-readable error message.
@@ -430,15 +405,6 @@ export function normalizeNullableDimension(value) {
 }
 
 /**
- * Normalizes a non-negative integer pixel dimension, defaulting to `0`.
- * @param {unknown} value Candidate dimension.
- * @returns {number}
- */
-export function normalizePositiveDimension(value) {
-    return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
-}
-
-/**
  * Normalizes a discrete thumbnail size bucket token, defaulting to `"md"`.
  * @param {unknown} rawSize Candidate size bucket.
  * @returns {ThumbnailSizeBucket}
@@ -510,25 +476,6 @@ export function resolveValidatedTargetFromRequest(request) {
 }
 
 /** @typedef {import("../adapters/fs_adapter.js").ExplorerEntry} ExplorerEntry */
-
-/**
- * @typedef {{
- *   animated: boolean,
- *   cacheHit: boolean,
- *   contentType: string,
- *   etag: string,
- *   height: number,
- *   kind: "ready",
- *   pendingRelease: boolean,
- *   providerId: string,
- *   rawRelease: (() => void) | null,
- *   refCount: number,
- *   sourceHeight: number | null,
- *   sourceWidth: number | null,
- *   url: string,
- *   width: number,
- * }} CachedReadyThumbnailRecord
- */
 
 /**
  * @typedef {{

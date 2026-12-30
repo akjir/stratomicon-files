@@ -38,7 +38,7 @@ def build_mock_repo(root: pathlib.Path, version: str = "0.1.0") -> None:
             "NOM 1.0.0\n\n"
             "# Top-level header comment mentioning version 9.9.9\n"
             "plugin 5fIlEbRw01 2026-12-06T00:00:00Z {\n"
-            "    plugin_spec 0.4.0\n"
+            "    plugin_spec 0.5.0\n"
             "    id stratomicon-files\n"
             '    name "Files"\n'
             f'    description "Handles # hash and }} brace"\n'
@@ -91,7 +91,7 @@ def build_mock_repo(root: pathlib.Path, version: str = "0.1.0") -> None:
         ),
         "docs/specs/stratomicon-host-api-extensions.md": (
             "# Host API\n\n"
-            f"> `stratomicon-files` (`{version}`) declares `plugin_spec 0.4.0`.\n"
+            f"> `stratomicon-files` (`{version}`) declares `plugin_spec 0.5.0`.\n"
         ),
         "docs/decisions/0001-desktop-explorer-and-host-boundaries.md": (
             "# ADR 0001\n\n"
@@ -104,7 +104,7 @@ def build_mock_repo(root: pathlib.Path, version: str = "0.1.0") -> None:
         ),
         "AGENTS.md": "# Rules\n",
         "CHANGELOG.md": "# Changelog\n",
-        "types/stratomicon-plugin.d.ts": "interface Sample {}\n",
+        "types/stratomicon-plugin-sdk.d.ts": "interface Sample {}\n",
         "scripts/helper.py": "print('ok')\n",
     }
     for rel, content in files.items():
@@ -223,7 +223,7 @@ class BumpVersionsScriptTests(unittest.TestCase):
             "docs/specs/plugin-contract.md",
             "tests/package_parity.test.mjs",
             "scripts/helper.py",
-            "types/stratomicon-plugin.d.ts",
+            "types/stratomicon-plugin-sdk.d.ts",
             ".agents/skills/commit/SKILL.md",
             "./.github/workflows/ci.yml",
             "jsconfig.json",
@@ -286,7 +286,7 @@ class BumpVersionsScriptTests(unittest.TestCase):
         (self.root / "plugin.nom").write_text(
             "NOM 1.0.0\n\n"
             "plugin 5fIlEbRw01 2026-12-06T00:00:00Z {\n"
-            "    plugin_spec 0.4.0\n"
+            "    plugin_spec 0.5.0\n"
             "    id stratomicon-files\n"
             "    # version 9.9.9 }\n"
             "    ui_slot slot-window 2026-12-06T00:00:00Z {\n"
@@ -311,7 +311,7 @@ class BumpVersionsScriptTests(unittest.TestCase):
         minimal_dir.mkdir()
         (minimal_dir / "plugin.nom").write_text(
             "NOM 1.0.0\n\nplugin 5fIlEbRw01 2026-12-06T00:00:00Z {\n"
-            "    plugin_spec 0.4.0\n"
+            "    plugin_spec 0.5.0\n"
             "    id stratomicon-files\n"
             "    version 0.1.0\n"
             "}\n",

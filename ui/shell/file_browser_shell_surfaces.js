@@ -35,25 +35,25 @@ import { buildPaneDom, renderPane } from "../views/file_browser_pane_view.js";
 import { createExplorerCommandManager } from "./file_browser_commands.js";
 import { bindPaneInteractions } from "./file_browser_interactions.js";
 
-/** @type {WeakMap<WindowSurfaceRefs, HeaderSyncEpochs>} */
-const HEADER_SYNC_EPOCHS = new WeakMap();
+/** @type {WeakMap<WindowSurfaceRefs, number>} */
+const HEADER_ACTIONS_EPOCHS = new WeakMap();
 
 /**
  * Mounts one `files-browser` Tile Window surface (single pane host, bottom status bar, Left Places
  * + footer drawer, Right Details Inspector drawer, cross-window drop target, external OS drop hook,
- * and Command Palette ownership coordinator).
+ * and host-routed Command Palette / Action Registry registrations).
  * @param {WindowSurfaceMountDeps} deps Window mount dependencies.
- * @returns {{ cleanup: () => void, reregisterCommands: (closedWindowId?: string | null) => void, runExplorerCommand: (commandId: string) => void }}
+ * @returns {{ cleanup: () => void }}
  */
 export function mountExplorerWindowSurface(deps) {
     const {
         controller, documentObject, dragController, globalObject, onCaptureCloseState = null,
-        pluginId = PLUGIN_ID, renderChromeOnly, renderPaneOnly, shell, state,
+        renderChromeOnly, renderPaneOnly, shell, state,
         transferDrag = null, windowContext,
     } = deps;
     const { container, windowShell } = windowContext;
     const scope = getExplorerStyleScope(state.ui);
-    const windowController = new AbortController();
+    const windowScope = state.ui.dom.createDisposableScope(windowContext.signal ?? null);
     /** @type {Array<() => void>} */
     const disposers = [];
 
@@ -64,30 +64,29 @@ export function mountExplorerWindowSurface(deps) {
     state.windowMounted = true;
     state.statusNode = surfaceRefs.statusSummary;
 
-    surfaceRefs.operationCancelButton.addEventListener("click", () => {
+    windowScope.on(surfaceRefs.operationCancelButton, "click", () => {
         controller.actions.cancelActiveOperation?.();
-    }, { signal: windowController.signal });
+    });
 
-    surfaceRefs.statusUndoButton.addEventListener("click", () => {
+    windowScope.on(surfaceRefs.statusUndoButton, "click", () => {
         const undoHandler = state.statusUndoHandler;
         if (typeof undoHandler === "function") {
             controller.clearStatusFeedback();
             renderChromeOnly();
             undoHandler();
         }
-    }, { signal: windowController.signal });
+    });
 
     const paneCleanup = mountWindowPane({
         container: surfaceRefs.paneHost, controller, documentObject, dragController,
         globalObject, renderPaneOnly, state, transferDrag,
     });
     const commandManager = createExplorerCommandManager({
-        controller, documentObject, globalObject, pluginId, shell,
-        signal: windowController.signal, state,
+        controller, shell, signal: windowScope.signal, state,
     });
 
     const cleanupWindowSurface = () => {
-        windowController.abort();
+        windowScope.dispose();
         state.windowMounted = false;
         commandManager.dispose();
         paneCleanup();
@@ -107,7 +106,7 @@ export function mountExplorerWindowSurface(deps) {
 
     try {
         registerWindowShellHooks({
-            commandManager, controller, disposers, documentObject, dragController,
+            controller, disposers, documentObject, dragController,
             onCaptureCloseState, renderChromeOnly, state, transferDrag, windowShell,
         });
         commandManager.start();
@@ -120,8 +119,6 @@ export function mountExplorerWindowSurface(deps) {
 
     return {
         cleanup: trackMountCleanup(state, cleanupWindowSurface),
-        reregisterCommands: (closedWindowId = null) => commandManager.onSiblingWindowClosed(closedWindowId),
-        runExplorerCommand: commandManager.runExplorerCommand,
     };
 }
 
@@ -211,8 +208,9 @@ export function syncMountedPaneSelection(state) {
 }
 
 /**
- * Synchronizes `windowShell` title, subtitle, badge, and structured header actions with per-field
- * deduplication and automatic cache rollback if an async header RPC rejects without a newer write.
+ * Synchronizes `windowShell` title, subtitle, badge, and structured header actions.
+ * Stratomicon `0.5.0` deduplicates and microtask-coalesces header RPCs in `sandbox_window_shell.js`;
+ * `headerActions` binds once per mounted window surface with rejection rollback.
  * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
  */
@@ -222,9 +220,9 @@ export function syncWindowShellHeader(state, controller) {
     if (!windowShell || !refs) {
         return;
     }
-    const epochs = getHeaderSyncEpochs(refs);
     if (!refs.headerActionsBound) {
-        const actionsEpoch = ++epochs.actions;
+        const actionsEpoch = (HEADER_ACTIONS_EPOCHS.get(refs) ?? 0) + 1;
+        HEADER_ACTIONS_EPOCHS.set(refs, actionsEpoch);
         refs.headerActionsBound = true;
         invokeHeaderRpc(
             () =>
@@ -243,7 +241,7 @@ export function syncWindowShellHeader(state, controller) {
                     },
                 ]),
             () => {
-                if (state.windowSurfaceRefs === refs && epochs.actions === actionsEpoch) {
+                if (state.windowSurfaceRefs === refs && HEADER_ACTIONS_EPOCHS.get(refs) === actionsEpoch) {
                     refs.headerActionsBound = false;
                 }
             }
@@ -258,26 +256,9 @@ export function syncWindowShellHeader(state, controller) {
         state.places
     );
     const badgeText = state.capabilities.mode === "vault" ? "Vault" : null;
-    const wasMetaSynced = refs.headerMetaSynced;
-    syncHeaderMetaField(state, refs, epochs, wasMetaSynced, {
-        epochKey: "title",
-        nextValue: title,
-        refKey: "lastHeaderTitle",
-        send: () => windowShell.setTitle?.(title),
-    });
-    syncHeaderMetaField(state, refs, epochs, wasMetaSynced, {
-        epochKey: "subtitle",
-        nextValue: subtitle,
-        refKey: "lastHeaderSubtitle",
-        send: () => windowShell.setSubtitle?.(subtitle),
-    });
-    syncHeaderMetaField(state, refs, epochs, wasMetaSynced, {
-        epochKey: "badge",
-        nextValue: badgeText,
-        refKey: "lastHeaderBadge",
-        send: () => windowShell.setHeaderBadge?.(badgeText, "info"),
-    });
-    refs.headerMetaSynced = true;
+    invokeHeaderRpc(() => windowShell.setTitle?.(title));
+    invokeHeaderRpc(() => windowShell.setSubtitle?.(subtitle));
+    invokeHeaderRpc(() => windowShell.setHeaderBadge?.(badgeText, "info"));
 }
 
 function bindSidebarPlaceList(listElement, controller, signal, dragController = null) {
@@ -370,10 +351,6 @@ function buildWindowShellDom(documentObject, ui, scope) {
     root.append(paneHost, operationBar, statusBar);
     return {
         headerActionsBound: false,
-        headerMetaSynced: false,
-        lastHeaderBadge: null,
-        lastHeaderSubtitle: null,
-        lastHeaderTitle: "",
         lastOperationCancelDisabled: false,
         lastOperationLabel: "",
         lastOperationTone: /** @type {"accent" | "warn"} */ ("accent"),
@@ -390,28 +367,21 @@ function buildWindowShellDom(documentObject, ui, scope) {
     };
 }
 
-function getHeaderSyncEpochs(refs) {
-    let epochs = HEADER_SYNC_EPOCHS.get(refs);
-    if (!epochs) {
-        epochs = { actions: 0, badge: 0, subtitle: 0, title: 0 };
-        HEADER_SYNC_EPOCHS.set(refs, epochs);
-    }
-    return epochs;
-}
-
-function invokeHeaderRpc(callFn, onFail) {
+function invokeHeaderRpc(callFn, onFail = null) {
     try {
         const result = callFn();
         if (result && typeof (/** @type {Promise<unknown>} */ (result)).then === "function") {
-            void Promise.resolve(result).catch(onFail);
+            void Promise.resolve(result).catch(() => {
+                onFail?.();
+            });
         }
     } catch {
-        onFail();
+        onFail?.();
     }
 }
 
 function mountCombinedLeftDrawer(container, documentObject, state, controller, dragController, onMounted) {
-    const viewController = new AbortController();
+    const viewScope = state.ui.dom.createDisposableScope();
     const scope = getExplorerStyleScope(state.ui);
     const wrapper = state.ui.dom.createElement(documentObject, "div", {
         className: scope.className("left-drawer-shell"),
@@ -423,11 +393,11 @@ function mountCombinedLeftDrawer(container, documentObject, state, controller, d
     state.leftRefs = leftRefs;
     state.leftFooterRefs = footerRefs;
 
-    const signal = viewController.signal;
+    const signal = viewScope.signal;
     bindSidebarPlaceList(leftRefs.placesList, controller, signal, dragController);
     bindSidebarPlaceList(leftRefs.pinnedList, controller, signal, dragController);
     bindSidebarPlaceList(leftRefs.devicesList, controller, signal, dragController);
-    leftRefs.pinnedList?.addEventListener("pointerdown", (event) => {
+    viewScope.on(leftRefs.pinnedList, "pointerdown", (event) => {
         const pointerEvent = /** @type {PointerEvent} */ (event);
         if (controller.isInteractionBlocked() || pointerEvent.button !== 0) {
             return;
@@ -445,8 +415,8 @@ function mountCombinedLeftDrawer(container, documentObject, state, controller, d
             sourceElement: pinnedButton,
             sourceZone: "sidebar-pins",
         });
-    }, { signal });
-    leftRefs.viewsList.addEventListener("click", (event) => {
+    });
+    viewScope.on(leftRefs.viewsList, "click", (event) => {
         if (dragController.shouldSuppressClick() || controller.isInteractionBlocked()) {
             return;
         }
@@ -454,27 +424,27 @@ function mountCombinedLeftDrawer(container, documentObject, state, controller, d
         if (item) {
             controller.actions.navigateToSpecialView(item.getAttribute("data-sf-view-kind"));
         }
-    }, { signal });
+    });
 
-    footerRefs.helpButton.addEventListener("click", () => {
+    viewScope.on(footerRefs.helpButton, "click", () => {
         if (!controller.isInteractionBlocked()) {
             controller.actions.openShortcutsModal();
         }
-    }, { signal });
-    footerRefs.viewModeButton.addEventListener("click", () => {
+    });
+    viewScope.on(footerRefs.viewModeButton, "click", () => {
         if (!controller.isInteractionBlocked()) {
             controller.actions.cycleViewMode();
         }
-    }, { signal });
-    footerRefs.sortButton.addEventListener("click", () => {
+    });
+    viewScope.on(footerRefs.sortButton, "click", () => {
         if (!controller.isInteractionBlocked()) {
             controller.actions.openSortPopover(footerRefs.sortButton);
         }
-    }, { signal });
+    });
 
     onMounted();
     return trackMountCleanup(state, () => {
-        viewController.abort();
+        viewScope.dispose();
         if (state.leftRefs === leftRefs) {
             state.leftRefs = null;
         }
@@ -488,12 +458,12 @@ function mountCombinedLeftDrawer(container, documentObject, state, controller, d
 }
 
 function mountRightInspectorSurface(container, documentObject, state, controller, onMounted) {
-    const viewController = new AbortController();
+    const viewScope = state.ui.dom.createDisposableScope();
     const refs = buildRightInspectorDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.rightInspectorRefs = refs;
 
-    refs.body.addEventListener("change", (event) => {
+    viewScope.on(refs.body, "change", (event) => {
         if (controller.isInteractionBlocked()) {
             return;
         }
@@ -503,8 +473,8 @@ function mountRightInspectorSurface(container, documentObject, state, controller
         if (selectElement) {
             controller.actions.setInspectorSelectedApp(selectElement.value);
         }
-    }, { signal: viewController.signal });
-    refs.body.addEventListener("click", (event) => {
+    });
+    viewScope.on(refs.body, "click", (event) => {
         if (controller.isInteractionBlocked()) {
             return;
         }
@@ -522,11 +492,11 @@ function mountRightInspectorSurface(container, documentObject, state, controller
                 ? selectElement.value
                 : null;
         controller.actions.menuActions.openEntry(entry, chosenAppId);
-    }, { signal: viewController.signal });
+    });
 
     onMounted();
     return trackMountCleanup(state, () => {
-        viewController.abort();
+        viewScope.dispose();
         disposeInspectorThumbnails(refs.body);
         if (state.rightInspectorRefs === refs) {
             state.rightInspectorRefs = null;
@@ -539,19 +509,19 @@ function mountRightInspectorSurface(container, documentObject, state, controller
 
 function mountWindowPane(deps) {
     const { container, controller, documentObject, dragController, globalObject, renderPaneOnly, state, transferDrag } = deps;
-    const viewController = new AbortController();
+    const viewScope = state.ui.dom.createDisposableScope();
     const refs = buildPaneDom(documentObject, state.ui);
     container.replaceChildren(refs.root);
     state.pane.refs = refs;
 
     bindPaneInteractions({
         controller, documentObject, dragController, globalObject,
-        refs, signal: viewController.signal, state, transferDrag,
+        refs, signal: viewScope.signal, state, transferDrag,
     });
     renderPaneOnly();
 
     return trackMountCleanup(state, () => {
-        viewController.abort();
+        viewScope.dispose();
         disposePaneVirtualizer(refs.contentHost);
         if (state.pane.refs === refs) {
             state.pane.refs = null;
@@ -564,7 +534,7 @@ function mountWindowPane(deps) {
 
 function registerWindowShellHooks(deps) {
     const {
-        commandManager, controller, disposers, documentObject, dragController,
+        controller, disposers, documentObject, dragController,
         onCaptureCloseState, renderChromeOnly, state, transferDrag, windowShell,
     } = deps;
     if (typeof windowShell?.registerDrawerView === "function") {
@@ -607,12 +577,11 @@ function registerWindowShellHooks(deps) {
     }
     if (typeof windowShell?.onCaptureCloseState === "function") {
         disposers.push(
-            windowShell.onCaptureCloseState(() => {
-                commandManager.dispose();
-                return typeof onCaptureCloseState === "function"
+            windowShell.onCaptureCloseState(() =>
+                typeof onCaptureCloseState === "function"
                     ? onCaptureCloseState()
-                    : controller.captureCloseState();
-            })
+                    : controller.captureCloseState()
+            )
         );
     }
 }
@@ -693,22 +662,6 @@ function resolveMatchedOpenWithApps(paneState, selectedEntries) {
         : [];
 }
 
-function syncHeaderMetaField(state, refs, epochs, wasMetaSynced, spec) {
-    const { epochKey, nextValue, refKey, send } = spec;
-    if (wasMetaSynced && refs[refKey] === nextValue) {
-        return;
-    }
-    const callEpoch = ++epochs[epochKey];
-    const previousValue = refs[refKey];
-    refs[refKey] = nextValue;
-    invokeHeaderRpc(send, () => {
-        if (state.windowSurfaceRefs === refs && epochs[epochKey] === callEpoch && refs[refKey] === nextValue) {
-            refs[refKey] = previousValue;
-            refs.headerMetaSynced = false;
-        }
-    });
-}
-
 function trackMountCleanup(state, cleanup) {
     let executed = false;
     const wrapped = () => {
@@ -723,8 +676,6 @@ function trackMountCleanup(state, cleanup) {
     return wrapped;
 }
 
-/** @typedef {{ actions: number, badge: number, subtitle: number, title: number }} HeaderSyncEpochs */
-
 /**
  * @typedef {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
@@ -732,7 +683,6 @@ function trackMountCleanup(state, cleanup) {
  *   dragController: UiPointerDragController,
  *   globalObject: Record<string, any>,
  *   onCaptureCloseState?: (() => unknown) | null,
- *   pluginId?: string,
  *   renderChromeOnly: () => void,
  *   renderPaneOnly: () => void,
  *   shell: ShellPluginApi,
@@ -745,10 +695,6 @@ function trackMountCleanup(state, cleanup) {
 /**
  * @typedef {{
  *   headerActionsBound: boolean,
- *   headerMetaSynced: boolean,
- *   lastHeaderBadge: string | null,
- *   lastHeaderSubtitle: string | null,
- *   lastHeaderTitle: string,
  *   lastOperationCancelDisabled: boolean,
  *   lastOperationLabel: string,
  *   lastOperationTone: "accent" | "warn",

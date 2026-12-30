@@ -157,6 +157,39 @@ class CheckRulesCiAndVerifyParityTests(unittest.TestCase):
         CHECK_RULES.check_verify_script_parity(REPO_ROOT, errors)
         self.assertEqual(errors, [], f"unexpected live parity errors: {errors}")
 
+    def test_sdk_types_parity_rejects_truncated_union_and_detects_healthy_sibling_drift(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-sdk-parity-") as temp_dir:
+            base = pathlib.Path(temp_dir).resolve()
+            plugin_root = base / "stratomicon-files"
+            sibling_sdk = base / "stratomicon" / "sdk" / "types" / "stratomicon-plugin-sdk.d.ts"
+            local_sdk = plugin_root / "types" / "stratomicon-plugin-sdk.d.ts"
+            sibling_sdk.parent.mkdir(parents=True, exist_ok=True)
+            local_sdk.parent.mkdir(parents=True, exist_ok=True)
+
+            healthy_dts = "type Demo = { a: 1 } | { b: 2 };\n"
+            truncated_dts = "type Demo =\n    | { a: 1 }\n\ninterface After {}\n"
+
+            local_sdk.write_text(truncated_dts, encoding="utf-8", newline="\n")
+            sibling_sdk.write_text(healthy_dts, encoding="utf-8", newline="\n")
+            errors: list[str] = []
+            advisories: list[str] = []
+            CHECK_RULES.check_sdk_types_parity(errors, advisories, root=plugin_root)
+            self.assertTrue(any("truncated multiline union" in err for err in errors), errors)
+
+            local_sdk.write_text("type Demo = { a: 99 };\n", encoding="utf-8", newline="\n")
+            errors.clear()
+            advisories.clear()
+            CHECK_RULES.check_sdk_types_parity(errors, advisories, root=plugin_root)
+            self.assertTrue(any("drifted from Stratomicon SDK" in err for err in errors), errors)
+
+            local_sdk.write_text(healthy_dts, encoding="utf-8", newline="\n")
+            sibling_sdk.write_text(truncated_dts, encoding="utf-8", newline="\n")
+            errors.clear()
+            advisories.clear()
+            CHECK_RULES.check_sdk_types_parity(errors, advisories, root=plugin_root)
+            self.assertEqual(errors, [])
+            self.assertTrue(any("truncated unions" in adv for adv in advisories), advisories)
+
 
 class CheckRulesAuditDiffTests(unittest.TestCase):
     """Verifies check-rules.py --audit-diff security, perf, disposal, and OOM test cues."""

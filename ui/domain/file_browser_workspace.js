@@ -3,7 +3,7 @@
 
 /**
  * Single-window navigation history, per-history-entry focus state, and JSON snapshot
- * serialization/hydration (with legacy v1 split-workspace migration) for `stratomicon-files`.
+ * serialization/hydration for `stratomicon-files`.
  */
 
 import { DEFAULT_MAX_HISTORY, FORBIDDEN_KEYS } from "./file_browser_constants.js";
@@ -102,9 +102,8 @@ export function goForward(navigation) {
 }
 
 /**
- * Validates and hydrates a serialized single-window navigation snapshot (or migrates a legacy
- * `version: 1` split-workspace snapshot by extracting its active left tab).
- * @param {unknown} rawSnapshot Raw persisted navigation or legacy workspace snapshot.
+ * Validates and hydrates a serialized single-window navigation snapshot.
+ * @param {unknown} rawSnapshot Raw persisted navigation snapshot.
  * @param {UiWorkspaceLocationInput} defaultLocation Fallback default location.
  * @param {(UiWindowNavigationOptions & {
  *   hydrateViewState?: (rawState: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>,
@@ -113,10 +112,10 @@ export function goForward(navigation) {
  * @returns {UiWindowNavigationState | null}
  */
 export function hydrateWindowNavigation(rawSnapshot, defaultLocation, rawOptions = null) {
-    const candidateRecord = extractSerializedWindowRecord(rawSnapshot);
-    if (!candidateRecord) {
+    if (!isPlainObject(rawSnapshot) || !isPlainObject(rawSnapshot.location)) {
         return null;
     }
+    const candidateRecord = rawSnapshot;
     const options = normalizeNavigationOptions(rawOptions);
     const hydrateViewState =
         typeof rawOptions?.hydrateViewState === "function" ? rawOptions.hydrateViewState : null;
@@ -342,62 +341,6 @@ function collapseAdjacentHistoryDuplicates(history, historyStates, activeIndex, 
         index -= 1;
     }
     return index;
-}
-
-/**
- * Extracts a single-window record from a legacy v1 pane's active tab, or returns `null` when invalid.
- * @param {unknown} pane Legacy v1 serialized pane object.
- * @returns {Record<string, any> | null}
- */
-function extractSerializedTabRecord(pane) {
-    if (!isPlainObject(pane) || !Array.isArray(pane.tabs) || pane.tabs.length === 0) {
-        return null;
-    }
-    const rawIndex = Number.isInteger(pane.activeTabIndex) ? pane.activeTabIndex : 0;
-    const clamped = Math.max(0, Math.min(pane.tabs.length - 1, rawIndex));
-    const activeTab = pane.tabs[clamped];
-    if (!isPlainObject(activeTab)) {
-        return null;
-    }
-    if (isPlainObject(activeTab.location)) {
-        return activeTab;
-    }
-    if (Array.isArray(activeTab.history) && activeTab.history.length > 0) {
-        const historyIdx = Number.isInteger(activeTab.historyIndex)
-            ? Math.max(0, Math.min(activeTab.history.length - 1, activeTab.historyIndex))
-            : activeTab.history.length - 1;
-        const inferredLocation = activeTab.history[historyIdx];
-        if (isPlainObject(inferredLocation)) {
-            return { ...activeTab, location: inferredLocation };
-        }
-    }
-    return null;
-}
-
-/**
- * Extracts a single-window record from either a current navigation snapshot or a legacy v1 split snapshot.
- * @param {unknown} rawSnapshot Raw serialized payload.
- * @returns {Record<string, any> | null}
- */
-function extractSerializedWindowRecord(rawSnapshot) {
-    if (!isPlainObject(rawSnapshot)) {
-        return null;
-    }
-    if (isPlainObject(rawSnapshot.location)) {
-        return rawSnapshot;
-    }
-    if (rawSnapshot.version === 1 && isPlainObject(rawSnapshot.panes)) {
-        const preferredPane =
-            rawSnapshot.focusedPaneId === "right" && isPlainObject(rawSnapshot.panes.right)
-                ? rawSnapshot.panes.right
-                : rawSnapshot.panes.left;
-        const fallbackPane =
-            preferredPane === rawSnapshot.panes.right
-                ? rawSnapshot.panes.left
-                : rawSnapshot.panes.right;
-        return extractSerializedTabRecord(preferredPane) ?? extractSerializedTabRecord(fallbackPane);
-    }
-    return null;
 }
 
 /**

@@ -22,7 +22,7 @@
         "target": "ES2022"
     },
     "include": [
-        "types/stratomicon-plugin.d.ts",
+        "types/*.d.ts",
         "ui/**/*.js"
     ],
     "exclude": [

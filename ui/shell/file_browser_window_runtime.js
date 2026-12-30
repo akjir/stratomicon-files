@@ -7,7 +7,6 @@
  * from explorer runtime modules and deferring legacy in-iframe context-menu loading on modern hosts.
  */
 
-import { emitPluginEvent, PLUGIN_EVENT_TOPICS } from "../domain/file_browser_constants.js";
 import {
     clearRefreshTimer,
     createInitialExplorerState,
@@ -45,21 +44,24 @@ export function bootExplorerWindowRuntime(deps) {
         activeWindowCleanups, context, documentObject, globalObject,
         instanceTrimHandlers, parentSignal, pluginId, ui, windowContext,
     } = deps;
+    if (parentSignal.aborted || windowContext.signal?.aborted) {
+        return () => {};
+    }
     const shell = context.shell;
-    const windowAbort = new AbortController();
-    const disposers = [];
+    const scope = ui.dom.createDisposableScope(parentSignal);
     const windowId = typeof windowContext.windowId === "string" && windowContext.windowId.length > 0
         ? windowContext.windowId
         : null;
     const state = createInitialExplorerState(ui, windowId);
     const overlays = ui.overlays.createOverlayService({ documentObject, globalObject, shell });
-    let disposed = false;
+    /** @type {Readonly<UiTileVisibilityHandle> | null} */
+    let tileVisibility = null;
     const contextMenu = createLazyFallbackContextMenuController({
         canShow: () =>
-            !disposed &&
-            !windowAbort.signal.aborted &&
+            scope.isAlive() &&
             state.windowMounted &&
             documentObject?.visibilityState !== "hidden" &&
+            !tileVisibility?.isHidden() &&
             !shell.isModalOpen?.() &&
             !overlays.isModalOpen() &&
             !overlays.isPopoverOpen?.() &&
@@ -92,19 +94,19 @@ export function bootExplorerWindowRuntime(deps) {
     });
 
     const renderChromeOnly = () => {
-        if (!windowAbort.signal.aborted && controller) {
+        if (scope.isAlive() && controller) {
             renderChromeViews(documentObject, state);
         }
     };
 
     const syncHeader = () => {
-        if (!windowAbort.signal.aborted && controller) {
+        if (scope.isAlive() && controller) {
             syncWindowShellHeader(state, controller);
         }
     };
 
     const renderAllMountedViews = () => {
-        if (windowAbort.signal.aborted || !controller) {
+        if (!scope.isAlive() || !controller) {
             return;
         }
         renderMountedPane(documentObject, state, controller, globalObject);
@@ -113,7 +115,7 @@ export function bootExplorerWindowRuntime(deps) {
     };
 
     const renderSelectionOnly = () => {
-        if (windowAbort.signal.aborted || !controller) {
+        if (!scope.isAlive() || !controller) {
             return;
         }
         syncMountedPaneSelection(state);
@@ -121,26 +123,31 @@ export function bootExplorerWindowRuntime(deps) {
     };
 
     const trimWindowMemory = () => {
-        if (!disposed && !windowAbort.signal.aborted) {
+        if (scope.isAlive()) {
             controller?.trimMemory?.();
             shortcutManager?.resetTypeahead?.();
         }
     };
 
-    const emitWindowClosed = () => {
-        if (!parentSignal.aborted && windowId) {
-            emitPluginEvent(shell, pluginId, PLUGIN_EVENT_TOPICS.WINDOW_CLOSED, { windowId });
+    const restoreVisibleWindow = () => {
+        if (
+            !scope.isAlive() ||
+            documentObject?.visibilityState === "hidden" ||
+            tileVisibility?.isHidden()
+        ) {
+            return;
+        }
+        state.thumbnailService?.restoreTrimmed({ requireVisible: true });
+        if (state.dirtyWhileInactive) {
+            state.dirtyWhileInactive = false;
+            void controller?.refreshAllPanes();
         }
     };
 
-    const cleanupWindow = () => {
-        if (disposed) {
-            return;
-        }
-        disposed = true;
+    const cleanupWindow = () => scope.dispose();
+    scope.add(() => {
         activeWindowCleanups.delete(cleanupWindow);
         instanceTrimHandlers.delete(trimWindowMemory);
-        windowAbort.abort();
         clearRefreshTimer(state);
         clearPinnedReorderIndicator(state.leftRefs);
         contextMenu.dispose();
@@ -162,30 +169,23 @@ export function bootExplorerWindowRuntime(deps) {
         state.windowShell = null;
         state.windowMounted = false;
         state.statusNode = null;
-        for (const disposeEntry of disposers) {
-            disposeEntry();
-        }
-        disposers.length = 0;
-        emitWindowClosed();
-    };
+    });
 
-    if (parentSignal.aborted || windowContext.signal?.aborted) {
+    if (!scope.isAlive() || windowContext.signal?.aborted) {
         cleanupWindow();
         return cleanupWindow;
     }
 
     activeWindowCleanups.add(cleanupWindow);
     instanceTrimHandlers.add(trimWindowMemory);
-    parentSignal.addEventListener("abort", cleanupWindow, { once: true, signal: windowAbort.signal });
-    if (typeof windowContext.signal?.addEventListener === "function") {
-        windowContext.signal.addEventListener("abort", cleanupWindow, { once: true, signal: windowAbort.signal });
-    }
+    scope.on(windowContext.signal, "abort", cleanupWindow, { once: true });
 
     controller = createFileExplorerController({
         context,
         contextMenu,
         documentObject,
-        lifecycleSignal: windowAbort.signal,
+        isTileHidden: () => Boolean(tileVisibility?.isHidden()),
+        lifecycleSignal: scope.signal,
         onResetTypeahead: () => shortcutManager?.resetTypeahead?.(),
         overlays,
         pluginId,
@@ -200,7 +200,7 @@ export function bootExplorerWindowRuntime(deps) {
     transferDrag = createExplorerTransferDragController({
         adapter: controller.adapter,
         controller,
-        lifecycleSignal: windowAbort.signal,
+        lifecycleSignal: scope.signal,
         state,
     });
 
@@ -213,18 +213,29 @@ export function bootExplorerWindowRuntime(deps) {
         state,
     });
     try {
-        shortcutManager.attach(documentObject, windowAbort.signal);
+        shortcutManager.attach(documentObject, scope.signal);
+        tileVisibility = ui.dom.observeTileVisibility(windowContext.container, {
+            onTrim: trimWindowMemory,
+            onVisibilityChange: (visible) => {
+                if (!visible) {
+                    shortcutManager?.resetTypeahead?.();
+                } else {
+                    restoreVisibleWindow();
+                }
+            },
+            signal: scope.signal,
+            trimDelayMs: VISIBILITY_TRIM_DELAY_MS,
+        });
+        scope.add(() => tileVisibility?.dispose());
         bindVisibilityMemoryTrim(
             documentObject,
             state,
             trimWindowMemory,
-            () => {
-                void controller?.refreshAllPanes();
-            },
+            restoreVisibleWindow,
             () => {
                 shortcutManager?.resetTypeahead?.();
             },
-            windowAbort.signal
+            scope
         );
 
         const mountedSurface = mountExplorerWindowSurface({
@@ -232,11 +243,7 @@ export function bootExplorerWindowRuntime(deps) {
             documentObject,
             dragController,
             globalObject,
-            onCaptureCloseState: () => {
-                emitWindowClosed();
-                return controller.captureCloseState();
-            },
-            pluginId,
+            onCaptureCloseState: () => controller.captureCloseState(),
             renderChromeOnly,
             renderPaneOnly: renderAllMountedViews,
             shell,
@@ -244,19 +251,23 @@ export function bootExplorerWindowRuntime(deps) {
             transferDrag,
             windowContext,
         });
-        disposers.push(mountedSurface.cleanup);
+        scope.add(mountedSurface.cleanup);
 
+        /** @type {Array<() => void>} */
+        const eventDisposers = [];
         subscribeToShellEvents({
+            config: context.config ?? null,
             controller,
-            disposers,
-            lifecycleSignal: windowAbort.signal,
-            onRunForwardedCommand: mountedSurface.runExplorerCommand,
-            onSiblingWindowClosed: mountedSurface.reregisterCommands,
+            disposers: eventDisposers,
+            lifecycleSignal: scope.signal,
             pluginId,
             renderChromeOnly,
             shell,
             state,
         });
+        for (const disposeEvent of eventDisposers) {
+            scope.add(disposeEvent);
+        }
     } catch (error) {
         cleanupWindow();
         throw error;
@@ -274,15 +285,10 @@ export function bootExplorerWindowRuntime(deps) {
         }),
     ])
         .then(async () => {
-            if (windowAbort.signal.aborted || disposed) {
+            if (!scope.isAlive()) {
                 return;
             }
-            disposers.push(controller.registerSessionStateProvider());
-            if (windowId) {
-                emitPluginEvent(shell, pluginId, PLUGIN_EVENT_TOPICS.WINDOW_STATE_REQUEST, {
-                    requesterWindowId: windowId,
-                });
-            }
+            scope.add(controller.registerSessionStateProvider());
             if (typeof context.log?.info === "function") {
                 try {
                     await Promise.resolve(
@@ -309,37 +315,26 @@ export function bootExplorerWindowRuntime(deps) {
  * @param {Document} documentObject DOM document target.
  * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
  * @param {() => void} trimMemory Active instance trim callback.
- * @param {() => void} onVisibleReturn Callback invoked when returning to visible while dirty.
+ * @param {() => void} onVisibleReturn Callback invoked when returning to visible.
  * @param {() => void} onHidden Callback invoked when document hides.
- * @param {AbortSignal} signal Lifecycle abort signal.
+ * @param {Readonly<UiDisposableScope>} scope Lifecycle disposable scope.
  */
-function bindVisibilityMemoryTrim(documentObject, state, trimMemory, onVisibleReturn, onHidden, signal) {
-    if (typeof documentObject?.addEventListener !== "function") {
-        return;
-    }
-    documentObject.addEventListener(
-        "visibilitychange",
-        () => {
-            if (state.trimMemoryTimerId !== null) {
-                clearTimeout(state.trimMemoryTimerId);
+function bindVisibilityMemoryTrim(documentObject, state, trimMemory, onVisibleReturn, onHidden, scope) {
+    scope.on(documentObject, "visibilitychange", () => {
+        if (state.trimMemoryTimerId !== null) {
+            clearTimeout(state.trimMemoryTimerId);
+            state.trimMemoryTimerId = null;
+        }
+        if (documentObject.visibilityState === "hidden") {
+            onHidden();
+            state.trimMemoryTimerId = setTimeout(() => {
                 state.trimMemoryTimerId = null;
-            }
-            if (documentObject.visibilityState === "hidden") {
-                onHidden();
-                state.trimMemoryTimerId = setTimeout(() => {
-                    state.trimMemoryTimerId = null;
-                    trimMemory();
-                }, VISIBILITY_TRIM_DELAY_MS);
-            } else {
-                state.thumbnailService?.restoreTrimmed({ requireVisible: true });
-                if (state.dirtyWhileInactive) {
-                    state.dirtyWhileInactive = false;
-                    onVisibleReturn();
-                }
-            }
-        },
-        { signal }
-    );
+                trimMemory();
+            }, VISIBILITY_TRIM_DELAY_MS);
+        } else {
+            onVisibleReturn();
+        }
+    });
 }
 
 /**

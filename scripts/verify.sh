@@ -91,6 +91,7 @@ Environment:
   STRATOMICON_RULES_TIMEOUT_SECS=S            Rule/tsc check timeout in seconds (default: 60; 120 on Windows/CI).
   STRATOMICON_PACK_TIMEOUT_SECS=S             Plugin .nomp pack timeout in seconds (default: 60; 120 on Windows/CI).
   STRATOMICON_SCRIPT_TESTS_TIMEOUT_SECS=S     Python script test suite timeout in seconds (default: 120; 420 on Windows/CI).
+  STRAT_PLUGIN_BIN=PATH|none                  Explicit strat-plugin CLI path (auto-discovered if unset; "none" disables CLI check/pack).
   STRATOMICON_DISABLE_TIMEOUT=1               Disable OS timeout wrapper around verification steps.
 EOF
 }
@@ -429,6 +430,102 @@ resolve_bash_for_child_env() {
             ;;
     esac
     printf '%s\n' "$candidate"
+}
+
+resolve_primary_repo_root() {
+    local dot_git="${ROOT_DIR}/.git"
+    if [[ -f "${dot_git}" && ! -L "${dot_git}" ]]; then
+        local git_dir_line
+        git_dir_line="$(sed -n 's/^[Gg][Ii][Tt][Dd][Ii][Rr]:[[:space:]]*//p' "${dot_git}" | head -n 1 | tr -d '\r')"
+        if [[ -n "${git_dir_line}" ]]; then
+            local resolved_git_dir
+            if [[ "${git_dir_line}" == /* || "${git_dir_line}" =~ ^[A-Za-z]:[\\/] ]]; then
+                resolved_git_dir="${git_dir_line}"
+            else
+                resolved_git_dir="${ROOT_DIR}/${git_dir_line}"
+            fi
+            if [[ -f "${resolved_git_dir}/commondir" ]]; then
+                local common_rel
+                common_rel="$(head -n 1 "${resolved_git_dir}/commondir" | tr -d '\r')"
+                if [[ -n "${common_rel}" && -d "${resolved_git_dir}/${common_rel}" ]]; then
+                    local common_dir
+                    common_dir="$(cd "${resolved_git_dir}/${common_rel}" && pwd)"
+                    dirname "${common_dir}"
+                    return 0
+                fi
+            fi
+        fi
+    fi
+    return 1
+}
+
+resolve_strat_plugin_bin() {
+    if [[ "${STRAT_PLUGIN_BIN:-}" == "none" ]]; then
+        return 1
+    fi
+    if [[ -n "${STRAT_PLUGIN_BIN:-}" ]]; then
+        printf '%s\n' "${STRAT_PLUGIN_BIN}"
+        return 0
+    fi
+    local bin_ext=""
+    if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
+        bin_ext=".exe"
+    fi
+    local candidates=()
+    local from_path=""
+    if from_path="$(command -v "strat-plugin${bin_ext}" 2>/dev/null || true)" && [[ -n "${from_path}" ]]; then
+        candidates+=("${from_path}")
+    fi
+    local search_roots=("$(dirname "${ROOT_DIR}")")
+    local primary_root=""
+    if primary_root="$(resolve_primary_repo_root 2>/dev/null || true)" && [[ -n "${primary_root}" ]]; then
+        search_roots+=("$(dirname "${primary_root}")")
+    fi
+    search_roots+=("$(dirname "$(dirname "${ROOT_DIR}")")")
+    local parent_dir
+    for parent_dir in "${search_roots[@]}"; do
+        local stratomicon_root="${parent_dir}/stratomicon"
+        if [[ -d "${stratomicon_root}" ]]; then
+            candidates+=(
+                "${stratomicon_root}/build/cargo/release/strat-plugin${bin_ext}"
+                "${stratomicon_root}/build/cargo/debug/strat-plugin${bin_ext}"
+                "${stratomicon_root}/target/release/strat-plugin${bin_ext}"
+                "${stratomicon_root}/target/debug/strat-plugin${bin_ext}"
+            )
+        fi
+    done
+    local candidate
+    for candidate in "${candidates[@]}"; do
+        if [[ -x "${candidate}" && ! -d "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_strat_plugin_check() {
+    if [[ "${STRAT_PLUGIN_BIN:-}" == "none" ]]; then
+        return 0
+    fi
+    if [[ -n "${STRAT_PLUGIN_BIN:-}" ]]; then
+        if [[ ! -x "${STRAT_PLUGIN_BIN}" || -d "${STRAT_PLUGIN_BIN}" ]]; then
+            echo "STRAT_PLUGIN_BIN is not an executable file: ${STRAT_PLUGIN_BIN}" >&2
+            return 1
+        fi
+    fi
+    if [[ ! -f "${ROOT_DIR}/plugin.nom" || -L "${ROOT_DIR}/plugin.nom" ]]; then
+        return 0
+    fi
+    local strat_bin=""
+    if ! strat_bin="$(resolve_strat_plugin_bin)"; then
+        return 0
+    fi
+    local target_dir="${ROOT_DIR}"
+    if [[ "$IS_WINDOWS_HOST" == "true" ]] && command -v cygpath >/dev/null 2>&1; then
+        target_dir="$(cygpath -w "${ROOT_DIR}" | tr -d '\r')"
+    fi
+    run_with_timeout "$RULES_TIMEOUT_SECS" "${strat_bin}" check "${target_dir}"
 }
 
 run_python_rules_check() {
@@ -920,7 +1017,7 @@ print_track_summary() {
         cat "$log_file"
         return 0
     fi
-    grep -E '^(\[(Fast|Full|scope)|  -> OK|Rule check |Packed |Node tests |Ran [0-9]+ script test|WARNING:|NOTE:|Skipping static JS type check)' "$log_file" || true
+    grep -E '^(\[(Fast|Full|scope)|  -> OK|Rule check |Check passed:|Packed |Node tests |Ran [0-9]+ script test|WARNING:|NOTE:|Skipping static JS type check)' "$log_file" || true
 }
 
 run_scoped_verification() {
@@ -1018,6 +1115,7 @@ run_scoped_verification() {
             echo "[scope] Checking rules for ${#rule_paths[@]} path(s)..."
             run_python_rules_check --paths "${rule_paths[@]}"
         fi
+        run_strat_plugin_check
         if ((${#shell_checks[@]} > 0)); then
             echo "[scope] Checking shell syntax (${#shell_checks[@]} script(s))..."
             run_shell_syntax_check "${shell_checks[@]}"
@@ -1170,6 +1268,7 @@ run_parallel_suite() {
             t0=$SECONDS
             echo "[${mode_label} 1/2] Repository rules, shell syntax, tsc, and Python script tests..."
             run_python_rules_check
+            run_strat_plugin_check
             run_shell_syntax_check
             run_js_typecheck
             run_python_script_tests
@@ -1206,6 +1305,7 @@ run_parallel_suite() {
             t0=$SECONDS
             echo "[${mode_label} 1/3] Repository rules, shell syntax, and static JS type check..."
             run_python_rules_check
+            run_strat_plugin_check
             run_shell_syntax_check
             run_js_typecheck
             echo "  -> OK ($((SECONDS - t0))s)"
@@ -1255,8 +1355,9 @@ fi
 
 if [[ "$FAST_MODE" == "true" ]]; then
     if [[ "$SERIAL_MODE" == "true" ]]; then
-        TOTAL_STEPS=5
+        TOTAL_STEPS=6
         run_step "Checking repository rules and hygiene" run_python_rules_check
+        run_step "Checking plugin via strat-plugin CLI (if available)" run_strat_plugin_check
         run_step "Checking shell syntax" run_shell_syntax_check
         run_step "Running Node tests" run_node_tests
         run_step "Running Python script tests" run_python_script_tests
@@ -1282,8 +1383,9 @@ if [[ -z "$PRE_VERIFY_STAMP_HASH" ]] && command -v git >/dev/null 2>&1 && git re
 fi
 
 if [[ "$SERIAL_MODE" == "true" ]]; then
-    TOTAL_STEPS=6
+    TOTAL_STEPS=7
     run_step "Checking repository rules and hygiene" run_python_rules_check
+    run_step "Checking plugin via strat-plugin CLI (if available)" run_strat_plugin_check
     run_step "Checking shell syntax" run_shell_syntax_check
     run_step "Building deterministic .nomp package" run_pack_plugin
     run_step "Running Node UI, adapter, and package parity tests" run_node_tests

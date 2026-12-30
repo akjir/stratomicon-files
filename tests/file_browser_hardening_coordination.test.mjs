@@ -586,8 +586,8 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
     await flushImmediate();
     assert.equal(configStore.get("hidden_places"), "/home/stefan/Documents");
     assert.equal(
-        placesList.querySelector('[data-sf-place-path="/home/stefan/Documents"]'),
-        null,
+        placesList.querySelector('[data-sf-place-path="/home/stefan/Documents"]') === null,
+        true,
         "hiding 1 sidebar place must stay hidden after single-string core:config:changed reload"
     );
 
@@ -657,8 +657,8 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
         "startup must restore single-string pinned_paths from config.nom"
     );
     assert.equal(
-        startupLeftDrawer.querySelector("[data-sf-places-list]")?.querySelector('[data-sf-place-path="/home/stefan/Documents"]'),
-        null,
+        startupLeftDrawer.querySelector("[data-sf-places-list]")?.querySelector('[data-sf-place-path="/home/stefan/Documents"]') === null,
+        true,
         "startup must honor single-string hidden_places from config.nom"
     );
     startupHandle.dispose();
@@ -797,7 +797,7 @@ test("controller vault reset, startup snapshot epoch race, launchParams initialP
         "launchParams.initialPath must open spawned window in the requested folder"
     );
 
-    // Close-undo restoredState must broadcast window-state to siblings AND register provider with autoRestore: false.
+    // Close-undo restoredState must register per-window provider with autoRestore: false without sibling gossip.
     const closeSnapshot = initialPathWin.captureCloseState();
     initialPathWin.close();
     await flushMicrotasks();
@@ -812,29 +812,25 @@ test("controller vault reset, startup snapshot epoch race, launchParams initialP
         restoredEvents.push({ eventName, payload });
         return origRestoredEmit(eventName, payload);
     };
-    let capturedAutoRestore = null;
-    const origRegisterProvider = restoredHarness.context.state.registerProvider;
-    restoredHarness.context.state = Object.freeze({
-        ...restoredHarness.context.state,
-        registerProvider(provider) {
-            capturedAutoRestore = provider.autoRestore;
-            return origRegisterProvider(provider);
-        },
-    });
     const restoredHandle = await activate(restoredHarness.context);
     restoredHarness.mountWindow({ restoredState: closeSnapshot, windowId: "win-undone" });
     await flushMicrotasks();
+    const restoredProvider = restoredHarness.getRegisteredStateProvider("win-undone");
+    assert.ok(restoredProvider !== null, "close-undo window must register per-window state provider");
     assert.equal(
-        capturedAutoRestore,
+        restoredProvider.autoRestore,
         false,
-        "close-undo restoredState must set sessionRestoreApplied so context.state autoRestore stays false"
+        "close-undo restoredState must set sessionRestoreApplied so windowShell.registerStateProvider autoRestore stays false"
     );
     assert.equal(
-        restoredEvents.some(
-            (item) => item.eventName === "stratomicon-files:window-state" && item.payload?.windowId === "win-undone"
-        ),
-        true,
-        "close-undo restoredState must broadcast restored window state to siblings"
+        restoredProvider.capture?.()?.window?.location?.data?.path,
+        "/home/stefan/projects",
+        "close-undo provider capture must reflect restored directory"
+    );
+    assert.equal(
+        restoredEvents.some((item) => item.eventName === "stratomicon-files:window-state"),
+        false,
+        "0.5.0 per-window state must not emit legacy sibling window-state gossip"
     );
     restoredHandle.dispose();
 
@@ -860,7 +856,7 @@ test("controller vault reset, startup snapshot epoch race, launchParams initialP
     );
     sysHandle.dispose();
 
-    // 3. Vault reset clears status feedback (banner + undo), sibling states, launchLocationApplied, and watches.
+    // 3. Vault reset clears status feedback (banner + undo), launchLocationApplied, and per-window state back to root.
     const vaultHarness = createMockPluginContext({
         enableHostState: true,
         files: [{ documentId: "d1", fileName: "a.nom", isNom: true, relativePath: "sub/a.nom", sizeBytes: 10 }],
@@ -870,17 +866,7 @@ test("controller vault reset, startup snapshot epoch race, launchParams initialP
     const vaultHandle = await activate(vaultHarness.context);
     const vWin = vaultHarness.mountWindow({ launchParams: { path: "sub" }, windowId: "win-v1" });
     await flushMicrotasks();
-    vaultHarness.emitEvent("stratomicon-files:window-state", {
-        mode: "vault",
-        snapshot: {
-            history: [{ data: { path: "sub" }, key: "sub", kind: "directory", title: "sub", tooltip: "sub" }],
-            historyIndex: 0,
-            location: { data: { path: "sub" }, key: "sub", kind: "directory", title: "sub", tooltip: "sub" },
-            state: {},
-            version: 1,
-        },
-        windowId: "win-v2",
-    });
+    assert.equal(vaultHarness.getRegisteredStateProvider("win-v1")?.capture?.()?.window?.location?.data?.path, "sub");
     // Trigger status feedback via invalid Ctrl+L path.
     vaultHarness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "l", type: "keydown" });
     const vAddr = vWin.getPaneRoot().querySelector('[data-sf-address-input="main"]');
@@ -893,11 +879,11 @@ test("controller vault reset, startup snapshot epoch race, launchParams initialP
     vaultHarness.emitEvent("core:vault:closed", {});
     await flushImmediate();
     assert.equal(feedbackNode?.hidden, true, "vault reset must clear status feedback banner");
-    const stateAfterClose = vaultHarness.getRegisteredStateProvider()?.capture?.();
+    const stateAfterClose = vaultHarness.getRegisteredStateProvider("win-v1")?.capture?.();
     assert.equal(
-        Object.hasOwn(stateAfterClose?.windows ?? {}, "win-v2"),
-        false,
-        "vault reset must clear stale siblingWindowStates"
+        stateAfterClose?.window?.location?.data?.path,
+        "",
+        "vault reset must reset captured per-window path to vault root"
     );
     vaultHandle.dispose();
 });
@@ -1051,37 +1037,25 @@ test("shell events reload config after close->stripped open, guard async snapsho
     staleOpenSnapshot.resolve({ fileCount: 0, files: [], folders: [], vaultName: "StaleB", vaultPath: "/vault-b" });
     await flushMicrotasks();
 
-    // 2. Strict window-state validation rejects >128-char IDs, arrays, and traversal paths; sanitizes valid snapshots.
-    vaultHarness.emitEvent("stratomicon-files:window-state", {
-        mode: "vault",
-        snapshot: {
-            history: [{ data: { path: "notes" }, key: "notes", kind: "directory", title: "notes", tooltip: "notes" }],
-            historyIndex: 0,
-            location: { data: { path: "notes" }, key: "notes", kind: "directory", title: "notes", tooltip: "notes" },
-            state: {},
-            version: 1,
-        },
-        windowId: "w".repeat(129),
-    });
-    vaultHarness.emitEvent("stratomicon-files:window-state", {
-        mode: "vault",
-        snapshot: [],
-        windowId: "win-arr",
-    });
-    vaultHarness.emitEvent("stratomicon-files:window-state", {
-        mode: "vault",
-        snapshot: {
-            history: [{ data: { path: "../escape" }, key: "../escape", kind: "directory", title: "bad", tooltip: "bad" }],
-            historyIndex: 0,
-            location: { data: { path: "../escape" }, key: "../escape", kind: "directory", title: "bad", tooltip: "bad" },
-            state: {},
-            version: 1,
-        },
-        windowId: "win-bad-path",
-    });
-    vaultHarness.emitEvent("stratomicon-files:window-state", {
-        mode: "vault",
-        snapshot: {
+    // 2. Strict window-state sanitization rejects arrays and traversal paths, and strips untrusted fields/control chars.
+    const { sanitizeSerializedWindowSnapshot } = await import("../ui/shell/file_browser_workspace_state.js");
+    assert.equal(sanitizeSerializedWindowSnapshot([], "vault"), null, "array snapshot must be rejected");
+    assert.equal(
+        sanitizeSerializedWindowSnapshot(
+            {
+                history: [{ data: { path: "../escape" }, key: "../escape", kind: "directory", title: "bad", tooltip: "bad" }],
+                historyIndex: 0,
+                location: { data: { path: "../escape" }, key: "../escape", kind: "directory", title: "bad", tooltip: "bad" },
+                state: {},
+                version: 1,
+            },
+            "vault"
+        ),
+        null,
+        "traversal snapshot must be rejected"
+    );
+    const cleanedSnap = sanitizeSerializedWindowSnapshot(
+        {
             extraUntrustedField: "strip-me",
             history: [{ data: { path: "" }, key: "", kind: "directory", title: "Vault\u0007", tooltip: "" }],
             historyIndex: 0,
@@ -1089,16 +1063,12 @@ test("shell events reload config after close->stripped open, guard async snapsho
             state: { bogus: true, viewMode: "grid" },
             version: 1,
         },
-        windowId: "win-clean",
-    });
-    const capturedSiblings = vaultHarness.getRegisteredStateProvider()?.capture?.()?.windows ?? {};
-    assert.equal(Object.hasOwn(capturedSiblings, "w".repeat(129)), false, "windowId > 128 chars must be rejected");
-    assert.equal(Object.hasOwn(capturedSiblings, "win-arr"), false, "array snapshot must be rejected");
-    assert.equal(Object.hasOwn(capturedSiblings, "win-bad-path"), false, "traversal snapshot must be rejected");
-    assert.equal(Object.hasOwn(capturedSiblings, "win-clean"), true, "valid sanitized snapshot must be retained");
-    assert.equal(Object.hasOwn(capturedSiblings["win-clean"], "extraUntrustedField"), false);
-    assert.equal(capturedSiblings["win-clean"].location.title, "Vault");
-    assert.deepEqual(capturedSiblings["win-clean"].state, { viewMode: "grid" });
+        "vault"
+    );
+    assert.ok(cleanedSnap !== null, "valid sanitized snapshot must be retained");
+    assert.equal(Object.hasOwn(cleanedSnap, "extraUntrustedField"), false);
+    assert.equal(cleanedSnap.location.title, "Vault");
+    assert.deepEqual(cleanedSnap.state, { viewMode: "grid" });
     handle.dispose();
 
     // 3. Settings standalone surface probeEpoch prevents slow initial Vault probe from overwriting newer System-FS probe.
@@ -1420,6 +1390,7 @@ test("Step 5 vault switch clears stale activeVaultPath during async snapshot and
     const snapshotGate = makeDeferred();
     let chromeCalls = 0;
     const listeners = new Map();
+    const vaultWatchCallbacks = new Set();
     const disposers = [];
     const evAbort = new AbortController();
     subscribeToShellEvents({
@@ -1432,8 +1403,6 @@ test("Step 5 vault switch clears stale activeVaultPath during async snapshot and
         },
         disposers,
         lifecycleSignal: evAbort.signal,
-        onRunForwardedCommand() {},
-        onSiblingWindowClosed() {},
         pluginId: "stratomicon-files",
         renderChromeOnly() {
             chromeCalls += 1;
@@ -1446,14 +1415,19 @@ test("Step 5 vault switch clears stale activeVaultPath during async snapshot and
                 listeners.get(topic).add(fn);
                 return () => listeners.get(topic)?.delete(fn);
             },
+            watchVault(_options, callback) {
+                const fn = typeof _options === "function" ? _options : callback;
+                vaultWatchCallbacks.add(fn);
+                return () => vaultWatchCallbacks.delete(fn);
+            },
         },
         state: eventState,
     });
 
     // 1. Direct vault switch (epoch 1 -> 2, stripped payload): activeVaultPath clears immediately before snapshot resolves.
     eventEpoch = 2;
-    for (const fn of listeners.get("core:vault:opened") ?? []) {
-        fn({});
+    for (const fn of vaultWatchCallbacks) {
+        fn({ bustCache: true, changedPaths: [], events: [{}], kind: "vault_opened", vaultEpoch: eventEpoch });
     }
     assert.equal(
         eventState.activeVaultPath,
@@ -1466,8 +1440,8 @@ test("Step 5 vault switch clears stale activeVaultPath during async snapshot and
 
     // 2. core:vault:closed in System mode must call renderChromeOnly so Inspector File handling UI refreshes.
     const beforeCloseChromeCalls = chromeCalls;
-    for (const fn of listeners.get("core:vault:closed") ?? []) {
-        fn({});
+    for (const fn of vaultWatchCallbacks) {
+        fn({ bustCache: false, changedPaths: [], events: [{}], kind: "vault_closed", vaultEpoch: eventEpoch });
     }
     assert.equal(eventState.activeVaultPath, null);
     assert.ok(chromeCalls > beforeCloseChromeCalls, "core:vault:closed in System mode must call renderChromeOnly()");

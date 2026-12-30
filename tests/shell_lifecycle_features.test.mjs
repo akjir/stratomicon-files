@@ -633,9 +633,12 @@ test("virtualized pane mounts a bounded subset for 320 items, End scrolls to ite
         `expected bounded virtualized subset (< 80 of 320), mounted ${initialMounted.length}`
     );
     assert.ok(getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]'));
+    const unmountedLastItem = getPane(harness, "left").querySelector(
+        '[data-sf-entry-path="/home/stefan/item-320.txt"]'
+    );
     assert.equal(
-        getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-320.txt"]'),
-        null,
+        unmountedLastItem === null,
+        true,
         "last item must not be mounted before scrolling"
     );
     assert.ok(getPane(harness, "left").querySelector("[data-sf-virtual-bottom]"));
@@ -652,7 +655,10 @@ test("virtualized pane mounts a bounded subset for 320 items, End scrolls to ite
     assert.equal(lastRow.classList.contains("sf-item-selected"), true);
     assert.equal(lastRow.classList.contains("sf-item-cursor"), true);
     assert.ok(getPane(harness, "left").querySelector("[data-sf-virtual-top]"));
-    assert.equal(getPane(harness, "left").querySelector('[data-sf-entry-path="/home/stefan/item-1.txt"]'), null);
+    const scrolledOffFirstItem = getPane(harness, "left").querySelector(
+        '[data-sf-entry-path="/home/stefan/item-1.txt"]'
+    );
+    assert.equal(scrolledOffFirstItem === null, true);
     const bottomMountedCount = getPane(harness, "left").querySelectorAll("[data-sf-entry-path]").length;
     assert.ok(bottomMountedCount > 0 && bottomMountedCount < 80);
 
@@ -1449,17 +1455,11 @@ test("navigation clears pending refreshTimerId, spawn supports launchParams.init
     );
     listDirDelayMs = 0;
 
-    // 2. Mount Window 2 via launchParams.initialPath while blocking window-state broadcast so siblingWindowStates is empty,
-    // then focus Window 2 and run Command Palette toggle-hidden -> must still forward via shell.getOpenWindows()!
+    // 2. Mount Window 2 via launchParams.initialPath, focus it, and run host-routed Command Palette toggle-hidden.
+    const emittedEvents = [];
     const origEmit = harness.context.shell.emit;
-    const forwardedCommands = [];
     harness.context.shell.emit = (eventName, payload) => {
-        if (eventName === "stratomicon-files:window-state") {
-            return;
-        }
-        if (eventName === "stratomicon-files:run-command") {
-            forwardedCommands.push(payload);
-        }
+        emittedEvents.push({ eventName, payload });
         return origEmit(eventName, payload);
     };
     const win2 = harness.mountWindow({
@@ -1472,10 +1472,16 @@ test("navigation clears pending refreshTimerId, spawn supports launchParams.init
     harness.focusWindow("win-2");
     const toggleHiddenCmd = harness.registered.commands.find((cmd) => cmd.id === "toggle-hidden");
     assert.ok(toggleHiddenCmd);
-    toggleHiddenCmd.run();
+    assert.equal(toggleHiddenCmd.routing, "focused_window");
+    assert.equal(toggleHiddenCmd.windowTypeId, "stratomicon-files:files-browser");
+    await toggleHiddenCmd.run();
     await flushMicrotasks();
-    assert.equal(forwardedCommands.length, 1, "command dispatch must verify focused sibling via shell.getOpenWindows()");
-    assert.equal(forwardedCommands[0]?.targetWindowId, "win-2");
+    assert.equal(harness.configStore.get("show_hidden"), true, "host-routed toggle-hidden must execute in focused Window 2");
+    assert.equal(
+        emittedEvents.some((entry) => entry.eventName === "stratomicon-files:run-command"),
+        false,
+        "0.5.0 host-routed commands must not emit legacy run-command gossip"
+    );
 
     handle.dispose();
 });
@@ -1697,17 +1703,20 @@ test("shell.registerAction registers Open in Files for vault-file, vault-folder,
     assert.deepEqual(openInFilesAction.contexts, ["vault-file", "vault-folder", "nom-entity"]);
     assert.equal(openInFilesAction.title, "Open in Files");
     assert.equal(openInFilesAction.icon, "folder-open");
+    assert.equal(openInFilesAction.routing, "spawn_or_focus");
+    assert.equal(openInFilesAction.windowTypeId, "stratomicon-files:files-browser");
 
-    // Mount sibling window -> must NOT duplicate open-in-files registration.
+    // Mount sibling window -> host deduplicates action entry while tracking both window holders.
     const win2 = harness.mountWindow({ windowId: "win-act-2" });
     await flushMicrotasks();
     assert.equal(
         harness.registered.actions.filter((entry) => entry.id === "open-in-files").length,
         1,
-        "only elected owner window may register open-in-files"
+        "host must deduplicate open-in-files across sibling windows"
     );
 
-    // Invoke open-in-files for a vault-file context -> navigates win-act-1 to /home/stefan/Vault/notes, selects guide.md, and calls focusWindow.
+    // Focus win-act-1 and invoke open-in-files -> host routes to focused win-act-1, navigates to notes, selects guide.md, and focuses.
+    harness.focusWindow(win1.windowId);
     await openInFilesAction.run({
         data: { extension: "md", relativePath: "notes/guide.md" },
         kind: "vault-file",
@@ -1723,12 +1732,12 @@ test("shell.registerAction registers Open in Files for vault-file, vault-folder,
     );
     assert.equal(harness.focusedWindows.includes(win1.windowId), true);
 
-    // Closing owner win-act-1 fails over open-in-files ownership cleanly to win-act-2.
+    // Closing win-act-1 routes open-in-files cleanly to surviving sibling win-act-2.
     harness.captureCloseState(win1.windowId);
     harness.unmountWindow(win1.windowId);
     await flushMicrotasks();
     const failoverAction = harness.registered.actions.find((entry) => entry.id === "open-in-files");
-    assert.ok(failoverAction !== undefined, "surviving sibling must re-claim open-in-files");
+    assert.ok(failoverAction !== undefined, "surviving sibling must retain open-in-files registration");
 
     await failoverAction.run({
         data: { folderPath: "notes" },
@@ -2230,8 +2239,9 @@ test("Compress context menu opens format selector modal and compresses selection
         true,
         "Compress must pass an active jobId alongside format"
     );
+    const createdArchiveRow = win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/report.txt.tar.gz"]');
     assert.equal(
-        Boolean(win.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/report.txt.tar.gz"]')),
+        createdArchiveRow !== null,
         true,
         "pane must refresh and display newly created .tar.gz archive"
     );

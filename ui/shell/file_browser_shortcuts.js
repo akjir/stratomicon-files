@@ -61,12 +61,15 @@ export function createExplorerShortcutManager(options) {
     };
 
     const isGridView = () => resolvePaneViewMode(state) === "grid";
-    const isSuspended = () =>
-        Boolean(shell.isModalOpen?.()) ||
-        Boolean(shell.isContextMenuOpen?.()) ||
+    const isLocalOverlaySuspended = () =>
         Boolean(contextMenu?.isOpen?.()) ||
         overlays.isModalOpen() ||
         overlays.isPopoverOpen();
+    const isTypeaheadSuspended = () =>
+        activeDocument?.visibilityState === "hidden" ||
+        Boolean(shell.isModalOpen?.()) ||
+        Boolean(shell.isContextMenuOpen?.()) ||
+        isLocalOverlaySuspended();
 
     const resolveVerticalDelta = (direction) => {
         if (!isGridView()) {
@@ -107,8 +110,11 @@ export function createExplorerShortcutManager(options) {
 
     const baseManager = createShortcutManager({
         bindings,
+        guardOverlays: true,
+        ignoreWhenHidden: true,
         isActive: () => controller.isActiveOwner(),
-        isSuspended,
+        isSuspended: isLocalOverlaySuspended,
+        shell,
     });
 
     const handleTypeaheadKeyDown = (event) => {
@@ -116,7 +122,7 @@ export function createExplorerShortcutManager(options) {
             !event ||
             event.defaultPrevented ||
             !controller.isActiveOwner() ||
-            isSuspended() ||
+            isTypeaheadSuspended() ||
             !isPrintableTypeaheadKey(event)
         ) {
             return false;

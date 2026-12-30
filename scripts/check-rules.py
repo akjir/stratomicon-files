@@ -15,6 +15,7 @@ import ast
 from collections import defaultdict
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -433,9 +434,9 @@ def check_manifest_and_ruleset_parity(
         root / "plugin.nom", "plugin", errors, "plugin.nom"
     )
     if manifest_fields:
-        if manifest_fields.get("plugin_spec") != "0.4.0":
+        if manifest_fields.get("plugin_spec") != "0.5.0":
             errors.append(
-                f"plugin.nom: expected depth-1 'plugin_spec 0.4.0' (found {manifest_fields.get('plugin_spec')!r})"
+                f"plugin.nom: expected depth-1 'plugin_spec 0.5.0' (found {manifest_fields.get('plugin_spec')!r})"
             )
         if manifest_fields.get("id") != "stratomicon-files":
             errors.append(
@@ -511,6 +512,98 @@ def check_version_mirrors(
                         f"{rel_path}:{line_no}: {label} drift: found {found}, "
                         f"expected {plugin_version} (sync via scripts/bump-versions.py)"
                     )
+
+
+def _resolve_primary_root_from_worktree(root: pathlib.Path) -> pathlib.Path | None:
+    """Resolves the primary repository root when `root` is a linked Git worktree."""
+    dot_git = root / ".git"
+    if not dot_git.is_file() or dot_git.is_symlink():
+        return None
+    raw = dot_git.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"^gitdir:\s*(.+)$", raw, re.IGNORECASE | re.MULTILINE)
+    if match is None:
+        return None
+    git_dir = (root / match.group(1).strip()).resolve()
+    common_file = git_dir / "commondir"
+    if not common_file.is_file() or common_file.is_symlink():
+        return None
+    common_rel = common_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not common_rel:
+        return None
+    return (git_dir / common_rel).resolve().parent
+
+
+def resolve_sibling_sdk_types_path(root: pathlib.Path = ROOT) -> pathlib.Path | None:
+    """Resolves Stratomicon's canonical `stratomicon-plugin-sdk.d.ts` when available."""
+    sdk_dir = os.environ.get("STRATOMICON_SDK_DIR", "").strip()
+    if sdk_dir:
+        candidate = pathlib.Path(sdk_dir) / "types" / "stratomicon-plugin-sdk.d.ts"
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    candidates = [root.parent / "stratomicon" / "sdk" / "types" / "stratomicon-plugin-sdk.d.ts"]
+    primary_root = _resolve_primary_root_from_worktree(root)
+    if primary_root is not None:
+        candidates.append(
+            primary_root.parent / "stratomicon" / "sdk" / "types" / "stratomicon-plugin-sdk.d.ts"
+        )
+    candidates.append(root.parent.parent / "stratomicon" / "sdk" / "types" / "stratomicon-plugin-sdk.d.ts")
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _has_truncated_dts_union(text: str) -> list[str]:
+    """Returns names of multiline `type X =` declarations missing a terminating semicolon."""
+    truncated: list[str] = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("type ") and line.rstrip().endswith("="):
+            end = index + 1
+            while end < len(lines) and lines[end].strip() != "":
+                end += 1
+            block = "\n".join(lines[index:end]).rstrip()
+            if not block.endswith(";"):
+                name = line.split()[1].rstrip("=")
+                truncated.append(name)
+    return truncated
+
+
+def check_sdk_types_parity(
+    errors: list[str],
+    advisories: list[str] | None = None,
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Verifies `types/stratomicon-plugin-sdk.d.ts` has complete unions and matches healthy sibling SDK."""
+    local_sdk = root / "types" / "stratomicon-plugin-sdk.d.ts"
+    if local_sdk.is_symlink() or not local_sdk.is_file():
+        errors.append("types/stratomicon-plugin-sdk.d.ts: missing synced Stratomicon Dev SDK declarations")
+        return
+    local_text = local_sdk.read_text(encoding="utf-8")
+    local_truncated = _has_truncated_dts_union(local_text)
+    if local_truncated:
+        errors.append(
+            "types/stratomicon-plugin-sdk.d.ts: truncated multiline union type(s): "
+            + ", ".join(local_truncated)
+        )
+        return
+    upstream_sdk = resolve_sibling_sdk_types_path(root)
+    if upstream_sdk is None:
+        return
+    upstream_bytes = upstream_sdk.read_bytes()
+    upstream_truncated = _has_truncated_dts_union(upstream_bytes.decode("utf-8", errors="replace"))
+    if upstream_truncated:
+        if advisories is not None:
+            advisories.append(
+                "types/stratomicon-plugin-sdk.d.ts: sibling Stratomicon SDK has truncated unions "
+                f"({len(upstream_truncated)}); skipping byte parity until upstream sync-plugin-api.py is fixed"
+            )
+        return
+    if local_sdk.read_bytes() != upstream_bytes:
+        errors.append(
+            "types/stratomicon-plugin-sdk.d.ts: drifted from Stratomicon SDK "
+            f"({upstream_sdk}); re-copy sdk/types/stratomicon-plugin-sdk.d.ts"
+        )
 
 
 def check_js_rules(
@@ -1411,6 +1504,12 @@ def main() -> int:
         path.suffix in {".py", ".sh", ".mjs"} for path in files
     ):
         check_script_cross_os_hygiene(files, errors)
+
+    if is_full or args.scope == "js" or any(
+        path.relative_to(ROOT).as_posix() == "types/stratomicon-plugin-sdk.d.ts"
+        for path in files
+    ):
+        check_sdk_types_parity(errors, advisories)
 
     if is_full:
         check_workspace_config(errors)

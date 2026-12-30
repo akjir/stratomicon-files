@@ -43,8 +43,9 @@ export async function deleteSingleVaultEntry(entry, filesApi, transport) {
         await transport.deleteEntity(entry.documentId);
         return;
     }
-    if (entry.documentId && typeof transport?.deleteDocument === "function") {
-        await transport.deleteDocument(entry.documentId);
+    const legacyTransport = /** @type {Record<string, any> | null | undefined} */ (transport);
+    if (entry.documentId && typeof legacyTransport?.deleteDocument === "function") {
+        await legacyTransport.deleteDocument(entry.documentId);
         return;
     }
     if (typeof filesApi?.deleteVaultFile === "function") {
@@ -243,12 +244,13 @@ async function copyVaultEntryWithPolicy(options) {
         existing.path.toLowerCase() !== entry.path.toLowerCase()
     ) {
         const hasSaveRawText = typeof transport?.saveRawTextFile === "function";
+        const legacyTransport = /** @type {Record<string, any> | null | undefined} */ (transport);
         const canDeleteExisting = existing.isDir
             ? typeof filesApi?.deleteFolder === "function"
             : Boolean(
                   (existing.documentId &&
                       (typeof transport?.deleteEntity === "function" ||
-                          typeof transport?.deleteDocument === "function")) ||
+                          typeof legacyTransport?.deleteDocument === "function")) ||
                       typeof filesApi?.deleteVaultFile === "function"
               );
         const canOverwriteInPlace = !existing.isDir && !hasNativeCopy && existing.path === destinationPath;
@@ -268,7 +270,7 @@ async function copyVaultEntryWithPolicy(options) {
     if (hasNativeCopy) {
         await filesApi.copyVaultFile(entry.path, destinationPath);
     } else if (overwriteViaRawSave) {
-        await transport.saveRawTextFile(destinationPath, /** @type {string} */ (decodedPayload));
+        await transport.saveRawTextFile(destinationPath, /** @type {string} */ (decodedPayload), null);
     } else {
         await writeVaultTextCopy(destinationPath, /** @type {string} */ (decodedPayload), filesApi, transport);
     }
@@ -573,7 +575,7 @@ async function writeVaultTextCopy(targetPath, content, filesApi, transport) {
         return;
     }
     if (typeof transport?.saveRawTextFile === "function") {
-        await transport.saveRawTextFile(targetPath, content);
+        await transport.saveRawTextFile(targetPath, content, null);
         return;
     }
     throw createCodedError(

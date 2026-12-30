@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure `STRAT-PLUGIN-023` host context-menu budgeting (`<= 32` total nodes across depth `<= 4`
- * over `plugin-bridge/1`), submenu overflow-tail tracking, and typed single-object
- * `ShellActionContext` builders (`vault-file`, `vault-folder`, `stratomicon-files:*`).
+ * Pure `STRAT-PLUGIN-023` typed single-object `ShellActionContext` builders (`vault-file`,
+ * `vault-folder`, `stratomicon-files:*`) enforcing the `128`-char `plugin-bridge/1` context
+ * value limit. Host `shell.openContextMenu` handles 32-node / depth-4 overflow budgeting natively.
  */
 
 import { PLUGIN_ID } from "./file_browser_constants.js";
@@ -14,39 +14,9 @@ import {
     resolveVaultRelativePathFromSystemPath,
 } from "./file_browser_paths.js";
 
-export const MAX_HOST_CONTEXT_MENU_DEPTH = 4;
-export const MAX_HOST_CONTEXT_MENU_ITEMS = 32;
-
 const MAX_CONTEXT_EXTENSION_CHARS = 32;
 const MAX_CONTEXT_PATH_CHARS = 128;
 const PLUGIN_ID_PREFIX = PLUGIN_ID;
-/** @type {WeakMap<object, ContextMenuItem>} */
-const SUBMENU_OVERFLOW_TAIL = new WeakMap();
-
-/**
- * Enforces Stratomicon's `plugin-bridge/1` context-menu bounds (`<= 32` total nodes across depth
- * `<= 4`, counting separators and nested submenu children) while reserving top-level items first
- * so large `Open with >` lists never truncate trailing root actions such as `Rename...` or `Trash`.
- * @param {ReadonlyArray<ContextMenuItem>} rawItems Raw context menu items.
- * @param {{ maxDepth?: number, maxItems?: number }} [options] Optional budget overrides.
- * @returns {Array<ContextMenuItem>}
- */
-export function budgetContextMenuItems(rawItems, options = {}) {
-    const maxItems =
-        typeof options?.maxItems === "number" && Number.isSafeInteger(options.maxItems) && options.maxItems > 0
-            ? options.maxItems
-            : MAX_HOST_CONTEXT_MENU_ITEMS;
-    const maxDepth =
-        typeof options?.maxDepth === "number" && Number.isSafeInteger(options.maxDepth) && options.maxDepth > 0
-            ? options.maxDepth
-            : MAX_HOST_CONTEXT_MENU_DEPTH;
-    const topLevel = clampMenuLevelCount(cleanMenuSeparators(rawItems), maxItems);
-    if (topLevel.length === 0) {
-        return [];
-    }
-    const remainingBudget = { slots: Math.max(0, maxItems - topLevel.length) };
-    return projectMenuLevelWithBudget(topLevel, 1, maxDepth, remainingBudget);
-}
 
 /**
  * Builds the typed `STRAT-PLUGIN-023` context descriptor for empty-pane background menus.
@@ -155,136 +125,6 @@ export function buildSidebarPlaceContextMenuContext(place, options) {
     };
 }
 
-/**
- * Registers an optional overflow tail item appended by `budgetContextMenuItems` when `submenuItem`'s
- * children are truncated to stay within the `plugin-bridge/1` 32-item cap.
- * @param {object} submenuItem Parent submenu item reference.
- * @param {ContextMenuItem} tailItem Overflow tail descriptor.
- */
-export function registerSubmenuOverflowTail(submenuItem, tailItem) {
-    if (submenuItem && typeof submenuItem === "object") {
-        SUBMENU_OVERFLOW_TAIL.set(submenuItem, tailItem);
-    }
-}
-
-/**
- * Clamps a single menu level to `maxCount` nodes, stripping separators first before slicing action items.
- * @param {Array<ContextMenuItem>} items Cleaned single-level items.
- * @param {number} maxCount Maximum allowed nodes for this level.
- * @returns {Array<ContextMenuItem>}
- */
-function clampMenuLevelCount(items, maxCount) {
-    if (maxCount <= 0 || items.length === 0) {
-        return [];
-    }
-    if (items.length <= maxCount) {
-        return items;
-    }
-    const withoutSeparators = items.filter((item) => item.type !== "separator");
-    return withoutSeparators.slice(0, maxCount);
-}
-
-/**
- * Filters invalid descriptors and removes leading, trailing, and consecutive separators.
- * @param {ReadonlyArray<ContextMenuItem> | null | undefined} rawItems Candidate menu items.
- * @returns {Array<ContextMenuItem>}
- */
-function cleanMenuSeparators(rawItems) {
-    if (!Array.isArray(rawItems)) {
-        return [];
-    }
-    /** @type {Array<ContextMenuItem>} */
-    const cleaned = [];
-    for (const item of rawItems) {
-        if (!item || typeof item !== "object") {
-            continue;
-        }
-        if (item.type === "separator") {
-            if (cleaned.length > 0 && cleaned[cleaned.length - 1].type !== "separator") {
-                cleaned.push({ type: "separator" });
-            }
-            continue;
-        }
-        if (typeof item.label === "string" && item.label.length > 0) {
-            cleaned.push(item);
-        }
-    }
-    while (cleaned.length > 0 && cleaned[cleaned.length - 1].type === "separator") {
-        cleaned.pop();
-    }
-    return cleaned;
-}
-
-/**
- * Recursively budgets submenu children within `remainingBudget.slots` and `maxDepth`, preserving
- * registered overflow tail items (such as `More apps in Details...`) when truncating a submenu.
- * @param {Array<ContextMenuItem>} levelItems Pre-reserved items at `depth`.
- * @param {number} depth Current 1-based depth.
- * @param {number} maxDepth Maximum allowed depth (`4`).
- * @param {{ slots: number }} remainingBudget Shared mutable remaining node counter.
- * @returns {Array<ContextMenuItem>}
- */
-function projectMenuLevelWithBudget(levelItems, depth, maxDepth, remainingBudget) {
-    /** @type {Array<ContextMenuItem>} */
-    const out = [];
-    for (const rawItem of levelItems) {
-        if (rawItem.type === "separator") {
-            out.push({ type: "separator" });
-            continue;
-        }
-        const hasChildren = Array.isArray(rawItem.children) && rawItem.children.length > 0;
-        if (!hasChildren) {
-            out.push(rawItem);
-            continue;
-        }
-        if (depth >= maxDepth || remainingBudget.slots <= 0) {
-            if (typeof rawItem.onSelect === "function") {
-                const { children: _droppedChildren, ...leafCopy } = rawItem;
-                out.push(leafCopy);
-            }
-            continue;
-        }
-        const cleanedChildren = cleanMenuSeparators(rawItem.children);
-        const overflowTail = SUBMENU_OVERFLOW_TAIL.get(rawItem) ?? null;
-        let selectedChildren;
-        if (cleanedChildren.length > remainingBudget.slots) {
-            if (overflowTail !== null && remainingBudget.slots >= 2) {
-                const head = clampMenuLevelCount(cleanedChildren, remainingBudget.slots - 1);
-                while (head.length > 0 && head[head.length - 1].type === "separator") {
-                    head.pop();
-                }
-                selectedChildren = [...head, overflowTail];
-            } else {
-                selectedChildren = clampMenuLevelCount(cleanedChildren, remainingBudget.slots);
-            }
-        } else {
-            selectedChildren = cleanedChildren;
-        }
-        remainingBudget.slots = Math.max(0, remainingBudget.slots - selectedChildren.length);
-        const budgetedChildren = projectMenuLevelWithBudget(
-            selectedChildren,
-            depth + 1,
-            maxDepth,
-            remainingBudget
-        );
-        if (budgetedChildren.length > 0) {
-            out.push({ ...rawItem, children: budgetedChildren });
-        } else if (typeof rawItem.onSelect === "function") {
-            const { children: _droppedChildren, ...leafCopy } = rawItem;
-            out.push(leafCopy);
-        }
-    }
-    return cleanMenuSeparators(out);
-}
-
-/**
- * Resolves a validated vault-relative path (`""` allowed for directories) for `entry`, or `null`
- * when the entry lies outside the active vault or fails vault path validation.
- * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Candidate explorer entry.
- * @param {"system" | "vault"} mode Active filesystem mode.
- * @param {string | null} activeVaultPath Active vault root path.
- * @returns {string | null}
- */
 function resolveSafeContextVaultPath(entry, mode, activeVaultPath) {
     if (typeof entry?.path !== "string") {
         return null;
@@ -303,11 +143,6 @@ function resolveSafeContextVaultPath(entry, mode, activeVaultPath) {
         : resolveVaultRelativePathFromSystemPath(entry.path, activeVaultPath);
 }
 
-/**
- * Strips control/BiDi characters and clamps file extensions emitted in `context.data`.
- * @param {unknown} rawExtension Raw entry extension.
- * @returns {string}
- */
 function sanitizeContextExtension(rawExtension) {
     if (typeof rawExtension !== "string" || rawExtension.length === 0) {
         return "";

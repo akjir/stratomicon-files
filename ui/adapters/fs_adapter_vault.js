@@ -200,7 +200,7 @@ export function createVaultFallbackAdapter(context) {
                 return;
             }
             if (typeof transport?.saveRawTextFile === "function") {
-                await transport.saveRawTextFile(targetPath, "");
+                await transport.saveRawTextFile(targetPath, "", null);
                 return;
             }
             throw new Error("File creation is unavailable in this host.");
@@ -237,16 +237,18 @@ export function createVaultFallbackAdapter(context) {
         },
         async listPlaces() {
             const projection = await loadVaultProjection(false);
-            const places = [{ icon: "home", id: "vault-root", kind: "home", label: "Vault", path: "" }];
+            const places = [createVaultPlaceEntry("vault-root", "Vault", "", "home", "home")];
             for (const entry of projection.childrenByDir.get("") ?? []) {
                 if (entry.isDir) {
-                    places.push({
-                        icon: resolvePlaceIconName(entry.name),
-                        id: `folder:${entry.path}`,
-                        kind: "user_dir",
-                        label: entry.name,
-                        path: entry.path,
-                    });
+                    places.push(
+                        createVaultPlaceEntry(
+                            `folder:${entry.path}`,
+                            entry.name,
+                            entry.path,
+                            "user_dir",
+                            resolvePlaceIconName(entry.name)
+                        )
+                    );
                 }
             }
             return places;
@@ -390,6 +392,36 @@ export function createVaultFallbackAdapter(context) {
         async watchDirectory() {
             return null;
         },
+    };
+}
+
+/**
+ * Builds a complete `SystemPlaceEntry` record for Vault sidebar places.
+ * @param {string} id Place identifier.
+ * @param {string} label Display label.
+ * @param {string} path Vault-relative directory path.
+ * @param {string} kind Place kind (`"home"` or `"user_dir"`).
+ * @param {string} icon Icon token.
+ * @returns {SystemPlaceEntry}
+ */
+function createVaultPlaceEntry(id, label, path, kind, icon) {
+    return {
+        availableBytes: null,
+        busType: null,
+        canEject: false,
+        canUnmount: false,
+        deviceId: null,
+        freeBytes: null,
+        fsType: null,
+        icon,
+        id,
+        isReadOnly: false,
+        isRemovable: false,
+        kind,
+        label,
+        path,
+        totalBytes: null,
+        volumeLabel: null,
     };
 }
 

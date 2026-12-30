@@ -5,12 +5,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-    budgetContextMenuItems,
     buildEmptyPaneContextMenuContext,
     buildEntryContextMenuContext,
     buildSidebarPlaceContextMenuContext,
-    MAX_HOST_CONTEXT_MENU_DEPTH,
-    MAX_HOST_CONTEXT_MENU_ITEMS,
 } from "../ui/domain/file_browser_menu_policy.js";
 import { buildShortcutsCatalog } from "../ui/domain/file_browser_shortcuts_catalog.js";
 import { resolveVaultActionNavigationTarget } from "../ui/shell/file_browser_commands.js";
@@ -18,6 +15,7 @@ import {
     buildEmptyPaneContextMenu,
     buildEntryContextMenu,
     buildSidebarPlaceContextMenu,
+    MAX_OPEN_WITH_MENU_APPS,
 } from "../ui/views/file_browser_menus.js";
 
 function makeEntry(overrides = {}) {
@@ -1048,7 +1046,7 @@ test("buildEntryContextMenu guards Copy paths, empty selection batch items, Open
     assert.ok(findMenuItem(vaultTopFileReveal, "Open containing folder"), "Vault root file still has parent ''");
 });
 
-test("budgetContextMenuItems enforces 32-item depth-4 bridge cap without truncating top-level actions on large Open with lists", () => {
+test("buildEntryContextMenu caps Open with submenu to 8 apps with Details overflow while keeping all top-level actions", () => {
     let openedDetails = 0;
     const openedApps = [];
     const actions = {
@@ -1072,7 +1070,7 @@ test("budgetContextMenuItems enforces 32-item depth-4 bridge cap without truncat
         isDefault: idx === 25,
         name: `App ${idx}`,
     }));
-    const rawItems = buildEntryContextMenu(fileEntry, {
+    const items = buildEntryContextMenu(fileEntry, {
         actions,
         canPaste: true,
         capabilities: makeCapabilities({
@@ -1092,27 +1090,7 @@ test("budgetContextMenuItems enforces 32-item depth-4 bridge cap without truncat
         showRevealContainingFolder: true,
         useFileHandling: true,
     });
-    const budgeted = budgetContextMenuItems(rawItems);
-    const countNodes = (list, depth = 1) => {
-        let count = 0;
-        let maxSeenDepth = depth;
-        for (const item of list) {
-            count += 1;
-            if (Array.isArray(item.children) && item.children.length > 0) {
-                const nested = countNodes(item.children, depth + 1);
-                count += nested.count;
-                if (nested.maxSeenDepth > maxSeenDepth) {
-                    maxSeenDepth = nested.maxSeenDepth;
-                }
-            }
-        }
-        return { count, maxSeenDepth };
-    };
-    const stats = countNodes(budgeted);
-    assert.equal(stats.count <= MAX_HOST_CONTEXT_MENU_ITEMS, true, `budgeted count ${stats.count} must be <= 32`);
-    assert.equal(stats.maxSeenDepth <= MAX_HOST_CONTEXT_MENU_DEPTH, true, "depth must stay <= 4");
-
-    const topLabels = budgeted.filter((item) => item.type !== "separator").map((item) => item.label);
+    const topLabels = items.filter((item) => item.type !== "separator").map((item) => item.label);
     for (const required of [
         "Open",
         "Open externally",
@@ -1128,18 +1106,24 @@ test("budgetContextMenuItems enforces 32-item depth-4 bridge cap without truncat
         "Reveal in system explorer",
         "Trash",
     ]) {
-        assert.equal(topLabels.includes(required), true, `top-level action "${required}" must survive budgeting`);
+        assert.equal(topLabels.includes(required), true, `top-level action "${required}" must survive menu build`);
     }
 
-    const openWithSubmenu = budgeted.find((entry) => entry.label === "Open with");
+    const openWithSubmenu = items.find((entry) => entry.label === "Open with");
     assert.ok(openWithSubmenu && Array.isArray(openWithSubmenu.children));
-    assert.equal(openWithSubmenu.children[0].label, "App 25 (default)", "default app must be prioritized first");
+    assert.equal(
+        openWithSubmenu.children.length,
+        MAX_OPEN_WITH_MENU_APPS + 1,
+        "capped Open with submenu must contain MAX_OPEN_WITH_MENU_APPS entries + Details overflow"
+    );
+    const firstOpenWithItem = openWithSubmenu.children[0];
+    assert.equal(firstOpenWithItem.label, "App 25 (default)", "default app must be prioritized first");
     const overflowEntry = openWithSubmenu.children[openWithSubmenu.children.length - 1];
     assert.equal(String(overflowEntry.label), "More apps in Details...");
     overflowEntry.onSelect?.();
     assert.equal(openedDetails, 1, "overflow item must open Right Details Inspector drawer");
 
-    const externallyEntry = budgeted.find((entry) => entry.label === "Open externally");
+    const externallyEntry = items.find((entry) => entry.label === "Open externally");
     assert.equal(
         String(externallyEntry?.icon ?? ""),
         "external-link",
@@ -1147,24 +1131,6 @@ test("budgetContextMenuItems enforces 32-item depth-4 bridge cap without truncat
     );
     assert.equal(typeof externallyEntry?.shortLabel, "string");
     assert.equal(typeof externallyEntry?.actionId, "string");
-
-    // Deeply nested trees beyond depth 4 are pruned cleanly without exceeding cap.
-    const deep = [{
-        children: [{
-            children: [{
-                children: [{
-                    children: [{ label: "Depth 5 dropped", onSelect() {} }],
-                    label: "Depth 4 leaf",
-                    onSelect() {},
-                }],
-                label: "Depth 3",
-            }],
-            label: "Depth 2",
-        }],
-        label: "Depth 1",
-    }];
-    const deepBudgeted = budgetContextMenuItems(deep);
-    assert.equal(countNodes(deepBudgeted).maxSeenDepth <= 4, true);
 });
 
 test("context menu context builders emit vault-file/vault-folder within 128-char bridge cap and plugin-namespaced contexts otherwise", () => {

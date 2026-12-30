@@ -87,7 +87,7 @@ export function unmountAllVirtualRows(index) {
  * @param {number} startIndex Inclusive exited start index.
  * @param {number} endIndex Exclusive exited end index.
  */
-export function unmountVirtualRowRange(index, visibleRows, startIndex, endIndex) {
+function unmountVirtualRowRange(index, visibleRows, startIndex, endIndex) {
     for (let rowIndex = startIndex; rowIndex < endIndex; rowIndex += 1) {
         const node = index.virtualMountedByIndex.get(rowIndex);
         if (!node) {

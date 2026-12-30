@@ -86,14 +86,37 @@ export function normalizePlacesList(rawPlaces) {
         ).trim();
         const label = cleanLabel || fallbackLabel;
         places.push({
+            availableBytes:
+                typeof place.availableBytes === "number" && Number.isFinite(place.availableBytes)
+                    ? place.availableBytes
+                    : null,
+            busType: typeof place.busType === "string" && place.busType.length > 0 ? place.busType : null,
+            canEject: Boolean(place.canEject),
+            canUnmount: Boolean(place.canUnmount),
+            deviceId: typeof place.deviceId === "string" && place.deviceId.length > 0 ? place.deviceId : null,
+            freeBytes:
+                typeof place.freeBytes === "number" && Number.isFinite(place.freeBytes)
+                    ? place.freeBytes
+                    : null,
+            fsType: typeof place.fsType === "string" && place.fsType.length > 0 ? place.fsType : null,
             icon:
                 typeof place.icon === "string" && place.icon.length > 0
                     ? place.icon
                     : resolvePlaceIconName(label),
             id: typeof place.id === "string" && place.id.length > 0 ? place.id : place.path,
+            isReadOnly: Boolean(place.isReadOnly),
+            isRemovable: Boolean(place.isRemovable),
             kind: typeof place.kind === "string" && place.kind.length > 0 ? place.kind : "user_dir",
             label,
             path: place.path,
+            totalBytes:
+                typeof place.totalBytes === "number" && Number.isFinite(place.totalBytes)
+                    ? place.totalBytes
+                    : null,
+            volumeLabel:
+                typeof place.volumeLabel === "string" && place.volumeLabel.length > 0
+                    ? stripControlCharacters(place.volumeLabel, MAX_LABEL_LENGTH).trim() || null
+                    : null,
         });
     }
     return places;
@@ -301,7 +324,7 @@ export function normalizeTrashEntries(rawItems) {
  * @param {SystemTrashEntry | null | undefined} item Raw host trash item.
  * @returns {import("./fs_adapter.js").ExplorerEntry | null}
  */
-export function normalizeTrashEntry(item) {
+function normalizeTrashEntry(item) {
     if (!item || typeof item !== "object") {
         return null;
     }
@@ -497,17 +520,17 @@ export function sanitizeJobId(rawJobId) {
 /**
  * Sanitizes optional copy/move transfer options (`conflictPolicy`, `jobId`).
  * @param {unknown} options Raw caller options.
- * @returns {{ conflictPolicy?: string, jobId?: string }}
+ * @returns {SystemTransferOptions}
  */
 export function sanitizeTransferOptions(options) {
     if (!options || typeof options !== "object") {
         return {};
     }
     const record = /** @type {{ conflictPolicy?: unknown, jobId?: unknown }} */ (options);
-    /** @type {{ conflictPolicy?: string, jobId?: string }} */
+    /** @type {SystemTransferOptions} */
     const clean = {};
     if (typeof record.conflictPolicy === "string" && VALID_CONFLICT_POLICIES.has(record.conflictPolicy)) {
-        clean.conflictPolicy = record.conflictPolicy;
+        clean.conflictPolicy = /** @type {SystemTransferOptions["conflictPolicy"]} */ (record.conflictPolicy);
     }
     const safeJobId = sanitizeJobId(record.jobId);
     if (safeJobId.length > 0) {

@@ -11,12 +11,15 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
-import { resolveStratomiconUiEntryPath } from "./helpers/stratomicon_ui.mjs";
+import {
+    resolveStratomiconSdkTestHostPath,
+    resolveStratomiconUiEntryPath,
+} from "./helpers/stratomicon_ui.mjs";
 
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_PATH = path.join(REPOSITORY_ROOT, "plugin.nom");
 const RULESET_PATH = path.join(REPOSITORY_ROOT, "rulesets", "config.nom");
-const EXPECTED_PLUGIN_VERSION = "0.19.0";
+const EXPECTED_PLUGIN_VERSION = "0.20.0";
 const EXPECTED_RULESET_SCHEMA_VERSION = "0.1.0";
 const DEFAULT_NOMP_PATH = path.join(
     REPOSITORY_ROOT,
@@ -54,6 +57,8 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/domain/file_browser_ui_helpers.js",
     "ui/domain/file_browser_virtualizer.js",
     "ui/domain/file_browser_workspace.js",
+    "ui/entries/files_settings_entry.js",
+    "ui/entries/files_window_entry.js",
     "ui/ops/file_browser_batch_rename.js",
     "ui/ops/file_browser_batch_rename_plan.js",
     "ui/ops/file_browser_clipboard.js",
@@ -118,14 +123,16 @@ function resolvePythonExecutable() {
     throw new Error("Python 3.9+ executable not found");
 }
 
-function runPackPlugin(outputPath) {
+function runPackPlugin(outputPath, extraEnv = {}) {
     const packScript = path.join(REPOSITORY_ROOT, "scripts", "pack-plugin.sh");
+    const env = { ...process.env, ...extraEnv };
+    const options = { cwd: REPOSITORY_ROOT, encoding: "utf8", env, stdio: "pipe" };
     if (process.platform === "win32") {
         const bashBin = process.env.STRATOMICON_BASH || "bash";
-        execFileSync(bashBin, [packScript, outputPath], { cwd: REPOSITORY_ROOT });
+        execFileSync(bashBin, [packScript, outputPath], options);
         return;
     }
-    execFileSync(packScript, [outputPath], { cwd: REPOSITORY_ROOT });
+    execFileSync(packScript, [outputPath], options);
 }
 
 function parseZipArchive(archiveBuffer) {
@@ -208,13 +215,13 @@ function collectDirectoryEntries(rootDir, prefix = "") {
     return collected;
 }
 
-test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants without WASM", () => {
+test("plugin.nom conforms to STRAT-PLUGIN 0.5.0 external manifest invariants without WASM", () => {
     const rawBytes = fs.readFileSync(MANIFEST_PATH);
     assert.ok(rawBytes.length <= 256 * 1024, "plugin.nom must stay <= 256 KiB");
     const manifest = rawBytes.toString("utf8");
 
     assert.ok(manifest.startsWith("NOM 1.0.0\n"), "manifest must begin with NOM 1.0.0");
-    assert.match(manifest, /plugin_spec\s+0\.4\.0/);
+    assert.match(manifest, /plugin_spec\s+0\.5\.0/);
     assert.match(manifest, /\bid\s+stratomicon-files\b/);
     assert.match(manifest, /\bname\s+"Files"/);
     assert.match(manifest, new RegExp(`\\bversion\\s+${escapeRegExp(EXPECTED_PLUGIN_VERSION)}\\b`));
@@ -249,12 +256,14 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.4.0 external manifest invariants wit
     assert.match(windowBlock[0], /\bmin_width\s+360\b/);
     assert.match(windowBlock[0], /\bmin_height\s+260\b/);
     assert.match(windowBlock[0], /\bdefault\s+false\b/);
+    assert.match(windowBlock[0], /\bentry\s+"ui\/entries\/files_window_entry\.js"/);
 
     const settingsBlock = manifest.match(/ui_slot\s+slot-settings[\s\S]*?\}/);
     assert.ok(settingsBlock, "settings ui_slot block must exist");
     assert.match(settingsBlock[0], /\bid\s+files-settings\b/);
     assert.match(settingsBlock[0], /\bregion\s+settings\b/);
     assert.match(settingsBlock[0], /\btitle\s+"Files"/);
+    assert.match(settingsBlock[0], /\bentry\s+"ui\/entries\/files_settings_entry\.js"/);
 
     const linkHandlerBlock = manifest.match(/link_handler\s+lh-local-path[\s\S]*?\}/);
     assert.ok(linkHandlerBlock, "local_path link_handler block must exist");
@@ -305,16 +314,26 @@ test("rulesets/config.nom conforms to STRAT-RULESET 0.5.0 config schema framing"
     assert.doesNotMatch(ruleset, /\bsession_right_path\b/);
 });
 
-test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.4.0 .nomp archive with unpacked SHA-256 parity", () => {
+test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.5.0 .nomp archive with unpacked and fallback SHA-256 parity", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-pack-"));
     try {
         const firstArchive = path.join(tempDir, "first.nomp");
         const secondArchive = path.join(tempDir, "second.nomp");
+        const fallbackArchive = path.join(tempDir, "fallback.nomp");
         runPackPlugin(firstArchive);
         runPackPlugin(secondArchive);
+        runPackPlugin(fallbackArchive, { STRAT_PLUGIN_BIN: "none" });
+        const invalidBinArchive = path.join(tempDir, "invalid-bin.nomp");
+        assert.throws(
+            () => runPackPlugin(invalidBinArchive, { STRAT_PLUGIN_BIN: path.join(tempDir, "missing-strat-plugin") }),
+            /STRAT_PLUGIN_BIN is not an executable file/,
+            "explicit invalid STRAT_PLUGIN_BIN must fail closed instead of falling back to Python"
+        );
+        assert.equal(fs.existsSync(invalidBinArchive), false, "failed STRAT_PLUGIN_BIN run must not emit archive");
 
         const firstBytes = fs.readFileSync(firstArchive);
         const secondBytes = fs.readFileSync(secondArchive);
+        const fallbackBytes = fs.readFileSync(fallbackArchive);
         assert.ok(firstBytes.length <= 32 * 1024 * 1024, ".nomp must stay <= 32 MiB");
         assert.equal(
             firstBytes.equals(secondBytes),
@@ -324,17 +343,23 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.4.0 .nomp archive with
         if (fs.existsSync(DEFAULT_NOMP_PATH)) {
             const distBytes = fs.readFileSync(DEFAULT_NOMP_PATH);
             assert.equal(
-                distBytes.equals(firstBytes),
-                true,
-                "pre-built dist .nomp archive must match freshly packed archive byte-for-byte"
+                computeCanonicalPackageSha256(parseZipArchive(distBytes)),
+                computeCanonicalPackageSha256(parseZipArchive(firstBytes)),
+                "pre-built dist .nomp archive must match freshly packed canonical SHA-256"
             );
         }
 
         const entries = parseZipArchive(firstBytes);
+        const fallbackEntries = parseZipArchive(fallbackBytes);
         assert.ok(entries.length <= 512, "entry count must stay <= 512");
 
         const names = entries.map((entry) => entry.name);
         assert.deepEqual(names, EXPECTED_RUNTIME_FILES);
+        assert.deepEqual(
+            fallbackEntries.map((entry) => entry.name),
+            EXPECTED_RUNTIME_FILES,
+            "Python fallback packager must include identical runtime file set"
+        );
 
         const foldedNames = new Set();
         for (const entry of entries) {
@@ -369,8 +394,10 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.4.0 .nomp archive with
         }
 
         const archiveDigest = computeCanonicalPackageSha256(entries);
+        const fallbackDigest = computeCanonicalPackageSha256(fallbackEntries);
         const unpackedDigest = computeCanonicalPackageSha256(collectDirectoryEntries(extractedDir));
         assert.equal(archiveDigest, unpackedDigest, "unpacked directory and .nomp SHA-256 must match");
+        assert.equal(archiveDigest, fallbackDigest, "strat-plugin and Python fallback canonical SHA-256 must match");
     } finally {
         fs.rmSync(tempDir, { force: true, recursive: true });
     }
@@ -521,7 +548,7 @@ test("check-rules.py validates comment-aware NOM parity, version-mirror drift, a
             [
                 "NOM 1.0.0",
                 "plugin 5fIlEbRw01 2026-12-06T00:00:00Z {",
-                "    plugin_spec 0.4.0",
+                "    plugin_spec 0.5.0",
                 "    id stratomicon-files",
                 `    # ${verKey} 9.9.9 }`,
                 `    ${verKey} ${EXPECTED_PLUGIN_VERSION} # active plugin version`,
@@ -664,6 +691,23 @@ test("resolveStratomiconUiEntryPath supports explicit override, sibling checkout
                 env: { STRATOMICON_UI_PATH: siblingUiDir },
                 repoRoot: customWorktree,
             }),
+            siblingUiEntry
+        );
+        // STRATOMICON_SDK_DIR resolves both test-host and sibling stratomicon-ui cleanly.
+        const sdkDir = path.join(tempDir, "stratomicon", "sdk");
+        const sdkTestHost = path.join(sdkDir, "plugin-test-host", "index.mjs");
+        fs.mkdirSync(path.dirname(sdkTestHost), { recursive: true });
+        fs.writeFileSync(sdkTestHost, "export function createPluginTestHost() {}\n");
+        assert.equal(
+            resolveStratomiconSdkTestHostPath({ env: { STRATOMICON_SDK_DIR: sdkDir }, repoRoot: customWorktree }),
+            sdkTestHost
+        );
+        assert.equal(
+            resolveStratomiconSdkTestHostPath({ env: {}, repoRoot: primaryRepo }),
+            sdkTestHost
+        );
+        assert.equal(
+            resolveStratomiconUiEntryPath({ env: { STRATOMICON_SDK_DIR: sdkDir }, repoRoot: customWorktree }),
             siblingUiEntry
         );
         assert.throws(

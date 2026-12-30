@@ -2,14 +2,13 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context menu item builders and Folio-aligned keyboard shortcut catalog for `stratomicon-files`.
- * Explicitly re-exports `STRAT-PLUGIN-023` budgeting and context builders from `file_browser_menu_policy.js`.
+ * Context menu item builders for `stratomicon-files` (`STRAT-PLUGIN-023`).
  */
 
 import { PLUGIN_ID, supportsFolderCopy } from "../domain/file_browser_constants.js";
-import { registerSubmenuOverflowTail } from "../domain/file_browser_menu_policy.js";
 import { getParentPath } from "../domain/file_browser_paths.js";
 
+export const MAX_OPEN_WITH_MENU_APPS = 8;
 const PLUGIN_ID_PREFIX = PLUGIN_ID;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
 
@@ -364,31 +363,34 @@ function buildFileEntryMenu(entry, options) {
         });
     }
     if (!isVaultMode && orderedApps.length > 0) {
-        /** @type {ContextMenuItem} */
-        const openWithSubmenu = {
+        const visibleApps = orderedApps.slice(0, MAX_OPEN_WITH_MENU_APPS);
+        /** @type {Array<ContextMenuItem>} */
+        const openWithChildren = visibleApps.map((app) => ({
+            disabled: openWithDisabled,
+            icon: "external-link",
+            label: app.isDefault ? `${app.name} (default)` : app.name,
+            onSelect: () => actions.openEntry(entry, app.id),
+            shortLabel: app.name,
+        }));
+        if (orderedApps.length > MAX_OPEN_WITH_MENU_APPS) {
+            const hasDetailsOpener = typeof actions.openDetailsInspector === "function";
+            openWithChildren.push({
+                actionId: `${PLUGIN_ID_PREFIX}:menu-open-with-more`,
+                disabled: !hasDetailsOpener,
+                icon: "panel-right",
+                label: "More apps in Details...",
+                onSelect: hasDetailsOpener ? () => actions.openDetailsInspector?.() : undefined,
+                shortLabel: "More apps",
+            });
+        }
+        items.push({
             actionId: `${PLUGIN_ID_PREFIX}:menu-open-with`,
-            children: orderedApps.map((app) => ({
-                disabled: openWithDisabled,
-                icon: "external-link",
-                label: app.isDefault ? `${app.name} (default)` : app.name,
-                onSelect: () => actions.openEntry(entry, app.id),
-                shortLabel: app.name,
-            })),
+            children: openWithChildren,
             disabled: openWithDisabled,
             icon: "external-link",
             label: "Open with",
             shortLabel: "Open with",
-        };
-        const hasDetailsOpener = typeof actions.openDetailsInspector === "function";
-        registerSubmenuOverflowTail(openWithSubmenu, {
-            actionId: `${PLUGIN_ID_PREFIX}:menu-open-with-more`,
-            disabled: !hasDetailsOpener,
-            icon: "panel-right",
-            label: "More apps in Details...",
-            onSelect: hasDetailsOpener ? () => actions.openDetailsInspector?.() : undefined,
-            shortLabel: "More apps",
         });
-        items.push(openWithSubmenu);
     }
     items.push(
         ...buildRevealContainingFolderItems(entry, options),

@@ -1,9 +1,9 @@
-# Stratomicon Host API and Tile App Shell Reference (`STRAT-PLUGIN 0.4.0`)
+# Stratomicon Host API and Tile App Shell Reference (`STRAT-PLUGIN 0.5.0`)
 
-This document specifies the desktop filesystem host capabilities, Tile App Shell window/drawer APIs, external iframe sandbox (`plugin-bridge/1`), and shared 7-namespace UI kit consumed by `stratomicon-files` under Stratomicon `STRAT-PLUGIN 0.4.0`.
+This document specifies the desktop filesystem host capabilities, Tile App Shell window/drawer APIs, external iframe sandbox (`plugin-bridge/1`), and shared 7-namespace UI kit consumed by `stratomicon-files` under Stratomicon `STRAT-PLUGIN 0.5.0`.
 
 > [!NOTE]
-> `stratomicon-files` (`0.19.0`) declares `plugin_spec 0.4.0`, clipboard permissions (`clipboard:read`, `clipboard:write`), and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/adapters/fs_adapter.js` operates in Vault mode (`ui/adapters/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
+> `stratomicon-files` (`0.20.0`) declares `plugin_spec 0.5.0`, per-slot entrypoints (`ui/entries/files_window_entry.js`, `ui/entries/files_settings_entry.js`), clipboard permissions (`clipboard:read`, `clipboard:write`), and four desktop host permissions (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`). Before the user approves desktop host permissions in **Settings -> Plugins**, Stratomicon omits unapproved `context.systemFs` methods and `ui/adapters/fs_adapter.js` operates in Vault mode (`ui/adapters/fs_adapter_vault.js`). Once approved, Stratomicon live-reloads the plugin with full desktop System-FS capabilities.
 
 ## 1. Scope and Design Goals
 
@@ -12,7 +12,7 @@ This document specifies the desktop filesystem host capabilities, Tile App Shell
 3. **Reuse `stratomicon-library`:** All path safety checks, MIME detection, UTC timestamp formatting, and identifier validation in host commands reuse `crates/stratomicon-library`.
 4. **Capability discovery:** Every desktop host extension and Vault capability is probed asynchronously at runtime so unapproved or partial-permission hosts operate cleanly.
 
-## 2. Manifest Permissions and Trust Policy (`STRAT-PLUGIN 0.4.0`)
+## 2. Manifest Permissions and Trust Policy (`STRAT-PLUGIN 0.5.0`)
 
 Desktop-scoped capabilities declared in `plugin.nom`:
 
@@ -131,7 +131,7 @@ interface SystemFsCapabilities {
 | `watchDirectory(path)` / `unwatchDirectory(watchId)` | `system_fs:read` | Watches an active tab directory and emits `core:fs:changed` (`{ watchId, path, changeKind }`). |
 | `cancelJob(jobId)` | `system_fs:read` | Cancels an in-flight copy, move, delete, compress, or recursive search job (`Escape`). |
 
-### 3.3 Vault API Surface (`STRAT-PLUGIN 0.4.0` / `plugin-bridge/1`)
+### 3.3 Vault API Surface (`STRAT-PLUGIN 0.5.0` / `plugin-bridge/1`)
 
 - `VaultFileEntry` exposes `createdAtMs`, `modifiedAtMs`, `isHidden`, `mimeType`, `entityId`, and `entityDirective`.
 - `context.files` (`file:write`) exposes `createRawTextFile(relativePath, content)`, `saveRawTextFile(relativePath, content)`, `deleteVaultFile(relativePath)`, `deleteFolder(relativePath, { recursive })`, `copyVaultFile(source, target)`, `copyFolder(sourceRelativePath, targetRelativePath)`, and `moveFolder(oldRelativePath, newRelativePath)`. `ui/adapters/fs_adapter_vault_ops.js` prefers `createRawTextFile` before `saveRawTextFile` and uses `copyFolder` for recursive Vault folder copies (with `self_target` guard and conflict policies).
@@ -144,38 +144,42 @@ interface SystemFsCapabilities {
 
 Stratomicon provides a host-mediated central thumbnail and non-visual preview pipeline (`plugin-bridge/1` RPCs `thumbnails.request` and `previews.inspect`; zero additional manifest permissions beyond `file:read` for vault targets and approved `system_fs:read` for desktop targets):
 
-- **`context.thumbnails.request({ target, size, preserveAnimation?, signal?, cacheBustToken? })` and `context.thumbnails.trimMemory()`:**
+- **`context.thumbnails.createPool({ maxConcurrent?, maxEntries? })`, `context.thumbnails.request(...)`, and `context.thumbnails.trimMemory()`:**
+  - `createPool({ maxConcurrent, maxEntries })`: Host-managed bounded concurrency (`1..=8`, Files uses `4`), priority queue (`"high"` / `"low"`), singleflight deduplication, ref-counted LRU cache (`16..=512`, Files uses `96`) with deterministic `handle.release()` Blob revocation, `prefetch()`, `bindImage()`, `getStats()`, `trimMemory()`, and `dispose()` wired into `memory:trim` diagnostics.
   - `target`: `{ kind: "vault", relativePath }` or `{ kind: "system", path }`.
   - `size`: `"sm"` (`64px`), `"md"` (`256px`), `"lg"` (`512px`), or `"xl"` (`1024px`).
   - `preserveAnimation`: Requests bounded native animated raster passthrough (`GIF`/`WebP`/`APNG`, `<= 8 MiB`) when `true`; `false` renders a static first frame.
-  - `cacheBustToken`: Optional finite number or bounded string forwarded across both direct and sandboxed `plugin-bridge/1` requests.
-  - `trimMemory()`: Per-context host helper that trims active managed `bindImage` handles for the calling plugin without affecting sibling plugins; called defensively alongside `ui/ops/file_browser_thumbnails.js` cache/scope trimming.
+  - `cacheBustToken`: Optional finite number or bounded string forwarded across both direct and sandboxed `plugin-bridge/1` requests (`ui/views/file_browser_thumbnail_bindings.js` forwards entry size/mtime revision tokens).
+  - `trimMemory()`: Per-context host helper that trims active managed `bindImage` handles and pools for the calling plugin without affecting sibling plugins; called defensively alongside `ui/ops/file_browser_thumbnails.js` scope trimming.
   - Returns `{ status: "ready", url, width, height, sourceWidth, sourceHeight, contentType, animated, cacheHit, etag, providerId, release() }` (sandbox materializes a local `blob:` or `data:` URL; caller MUST invoke `release()` to revoke `blob:` URLs) or `{ status: "unsupported", animated, mimeType }`.
   - Operational errors reject with a structured `error.code` (`thumbnail_timeout`, `thumbnail_os_backend_failed`, `thumbnail_not_found`, `thumbnail_permission_denied`, `thumbnail_invalid_path`, `thumbnail_file_too_large`, etc.); teardown errors (`aborted`, `plugin_unloaded`) stay non-diagnostic. Plugins MUST NOT silently fall back to reading raw file bytes.
 - **`context.previews.inspect({ target })`:**
   - Returns `FilePreview`: `{ animated, coverRelativePath, excerptLines, fileName, height, kind, metadata: [{ key, label, value }], mimeType, sizeBytes, thumbnailSupported, title, width }`, where `kind` is `"archive" | "audio" | "binary" | "document" | "folder" | "image" | "pdf" | "text" | "video"` and `excerptLines` carries up to `16` text/document lines or up to `20` sorted sample names for `archive`/`folder` previews.
-  - `ui/ops/file_browser_thumbnails.js` coordinates bounded concurrency (`max 4`, high priority for Inspector/Quick Preview), singleflight deduplication, ref-counted LRU caching (`96` thumbnails, `64` previews) with `result.release()` revocation, shared post-mount `IntersectionObserver` scheduling, error-cache invalidation on refresh, and memory trimming on `trimMemory()` / hidden visibility.
+  - `ui/ops/file_browser_thumbnails.js` delegates thumbnail pooling to `context.thumbnails.createPool`, maintains the `64`-entry Tier B preview cache (`ui/ops/file_browser_preview_cache.js`), enforces plugin-side path/URL safety guards and operational error caching, and manages shared post-mount `IntersectionObserver` view bindings.
 
-## 4. Tile App Shell APIs (`STRAT-PLUGIN 0.4.0`)
+## 4. Tile App Shell APIs (`STRAT-PLUGIN 0.5.0`)
 
-### 4.1 Window, Settings, and Command Registrations (`context.shell`)
+### 4.1 Window, Settings, Config Watch, and Command Registrations (`context.shell`, `context.config`)
 
-- `shell.registerWindowType(spec)` registers `files-browser` (`windowMode: "multi"`, `placement: "top"`, `minWidth: 360`, `minHeight: 260`, `default: false`).
-- `shell.registerSettingsSection(spec)` registers `files-settings` mounted in its own isolated Settings iframe.
-- `shell.registerCommand(spec)` exposes Command Palette actions (`new-window`, `new-folder`, `new-file`, `cycle-view-mode`, `toggle-hidden`, `open-shortcuts`), routing commands to the focused sibling Files window via `shell.getFocusedWindowId()` + `${pluginId}:run-command`.
-- `shell.registerAction(spec)` (`STRAT-PLUGIN-023`) registers contextual action `open-in-files` (`Open in Files`, `contexts: ["vault-file", "vault-folder", "nom-entity"]`, `menuGroup: "navigation"`, `menuOrder: 40`) under the same single-owner multi-window election (sharing the 32-action external cap) so foreign surfaces such as `app-docs` can open and select a vault file or folder directly in Files.
-- `shell.openContextMenu(spec)` (`STRAT-PLUGIN-023`) opens Stratomicon's Tier 4 host context menu (classic cascading menu, Kando-style radial pie menu, marking mode, `Shift+Right-Click` classic fallback, and cross-plugin contributions) over `plugin-bridge/1` with host-translated coordinates, a single plain `context` object (`vault-file`/`vault-folder` for in-vault single entries `<= 128` chars, `stratomicon-files:*` otherwise), and `budgetContextMenuItems` enforcing the `32`-item / depth-`4` bridge cap before serialization (reserving top-level actions before `Open with >` children and overflowing excess apps to the Right Details drawer). Older hosts without `shell.openContextMenu` fall back lazily to `ui/views/file_browser_context_menu.js`.
+- `shell.mountWindowSlot(slotId, mountOrOptions)` mounts `files-browser` directly from manifest metadata (`plugin.nom` `ui_slot slot-window`, replacing removed `shell.registerWindowType`).
+- `shell.registerSettingsSection(spec)` registers `files-settings` mounted in its own isolated Settings iframe (`ui/entries/files_settings_entry.js`).
+- `context.config.watch(callback)` watches plugin config updates over `core:config:changed` and `core:resync` with microtask coalescing, monotonic generation/vault-epoch guards, and frozen section snapshots delivered directly to explorer windows and the Settings surface (replacing `${pluginId}:config-updated` fan-out).
+- `shell.watchVault(options, callback)` coalesces vault file, folder, index, sync (`core:sync:completed`), resync, and vault open/close lifecycle events into frozen typed batches (`delta`, `full`, `vault_opened`, `vault_closed`) with `vaultEpoch` staleness filtering; `ui/shell/file_browser_shell_events.js` combines `shell.watchVault` with direct `shell.on` subscriptions only for supplemental non-vault topics (`core:fs:changed`, `core:plugins:changed`, `core:folder:created`, `core:document:*`, `core:entity:*`).
+- `shell.registerCommand(spec)` exposes host-routed Command Palette actions (`new-window` with `routing: "spawn_or_focus"`, plus `new-folder`, `new-file`, `cycle-view-mode`, `toggle-hidden`, `open-shortcuts` with `routing: "focused_window"`, all passing `windowTypeId: "stratomicon-files:files-browser"`). Stratomicon deduplicates sibling iframe holders and routes directly to the focused/MRU window without plugin event gossip.
+- `shell.registerAction(spec)` (`STRAT-PLUGIN-023`) registers host-routed contextual action `open-in-files` (`Open in Files`, `contexts: ["vault-file", "vault-folder", "nom-entity"]`, `menuGroup: "navigation"`, `menuOrder: 40`, `routing: "spawn_or_focus"`, `windowTypeId: "stratomicon-files:files-browser"`) so foreign surfaces such as `app-docs` can open and select a vault file or folder directly in Files.
+- `shell.openContextMenu(spec)` (`STRAT-PLUGIN-023`) opens Stratomicon's Tier 4 host context menu (classic cascading menu, Kando-style radial pie menu, marking mode, `Shift+Right-Click` classic fallback, host auto-budgeting, and cross-plugin contributions) over `plugin-bridge/1` with host-translated coordinates and a single plain `context` object (`vault-file`/`vault-folder` for in-vault single entries `<= 128` chars, `stratomicon-files:*` otherwise), while Files caps `Open with >` at `8` apps overflowing to `"More apps in Details..."`. Older hosts without `shell.openContextMenu` fall back lazily to `ui/views/file_browser_context_menu.js`.
 - `shell.notify(message, tone)` emits Shell notifications paired with the plugin's in-window `.sf-status-bar`.
 - `shell.getPlatformCapabilities()`, `shell.getVaultSnapshot()`, `shell.getOpenWindows()`, and `shell.getFocusedWindowId()` are awaited asynchronously (`os` field checked alongside `platform`).
 - `shell.spawnWindow(typeId, options)` supports `launchParams.initialPath` for `Open in new window` and pairs with `shell.closeSettings()` for the Settings card launcher button (`spawnWindow` runs first while `files-settings` is still authorized, then `closeSettings`).
 - Authoritative `link_handler` routing (`shell.openExternalLink("local_path", target, options)`): when `stratomicon-files` is the effective `local_path` handler in **Settings -> File handling**, Stratomicon spawns a `files-browser` window with `launchParams: { kind: "local_path", label, target }` or focuses an existing `files-browser` window and delivers `{ kind, label, newWindow, target, windowId }` over host-only `"shell:open-link"` (external iframes cannot forge `"shell:open-link"` via `shell.emit`).
-- `shell.emit("${pluginId}:...", payload)` synchronizes config changes, filesystem mutations, multi-window state snapshots, and forwarded commands across isolated Window and Settings iframes (always awaited/guarded with `.catch(() => {})` because external `plugin-bridge/1` `shell.emit` returns a Promise).
+- `shell.emit("${pluginId}:fs-mutated", payload)` notifies sibling Files windows to refresh after local filesystem mutations (wrapped with `.catch(() => {})` because external `plugin-bridge/1` `shell.emit` returns a Promise).
 
-### 4.2 Per-Window Host Handle (`windowContext.windowShell`)
+### 4.2 Per-Window Host Handle (`windowContext.windowShell`, 19 Methods)
 
 Mounted Tile Windows receive `{ container, launchParams, restoredState, signal, windowId, windowShell, workspaceId }`:
 - `windowShell.registerDrawerView("left" | "right" | "bottom", spec)` mounts opt-in window drawers (`files-places` Left drawer with sticky footer, `files-inspector` Right drawer).
-- `windowShell.setTitle` (active folder or view name reflected in the Fast Window Switcher and top-bar switcher pill), `setSubtitle` (full parent-qualified path when distinct from the title), `setHeaderBadge`, and `setHeaderActions` update Tile Window chrome with per-field deduplication to stay well below `plugin-bridge/1`'s 120 req/s rate limit.
+- `windowShell.registerStateProvider({ autoRestore?, capture, resetToDefault?, restore, version })` registers per-window workspace persistence stored under `plugins["stratomicon-files"].data.__stratomiconWindowStates[windowId]` (`<= 64 KiB` UTF-8 JSON per plugin), returning a callable disposer with `.dispose()` and `.markDirty()`.
+- `windowShell.setTitle` (active folder or view name reflected in the Fast Window Switcher and top-bar switcher pill), `setSubtitle` (full parent-qualified path when distinct from the title), `setHeaderBadge`, and `setHeaderActions` update Tile Window chrome with built-in host deduplication (`ui/shell/file_browser_shell_surfaces.js` retains once-per-mount `headerActionsBound` rejection rollback).
 - `windowShell.startDrag(pointerEvent, spec)` and `windowShell.registerDropTarget(spec)` implement host-brokered `STRAT-PLUGIN-024` cross-window drag and drop across isolated plugin iframes and Core windows (`app-docs`):
   - `stratomicon/vault-files`: Vault-relative `{ entries: [{ displayName, entityId, kind, relativePath }] }` payloads exchanged bidirectionally between `stratomicon-files` and `app-docs`.
   - `stratomicon/system-fs-entries`: Desktop absolute `{ entries: [{ isDir, name, path }] }` payloads exchanged across Desktop System-FS `stratomicon-files` windows.
@@ -187,7 +191,7 @@ Mounted Tile Windows receive `{ container, launchParams, restoredState, signal, 
 
 ### 4.3 Unified Shell Clipboard (`STRAT-PLUGIN-025`, `context.shell.clipboard`)
 
-Stratomicon exposes a frozen `context.shell.clipboard` service (`getInfo`, `write`, `read`, `clear`, `consumeCut`, `paste`, `resolvePasteMenu`, `resolvePasteMenuSync`, `registerAction`, `executeAction`, `syncFromOs`) backed by a single host clipboard model synchronized with the OS clipboard:
+Stratomicon exposes a frozen `context.shell.clipboard` service (`getInfo`, `getCutState`, `onCutStateChange`, `write`, `read`, `clear`, `consumeCut`, `paste`, `resolvePasteMenu`, `resolvePasteMenuSync`, `registerAction`, `executeAction`, `syncFromOs`) backed by a single host clipboard model synchronized with the OS clipboard:
 - **Permission gating and external isolation:** `getInfo()` returns a metadata-only `ClipboardInfo` snapshot (`id`, `revision`, `hasContent`, `effect`, `types`, `hints`, `itemCount`, `preview`, `sourceOrigin`, `sourcePluginId`, `sourceWindowId`, `createdAtMs`) without exposing payload contents (`samePluginMeta` is exposed only on `ClipboardReadResult` returned by `read()`). `write()`, `clear()`, and `consumeCut()` require approved `clipboard:write`; `read()`, `paste()`, `resolvePasteMenu()`, and `executeAction()` require approved `clipboard:read`. `shell.copyText(text)` also enforces `clipboard:write` on Stratomicon `>= 0.34.0`. External `registerAction` enforces the `16`-action cap across all frames of the same plugin (`sharedClipboardActionState`) and isolates external `resolvePasteMenu*`/`executeAction`/`paste` callers strictly to their own `pluginId` with sanitized `surfaceContext`.
 - **Canonical representations and OS synchronization (`stratomicon-app >= 0.36.0`):**
   - `stratomicon/system-fs-entries`: `{ entries: [{ isDir, mimeType, name, path }] }` exchanged across Desktop System-FS Files windows, mapped from OS file-list clipboard reads (`arboard 3.7.0`), and written back to the native OS file clipboard (`write_clipboard_files`, `CF_HDROP` on Windows and `text/uri-list` on Linux X11/Wayland, `1..=256` validated existing local paths) via `SystemFsEntriesClipboardData.toOsFiles()` so files copied in Files paste directly into external OS file managers. When native file-list writing is unavailable or fails, the host falls back to `toOsText()` (`write_clipboard_text`).
@@ -195,13 +199,13 @@ Stratomicon exposes a frozen `context.shell.clipboard` service (`getInfo`, `writ
   - `stratomicon/vault-files`: `{ entries: [{ displayName, entityId, kind, relativePath }] }` exchanged bidirectionally between `stratomicon-files` and `app-docs` (offered alongside `stratomicon/system-fs-entries` when all cut/copied Desktop entries are regular non-symlink, non-dotfile paths inside the active vault).
   - `stratomicon/nom-entities`: `{ entities }` emitted alongside `stratomicon/vault-files` for entity-backed Vault files.
   - `text/plain`: newline-joined paths (`<= 262,144` chars) written alongside structured file representations for external text paste targets.
-- **Cut lifecycle and events:** Host broadcasts `clipboard:changed` whenever the active clipboard item changes and delivers source-scoped `clipboard:consumed` when another window completes a cut transfer with `{ accepted: true, consumeCut: true }`. `stratomicon-files` coordinates sibling-window `.sf-item-cut` dimming via `${pluginId}:clipboard-cut`.
+- **Cut lifecycle and events:** Host tracks bounded `cutKeys` (`<= 256` keys, `<= 256` UTF-8 bytes each) attached to `write({ effect: "cut", cutKeys, ... })`, exposes passive `getCutState()` / `onCutStateChange()` (backed by `clipboard:cut-changed`), broadcasts `clipboard:changed` on clipboard updates, and delivers source-scoped `clipboard:consumed` when another window completes a cut transfer with `{ accepted: true, consumeCut: true }`. `stratomicon-files` renders sibling `.sf-item-cut` dimming from host cut state without plugin event gossip.
 
-### 4.4 Per-Vault Workspace Session State (`context.state`)
+### 4.4 Per-Window Workspace Session State (`windowShell.registerStateProvider` & `context.state`)
 
-Stratomicon injects a frozen per-vault `context.state` API (`registerProvider`, `markDirty`, `load`, `save`, `clear`, `isEnabled`, `runRestore`) governed by **Settings -> Appearance -> Restore workspace state** (`app.restore_workspace_state`) and **Reset saved state**:
-- External plugin entries persist in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`, bounded to `64 KiB` UTF-8 JSON and max depth `16` per plugin.
-- Mounted `files-browser` windows register a `version: 2` provider persisting all open sibling window snapshots (`{ mode, defaultWindow, windows }`); the isolated `files-settings` iframe never calls `registerProvider`, `save`, or `markDirty`.
+Stratomicon persists per-window state registered via `windowShell.registerStateProvider` (and exposes `context.state.isEnabled()` governed by **Settings -> Appearance -> Restore workspace state** (`app.restore_workspace_state`) and **Reset saved state**):
+- External plugin entries persist in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`, bounded to `64 KiB` UTF-8 JSON and max depth `16` per plugin, packed per open window under `__stratomiconWindowStates[windowId]`.
+- Each mounted `files-browser` window registers its own `version: 2` provider (`{ mode, window }`); the isolated `files-settings` iframe never calls `registerStateProvider`, `save`, or `markDirty`.
 
 ## 5. Shared UI Kit Integration (`stratomicon-ui` / `context.ui`, 7 Namespaces)
 
@@ -210,7 +214,7 @@ Stratomicon serves `frontend/stratomicon-ui/stratomicon-ui.css` and injects a de
 | Module (`frontend/stratomicon-ui/`) | `context.ui` Namespace | Shared Responsibility |
 | :--- | :--- | :--- |
 | `components.js` | `context.ui.components` | Composable safe-DOM `STRAT-UI` widgets (`createSurface`, `createCard`, `createButton`, `createIconButton`, `createInput`, `createSelect`, `createToggle`, `createBanner`, `createEmptyState`, etc.). |
-| `dom_helpers.js` | `context.ui.dom` | Safe DOM factories, class composition (`composeClasses`), child mounting, SVG namespace builder (`stroke-width: 1.8`), `<kbd>` badges, editable-target check, bounding-rect helper. |
+| `dom_helpers.js`, `lifecycle_helpers.js` | `context.ui.dom` | Safe DOM factories, class composition (`composeClasses`), child mounting, SVG namespace builder (`stroke-width: 1.8`), `<kbd>` badges, editable-target check, bounding-rect helper, deterministic `createDisposableScope`, and hidden-tile `observeTileVisibility` trim/restore helper. |
 | `theme_helpers.js` | `context.ui.theme` | Frozen Tier 2 `UI_TOKENS`, `UI_Z_INDEX` ceilings, live computed theme readers, and validated plugin scoping (`createStyleScope`). |
 | `selection_engine.js` | `context.ui.selection` | Multi-select state machine (`Click`, `Shift+Click`, `Ctrl+Click`, `Ctrl+Space`, `Ctrl+A`, ordered `getSelectedIds`, cursor move, marquee hit-test). |
 | `pointer_drag.js` | `context.ui.pointerDrag` | Pointer-capture drag controller with multi-item ghost, opt-in `enableCopyMode` Move vs `Ctrl`-Copy mode, `sourceZone`, edge auto-scroll, Escape cancel, and click suppression. |

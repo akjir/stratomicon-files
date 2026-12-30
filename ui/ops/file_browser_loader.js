@@ -347,11 +347,22 @@ function buildVisiblePlaces(rawPlaces, config, capabilities) {
         if (!seenPinnedPaths.has(normalizedPin)) {
             seenPinnedPaths.add(normalizedPin);
             visible.push({
+                availableBytes: null,
+                busType: null,
+                canEject: false,
+                canUnmount: false,
+                deviceId: null,
+                freeBytes: null,
+                fsType: null,
                 icon: "pin",
                 id: `pinned:${pinnedPath}`,
+                isReadOnly: false,
+                isRemovable: false,
                 kind: "pinned",
                 label: extractLocationTitle({ path: pinnedPath }, capabilities.homeLabel),
                 path: pinnedPath,
+                totalBytes: null,
+                volumeLabel: null,
             });
         }
     }

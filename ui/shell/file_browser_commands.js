@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Multi-window Command Palette and `STRAT-PLUGIN-023` Action Registry ownership, deterministic
- * owner election, live open-window reconciliation via `shell.getOpenWindows()`, guarded
- * cross-window command dispatch, and contextual vault-file/folder navigation for `stratomicon-files`.
+ * Host-routed Command Palette (`shell.registerCommand`) and `STRAT-PLUGIN-023` Action Registry
+ * (`shell.registerAction`) registrations with `routing: "focused_window" | "spawn_or_focus"`
+ * and fail-closed contextual vault-file/folder navigation for `stratomicon-files`.
  */
 
-import { emitPluginEvent, PLUGIN_EVENT_TOPICS } from "../domain/file_browser_constants.js";
+import { WINDOW_TYPE_ID } from "../domain/file_browser_constants.js";
 import { isSafeVaultRelativePath } from "../domain/file_browser_path_security.js";
 import { getParentPath, resolveSystemPathFromVaultRelativePath } from "../domain/file_browser_paths.js";
 
@@ -16,47 +16,59 @@ const EXPLORER_COMMAND_SPECS = Object.freeze([
         category: "Files",
         icon: "plus",
         id: "new-window",
+        routing: /** @type {const} */ ("spawn_or_focus"),
         shortLabel: "New window",
         title: "New Files window",
+        windowTypeId: WINDOW_TYPE_ID,
     }),
     Object.freeze({
         category: "Files",
         icon: "folder-plus",
         id: "new-folder",
+        routing: /** @type {const} */ ("focused_window"),
         shortLabel: "New folder",
         shortcut: "Ctrl+Shift+N",
         title: "New folder",
+        windowTypeId: WINDOW_TYPE_ID,
     }),
     Object.freeze({
         category: "Files",
         icon: "file-plus",
         id: "new-file",
+        routing: /** @type {const} */ ("focused_window"),
         shortLabel: "New file",
         shortcut: "Ctrl+Alt+N",
         title: "New file",
+        windowTypeId: WINDOW_TYPE_ID,
     }),
     Object.freeze({
         category: "Files",
         icon: "list",
         id: "cycle-view-mode",
+        routing: /** @type {const} */ ("focused_window"),
         shortLabel: "View mode",
         title: "Cycle view mode",
+        windowTypeId: WINDOW_TYPE_ID,
     }),
     Object.freeze({
         category: "Files",
         icon: "eye",
         id: "toggle-hidden",
+        routing: /** @type {const} */ ("focused_window"),
         shortLabel: "Hidden",
         shortcut: "Ctrl+H",
         title: "Toggle hidden files",
+        windowTypeId: WINDOW_TYPE_ID,
     }),
     Object.freeze({
         category: "Files",
         icon: "help-circle",
         id: "open-shortcuts",
+        routing: /** @type {const} */ ("focused_window"),
         shortLabel: "Shortcuts",
         shortcut: "?",
         title: "Show file browser shortcuts",
+        windowTypeId: WINDOW_TYPE_ID,
     }),
 ]);
 const EXPLORER_CONTEXT_ACTION_SPECS = Object.freeze([
@@ -68,111 +80,54 @@ const EXPLORER_CONTEXT_ACTION_SPECS = Object.freeze([
         id: "open-in-files",
         menuGroup: "navigation",
         menuOrder: 40,
+        routing: /** @type {const} */ ("spawn_or_focus"),
         shortLabel: "Open in Files",
         title: "Open in Files",
+        windowTypeId: WINDOW_TYPE_ID,
     }),
 ]);
 
 /**
- * Creates a multi-window Command Palette ownership and dispatch coordinator for one mounted
- * `files-browser` window. Retains already-owned commands across sibling closes without teardown,
- * reconciles dead siblings via `shell.getOpenWindows()`, and elects the lexicographically smallest
- * surviving window when ownership is unclaimed.
+ * Registers idempotent, host-routed Command Palette commands and contextual actions for one
+ * mounted `files-browser` window. Stratomicon deduplicates sibling iframe holders and routes
+ * execution to the focused/MRU window (`focused_window`) or spawns a window (`spawn_or_focus`).
  * @param {ExplorerCommandManagerDeps} deps Command manager dependencies.
  * @returns {ExplorerCommandManager}
  */
 export function createExplorerCommandManager(deps) {
-    const {
-        controller,
-        documentObject,
-        globalObject,
-        pluginId,
-        shell,
-        signal,
-        state,
-    } = deps;
-    /** @type {Map<string, () => void>} */
-    const ownedDisposers = new Map();
-    /** @type {Set<string>} */
-    const recentlyClosedIds = new Set();
+    const { controller, shell, signal, state } = deps;
+    /** @type {Array<() => void>} */
+    const ownedDisposers = [];
     const actionEpochState = { value: 0 };
-    let reconcileEpoch = 0;
+    let started = false;
+    let disposed = false;
 
-    const runExplorerCommand = (commandId) => executeExplorerCommand(commandId, controller, state);
-
-    /**
-     * Reconciles live open plugin windows via `shell.getOpenWindows()`, prunes dead IDs from
-     * `state.siblingWindowStates`, and claims Command Palette ownership when elected.
-     * @param {{ closedWindowId?: string | null } | null} [options] Optional close hint.
-     * @returns {Promise<Set<string>>}
-     */
-    const reconcileOpenWindows = async (options = null) => {
-        if (signal.aborted || !state.windowMounted) {
-            return new Set();
-        }
-        const closedWindowId = normalizeWindowId(options?.closedWindowId);
-        if (closedWindowId !== null) {
-            recordRecentlyClosedId(recentlyClosedIds, closedWindowId);
-        }
-        const epoch = ++reconcileEpoch;
-        const openWindows = await fetchOpenWindows(shell);
-        if (signal.aborted || !state.windowMounted) {
-            return new Set();
-        }
-        const hostPluginIds = extractHostPluginWindowIds(openWindows, pluginId);
-        pruneAbsentClosedIds(recentlyClosedIds, hostPluginIds);
-        if (epoch !== reconcileEpoch) {
-            return buildLiveWindowIdSet(state, hostPluginIds, recentlyClosedIds);
-        }
-        const { liveIds, prunedCount } = reconcileLiveWindowIds(
-            state,
-            hostPluginIds,
-            recentlyClosedIds
-        );
-        if (prunedCount > 0 && state.hasHostSessionState) {
-            controller.markSessionStateDirty();
-        }
-        syncCommandOwnership(liveIds, hostPluginIds);
-        return liveIds;
-    };
-
-    const registerMissingCommands = () => {
-        if (signal.aborted || !state.windowMounted) {
+    const start = () => {
+        if (started || disposed || signal.aborted || !state.windowMounted) {
             return;
         }
+        started = true;
         if (typeof shell?.registerCommand === "function") {
             for (const spec of EXPLORER_COMMAND_SPECS) {
-                if (ownedDisposers.has(spec.id)) {
-                    continue;
-                }
                 try {
                     const disposeCommand = shell.registerCommand({
                         ...spec,
-                        run: () =>
-                            dispatchMultiWindowCommand({
-                                commandId: spec.id,
-                                pluginId,
-                                reconcileOpenWindows,
-                                runExplorerCommand,
-                                shell,
-                                signal,
-                                state,
-                            }),
+                        run: () => {
+                            if (!disposed && !signal.aborted && state.windowMounted) {
+                                executeExplorerCommand(spec.id, controller, state);
+                            }
+                        },
                     });
                     if (typeof disposeCommand === "function") {
-                        ownedDisposers.set(spec.id, disposeCommand);
+                        ownedDisposers.push(disposeCommand);
                     }
                 } catch {
-                    // Sibling window already owns this command ID; re-claim occurs if that sibling closes.
+                    // Ignore duplicate registration on minimal test doubles without host deduplication.
                 }
             }
         }
         if (typeof shell?.registerAction === "function") {
             for (const spec of EXPLORER_CONTEXT_ACTION_SPECS) {
-                const ownerKey = `action:${spec.id}`;
-                if (ownedDisposers.has(ownerKey)) {
-                    continue;
-                }
                 try {
                     const disposeAction = shell.registerAction({
                         ...spec,
@@ -187,174 +142,32 @@ export function createExplorerCommandManager(deps) {
                             }),
                     });
                     if (typeof disposeAction === "function") {
-                        ownedDisposers.set(ownerKey, disposeAction);
+                        ownedDisposers.push(disposeAction);
                     }
                 } catch {
-                    // Sibling window already owns this action ID; re-claim occurs if that sibling closes.
+                    // Ignore duplicate registration on minimal test doubles without host deduplication.
                 }
             }
         }
     };
 
-    const syncCommandOwnership = (liveIds, hostPluginIds) => {
-        if (signal.aborted || !state.windowMounted) {
-            return;
-        }
-        const expectedCount =
-            (typeof shell?.registerCommand === "function" ? EXPLORER_COMMAND_SPECS.length : 0) +
-            (typeof shell?.registerAction === "function" ? EXPLORER_CONTEXT_ACTION_SPECS.length : 0);
-        if (expectedCount === 0 || ownedDisposers.size >= expectedCount) {
-            return;
-        }
-        const firstLiveHostId = resolveOldestLiveHostWindowId(hostPluginIds, recentlyClosedIds);
-        const isOwner =
-            firstLiveHostId !== null
-                ? firstLiveHostId === normalizeWindowId(state.windowId)
-                : electCommandOwner(state.windowId, liveIds);
-        if (isOwner) {
-            registerMissingCommands();
-        }
-    };
-
     const dispose = () => {
-        reconcileEpoch += 1;
+        if (disposed) {
+            return;
+        }
+        disposed = true;
         actionEpochState.value += 1;
-        recentlyClosedIds.clear();
-        for (const disposeCommand of ownedDisposers.values()) {
+        for (const disposeEntry of ownedDisposers) {
             try {
-                disposeCommand();
+                disposeEntry();
             } catch {
                 // Ignore individual command disposal failures during teardown.
             }
         }
-        ownedDisposers.clear();
+        ownedDisposers.length = 0;
     };
 
-    const start = () => {
-        if (signal.aborted || !state.windowMounted) {
-            return;
-        }
-        if (typeof documentObject?.addEventListener === "function") {
-            documentObject.addEventListener(
-                "visibilitychange",
-                () => {
-                    if (documentObject.visibilityState !== "hidden") {
-                        void reconcileOpenWindows();
-                    }
-                },
-                { signal }
-            );
-        }
-        const windowTarget = /** @type {{ addEventListener?: Function } | undefined} */ (globalObject);
-        if (typeof windowTarget?.addEventListener === "function") {
-            windowTarget.addEventListener("focus", () => {
-                void reconcileOpenWindows();
-            }, { signal });
-        }
-        if (typeof shell?.getOpenWindows === "function") {
-            void reconcileOpenWindows();
-            return;
-        }
-        syncCommandOwnership(buildLiveWindowIdSet(state, null, recentlyClosedIds), null);
-    };
-
-    return {
-        dispose,
-        onSiblingWindowClosed: (closedWindowId = null) => {
-            void reconcileOpenWindows({ closedWindowId });
-        },
-        reconcile: () => reconcileOpenWindows(),
-        runExplorerCommand,
-        start,
-    };
-}
-
-/**
- * Routes a Command Palette command to the currently focused sibling `stratomicon-files` window,
- * preferring `shell.getFocusedWindowId()`, verifying targets against `state.siblingWindowStates`
- * or `shell.getOpenWindows()`, and guarding async callbacks against unmount/abort.
- * @param {MultiWindowCommandDispatchArgs} args Dispatch inputs.
- */
-export function dispatchMultiWindowCommand(args) {
-    const {
-        commandId,
-        pluginId,
-        reconcileOpenWindows,
-        runExplorerCommand,
-        shell,
-        signal,
-        state,
-    } = args;
-    if (signal.aborted || !state.windowMounted) {
-        return;
-    }
-    if (commandId === "new-window") {
-        void reconcileOpenWindows?.();
-        runExplorerCommand(commandId);
-        return;
-    }
-    if (typeof shell?.getFocusedWindowId !== "function" || typeof shell?.emit !== "function") {
-        void reconcileOpenWindows?.();
-        runExplorerCommand(commandId);
-        return;
-    }
-    void Promise.resolve()
-        .then(() => shell.getFocusedWindowId?.())
-        .then(async (focusedId) => {
-            if (signal.aborted || !state.windowMounted) {
-                return;
-            }
-            const liveIds =
-                typeof reconcileOpenWindows === "function"
-                    ? await reconcileOpenWindows()
-                    : buildLiveWindowIdSet(
-                          state,
-                          extractHostPluginWindowIds(await fetchOpenWindows(shell), pluginId),
-                          null
-                      );
-            if (signal.aborted || !state.windowMounted) {
-                return;
-            }
-            const targetId = normalizeWindowId(focusedId);
-            if (
-                targetId !== null &&
-                targetId !== state.windowId &&
-                (state.siblingWindowStates.has(targetId) || liveIds.has(targetId))
-            ) {
-                emitPluginEvent(shell, pluginId, PLUGIN_EVENT_TOPICS.RUN_COMMAND, {
-                    commandId,
-                    targetWindowId: targetId,
-                });
-                return;
-            }
-            runExplorerCommand(commandId);
-        })
-        .catch(() => {
-            if (signal.aborted || !state.windowMounted) {
-                return;
-            }
-            runExplorerCommand(commandId);
-        });
-}
-
-/**
- * Returns true when `ownWindowId` is the deterministic lexicographical Command Palette owner
- * among `liveWindowIds` (or when `ownWindowId` is unset in a single-window test harness).
- * @param {string | null | undefined} ownWindowId Current window identifier.
- * @param {Iterable<string>} liveWindowIds Active plugin window identifiers.
- * @returns {boolean}
- */
-export function electCommandOwner(ownWindowId, liveWindowIds) {
-    const normalizedOwn = normalizeWindowId(ownWindowId);
-    if (normalizedOwn === null) {
-        return true;
-    }
-    for (const candidate of liveWindowIds) {
-        if (typeof candidate === "string" && candidate.length > 0 && candidate < normalizedOwn) {
-            return false;
-        }
-    }
-    return true;
+    return { dispose, start };
 }
 
 /**
@@ -363,7 +176,7 @@ export function electCommandOwner(ownWindowId, liveWindowIds) {
  * @param {import("./file_browser_controller.js").FileExplorerController} controller Explorer controller.
  * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  */
-export function executeExplorerCommand(commandId, controller, state) {
+function executeExplorerCommand(commandId, controller, state) {
     if (commandId === "new-window") {
         controller.actions.openNewWindow();
     } else if (commandId === "new-folder") {
@@ -508,171 +321,8 @@ async function executeContextualExplorerAction(actionId, actionContext, deps) {
 }
 
 /**
- * Builds the active plugin window ID set from `hostPluginIds` when available or `state.siblingWindowStates`.
- * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Array<string> | null} hostPluginIds Ordered plugin window IDs from `shell.getOpenWindows()` or `null`.
- * @param {Set<string> | null} excludedIds Recently closed window IDs to exclude.
- * @returns {Set<string>}
- */
-function buildLiveWindowIdSet(state, hostPluginIds, excludedIds) {
-    /** @type {Set<string>} */
-    const liveIds = new Set();
-    if (Array.isArray(hostPluginIds)) {
-        for (const candidateId of hostPluginIds) {
-            if (!excludedIds?.has(candidateId)) {
-                liveIds.add(candidateId);
-            }
-        }
-    } else {
-        for (const siblingId of state.siblingWindowStates.keys()) {
-            const candidateId = normalizeWindowId(siblingId);
-            if (candidateId !== null && !excludedIds?.has(candidateId)) {
-                liveIds.add(candidateId);
-            }
-        }
-    }
-    const ownId = normalizeWindowId(state.windowId);
-    if (ownId !== null && state.windowMounted && !excludedIds?.has(ownId)) {
-        liveIds.add(ownId);
-    }
-    return liveIds;
-}
-
-/**
- * Extracts ordered plugin window IDs matching `pluginId` from `shell.getOpenWindows()`.
- * @param {ReadonlyArray<Readonly<ShellOpenWindowInfo>> | null} openWindows Host open-window list or `null`.
- * @param {string} pluginId Active plugin identifier.
- * @returns {Array<string> | null}
- */
-function extractHostPluginWindowIds(openWindows, pluginId) {
-    if (!Array.isArray(openWindows)) {
-        return null;
-    }
-    /** @type {Array<string>} */
-    const ids = [];
-    for (const entry of openWindows) {
-        const candidateId = normalizeWindowId(entry?.windowId);
-        const matchesPlugin =
-            entry?.pluginId === undefined || entry?.pluginId === null || entry.pluginId === pluginId;
-        if (candidateId !== null && matchesPlugin) {
-            ids.push(candidateId);
-        }
-    }
-    return ids;
-}
-
-/**
- * Fetches open windows from `shell.getOpenWindows()`, returning `null` when unavailable or rejected.
- * @param {Partial<ShellPluginApi> | null | undefined} shell Host Shell API.
- * @returns {Promise<ReadonlyArray<Readonly<ShellOpenWindowInfo>> | null>}
- */
-async function fetchOpenWindows(shell) {
-    if (typeof shell?.getOpenWindows !== "function") {
-        return null;
-    }
-    try {
-        const result = await Promise.resolve(shell.getOpenWindows());
-        return Array.isArray(result) ? result : null;
-    } catch {
-        return null;
-    }
-}
-
-/**
- * Normalizes a non-empty string window identifier or returns `null`.
- * @param {unknown} rawId Candidate window ID.
- * @returns {string | null}
- */
-function normalizeWindowId(rawId) {
-    return typeof rawId === "string" && rawId.length > 0 ? rawId : null;
-}
-
-/**
- * Drops tracked closing window IDs once the host no longer reports them in `openWindows`.
- * @param {Set<string>} recentlyClosedIds Tracked closing window IDs.
- * @param {Array<string> | null} hostPluginIds Ordered plugin window IDs or `null`.
- */
-function pruneAbsentClosedIds(recentlyClosedIds, hostPluginIds) {
-    if (!Array.isArray(hostPluginIds) || recentlyClosedIds.size === 0) {
-        return;
-    }
-    const hostSet = new Set(hostPluginIds);
-    for (const closedId of [...recentlyClosedIds]) {
-        if (!hostSet.has(closedId)) {
-            recentlyClosedIds.delete(closedId);
-        }
-    }
-}
-
-/**
- * Reconciles `state.siblingWindowStates` against `hostPluginIds`, pruning dead window IDs.
- * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {Array<string> | null} hostPluginIds Ordered plugin window IDs or `null`.
- * @param {Set<string>} excludedIds Recently closed window IDs to exclude.
- * @returns {{ liveIds: Set<string>, prunedCount: number }}
- */
-function reconcileLiveWindowIds(state, hostPluginIds, excludedIds) {
-    const liveIds = buildLiveWindowIdSet(state, hostPluginIds, excludedIds);
-    let prunedCount = 0;
-    if (Array.isArray(hostPluginIds)) {
-        for (const siblingId of [...state.siblingWindowStates.keys()]) {
-            if (!liveIds.has(siblingId)) {
-                state.siblingWindowStates.delete(siblingId);
-                prunedCount += 1;
-            }
-        }
-    } else if (excludedIds.size > 0) {
-        for (const closedId of excludedIds) {
-            if (state.siblingWindowStates.delete(closedId)) {
-                prunedCount += 1;
-            }
-        }
-    }
-    return { liveIds, prunedCount };
-}
-
-/**
- * Tracks a closing window ID inside a bounded exclusion set (`<= 64` entries).
- * @param {Set<string>} recentlyClosedIds Exclusion set.
- * @param {string} closedWindowId Closing window ID.
- */
-function recordRecentlyClosedId(recentlyClosedIds, closedWindowId) {
-    if (recentlyClosedIds.has(closedWindowId)) {
-        return;
-    }
-    if (recentlyClosedIds.size >= 64) {
-        const oldest = recentlyClosedIds.values().next().value;
-        if (typeof oldest === "string") {
-            recentlyClosedIds.delete(oldest);
-        }
-    }
-    recentlyClosedIds.add(closedWindowId);
-}
-
-/**
- * Returns the first non-excluded plugin window ID from `hostPluginIds` (oldest surviving window), or `null`.
- * @param {Array<string> | null} hostPluginIds Ordered plugin window IDs or `null`.
- * @param {Set<string>} excludedIds Recently closed window IDs to skip.
- * @returns {string | null}
- */
-function resolveOldestLiveHostWindowId(hostPluginIds, excludedIds) {
-    if (!Array.isArray(hostPluginIds)) {
-        return null;
-    }
-    for (const candidateId of hostPluginIds) {
-        if (!excludedIds.has(candidateId)) {
-            return candidateId;
-        }
-    }
-    return null;
-}
-
-/**
  * @typedef {{
  *   controller: import("./file_browser_controller.js").FileExplorerController,
- *   documentObject: Document,
- *   globalObject: Record<string, any>,
- *   pluginId: string,
  *   shell: ShellPluginApi,
  *   signal: AbortSignal,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
@@ -682,21 +332,6 @@ function resolveOldestLiveHostWindowId(hostPluginIds, excludedIds) {
 /**
  * @typedef {{
  *   dispose: () => void,
- *   onSiblingWindowClosed: (closedWindowId?: string | null) => void,
- *   reconcile: () => Promise<Set<string>>,
- *   runExplorerCommand: (commandId: string) => void,
  *   start: () => void,
  * }} ExplorerCommandManager
- */
-
-/**
- * @typedef {{
- *   commandId: string,
- *   pluginId: string,
- *   reconcileOpenWindows?: () => Promise<Set<string>>,
- *   runExplorerCommand: (commandId: string) => void,
- *   shell: ShellPluginApi,
- *   signal: AbortSignal,
- *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
- * }} MultiWindowCommandDispatchArgs
  */

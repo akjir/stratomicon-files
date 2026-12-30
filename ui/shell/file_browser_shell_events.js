@@ -2,22 +2,18 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Reactive Core, Tile App Shell, and multi-window sibling coordination event subscriptions,
- * config-scope filtering, and vault-transition tracking for `stratomicon-files`.
+ * Reactive Core (`shell.watchVault` + non-vault Core topics), `context.config.watch`,
+ * host clipboard, link, and sibling FS mutation subscriptions plus vault-transition tracking
+ * for `stratomicon-files` (`STRAT-PLUGIN 0.5.0`).
  */
 
+import { normalizeConfigOptions } from "../domain/file_browser_config.js";
 import {
     buildPluginEventTopic,
-    FORBIDDEN_KEYS,
-    isRelevantConfigChange,
     PLUGIN_EVENT_TOPICS,
 } from "../domain/file_browser_constants.js";
-import {
-    broadcastWindowStateSnapshot,
-    sanitizeSerializedWindowSnapshot,
-} from "./file_browser_workspace_state.js";
 
-const CORE_REFRESH_TOPICS = Object.freeze([
+const SUPPLEMENTAL_CORE_TOPICS = Object.freeze([
     "core:document:created",
     "core:document:deleted",
     "core:document:moved",
@@ -26,20 +22,10 @@ const CORE_REFRESH_TOPICS = Object.freeze([
     "core:entity:deleted",
     "core:entity:moved",
     "core:entity:updated",
-    "core:file:changed",
-    "core:file:moved",
     "core:folder:created",
-    "core:folder:deleted",
-    "core:folder:renamed",
     "core:fs:changed",
-    "core:index:rebuilt",
     "core:plugins:changed",
-    "core:resync",
-    "core:vault:closed",
-    "core:vault:opened",
 ]);
-const MAX_SIBLING_STATES = 16;
-const MAX_WINDOW_ID_LENGTH = 128;
 
 /**
  * Updates tracked vault path and epoch on `state` and reports whether the active vault changed.
@@ -69,8 +55,8 @@ export function resolveVaultTransition(state, shell, rawPayload) {
 }
 
 /**
- * Subscribes to Core reactive topics, config changes, session-state events, and multi-window
- * sibling coordination events inside a mounted `files-browser` window.
+ * Subscribes to `shell.watchVault`, supplemental Core topics, `context.config.watch`,
+ * session-state, clipboard, link, and sibling FS mutation events inside a mounted `files-browser` window.
  * @param {ShellEventDeps} deps Subscription dependencies.
  */
 export function subscribeToShellEvents(deps) {
@@ -78,15 +64,9 @@ export function subscribeToShellEvents(deps) {
     subscribeConfigAndSessionEvents(deps);
     subscribeClipboardEvents(deps);
     subscribeLinkEvents(deps);
-    subscribeSiblingWindowEvents(deps);
+    subscribeSiblingFsEvents(deps);
 }
 
-/**
- * Extracts a numeric vault epoch from a reactive event envelope or synchronous `shell.getVaultEpoch()`.
- * @param {unknown} rawPayload Event payload.
- * @param {Partial<ShellPluginApi> | null | undefined} shell Shell plugin API.
- * @returns {number | null}
- */
 function readIncomingVaultEpoch(rawPayload, shell) {
     if (rawPayload && typeof rawPayload === "object") {
         const record = /** @type {Record<string, any>} */ (rawPayload);
@@ -103,12 +83,6 @@ function readIncomingVaultEpoch(rawPayload, shell) {
     return null;
 }
 
-/**
- * Extracts a vault path string from a `core:vault:opened` payload or synchronous snapshot when available.
- * @param {unknown} rawPayload Event payload.
- * @param {Partial<ShellPluginApi> | null | undefined} shell Shell plugin API.
- * @returns {string | null}
- */
 function readIncomingVaultPath(rawPayload, shell) {
     if (rawPayload && typeof rawPayload === "object") {
         const record = /** @type {Record<string, any>} */ (rawPayload);
@@ -134,13 +108,8 @@ function readIncomingVaultPath(rawPayload, shell) {
     return null;
 }
 
-/**
- * Subscribes to host `STRAT-PLUGIN-025` clipboard events (`clipboard:changed`, `clipboard:consumed`)
- * and plugin-scoped sibling cut-dimming synchronization (`${pluginId}:clipboard-cut`).
- * @param {ShellEventDeps} deps Subscription dependencies.
- */
 function subscribeClipboardEvents(deps) {
-    const { controller, disposers, lifecycleSignal, pluginId, shell } = deps;
+    const { controller, disposers, lifecycleSignal, shell } = deps;
     if (!controller?.clipboard) {
         return;
     }
@@ -158,62 +127,122 @@ function subscribeClipboardEvents(deps) {
             }
         })
     );
-    disposers.push(
-        shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.CLIPBOARD_CUT), (payload) => {
-            if (!lifecycleSignal.aborted) {
-                controller.clipboard.handleSiblingCutSync(payload);
-            }
-        })
-    );
+    if (typeof shell?.clipboard?.onCutStateChange === "function") {
+        disposers.push(
+            shell.clipboard.onCutStateChange((cutState) => {
+                if (!lifecycleSignal.aborted) {
+                    controller.clipboard.handleCutStateChanged(cutState);
+                }
+            })
+        );
+    }
+    controller.clipboard.syncFromHostCutState();
 }
 
-/**
- * Subscribes to `core:config:changed` (scope-filtered), sibling-iframe config notifications,
- * and Shell `session-state:changed`.
- * @param {ShellEventDeps} deps Subscription dependencies.
- */
+function areStringListsEqual(left, right) {
+    if (left.length !== right.length) {
+        return false;
+    }
+    for (let index = 0; index < left.length; index += 1) {
+        if (left[index] !== right[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function subscribeConfigAndSessionEvents(deps) {
-    const { controller, disposers, lifecycleSignal, pluginId, renderChromeOnly, shell, state } = deps;
-    const reloadConfig = () => {
-        const wasRestoreSession = state.config.restoreSession;
-        void controller.loadConfigOptions().then(() => {
-            if (lifecycleSignal.aborted) {
-                return;
+    const { config = null, controller, disposers, lifecycleSignal, renderChromeOnly, shell, state } = deps;
+    const applyConfigTransition = (previousConfig) => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        const nextConfig = state.config;
+        if (!state.hasHostSessionState) {
+            if (!nextConfig.restoreSession && state.sessionSaveTimerId !== null) {
+                clearTimeout(state.sessionSaveTimerId);
+                state.sessionSaveTimerId = null;
+            } else if (!previousConfig.restoreSession && nextConfig.restoreSession) {
+                controller.markSessionStateDirty();
             }
-            if (!state.hasHostSessionState) {
-                if (!state.config.restoreSession && state.sessionSaveTimerId !== null) {
-                    clearTimeout(state.sessionSaveTimerId);
-                    state.sessionSaveTimerId = null;
-                } else if (!wasRestoreSession && state.config.restoreSession) {
-                    controller.markSessionStateDirty();
-                }
-            }
+        }
+        const paneChanged =
+            previousConfig.foldersFirst !== nextConfig.foldersFirst ||
+            previousConfig.showHidden !== nextConfig.showHidden ||
+            previousConfig.sortBy !== nextConfig.sortBy ||
+            previousConfig.sortDirection !== nextConfig.sortDirection ||
+            previousConfig.viewMode !== nextConfig.viewMode;
+        const placesChanged =
+            !areStringListsEqual(previousConfig.pinnedPaths, nextConfig.pinnedPaths) ||
+            !areStringListsEqual(previousConfig.hiddenPlaces, nextConfig.hiddenPlaces);
+        const sessionChanged =
+            previousConfig.restoreSession !== nextConfig.restoreSession ||
+            previousConfig.sessionPath !== nextConfig.sessionPath;
+        if (paneChanged) {
             if (!controller.isActiveOwner()) {
                 state.dirtyWhileInactive = true;
                 return;
             }
             void controller.refreshAllPanes();
+            return;
+        }
+        if (placesChanged) {
+            void controller.refreshPlaces().then(() => {
+                if (!lifecycleSignal.aborted) {
+                    renderChromeOnly();
+                }
+            });
+            return;
+        }
+        if (sessionChanged) {
+            renderChromeOnly();
+        }
+    };
+    let deferredConfigReload = false;
+    const applyLoadedConfig = () => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        if (state.pendingConfigWrites > 0) {
+            deferredConfigReload = true;
+            return;
+        }
+        deferredConfigReload = false;
+        const previousConfig = state.config;
+        void controller.loadConfigOptions().then(() => {
+            applyConfigTransition(previousConfig);
         });
     };
-    disposers.push(
-        shell.on("core:config:changed", (rawEnvelope) => {
-            if (isRelevantConfigChange(rawEnvelope, pluginId)) {
-                reloadConfig();
+    if (typeof controller.setOnConfigWritesSettled === "function") {
+        controller.setOnConfigWritesSettled(() => {
+            if (deferredConfigReload && !lifecycleSignal.aborted && state.pendingConfigWrites === 0) {
+                applyLoadedConfig();
             }
-        })
-    );
-    disposers.push(
-        shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.CONFIG_UPDATED), (rawPayload) => {
-            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
-            const isOwnEcho =
-                payload?.source === "window" &&
-                (payload?.sourceWindowId === undefined ||
-                    (state.windowId !== null && payload?.sourceWindowId === state.windowId));
-            if (!isOwnEcho) {
-                reloadConfig();
-            }
-        })
-    );
+        });
+        disposers.push(() => controller.setOnConfigWritesSettled?.(null));
+    }
+    if (typeof config?.watch === "function") {
+        disposers.push(
+            config.watch((rawSection) => {
+                if (lifecycleSignal.aborted) {
+                    return;
+                }
+                if (state.pendingConfigWrites > 0) {
+                    deferredConfigReload = true;
+                    return;
+                }
+                deferredConfigReload = false;
+                if (rawSection && typeof rawSection === "object" && !Array.isArray(rawSection)) {
+                    const previousConfig = state.config;
+                    state.configEpoch += 1;
+                    state.config = normalizeConfigOptions(rawSection);
+                    applyConfigTransition(previousConfig);
+                    return;
+                }
+                applyLoadedConfig();
+            })
+        );
+    }
     disposers.push(
         shell.on("session-state:changed", () => {
             if (!lifecycleSignal.aborted) {
@@ -223,80 +252,96 @@ function subscribeConfigAndSessionEvents(deps) {
     );
 }
 
-/**
- * Subscribes to Core vault, filesystem, document, entity, plugin, and resync reactive topics.
- * @param {ShellEventDeps} deps Subscription dependencies.
- */
 function subscribeCoreTopics(deps) {
-    const { controller, disposers, lifecycleSignal, shell, state } = deps;
+    const { controller, disposers, lifecycleSignal, renderChromeOnly, shell, state } = deps;
     let vaultTransitionEpoch = 0;
     let vaultClosedSinceLastOpen = false;
-    for (const topic of CORE_REFRESH_TOPICS) {
-        if (topic === "core:vault:closed") {
-            disposers.push(
-                shell.on(topic, () => {
-                    vaultTransitionEpoch += 1;
-                    vaultClosedSinceLastOpen = true;
-                    state.activeVaultPath = null;
-                    state.activeVaultEpoch = null;
-                    if (state.capabilities.mode !== "vault") {
-                        deps.renderChromeOnly();
-                        return;
-                    }
-                    controller.resetForVaultChange({ clearPlaces: true, resetToRoot: true });
-                    controller.syncAllViews();
-                })
-            );
-        } else if (topic === "core:vault:opened") {
-            disposers.push(
-                shell.on(topic, (rawPayload) => {
-                    vaultTransitionEpoch += 1;
-                    const transitionEpoch = vaultTransitionEpoch;
-                    const previousVaultPath = state.activeVaultPath;
-                    const reopenedAfterClose = vaultClosedSinceLastOpen;
-                    vaultClosedSinceLastOpen = false;
-                    const syncPath = readIncomingVaultPath(rawPayload, shell);
-                    const vaultChanged = resolveVaultTransition(state, shell, rawPayload) || reopenedAfterClose;
-                    if (vaultChanged && syncPath === null) {
-                        state.activeVaultPath = null;
-                    }
-                    const applyVaultChangedReload = () => {
-                        if (state.capabilities.mode === "vault") {
-                            controller.resetForVaultChange({ clearPlaces: false, resetToRoot: true });
-                            controller.syncAllViews();
-                        }
-                        void controller.loadConfigOptions().then(() => {
-                            if (!lifecycleSignal.aborted && transitionEpoch === vaultTransitionEpoch) {
-                                controller.scheduleRefresh();
-                            }
-                        });
-                    };
-                    if (syncPath === null && typeof shell?.getVaultSnapshot === "function") {
-                        void Promise.resolve(shell.getVaultSnapshot())
-                            .then((snapshot) => {
-                                if (lifecycleSignal.aborted || transitionEpoch !== vaultTransitionEpoch) {
-                                    return;
-                                }
-                                const resolvedPath =
-                                    typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0
-                                        ? snapshot.vaultPath
-                                        : null;
-                                state.activeVaultPath = resolvedPath;
-                                deps.renderChromeOnly();
-                                if (!vaultChanged && resolvedPath !== null && resolvedPath !== previousVaultPath) {
-                                    applyVaultChangedReload();
-                                }
-                            })
-                            .catch(() => {});
-                    }
-                    if (vaultChanged) {
-                        applyVaultChangedReload();
-                        return;
-                    }
+
+    const handleVaultClosed = () => {
+        vaultTransitionEpoch += 1;
+        vaultClosedSinceLastOpen = true;
+        state.activeVaultPath = null;
+        state.activeVaultEpoch = null;
+        if (state.capabilities.mode !== "vault") {
+            renderChromeOnly();
+            return;
+        }
+        controller.resetForVaultChange({ clearPlaces: true, resetToRoot: true });
+        controller.syncAllViews();
+    };
+
+    const handleVaultOpened = (rawPayload) => {
+        vaultTransitionEpoch += 1;
+        const transitionEpoch = vaultTransitionEpoch;
+        const previousVaultPath = state.activeVaultPath;
+        const reopenedAfterClose = vaultClosedSinceLastOpen;
+        vaultClosedSinceLastOpen = false;
+        const syncPath = readIncomingVaultPath(rawPayload, shell);
+        const vaultChanged = resolveVaultTransition(state, shell, rawPayload) || reopenedAfterClose;
+        if (vaultChanged && syncPath === null) {
+            state.activeVaultPath = null;
+        }
+        const applyVaultChangedReload = () => {
+            if (state.capabilities.mode === "vault") {
+                controller.resetForVaultChange({ clearPlaces: false, resetToRoot: true });
+                controller.syncAllViews();
+            }
+            void controller.loadConfigOptions().then(() => {
+                if (!lifecycleSignal.aborted && transitionEpoch === vaultTransitionEpoch) {
                     controller.scheduleRefresh();
+                }
+            });
+        };
+        if (syncPath === null && typeof shell?.getVaultSnapshot === "function") {
+            void Promise.resolve(shell.getVaultSnapshot())
+                .then((snapshot) => {
+                    if (lifecycleSignal.aborted || transitionEpoch !== vaultTransitionEpoch) {
+                        return;
+                    }
+                    const resolvedPath =
+                        typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0
+                            ? snapshot.vaultPath
+                            : null;
+                    state.activeVaultPath = resolvedPath;
+                    renderChromeOnly();
+                    if (!vaultChanged && resolvedPath !== null && resolvedPath !== previousVaultPath) {
+                        applyVaultChangedReload();
+                    }
                 })
-            );
-        } else if (topic === "core:fs:changed") {
+                .catch(() => {});
+        }
+        if (vaultChanged) {
+            applyVaultChangedReload();
+            return;
+        }
+        controller.scheduleRefresh();
+    };
+
+    if (typeof shell?.watchVault === "function") {
+        disposers.push(
+            shell.watchVault({ debounceMs: 0, signal: lifecycleSignal }, (batch) => {
+                if (lifecycleSignal.aborted || !batch) {
+                    return;
+                }
+                if (batch.kind === "vault_closed") {
+                    handleVaultClosed();
+                    return;
+                }
+                if (batch.kind === "vault_opened") {
+                    const firstEvent =
+                        Array.isArray(batch.events) && batch.events.length > 0
+                            ? batch.events[0]
+                            : { vaultEpoch: batch.vaultEpoch };
+                    handleVaultOpened(firstEvent);
+                    return;
+                }
+                controller.scheduleRefresh();
+            })
+        );
+    }
+
+    for (const topic of SUPPLEMENTAL_CORE_TOPICS) {
+        if (topic === "core:fs:changed") {
             disposers.push(shell.on(topic, (envelope) => controller.handleFsChangedEvent(envelope)));
         } else {
             disposers.push(shell.on(topic, controller.scheduleRefresh));
@@ -304,11 +349,6 @@ function subscribeCoreTopics(deps) {
     }
 }
 
-/**
- * Subscribes to host-only `"shell:open-link"` deliveries routing validated `local_path` links into
- * this mounted `files-browser` window.
- * @param {ShellEventDeps} deps Subscription dependencies.
- */
 function subscribeLinkEvents(deps) {
     const { controller, disposers, lifecycleSignal, shell } = deps;
     if (typeof controller?.openLocalPathLink !== "function") {
@@ -323,16 +363,8 @@ function subscribeLinkEvents(deps) {
     );
 }
 
-/**
- * Subscribes to cross-window sibling synchronization topics (`fs-mutated`, `window-state`,
- * `window-state-request`, `window-closed`, and `run-command`).
- * @param {ShellEventDeps} deps Subscription dependencies.
- */
-function subscribeSiblingWindowEvents(deps) {
-    const {
-        controller, disposers, lifecycleSignal, onRunForwardedCommand, onSiblingWindowClosed,
-        pluginId, shell, state,
-    } = deps;
+function subscribeSiblingFsEvents(deps) {
+    const { controller, disposers, lifecycleSignal, pluginId, shell, state } = deps;
     disposers.push(
         shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.FS_MUTATED), (rawPayload) => {
             if (lifecycleSignal.aborted) {
@@ -345,83 +377,14 @@ function subscribeSiblingWindowEvents(deps) {
             controller.scheduleRefresh();
         })
     );
-    disposers.push(
-        shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.WINDOW_STATE), (rawPayload) => {
-            if (lifecycleSignal.aborted) {
-                return;
-            }
-            const payload = /** @type {Record<string, any> | null | undefined} */ (rawPayload);
-            const siblingId = payload?.windowId;
-            if (
-                typeof siblingId !== "string" ||
-                siblingId.length === 0 ||
-                siblingId.length > MAX_WINDOW_ID_LENGTH ||
-                FORBIDDEN_KEYS.has(siblingId) ||
-                siblingId === state.windowId ||
-                payload?.mode !== state.capabilities.mode ||
-                !payload?.snapshot ||
-                typeof payload.snapshot !== "object" ||
-                Array.isArray(payload.snapshot)
-            ) {
-                return;
-            }
-            const sanitized = sanitizeSerializedWindowSnapshot(payload.snapshot, state.capabilities.mode);
-            if (sanitized === null) {
-                return;
-            }
-            if (state.siblingWindowStates.has(siblingId) || state.siblingWindowStates.size < MAX_SIBLING_STATES) {
-                state.siblingWindowStates.set(siblingId, sanitized);
-            }
-        })
-    );
-    disposers.push(
-        shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.WINDOW_STATE_REQUEST), (rawPayload) => {
-            if (lifecycleSignal.aborted || !state.windowId) {
-                return;
-            }
-            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
-            if (payload?.requesterWindowId !== state.windowId) {
-                broadcastWindowStateSnapshot(shell, pluginId, state);
-                controller.clipboard?.broadcastCutStateIfOwned();
-            }
-        })
-    );
-    disposers.push(
-        shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.WINDOW_CLOSED), (rawPayload) => {
-            if (lifecycleSignal.aborted) {
-                return;
-            }
-            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
-            const closedId = payload?.windowId;
-            if (typeof closedId === "string" && closedId !== state.windowId) {
-                const removed = state.siblingWindowStates.delete(closedId);
-                onSiblingWindowClosed?.(closedId);
-                if (removed && state.hasHostSessionState) {
-                    controller.markSessionStateDirty();
-                }
-            }
-        })
-    );
-    disposers.push(
-        shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.RUN_COMMAND), (rawPayload) => {
-            if (lifecycleSignal.aborted || !state.windowId) {
-                return;
-            }
-            const payload = /** @type {Record<string, unknown> | null | undefined} */ (rawPayload);
-            if (payload?.targetWindowId === state.windowId && typeof payload?.commandId === "string") {
-                onRunForwardedCommand?.(payload.commandId);
-            }
-        })
-    );
 }
 
 /**
  * @typedef {{
+ *   config?: PluginConfigApi | null,
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
  *   lifecycleSignal: AbortSignal,
- *   onRunForwardedCommand?: (commandId: string) => void,
- *   onSiblingWindowClosed?: (closedWindowId?: string | null) => void,
  *   pluginId: string,
  *   renderChromeOnly: () => void,
  *   shell: ShellPluginApi,

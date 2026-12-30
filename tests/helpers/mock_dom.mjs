@@ -3,14 +3,456 @@
 
 /**
  * Minimal Mock DOM and ShellPluginContext harness for `stratomicon-files` Node tests.
- * Mirrors Stratomicon's 3-Region Tile App Shell (`STRAT-PLUGIN 0.4.0`), `windowShell`
- * opt-in drawers and header actions, isolated external sandbox async RPCs, and optional
- * desktop System-FS host capability API.
+ * Mirrors Stratomicon's 3-Region Tile App Shell (`STRAT-PLUGIN 0.5.0`), per-window
+ * `windowShell.registerStateProvider`, manifest-driven `shell.mountWindowSlot`, host-routed
+ * commands/actions, `config.watch`, host-tracked clipboard cut state, `thumbnails.createPool`,
+ * isolated external sandbox async RPCs, and optional desktop System-FS host capability API.
  */
 
 import { STRATOMICON_UI } from "./stratomicon_ui.mjs";
 
+const MAX_MOCK_CUT_KEY_BYTES = 256;
+const MAX_MOCK_CUT_KEYS = 256;
+const MOCK_UTF8_ENCODER = new TextEncoder();
 const WHITESPACE_SPLIT_PATTERN = /\s+/;
+
+/**
+ * Builds a deterministic mock `PluginThumbnailPool` honoring bounded concurrency, priority
+ * scheduling (`high` before `low`), singleflight deduplication, ref-counted LRU eviction
+ * (without Stratomicon's 16-entry production floor so unit tests can verify exact 1-2 entry bounds),
+ * abort cancellation, `trimMemory()`, and `dispose()`.
+ * @param {(request: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>} requestFn Underlying thumbnail requester.
+ * @param {{ maxConcurrent?: number, maxEntries?: number }} [poolOptions] Optional concurrency and LRU bounds.
+ * @param {AbortSignal | null} [lifecycleSignal] Optional parent lifecycle signal.
+ * @returns {Readonly<PluginThumbnailPool>}
+ */
+export function createMockThumbnailPool(requestFn, poolOptions = {}, lifecycleSignal = null) {
+    const maxConcurrent =
+        typeof poolOptions?.maxConcurrent === "number" &&
+        Number.isSafeInteger(poolOptions.maxConcurrent) &&
+        poolOptions.maxConcurrent > 0
+            ? poolOptions.maxConcurrent
+            : 4;
+    const maxEntries =
+        typeof poolOptions?.maxEntries === "number" &&
+        Number.isSafeInteger(poolOptions.maxEntries) &&
+        poolOptions.maxEntries > 0
+            ? poolOptions.maxEntries
+            : 96;
+
+    let disposed = Boolean(lifecycleSignal?.aborted);
+    let activeCount = 0;
+    const cache = new Map();
+    const inflightByKey = new Map();
+    const highQueue = new Set();
+    const lowQueue = new Set();
+
+    const makeError = (code, message) => {
+        const error = new Error(message);
+        error.code = code;
+        return error;
+    };
+
+    const normalizePoolRequest = (rawRequest) => {
+        const rawTarget = rawRequest?.target;
+        if (!rawTarget || typeof rawTarget !== "object") {
+            throw makeError("invalid_thumbnail_target", "Target must be an object with kind 'vault' or 'system'.");
+        }
+        let target;
+        let targetIdentity;
+        if (rawTarget.kind === "vault") {
+            const relativePath = typeof rawTarget.relativePath === "string" ? rawTarget.relativePath.trim() : "";
+            if (!relativePath) {
+                throw makeError("invalid_relative_vault_path", "Vault target requires a non-empty relativePath.");
+            }
+            target = { kind: "vault", relativePath };
+            targetIdentity = relativePath;
+        } else if (rawTarget.kind === "system") {
+            const systemPath = typeof rawTarget.path === "string" ? rawTarget.path.trim() : "";
+            if (!systemPath) {
+                throw makeError("system_fs_invalid_path", "System target requires a non-empty path.");
+            }
+            target = { kind: "system", path: systemPath };
+            targetIdentity = systemPath;
+        } else {
+            throw makeError("invalid_thumbnail_target", "Target kind must be 'vault' or 'system'.");
+        }
+        const size = typeof rawRequest?.size === "string" && rawRequest.size ? rawRequest.size : "md";
+        const preserveAnimation = Boolean(rawRequest?.preserveAnimation);
+        const rawBust = rawRequest?.cacheBustToken;
+        const cacheBustToken =
+            typeof rawBust === "number" && Number.isFinite(rawBust)
+                ? rawBust
+                : typeof rawBust === "string" && rawBust.trim().length > 0
+                  ? rawBust.trim()
+                  : null;
+        const key = JSON.stringify([
+            target.kind,
+            targetIdentity,
+            size,
+            preserveAnimation ? 1 : 0,
+            cacheBustToken === null ? "" : String(cacheBustToken),
+        ]);
+        return { cacheBustToken, key, preserveAnimation, size, target };
+    };
+
+    const releaseCacheEntry = (entry) => {
+        if (entry.released) {
+            return;
+        }
+        entry.released = true;
+        try {
+            entry.result?.release?.();
+        } catch {
+            // Ignore mock release failures.
+        }
+    };
+
+    const evictUnpinnedOverflow = () => {
+        if (cache.size <= maxEntries) {
+            return;
+        }
+        for (const [key, entry] of [...cache.entries()]) {
+            if (cache.size <= maxEntries) {
+                break;
+            }
+            if (entry.refCount === 0) {
+                cache.delete(key);
+                releaseCacheEntry(entry);
+            }
+        }
+    };
+
+    const createPinHandle = (entry) => {
+        entry.refCount += 1;
+        let released = false;
+        return Object.freeze({
+            key: entry.key,
+            release() {
+                if (released) {
+                    return;
+                }
+                released = true;
+                entry.refCount = Math.max(0, entry.refCount - 1);
+                if (!disposed && entry.refCount === 0 && cache.size > maxEntries) {
+                    evictUnpinnedOverflow();
+                }
+            },
+            result: entry.result,
+            url: entry.result.url,
+        });
+    };
+
+    const settleAborted = (waiter) => {
+        if (waiter.settled) {
+            return;
+        }
+        waiter.settled = true;
+        waiter.cleanupSignal();
+        if (waiter.kind === "prefetch") {
+            waiter.resolve(false);
+        } else {
+            waiter.reject(makeError("aborted", "Thumbnail request was aborted."));
+        }
+    };
+
+    const dequeueNextTask = () => {
+        if (highQueue.size > 0) {
+            const nextHigh = highQueue.values().next().value;
+            highQueue.delete(nextHigh);
+            return nextHigh;
+        }
+        if (lowQueue.size > 0) {
+            const nextLow = lowQueue.values().next().value;
+            lowQueue.delete(nextLow);
+            return nextLow;
+        }
+        return null;
+    };
+
+    const startTask = (task) => {
+        task.started = true;
+        activeCount += 1;
+        void (async () => {
+            try {
+                const requestPayload = {
+                    preserveAnimation: task.request.preserveAnimation,
+                    signal: task.abortController.signal,
+                    size: task.request.size,
+                    target: task.request.target,
+                    ...(task.request.cacheBustToken !== null
+                        ? { cacheBustToken: task.request.cacheBustToken }
+                        : {}),
+                };
+                const result = await requestFn(requestPayload);
+                if (disposed || task.waiters.size === 0) {
+                    if (result?.status === "ready") {
+                        try {
+                            result.release?.();
+                        } catch {
+                            // Ignore mock release failures.
+                        }
+                    }
+                    for (const waiter of [...task.waiters]) {
+                        task.waiters.delete(waiter);
+                        settleAborted(waiter);
+                    }
+                    return;
+                }
+                if (result?.status === "unsupported") {
+                    for (const waiter of [...task.waiters]) {
+                        task.waiters.delete(waiter);
+                        if (waiter.settled) {
+                            continue;
+                        }
+                        waiter.settled = true;
+                        waiter.cleanupSignal();
+                        waiter.resolve(waiter.kind === "prefetch" ? false : null);
+                    }
+                    return;
+                }
+                const existing = cache.get(task.key);
+                if (existing && existing.refCount === 0) {
+                    cache.delete(task.key);
+                    releaseCacheEntry(existing);
+                }
+                const entry = { key: task.key, refCount: 0, released: false, result };
+                cache.set(task.key, entry);
+                const deliveries = [];
+                for (const waiter of [...task.waiters]) {
+                    task.waiters.delete(waiter);
+                    if (waiter.settled) {
+                        continue;
+                    }
+                    waiter.settled = true;
+                    waiter.cleanupSignal();
+                    if (waiter.kind === "prefetch") {
+                        deliveries.push(() => waiter.resolve(true));
+                    } else {
+                        const handle = createPinHandle(entry);
+                        deliveries.push(() => waiter.resolve(handle));
+                    }
+                }
+                evictUnpinnedOverflow();
+                for (const deliver of deliveries) {
+                    deliver();
+                }
+            } catch (error) {
+                for (const waiter of [...task.waiters]) {
+                    task.waiters.delete(waiter);
+                    if (waiter.settled) {
+                        continue;
+                    }
+                    waiter.settled = true;
+                    waiter.cleanupSignal();
+                    if (waiter.kind === "prefetch") {
+                        waiter.resolve(false);
+                    } else {
+                        waiter.reject(error);
+                    }
+                }
+            } finally {
+                activeCount = Math.max(0, activeCount - 1);
+                if (inflightByKey.get(task.key) === task) {
+                    inflightByKey.delete(task.key);
+                }
+                pumpQueue();
+            }
+        })();
+    };
+
+    const pumpQueue = () => {
+        if (disposed) {
+            return;
+        }
+        while (activeCount < maxConcurrent) {
+            const nextTask = dequeueNextTask();
+            if (!nextTask) {
+                break;
+            }
+            startTask(nextTask);
+        }
+    };
+
+    const enqueueOrJoin = (rawRequest, priority, kind, callerSignal) => {
+        if (disposed) {
+            return Promise.resolve(kind === "prefetch" ? false : null);
+        }
+        if (callerSignal?.aborted) {
+            return kind === "prefetch"
+                ? Promise.resolve(false)
+                : Promise.reject(makeError("aborted", "Thumbnail request was aborted."));
+        }
+        let normalized;
+        try {
+            normalized = normalizePoolRequest(rawRequest);
+        } catch (error) {
+            return kind === "prefetch" ? Promise.resolve(false) : Promise.reject(error);
+        }
+        const cached = cache.get(normalized.key);
+        if (cached && !cached.released) {
+            cache.delete(normalized.key);
+            cache.set(normalized.key, cached);
+            return Promise.resolve(kind === "prefetch" ? true : createPinHandle(cached));
+        }
+        let task = inflightByKey.get(normalized.key) ?? null;
+        if (task !== null) {
+            if (priority === "high" && task.priority === "low") {
+                task.priority = "high";
+                if (!task.started && lowQueue.delete(task)) {
+                    highQueue.add(task);
+                }
+            }
+        } else {
+            task = {
+                abortController: new AbortController(),
+                key: normalized.key,
+                priority,
+                request: normalized,
+                started: false,
+                waiters: new Set(),
+            };
+            inflightByKey.set(normalized.key, task);
+            (priority === "high" ? highQueue : lowQueue).add(task);
+        }
+        const activeTask = task;
+        return new Promise((resolve, reject) => {
+            const waiter = {
+                cleanupSignal() {},
+                kind,
+                priority,
+                reject,
+                resolve,
+                settled: false,
+            };
+            if (callerSignal && typeof callerSignal.addEventListener === "function") {
+                const onAbort = () => {
+                    activeTask.waiters.delete(waiter);
+                    settleAborted(waiter);
+                    if (activeTask.waiters.size === 0) {
+                        if (inflightByKey.get(activeTask.key) === activeTask) {
+                            inflightByKey.delete(activeTask.key);
+                        }
+                        if (!activeTask.started) {
+                            highQueue.delete(activeTask);
+                            lowQueue.delete(activeTask);
+                        }
+                        activeTask.abortController.abort();
+                    }
+                };
+                callerSignal.addEventListener("abort", onAbort, { once: true });
+                waiter.cleanupSignal = () => callerSignal.removeEventListener("abort", onAbort);
+            }
+            activeTask.waiters.add(waiter);
+            pumpQueue();
+        });
+    };
+
+    const trimMemory = () => {
+        for (const task of [...highQueue, ...lowQueue]) {
+            highQueue.delete(task);
+            lowQueue.delete(task);
+            if (inflightByKey.get(task.key) === task) {
+                inflightByKey.delete(task.key);
+            }
+            for (const waiter of [...task.waiters]) {
+                task.waiters.delete(waiter);
+                settleAborted(waiter);
+            }
+            task.abortController.abort();
+        }
+        for (const task of [...inflightByKey.values()]) {
+            inflightByKey.delete(task.key);
+            for (const waiter of [...task.waiters]) {
+                task.waiters.delete(waiter);
+                settleAborted(waiter);
+            }
+            task.abortController.abort();
+        }
+        for (const [key, entry] of [...cache.entries()]) {
+            cache.delete(key);
+            releaseCacheEntry(entry);
+        }
+    };
+
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        lifecycleSignal?.removeEventListener?.("abort", dispose);
+        trimMemory();
+    };
+
+    if (!disposed && typeof lifecycleSignal?.addEventListener === "function") {
+        lifecycleSignal.addEventListener("abort", dispose, { once: true });
+    }
+
+    return Object.freeze({
+        acquire: (requestOptions, acquireOptions = {}) =>
+            enqueueOrJoin(
+                requestOptions,
+                acquireOptions?.priority === "low" ? "low" : "high",
+                "acquire",
+                acquireOptions?.signal ?? requestOptions?.signal ?? null
+            ),
+        bindImage() {
+            return { dispose() {}, reload() {}, restoreIfTrimmed() {}, trimMemory() {} };
+        },
+        dispose,
+        getStats: () =>
+            Object.freeze({
+                active: activeCount,
+                cacheSize: cache.size,
+                maxConcurrent,
+                maxEntries,
+                pending: highQueue.size + lowQueue.size,
+            }),
+        prefetch: (requestOptions, prefetchOptions = {}) =>
+            enqueueOrJoin(
+                requestOptions,
+                "low",
+                "prefetch",
+                prefetchOptions?.signal ?? requestOptions?.signal ?? null
+            ),
+        trimMemory,
+    });
+}
+
+/**
+ * Wraps a test `thumbnails` double exposing `request(...)` with Stratomicon `0.5.0`'s `createPool(...)`
+ * and `trimMemory()` methods when not already provided.
+ * @param {any} baseThumbnails Candidate mock thumbnails API.
+ * @param {AbortSignal | null} [lifecycleSignal] Optional lifecycle abort signal.
+ * @returns {any}
+ */
+export function createMockThumbnailsApi(baseThumbnails, lifecycleSignal = null) {
+    if (!baseThumbnails || typeof baseThumbnails !== "object") {
+        return baseThumbnails;
+    }
+    if (typeof baseThumbnails.createPool === "function") {
+        return baseThumbnails;
+    }
+    const createdPools = new Set();
+    return Object.freeze({
+        ...baseThumbnails,
+        createPool(poolOptions = {}) {
+            const pool = createMockThumbnailPool(baseThumbnails.request, poolOptions, lifecycleSignal);
+            createdPools.add(pool);
+            return pool;
+        },
+        trimMemory() {
+            for (const pool of [...createdPools]) {
+                try {
+                    pool.trimMemory();
+                } catch {
+                    // Ignore pool trim errors.
+                }
+            }
+            baseThumbnails.trimMemory?.();
+        },
+    });
+}
 
 /**
  * Minimal DOMTokenList mock synchronized with its owning element's className.
@@ -641,12 +1083,24 @@ export function createMockPluginContext(options = {}) {
     let hostStateDirtyCount = 0;
     let registeredStateProvider = null;
     let storedHostState = options.initialHostState ?? null;
+    let initialHostStateConsumed = false;
+    const windowStateProvidersByWindowId = new Map();
+    const windowStateDirtyCounts = new Map();
+    const storedWindowStatesByWindowId = new Map(Object.entries(options.initialWindowStates ?? {}));
+    const enableWindowStateProvider =
+        !options.disableWindowStateProvider &&
+        Boolean(options.enableHostState || options.state || options.enableWindowStateProvider);
     let nextWindowNumber = 1;
     let nextTransferSessionNumber = 1;
+    let mountingWindowId = null;
     /** @type {Map<string, any>} */
     const mountedWindows = new Map();
     /** @type {string | null} */
     let activeWindowId = null;
+    /** @type {Map<string, Array<{ spec: any, windowId: string | null }>>} */
+    const commandHoldersById = new Map();
+    /** @type {Map<string, Array<{ spec: any, windowId: string | null }>>} */
+    const actionHoldersById = new Map();
     /** @type {any} */
     let activeTransferSession = null;
     let activeSettingsCleanup = null;
@@ -698,7 +1152,27 @@ export function createMockPluginContext(options = {}) {
         required: false,
         riskLevel: "high",
         status: options.pluginStatus ?? "active",
-        version: "0.10.0",
+        uiSlots: [
+            {
+                default: false,
+                entry: "ui/entries/files_window_entry.js",
+                icon: "folder",
+                id: "files-browser",
+                minHeight: 260,
+                minWidth: 360,
+                placement: "top",
+                region: "window",
+                title: "Files",
+                windowMode: "multi",
+            },
+            {
+                entry: "ui/entries/files_settings_entry.js",
+                id: "files-settings",
+                region: "settings",
+                title: "Files",
+            },
+        ],
+        version: "0.19.0",
         wasmDeclared: false,
         wasmMode: "none",
     };
@@ -729,6 +1203,13 @@ export function createMockPluginContext(options = {}) {
         closing.drawerCleanups.length = 0;
         closing.clipboardTargets.length = 0;
         closing.dropTargets.length = 0;
+        const closingProvider = windowStateProvidersByWindowId.get(targetWindowId) ?? null;
+        windowStateProvidersByWindowId.delete(targetWindowId);
+        if (closingProvider && registeredStateProvider === closingProvider) {
+            const remainingProviders = [...windowStateProvidersByWindowId.values()];
+            registeredStateProvider =
+                remainingProviders.length > 0 ? remainingProviders[remainingProviders.length - 1] : null;
+        }
         closing.windowContainer.remove();
         closing.drawerHosts.left.remove();
         closing.drawerHosts.right.remove();
@@ -1117,6 +1598,63 @@ export function createMockPluginContext(options = {}) {
                     }
                 };
             },
+            ...(enableWindowStateProvider
+                ? {
+                      registerStateProvider(provider) {
+                          windowStateProvidersByWindowId.set(windowId, provider);
+                          registeredStateProvider = provider;
+                          let providerDisposed = false;
+                          const disposeProvider = () => {
+                              if (providerDisposed) {
+                                  return;
+                              }
+                              providerDisposed = true;
+                              if (windowStateProvidersByWindowId.get(windowId) === provider) {
+                                  windowStateProvidersByWindowId.delete(windowId);
+                              }
+                              if (registeredStateProvider === provider) {
+                                  const remaining = [...windowStateProvidersByWindowId.values()];
+                                  registeredStateProvider =
+                                      remaining.length > 0 ? remaining[remaining.length - 1] : null;
+                              }
+                          };
+                          const markDirty = () => {
+                              if (providerDisposed || !hostStateEnabled) {
+                                  return;
+                              }
+                              hostStateDirtyCount += 1;
+                              windowStateDirtyCounts.set(
+                                  windowId,
+                                  (windowStateDirtyCounts.get(windowId) ?? 0) + 1
+                              );
+                          };
+                          if (provider?.autoRestore !== false && hostStateEnabled) {
+                              let savedEnvelope = storedWindowStatesByWindowId.get(windowId) ?? null;
+                              if (!savedEnvelope && storedHostState && !initialHostStateConsumed) {
+                                  initialHostStateConsumed = true;
+                                  savedEnvelope = storedHostState;
+                              }
+                              if (savedEnvelope) {
+                                  const cloned = JSON.parse(JSON.stringify(savedEnvelope));
+                                  void Promise.resolve().then(() => {
+                                      if (
+                                          !providerDisposed &&
+                                          !abortController.signal.aborted &&
+                                          hostStateEnabled &&
+                                          windowStateProvidersByWindowId.get(windowId) === provider
+                                      ) {
+                                          void provider.restore?.(cloned);
+                                      }
+                                  });
+                              }
+                          }
+                          return Object.assign(disposeProvider, {
+                              dispose: disposeProvider,
+                              markDirty,
+                          });
+                      },
+                  }
+                : {}),
             setDirty(dirty) {
                 headerState.dirty = Boolean(dirty);
             },
@@ -1176,6 +1714,8 @@ export function createMockPluginContext(options = {}) {
         mountedWindows.set(windowId, windowRecord);
         activeWindowId = windowId;
 
+        const previousMountingWindowId = mountingWindowId;
+        mountingWindowId = windowId;
         try {
             windowRecord.mountCleanup =
                 typeSpec.mount(
@@ -1192,6 +1732,8 @@ export function createMockPluginContext(options = {}) {
         } catch (error) {
             unmountSingleWindow(windowId);
             throw error;
+        } finally {
+            mountingWindowId = previousMountingWindowId;
         }
 
         return {
@@ -1236,9 +1778,76 @@ export function createMockPluginContext(options = {}) {
     let clipboardRevision = 0;
     /** @type {any} */
     let activeClipboardRecord = null;
+    let activeCutPluginId = null;
+    let activeCutItemId = null;
     const hasApprovedHostPermission = (permission) =>
         pluginDescriptor.permissions.includes(permission) &&
         pluginDescriptor.approvedHostPermissions.includes(permission);
+    const hasCutObservePermission = () =>
+        hasApprovedHostPermission("clipboard:read") || hasApprovedHostPermission("clipboard:write");
+    const sanitizeMockCutKeys = (rawKeys) => {
+        if (!Array.isArray(rawKeys)) {
+            return [];
+        }
+        const keys = [];
+        for (const key of rawKeys) {
+            if (keys.length >= MAX_MOCK_CUT_KEYS) {
+                break;
+            }
+            if (typeof key !== "string" || key.length === 0) {
+                continue;
+            }
+            if (MOCK_UTF8_ENCODER.encode(key).byteLength > MAX_MOCK_CUT_KEY_BYTES) {
+                continue;
+            }
+            keys.push(key);
+        }
+        return keys;
+    };
+    const buildInactiveCutState = () =>
+        Object.freeze({
+            active: false,
+            itemId: null,
+            keys: Object.freeze([]),
+            revision: clipboardRevision,
+            sourceWindowId: null,
+        });
+    const toCutState = (record) => {
+        if (
+            !record ||
+            record.effect !== "cut" ||
+            record.sourcePluginId !== pluginDescriptor.id
+        ) {
+            return buildInactiveCutState();
+        }
+        return Object.freeze({
+            active: true,
+            itemId: record.id,
+            keys: Object.freeze([...(record.cutKeys ?? [])]),
+            revision: record.revision,
+            sourceWindowId: record.sourceWindowId ?? null,
+        });
+    };
+    const syncCutStateNotifications = () => {
+        const nextPluginId =
+            activeClipboardRecord &&
+            activeClipboardRecord.effect === "cut" &&
+            activeClipboardRecord.sourcePluginId === pluginDescriptor.id
+                ? pluginDescriptor.id
+                : null;
+        const nextItemId = nextPluginId !== null ? activeClipboardRecord.id : null;
+        const prevPluginId = activeCutPluginId;
+        const prevItemId = activeCutItemId;
+        if (prevPluginId === nextPluginId && prevItemId === nextItemId) {
+            return;
+        }
+        activeCutPluginId = nextPluginId;
+        activeCutItemId = nextItemId;
+        if (!hasCutObservePermission()) {
+            return;
+        }
+        emitEvent("clipboard:cut-changed", toCutState(activeClipboardRecord));
+    };
     const buildEmptyClipboardInfo = () =>
         Object.freeze({
             createdAtMs: 0,
@@ -1297,6 +1906,7 @@ export function createMockPluginContext(options = {}) {
         });
     };
     const emitClipboardChanged = () => {
+        syncCutStateNotifications();
         if (hasApprovedHostPermission("clipboard:read")) {
             emitEvent("clipboard:changed", toClipboardInfo(activeClipboardRecord));
         }
@@ -1343,6 +1953,7 @@ export function createMockPluginContext(options = {}) {
         }
         activeClipboardRecord = {
             createdAtMs: Date.now(),
+            cutKeys: spec?.effect === "cut" ? sanitizeMockCutKeys(spec?.cutKeys) : [],
             dataByType,
             effect: spec?.effect === "cut" ? "cut" : "copy",
             hints,
@@ -1487,11 +2098,23 @@ export function createMockPluginContext(options = {}) {
         async executeAction() {
             return Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null });
         },
+        getCutState() {
+            if (!hasCutObservePermission()) {
+                return buildInactiveCutState();
+            }
+            return toCutState(activeClipboardRecord);
+        },
         getInfo() {
             if (!hasApprovedHostPermission("clipboard:read")) {
                 return buildEmptyClipboardInfo();
             }
             return toClipboardInfo(activeClipboardRecord);
+        },
+        onCutStateChange(handler) {
+            if (typeof handler !== "function" || !hasCutObservePermission()) {
+                return () => {};
+            }
+            return shell.on("clipboard:cut-changed", handler);
         },
         async paste(surfaceContext = {}) {
             if (!hasApprovedHostPermission("clipboard:read")) {
@@ -1531,6 +2154,70 @@ export function createMockPluginContext(options = {}) {
             });
         },
     });
+
+    const selectRoutedHolder = (holders, routing) => {
+        if (!Array.isArray(holders) || holders.length === 0) {
+            return null;
+        }
+        if (activeWindowId !== null) {
+            const focusedMatch = holders.find((holder) => holder.windowId === activeWindowId);
+            if (focusedMatch) {
+                return focusedMatch;
+            }
+        }
+        if (routing === "focused_window") {
+            return holders[holders.length - 1];
+        }
+        return holders[holders.length - 1];
+    };
+
+    const syncRegisteredEntry = (collection, holderMap, id, templateSpec) => {
+        const holders = holderMap.get(id) ?? [];
+        const existingIndex = collection.findIndex((entry) => entry.id === id);
+        if (holders.length === 0) {
+            if (existingIndex >= 0) {
+                collection.splice(existingIndex, 1);
+            }
+            return;
+        }
+        const routedEntry = {
+            ...templateSpec,
+            run: async (actionContext) => {
+                const liveHolders = holderMap.get(id) ?? [];
+                const routing = templateSpec.routing ?? "focused_window";
+                let targetHolder = selectRoutedHolder(liveHolders, routing);
+                if (!targetHolder && routing === "spawn_or_focus" && templateSpec.windowTypeId) {
+                    await shell.spawnWindow(templateSpec.windowTypeId, {});
+                    targetHolder = selectRoutedHolder(holderMap.get(id) ?? [], routing);
+                }
+                return targetHolder?.spec?.run?.(actionContext);
+            },
+        };
+        if (existingIndex >= 0) {
+            collection[existingIndex] = routedEntry;
+        } else {
+            collection.push(routedEntry);
+        }
+    };
+
+    const resolveWindowSlotManifest = (slotId) => {
+        const declared = pluginDescriptor.uiSlots.find(
+            (slot) => slot.region === "window" && (slot.id === slotId || `${pluginDescriptor.id}:${slot.id}` === slotId)
+        );
+        return (
+            declared ?? {
+                default: false,
+                icon: "folder",
+                id: slotId,
+                minHeight: 260,
+                minWidth: 360,
+                placement: "top",
+                region: "window",
+                title: "Files",
+                windowMode: "multi",
+            }
+        );
+    };
 
     const shell = {
         ...(options.disableHostClipboard ? {} : { clipboard: clipboardApi }),
@@ -1709,22 +2396,75 @@ export function createMockPluginContext(options = {}) {
             openedVaultFileCalls.push({ openOptions, relativePath });
             return true;
         },
-        registerAction(spec) {
-            registered.actions.push(spec);
+        mountWindowSlot(slotId, mountOrOptions) {
+            if (typeof slotId !== "string" || slotId.trim().length === 0) {
+                throw new Error("shell.mountWindowSlot requires a non-empty slotId.");
+            }
+            const mount =
+                typeof mountOrOptions === "function"
+                    ? mountOrOptions
+                    : typeof mountOrOptions?.mount === "function"
+                      ? mountOrOptions.mount
+                      : null;
+            if (!mount) {
+                throw new Error("shell.mountWindowSlot requires a mount function.");
+            }
+            const slotMeta = resolveWindowSlotManifest(slotId.trim());
+            const entry = {
+                ...slotMeta,
+                id: slotMeta.id,
+                mount,
+            };
+            registered.windowTypes.push(entry);
             return () => {
-                const index = registered.actions.indexOf(spec);
+                const index = registered.windowTypes.indexOf(entry);
                 if (index >= 0) {
-                    registered.actions.splice(index, 1);
+                    registered.windowTypes.splice(index, 1);
                 }
             };
         },
-        registerCommand(spec) {
-            registered.commands.push(spec);
+        registerAction(spec) {
+            const ownerWindowId = mountingWindowId ?? activeWindowId;
+            const holder = { spec, windowId: ownerWindowId };
+            const holders = actionHoldersById.get(spec.id) ?? [];
+            holders.push(holder);
+            actionHoldersById.set(spec.id, holders);
+            syncRegisteredEntry(registered.actions, actionHoldersById, spec.id, spec);
             return () => {
-                const index = registered.commands.indexOf(spec);
-                if (index >= 0) {
-                    registered.commands.splice(index, 1);
+                const bucket = actionHoldersById.get(spec.id);
+                if (!bucket) {
+                    return;
                 }
+                const index = bucket.indexOf(holder);
+                if (index >= 0) {
+                    bucket.splice(index, 1);
+                }
+                if (bucket.length === 0) {
+                    actionHoldersById.delete(spec.id);
+                }
+                syncRegisteredEntry(registered.actions, actionHoldersById, spec.id, spec);
+            };
+        },
+        registerCommand(spec) {
+            const ownerWindowId = mountingWindowId ?? activeWindowId;
+            const holder = { spec, windowId: ownerWindowId };
+            const holders = commandHoldersById.get(spec.id) ?? [];
+            holders.push(holder);
+            commandHoldersById.set(spec.id, holders);
+            syncRegisteredEntry(registered.commands, commandHoldersById, spec.id, spec);
+            return () => {
+                const bucket = commandHoldersById.get(spec.id);
+                if (!bucket) {
+                    return;
+                }
+                const index = bucket.indexOf(holder);
+                if (index >= 0) {
+                    bucket.splice(index, 1);
+                }
+                if (bucket.length === 0) {
+                    commandHoldersById.delete(spec.id);
+                }
+                syncRegisteredEntry(registered.commands, commandHoldersById, spec.id, spec);
             };
         },
         registerSettingsSection(spec) {
@@ -1736,19 +2476,145 @@ export function createMockPluginContext(options = {}) {
                 }
             };
         },
-        registerWindowType(spec) {
-            registered.windowTypes.push(spec);
-            return () => {
-                const index = registered.windowTypes.indexOf(spec);
-                if (index >= 0) {
-                    registered.windowTypes.splice(index, 1);
-                }
-            };
-        },
         async spawnWindow(typeId, spawnOptions = {}) {
             spawnedWindows.push({ spawnOptions, typeId });
             const mounted = mountWindow({ launchParams: spawnOptions?.launchParams ?? null });
             return mounted.windowId;
+        },
+        watchVault(optionsOrCallback, maybeCallback) {
+            let watchOptions = {};
+            let callback = null;
+            if (typeof optionsOrCallback === "function") {
+                callback = optionsOrCallback;
+            } else {
+                if (optionsOrCallback && typeof optionsOrCallback === "object") {
+                    watchOptions = optionsOrCallback;
+                }
+                if (typeof maybeCallback === "function") {
+                    callback = maybeCallback;
+                }
+            }
+            if (callback === null) {
+                return () => {};
+            }
+            const callerSignal = watchOptions.signal ?? null;
+            let unsubscribed = Boolean(callerSignal?.aborted);
+            if (unsubscribed) {
+                return () => {};
+            }
+            const debounceMs =
+                typeof watchOptions.debounceMs === "number" && Number.isFinite(watchOptions.debounceMs)
+                    ? Math.max(0, Math.floor(watchOptions.debounceMs))
+                    : 120;
+            let debounceTimer = null;
+            let pendingFull = false;
+            let pendingBustCache = false;
+            const pendingEvents = [];
+            const clearPending = () => {
+                if (debounceTimer !== null) {
+                    clearTimeout(debounceTimer);
+                    debounceTimer = null;
+                }
+                pendingFull = false;
+                pendingBustCache = false;
+                pendingEvents.length = 0;
+            };
+            const emitBatch = (kind, bustCache, events, vaultEpoch) => {
+                if (unsubscribed || callerSignal?.aborted) {
+                    return;
+                }
+                callback(
+                    Object.freeze({
+                        bustCache,
+                        changedPaths: Object.freeze([]),
+                        events: Object.freeze([...events]),
+                        kind,
+                        vaultEpoch,
+                    })
+                );
+            };
+            const flushPending = () => {
+                debounceTimer = null;
+                if (unsubscribed || callerSignal?.aborted) {
+                    clearPending();
+                    return;
+                }
+                if (!pendingFull && pendingEvents.length === 0) {
+                    return;
+                }
+                const kind = pendingFull ? "full" : "delta";
+                const bustCache = pendingBustCache;
+                const events = [...pendingEvents];
+                clearPending();
+                emitBatch(kind, bustCache, events, currentVaultEpoch);
+            };
+            const scheduleFlush = () => {
+                if (unsubscribed || callerSignal?.aborted) {
+                    return;
+                }
+                if (debounceTimer !== null) {
+                    clearTimeout(debounceTimer);
+                }
+                debounceTimer = setTimeout(flushPending, debounceMs);
+                debounceTimer?.unref?.();
+            };
+            const unsubs = [];
+            for (const topic of ["core:file:changed", "core:file:moved", "core:folder:renamed", "core:folder:deleted"]) {
+                unsubs.push(
+                    shell.on(topic, (envelope) => {
+                        if (unsubscribed || callerSignal?.aborted) {
+                            return;
+                        }
+                        if (envelope && typeof envelope === "object") {
+                            pendingEvents.push(envelope);
+                        }
+                        scheduleFlush();
+                    })
+                );
+            }
+            for (const topic of ["core:index:rebuilt", "core:sync:completed", "core:resync"]) {
+                unsubs.push(
+                    shell.on(topic, (envelope) => {
+                        if (unsubscribed || callerSignal?.aborted) {
+                            return;
+                        }
+                        pendingFull = true;
+                        pendingBustCache = true;
+                        if (envelope && typeof envelope === "object") {
+                            pendingEvents.push(envelope);
+                        }
+                        scheduleFlush();
+                    })
+                );
+            }
+            unsubs.push(
+                shell.on("core:vault:opened", (envelope) => {
+                    clearPending();
+                    const epoch = Number.isFinite(envelope?.vaultEpoch) ? envelope.vaultEpoch : currentVaultEpoch;
+                    emitBatch("vault_opened", true, envelope && typeof envelope === "object" ? [envelope] : [], epoch);
+                })
+            );
+            unsubs.push(
+                shell.on("core:vault:closed", (envelope) => {
+                    clearPending();
+                    const epoch = Number.isFinite(envelope?.vaultEpoch) ? envelope.vaultEpoch : currentVaultEpoch;
+                    emitBatch("vault_closed", false, envelope && typeof envelope === "object" ? [envelope] : [], epoch);
+                })
+            );
+            const dispose = () => {
+                if (unsubscribed) {
+                    return;
+                }
+                unsubscribed = true;
+                clearPending();
+                callerSignal?.removeEventListener?.("abort", dispose);
+                for (const unsub of unsubs) {
+                    unsub();
+                }
+                unsubs.length = 0;
+            };
+            callerSignal?.addEventListener?.("abort", dispose, { once: true });
+            return dispose;
         },
     };
     if (options.disableOpenVaultFile) {
@@ -2003,6 +2869,67 @@ export function createMockPluginContext(options = {}) {
         };
     }
 
+    const configWatchEntries = new Set();
+    const isMatchingPluginConfigEnvelope = (envelope) => {
+        if (!envelope || typeof envelope !== "object") {
+            return true;
+        }
+        const scopeName =
+            typeof envelope.scope === "string"
+                ? envelope.scope
+                : typeof envelope.event?.scope === "string"
+                  ? envelope.event.scope
+                  : typeof envelope.event?.scope?.name === "string"
+                    ? envelope.event.scope.name
+                    : typeof envelope.pluginId === "string"
+                      ? envelope.pluginId
+                      : null;
+        return scopeName === null || scopeName === pluginDescriptor.id || scopeName.startsWith(`${pluginDescriptor.id}::`);
+    };
+    const scheduleConfigWatcherFetch = (entry, reason = "config_changed") => {
+        if (entry.disposed || entry.scheduled) {
+            return;
+        }
+        entry.scheduled = true;
+        queueMicrotask(() => {
+            entry.scheduled = false;
+            if (entry.disposed) {
+                return;
+            }
+            const fetchGen = ++entry.generation;
+            const epochBefore = currentVaultEpoch;
+            void Promise.resolve(config.get({ kind: "plugin", name: pluginDescriptor.id }))
+                .then((fetched) => {
+                    if (entry.disposed || fetchGen !== entry.generation || currentVaultEpoch !== epochBefore) {
+                        return;
+                    }
+                    const snapshot =
+                        fetched && typeof fetched === "object" && !Array.isArray(fetched)
+                            ? Object.freeze({ ...fetched })
+                            : Object.freeze({});
+                    try {
+                        entry.callback(
+                            snapshot,
+                            Object.freeze({
+                                keys: Object.freeze([]),
+                                reason,
+                                scope: Object.freeze({ kind: "plugin", name: pluginDescriptor.id }),
+                                vaultEpoch: currentVaultEpoch,
+                            })
+                        );
+                    } catch {
+                        // Isolate individual config watcher failures.
+                    }
+                })
+                .catch(() => {});
+        });
+    };
+    const notifyConfigWatchers = (reason = "config_changed") => {
+        for (const entry of [...configWatchEntries]) {
+            scheduleConfigWatcherFetch(entry, reason);
+        }
+    };
+
     const config = {
         async get(_scope, key = null) {
             if (key === null) {
@@ -2012,12 +2939,46 @@ export function createMockPluginContext(options = {}) {
         },
         async removeOption(key) {
             configStore.delete(key);
+            emitEvent("core:config:changed", { pluginId: pluginDescriptor.id, scope: pluginDescriptor.id });
             return Object.fromEntries(configStore.entries());
         },
         async setOption(key, value) {
             configStore.set(key, value);
+            emitEvent("core:config:changed", { pluginId: pluginDescriptor.id, scope: pluginDescriptor.id });
             return Object.fromEntries(configStore.entries());
         },
+        ...(options.disableConfigWatch
+            ? {}
+            : {
+                  watch(sectionOrCallback, maybeCallback) {
+                      const callback =
+                          typeof sectionOrCallback === "function" ? sectionOrCallback : maybeCallback;
+                      if (typeof callback !== "function") {
+                          return () => {};
+                      }
+                      const entry = {
+                          callback,
+                          disposed: false,
+                          generation: 0,
+                          scheduled: false,
+                      };
+                      configWatchEntries.add(entry);
+                      const unsubConfig = shell.on("core:config:changed", (envelope) => {
+                          if (isMatchingPluginConfigEnvelope(envelope)) {
+                              scheduleConfigWatcherFetch(entry, "config_changed");
+                          }
+                      });
+                      const unsubResync = shell.on("core:resync", () => {
+                          scheduleConfigWatcherFetch(entry, "resync");
+                      });
+                      return () => {
+                          entry.disposed = true;
+                          configWatchEntries.delete(entry);
+                          unsubConfig();
+                          unsubResync();
+                      };
+                  },
+              }),
     };
 
     const log = {
@@ -2089,7 +3050,7 @@ export function createMockPluginContext(options = {}) {
         contextObject.systemFs = options.systemFs;
     }
     if (options.thumbnails) {
-        contextObject.thumbnails = options.thumbnails;
+        contextObject.thumbnails = createMockThumbnailsApi(options.thumbnails, options.signal ?? null);
     }
     if (options.state) {
         contextObject.state = options.state;
@@ -2150,6 +3111,16 @@ export function createMockPluginContext(options = {}) {
         });
     }
 
+    const resolveStateProvider = (targetWindowId = null) => {
+        if (typeof targetWindowId === "string" && windowStateProvidersByWindowId.has(targetWindowId)) {
+            return windowStateProvidersByWindowId.get(targetWindowId);
+        }
+        if (activeWindowId !== null && windowStateProvidersByWindowId.has(activeWindowId)) {
+            return windowStateProvidersByWindowId.get(activeWindowId);
+        }
+        return registeredStateProvider;
+    };
+
     return {
         cancelTransfer,
         captureCloseState(targetWindowId = null) {
@@ -2186,6 +3157,14 @@ export function createMockPluginContext(options = {}) {
         dropTransfer,
         emitEvent,
         eventListeners,
+        executeAction(actionId, actionContext = {}) {
+            const entry = registered.actions.find((item) => item.id === actionId);
+            return entry ? entry.run(actionContext) : undefined;
+        },
+        executeCommand(commandId, commandContext = {}) {
+            const entry = registered.commands.find((item) => item.id === commandId);
+            return entry ? entry.run(commandContext) : undefined;
+        },
         focusWindow(windowId) {
             if (mountedWindows.has(windowId)) {
                 activeWindowId = windowId;
@@ -2202,13 +3181,20 @@ export function createMockPluginContext(options = {}) {
             getActiveWindowRecord(targetWindowId)?.drawerOpenState?.[side] ?? null,
         getHeaderState: (targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.headerState ?? null,
         getHostClipboardInfo: () => toClipboardInfo(activeClipboardRecord),
-        getHostStateDirtyCount: () => hostStateDirtyCount,
+        getHostCutState: () => toCutState(activeClipboardRecord),
+        getHostStateDirtyCount: (targetWindowId = null) =>
+            typeof targetWindowId === "string"
+                ? (windowStateDirtyCounts.get(targetWindowId) ?? 0)
+                : hostStateDirtyCount,
         getMountedWindows: () => [...mountedWindows.values()],
         getPaneRoot: (targetWindowId = null) =>
             getActiveWindowRecord(targetWindowId)?.windowContainer?.querySelector('[data-sf-pane="main"]') ?? null,
-        getRegisteredStateProvider: () => registeredStateProvider,
+        getRegisteredStateProvider: (targetWindowId = null) => resolveStateProvider(targetWindowId),
         getSettingsClosedCount: () => settingsClosedCount,
-        getStoredHostState: () => storedHostState,
+        getStoredHostState: (targetWindowId = null) =>
+            typeof targetWindowId === "string"
+                ? (storedWindowStatesByWindowId.get(targetWindowId) ?? null)
+                : storedHostState,
         getWindowContainer: (targetWindowId = null) => getActiveWindowRecord(targetWindowId)?.windowContainer ?? null,
         hoverTransfer,
         leaveTransfer: leaveTransferTarget,
@@ -2256,6 +3242,7 @@ export function createMockPluginContext(options = {}) {
         settingsHost,
         spawnedWindows,
         statusHistory,
+        triggerConfigWatch: () => notifyConfigWatchers(),
         triggerExternalFileDrop(payload, targetWindowId = null) {
             const win = getActiveWindowRecord(targetWindowId);
             if (!win) {
@@ -2265,11 +3252,11 @@ export function createMockPluginContext(options = {}) {
                 handler(payload);
             }
         },
-        triggerHostStateReset() {
-            return registeredStateProvider?.resetToDefault?.();
+        triggerHostStateReset(targetWindowId = null) {
+            return resolveStateProvider(targetWindowId)?.resetToDefault?.();
         },
-        triggerHostStateRestore(saved) {
-            return registeredStateProvider?.restore?.(saved);
+        triggerHostStateRestore(saved, targetWindowId = null) {
+            return resolveStateProvider(targetWindowId)?.restore?.(saved);
         },
         unmountWindow,
         vaultContents,

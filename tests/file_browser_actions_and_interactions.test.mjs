@@ -29,7 +29,7 @@ import { createExplorerShortcutManager } from "../ui/shell/file_browser_shortcut
 import { buildLeftPanelDom, renderLeftSidebar } from "../ui/views/file_browser_chrome_view.js";
 import { disposePaneVirtualizer, getPaneEntryElement } from "../ui/views/file_browser_pane_content.js";
 import { buildPaneDom, renderPane } from "../ui/views/file_browser_pane_view.js";
-import { MockDocument } from "./helpers/mock_dom.mjs";
+import { createMockThumbnailsApi, MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 const UI_KIT = STRATOMICON_UI;
@@ -143,7 +143,9 @@ test("menu actions guard post-await selection/popover/address races and deduplic
     };
     const shell = {
         isModalOpen: () => false,
-        showContextMenu(_x, _y, items) { shownMenus.push(items); },
+        openContextMenu(spec) {
+            shownMenus.push(spec.items);
+        },
     };
     const persisted = [];
     const menuActions = buildMenuActionHandlers({
@@ -300,7 +302,7 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
         renderPaneOnly() {},
         resolveViewMode: () => getExplorerViewState(state.navigation).viewMode || state.config.viewMode,
         schedulePaneSearch() {},
-        shell: { isModalOpen: () => false, showContextMenu() {} },
+        shell: { isModalOpen: () => false, openContextMenu() {} },
         state,
         syncAllViews() {},
         syncSelectionView() {},
@@ -979,7 +981,7 @@ test("virtualized window slice diffing reuses surviving DOM nodes, preserves foc
     const lifecycle = new AbortController();
     const thumbnailService = createExplorerThumbnailService({
         context: /** @type {any} */ ({
-            thumbnails: {
+            thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     requests.push(options.target.path);
                     return {
@@ -997,7 +999,7 @@ test("virtualized window slice diffing reuses surviving DOM nodes, preserves foc
                         width: 64,
                     };
                 },
-            },
+            }),
         }),
         globalObject: { IntersectionObserver: MockIntersectionObserver },
         lifecycleSignal: lifecycle.signal,

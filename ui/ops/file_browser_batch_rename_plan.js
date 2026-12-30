@@ -29,9 +29,9 @@ export const CASE_TRANSFORMS = Object.freeze({
     LOWER: "lower",
     UPPER: "upper",
 });
-export const MAX_NUMBER_DIGITS = 8;
-export const MAX_NUMBER_START = 999_999;
-export const MAX_NUMBER_STEP = 10_000;
+const MAX_NUMBER_DIGITS = 8;
+const MAX_NUMBER_START = 999_999;
+const MAX_NUMBER_STEP = 10_000;
 export const MAX_SPEC_TEXT_CHARS = 512;
 export const NUMBER_PLACEMENTS = Object.freeze({
     NONE: "none",

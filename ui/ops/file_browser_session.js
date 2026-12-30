@@ -25,7 +25,7 @@ import { navigateLocation } from "../domain/file_browser_workspace.js";
 /** @type {WeakMap<ExplorerRuntimeState, number>} */
 const SESSION_WRITE_EPOCHS = new WeakMap();
 
-export const SESSION_SAVE_DEBOUNCE_MS = 250;
+const SESSION_SAVE_DEBOUNCE_MS = 250;
 
 /**
  * Applies validated legacy `config.nom` session restoration when host `context.state` is unavailable.
@@ -61,7 +61,7 @@ export async function applyLegacySessionRestore(runtime, adapter, homeLocation) 
  * Clears pending session save timers, resets in-memory session path, and clears persisted `session_path`.
  * @param {SessionRuntime} runtime Controller session runtime context.
  */
-export async function clearPersistedSession(runtime) {
+async function clearPersistedSession(runtime) {
     const { lifecycleSignal, persistOption, state } = runtime;
     const writeEpoch = bumpSessionPersistEpoch(state);
     const historyEpoch = state.historyEpoch;
@@ -143,7 +143,7 @@ export function computeAddedPinnedPaths(state, directoryPaths) {
  * @param {"after" | "before"} position Drop placement relative to `targetPath`.
  * @returns {Array<string> | null}
  */
-export function computeReorderedPinnedPaths(state, draggedPath, targetPath, position) {
+function computeReorderedPinnedPaths(state, draggedPath, targetPath, position) {
     return reorderPinnedPaths(
         state.config.pinnedPaths,
         draggedPath,
@@ -205,15 +205,14 @@ export function invalidateSessionPersistEpoch(state) {
  * @param {string} key Option key.
  * @param {Array<string>} values Updated path list.
  */
-export async function persistPlacesOptionAndRefresh(runtime, key, values) {
+async function persistPlacesOptionAndRefresh(runtime, key, values) {
     const { lifecycleSignal, loader, persistOption, syncSelectionView } = runtime;
-    await persistOption(key, values);
+    const persistPromise = persistOption(key, values);
+    await loader.refreshPlaces();
     if (!lifecycleSignal.aborted) {
-        await loader.refreshPlaces();
-        if (!lifecycleSignal.aborted) {
-            syncSelectionView();
-        }
+        syncSelectionView();
     }
+    await persistPromise;
 }
 
 /**
@@ -262,7 +261,7 @@ export async function reorderSidebarPinnedPath(runtime, draggedPath, targetPath,
  * @param {AbortSignal} lifecycleSignal Lifecycle abort signal.
  * @returns {Promise<SessionRestoreResolution>}
  */
-export async function resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal) {
+async function resolveValidatedSessionRestore(adapter, state, homeLocation, lifecycleSignal) {
     const plan = resolveSessionRestorePlan(state.config, state.capabilities);
     if (!plan.path) {
         return { location: homeLocation, restored: false };

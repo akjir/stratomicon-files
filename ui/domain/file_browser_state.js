@@ -75,7 +75,7 @@ export function clearRefreshTimer(state) {
  * @param {Record<string, unknown>} data Source location data bag.
  * @returns {Record<string, unknown>}
  */
-export function cloneExplorerLocationData(data) {
+function cloneExplorerLocationData(data) {
     return { path: typeof data?.path === "string" ? data.path : "" };
 }
 
@@ -84,7 +84,7 @@ export function cloneExplorerLocationData(data) {
  * @param {UiWorkspaceLocation} location Source location.
  * @returns {UiWorkspaceLocation}
  */
-export function cloneLocationSnapshot(location) {
+function cloneLocationSnapshot(location) {
     return {
         ...location,
         data: location.data ? cloneExplorerLocationData(location.data) : null,
@@ -134,6 +134,7 @@ export function createInitialExplorerState(ui, windowId = null) {
             createExplorerNavigationOptions()
         ),
         pane: createPaneRuntimeState(ui),
+        pendingConfigWrites: 0,
         places: [],
         placesEpoch: 0,
         redoStack: [],
@@ -143,7 +144,6 @@ export function createInitialExplorerState(ui, windowId = null) {
         sessionRestoreApplied: false,
         sessionRestoreEpoch: 0,
         sessionSaveTimerId: null,
-        siblingWindowStates: new Map(),
         statusMessage: null,
         statusMessageTimerId: null,
         statusNode: null,
@@ -301,7 +301,7 @@ export function resetAddressCompletionState(paneState) {
  * @param {UiWorkspaceLocation} _location Target location.
  * @param {"back" | "forward" | "navigate" | "reset"} reason Navigation reason.
  */
-export function resetExplorerViewOnNavigate(navigation, _location, reason) {
+function resetExplorerViewOnNavigate(navigation, _location, reason) {
     const viewState = getExplorerViewState(navigation);
     viewState.searchQuery = "";
     viewState.searchOpen = false;
@@ -669,6 +669,7 @@ function isVisibleRowIndexCurrent(paneState) {
  *   mountCleanups: Set<() => void>,
  *   navigation: UiWindowNavigationState,
  *   pane: PaneRuntimeState,
+ *   pendingConfigWrites: number,
  *   places: Array<SystemPlaceEntry>,
  *   placesEpoch: number,
  *   redoStack: Array<{ label: string, redo: () => Promise<void>, undo: () => Promise<void> }>,
@@ -678,7 +679,6 @@ function isVisibleRowIndexCurrent(paneState) {
  *   sessionRestoreApplied: boolean,
  *   sessionRestoreEpoch: number,
  *   sessionSaveTimerId: ReturnType<typeof setTimeout> | null,
- *   siblingWindowStates: Map<string, UiSerializedWindowNavigation>,
  *   statusMessage: { text: string, tone: string } | null,
  *   statusMessageTimerId: ReturnType<typeof setTimeout> | null,
  *   statusNode: HTMLElement | null,

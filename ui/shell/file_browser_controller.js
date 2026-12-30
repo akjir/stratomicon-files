@@ -11,11 +11,7 @@ import {
     loadNormalizedConfigOptions,
     persistConfigOption,
 } from "../domain/file_browser_config.js";
-import {
-    emitPluginEvent,
-    hasHostWorkspaceStateApi,
-    PLUGIN_EVENT_TOPICS,
-} from "../domain/file_browser_constants.js";
+import { hasWindowStateProvider } from "../domain/file_browser_constants.js";
 import { formatPluginError } from "../domain/file_browser_formatters.js";
 import { createExplorerLocation } from "../domain/file_browser_model.js";
 import { getLocationPath, getParentPath } from "../domain/file_browser_paths.js";
@@ -65,11 +61,10 @@ import {
     spawnExplorerWindow,
 } from "./file_browser_navigation.js";
 import {
-    broadcastWindowStateSnapshot,
     captureSingleWindowCloseState,
     EXPLORER_WORKSPACE_STATE_VERSION,
-    registerExplorerWorkspaceStateProvider,
-    restoreExplorerWorkspaceState,
+    registerExplorerWindowStateProvider,
+    restoreExplorerWindowState,
 } from "./file_browser_workspace_state.js";
 
 const MAX_VAULT_SNAPSHOT_ATTEMPTS = 3;
@@ -83,7 +78,7 @@ const STATUS_UNDO_TIMEOUT_MS = 10_000;
  */
 export function createFileExplorerController(options) {
     const {
-        context, contextMenu = null, documentObject, lifecycleSignal,
+        context, contextMenu = null, documentObject, isTileHidden = null, lifecycleSignal,
         onResetTypeahead, overlays, pluginId, renderAll, renderChromeOnly, renderPaneOnly: renderSinglePaneView,
         renderSelectionOnly, syncHeader = () => {}, state,
     } = options;
@@ -93,9 +88,16 @@ export function createFileExplorerController(options) {
     const resetTypeahead = typeof onResetTypeahead === "function" ? onResetTypeahead : () => {};
 
     let initialized = false;
+    /** @type {(() => void) | null} */
+    let onConfigWritesSettled = null;
+    /** @type {WindowStateProviderHandle | null} */
+    let stateProviderHandle = null;
 
     const isActiveOwner = () =>
-        !lifecycleSignal.aborted && state.windowMounted && documentObject?.visibilityState !== "hidden";
+        !lifecycleSignal.aborted &&
+        state.windowMounted &&
+        documentObject?.visibilityState !== "hidden" &&
+        !(typeof isTileHidden === "function" && isTileHidden());
     const isInteractionBlocked = () =>
         !isActiveOwner() ||
         Boolean(shell.isModalOpen?.()) ||
@@ -199,22 +201,23 @@ export function createFileExplorerController(options) {
     /** @type {ControllerRuntime} */
     const runtime = {
         clearSelection,
+        clipboard: null,
         committedPane,
         isActiveOwner, lifecycleSignal, linkState, loader,
         markHostStateDirty: () => {
-            broadcastWindowStateSnapshot(shell, pluginId, state);
-            context.state?.markDirty?.();
+            stateProviderHandle?.markDirty?.();
         },
         notifyStatus,
         persistOption: async (key, value) => {
             state.configEpoch += 1;
-            await persistConfigOption(config, key, value, logWarning);
-            if (!lifecycleSignal.aborted) {
-                emitPluginEvent(shell, pluginId, PLUGIN_EVENT_TOPICS.CONFIG_UPDATED, {
-                    key,
-                    source: "window",
-                    sourceWindowId: state.windowId ?? null,
-                });
+            state.pendingConfigWrites += 1;
+            try {
+                await persistConfigOption(config, key, value, logWarning);
+            } finally {
+                state.pendingConfigWrites = Math.max(0, state.pendingConfigWrites - 1);
+                if (state.pendingConfigWrites === 0 && !lifecycleSignal.aborted) {
+                    onConfigWritesSettled?.();
+                }
             }
         },
         pluginId,
@@ -243,6 +246,7 @@ export function createFileExplorerController(options) {
         adapter, context, fileOps, getSelectedEntries: getSelected, isInteractionBlocked,
         lifecycleSignal, notifyStatus, pluginId, scheduleRefresh, state, syncSelectionView,
     });
+    runtime.clipboard = clipboard;
 
     const builtActions = buildExplorerActions({
         adapter, cancelPaneSearchJob, clipboard, contextMenu, documentObject, fileOps, getSelected,
@@ -285,8 +289,22 @@ export function createFileExplorerController(options) {
         markSessionStateDirty: () => scheduleSessionPersist(runtime),
         openLocalPathLink: (payload) => runOpenLocalPathLink(runtime, adapter, payload, navigatePaneWithOutcome),
         refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane,
-        registerSessionStateProvider: () =>
-            state.hasHostSessionState ? registerExplorerWorkspaceStateProvider(context, runtime, adapter) : () => {},
+        registerSessionStateProvider: () => {
+            if (!state.hasHostSessionState) {
+                return () => {};
+            }
+            const handle = registerExplorerWindowStateProvider(state.windowShell, runtime, adapter);
+            stateProviderHandle = handle;
+            if (state.launchLocationApplied || state.sessionRestoreApplied) {
+                handle.markDirty();
+            }
+            return () => {
+                if (stateProviderHandle === handle) {
+                    stateProviderHandle = null;
+                }
+                handle();
+            };
+        },
         resetForVaultChange: (resetOptions = {}) =>
             applyResetForVaultChange(
                 state,
@@ -300,6 +318,9 @@ export function createFileExplorerController(options) {
                 resetOptions
             ),
         scheduleRefresh,
+        setOnConfigWritesSettled: (handler) => {
+            onConfigWritesSettled = typeof handler === "function" ? handler : null;
+        },
         syncAllViews, syncSelectionView, syncShellHeader,
         trimMemory: () => trimExplorerMemory(runtime, documentObject),
     };
@@ -325,7 +346,6 @@ function applyResetForVaultChange(
     bumpEntryMenuEpoch(state);
     state.sessionRestoreEpoch += 1;
     state.launchLocationApplied = false;
-    state.siblingWindowStates.clear();
     state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
     state.undoStack.length = 0;
     state.redoStack.length = 0;
@@ -381,12 +401,12 @@ async function captureInitialVaultIdentity(state, shell, lifecycleSignal) {
  * @param {{ launchParams?: Record<string, unknown> | null, restoredState?: unknown }} [initOptions] Launch or restore params.
  */
 async function initializeExplorer(runtime, context, adapter, loadConfigOptions, markInitialized, initOptions = {}) {
-    const { lifecycleSignal, linkState, loader, notifyStatus, pluginId, shell, state } = runtime;
+    const { lifecycleSignal, linkState, loader, notifyStatus, shell, state } = runtime;
     const rawLaunchParams = initOptions?.launchParams ?? null;
     recordPendingLaunchLinkEcho(linkState, rawLaunchParams);
-    state.hasHostSessionState = hasHostWorkspaceStateApi(context);
+    state.hasHostSessionState = hasWindowStateProvider(state.windowShell);
     state.isHostSessionStateEnabled = state.hasHostSessionState
-        ? () => Boolean(context.state?.isEnabled?.())
+        ? () => (typeof context.state?.isEnabled === "function" ? Boolean(context.state.isEnabled()) : true)
         : () => false;
     await captureInitialVaultIdentity(state, shell, lifecycleSignal);
     if (lifecycleSignal.aborted) {
@@ -396,6 +416,7 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
     if (lifecycleSignal.aborted) {
         return;
     }
+    runtime.clipboard?.syncFromHostCutState();
     await loadConfigOptions();
     if (lifecycleSignal.aborted) {
         return;
@@ -433,7 +454,6 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
     if (launchOutcome.applied) {
         state.launchLocationApplied = true;
         runtime.syncShellHeader();
-        broadcastWindowStateSnapshot(shell, pluginId, state);
         await loader.refreshAllPanes();
         emitLinkFeedback();
         return;
@@ -442,7 +462,7 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
 
     const restoredCloseState = initOptions?.restoredState ?? null;
     if (restoredCloseState && typeof restoredCloseState === "object") {
-        const appliedCloseState = await restoreExplorerWorkspaceState(runtime, adapter, {
+        const appliedCloseState = await restoreExplorerWindowState(runtime, adapter, {
             data: restoredCloseState,
             version: EXPLORER_WORKSPACE_STATE_VERSION,
         });
@@ -451,7 +471,6 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
         }
         if (appliedCloseState === true) {
             state.sessionRestoreApplied = true;
-            broadcastWindowStateSnapshot(shell, pluginId, state);
             return;
         }
     }
@@ -463,7 +482,6 @@ async function initializeExplorer(runtime, context, adapter, loadConfigOptions, 
         }
     }
     runtime.syncShellHeader();
-    broadcastWindowStateSnapshot(shell, pluginId, state);
     await loader.refreshAllPanes();
 }
 
@@ -511,6 +529,7 @@ function trimExplorerMemory(runtime, documentObject) {
  *   context: ShellPluginContext,
  *   contextMenu?: import("../views/file_browser_context_menu.js").ExplorerContextMenuController | null,
  *   documentObject: Document,
+ *   isTileHidden?: (() => boolean) | null,
  *   lifecycleSignal: AbortSignal,
  *   onResetTypeahead?: () => void,
  *   overlays: UiOverlayService,
@@ -527,6 +546,7 @@ function trimExplorerMemory(runtime, documentObject) {
 /**
  * @typedef {import("../ops/file_browser_session.js").SessionRuntime & {
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
+ *   clipboard: import("../ops/file_browser_clipboard.js").ExplorerClipboardController | null,
  *   committedPane: CommittedPaneTracker,
  *   isActiveOwner: () => boolean,
  *   linkState: import("../ops/file_browser_links.js").OpenLinkCoordinationState,
@@ -564,6 +584,7 @@ function trimExplorerMemory(runtime, documentObject) {
  *   registerSessionStateProvider: () => () => void,
  *   resetForVaultChange: (resetOptions?: { clearPlaces?: boolean, resetToRoot?: boolean }) => void,
  *   scheduleRefresh: () => void,
+ *   setOnConfigWritesSettled?: (handler: (() => void) | null) => void,
  *   syncAllViews: () => void,
  *   syncSelectionView: () => void,
  *   syncShellHeader: () => void,

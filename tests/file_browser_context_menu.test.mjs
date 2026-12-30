@@ -71,7 +71,7 @@ test("createContextMenuController renders safe DOM items, submenus, shortcuts, a
     const menuRoot = doc.body.querySelector('[data-sf-context-menu="true"]');
     assert.ok(menuRoot, "context menu root must mount inside document.body");
     assert.equal(controller.containsNode(menuRoot), true);
-    assert.equal(menuRoot.querySelector("img"), null, "item labels must never parse HTML");
+    assert.equal(menuRoot.querySelector("img") === null, true, "item labels must never parse HTML");
 
     const items = menuRoot.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"]');
     assert.equal(items.length, 4);

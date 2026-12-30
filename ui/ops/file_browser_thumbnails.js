@@ -2,20 +2,19 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Central Stratomicon thumbnail (`context.thumbnails`) and Tier B preview (`context.previews`)
- * coordinator for `stratomicon-files`.
+ * Central Stratomicon thumbnail (`context.thumbnails.createPool`) and Tier B preview
+ * (`context.previews`) coordinator for `stratomicon-files`.
  *
- * Enforces bounded concurrency (`plugin-bridge/1` safe), priority queuing (Inspector/Quick Preview
- * ahead of Grid/List), singleflight deduplication, epoch-guarded ref-counted LRU `blob:` URL
- * caching and revocation, strict ADR-0004 error propagation (zero `<canvas>` or raw-byte fallback),
- * and memory-trim restoration.
+ * Delegates bounded concurrency, priority scheduling, singleflight deduplication, ref-counted
+ * LRU `blob:` URL caching/revocation, and host `memory:trim` telemetry to Stratomicon `0.5.0`'s
+ * `context.thumbnails.createPool`, while enforcing plugin-side path/URL guards, operational
+ * error caching/deduplication, Tier B preview caching, and DOM view bindings.
  */
 
 import {
     buildTargetKey,
     buildThumbnailCacheKey,
     clampPositiveInteger,
-    createCachedReadyRecord,
     createThumbnailCodedError,
     createThumbnailWarningLogger,
     createUnsupportedThumbnailResult,
@@ -39,22 +38,25 @@ import { createPreviewCacheController } from "./file_browser_preview_cache.js";
 const DEFAULT_MAX_CACHE_ENTRIES = 96;
 const DEFAULT_MAX_CONCURRENT_REQUESTS = 4;
 const DEFAULT_MAX_PREVIEW_CACHE_ENTRIES = 64;
+const MAX_ERROR_CACHE_ENTRIES = 128;
 const MAX_LOGGED_ERROR_KEYS = 128;
 
 /**
- * Creates the per-window central thumbnail and Tier B file preview coordinator wrapping
- * Stratomicon's `context.thumbnails` and `context.previews` APIs.
+ * Creates the per-window central thumbnail and Tier B file preview coordinator backed by
+ * Stratomicon `0.5.0`'s `context.thumbnails.createPool` and `context.previews.inspect`.
  * @param {ExplorerThumbnailServiceOptions} options Service dependencies and bounds.
  * @returns {ExplorerThumbnailService}
  */
 export function createExplorerThumbnailService(options) {
     const context = options?.context ?? null;
     const thumbnailsApi =
-        typeof context?.thumbnails?.request === "function" ? context.thumbnails : null;
+        typeof context?.thumbnails?.createPool === "function" ? context.thumbnails : null;
     const previewsApi =
         typeof context?.previews?.inspect === "function" ? context.previews : null;
     const lifecycleSignal = options?.lifecycleSignal ?? null;
     const defaultGlobalObject = options?.globalObject ?? context?.globalObject ?? globalThis;
+    const maxCacheEntries = clampPositiveInteger(options?.maxCacheEntries, DEFAULT_MAX_CACHE_ENTRIES);
+    const maxConcurrent = clampPositiveInteger(options?.maxConcurrent, DEFAULT_MAX_CONCURRENT_REQUESTS);
     const bindingHelpers = Object.freeze({
         extractErrorCode,
         extractErrorMessage,
@@ -63,25 +65,27 @@ export function createExplorerThumbnailService(options) {
         normalizeSizeBucket,
     });
 
+    const createHostPool = () =>
+        thumbnailsApi && !Boolean(lifecycleSignal?.aborted)
+            ? thumbnailsApi.createPool({ maxConcurrent, maxEntries: maxCacheEntries })
+            : null;
+
     /** @type {ThumbnailServiceRuntime} */
     const runtime = {
-        activeCount: 0,
         activeInspectorBindings: new Set(),
         activePaneScopes: new Set(),
         cacheEpoch: 0,
+        createHostPool,
         disposed: Boolean(lifecycleSignal?.aborted),
-        highPriorityQueue: [],
-        inflightThumbnails: new Map(),
+        errorCache: new Map(),
         lifecycleSignal,
         logWarning: createThumbnailWarningLogger(context, options?.logWarning),
         loggedErrorKeys: new Set(),
-        maxCacheEntries: clampPositiveInteger(options?.maxCacheEntries, DEFAULT_MAX_CACHE_ENTRIES),
-        maxConcurrent: clampPositiveInteger(options?.maxConcurrent, DEFAULT_MAX_CONCURRENT_REQUESTS),
-        normalPriorityQueue: [],
-        orphanedThumbnails: new Set(),
+        maxCacheEntries,
+        pool: createHostPool(),
         previewCache: null,
-        thumbnailCache: new Map(),
         thumbnailsApi,
+        unsupportedCache: new Map(),
     };
 
     const isDead = () => isRuntimeDead(runtime);
@@ -99,7 +103,10 @@ export function createExplorerThumbnailService(options) {
     const requestThumbnail = (request) => requestThumbnailFromRuntime(runtime, request);
     const inspectEntryPreview = (entry, mode, inspectOptions = {}) =>
         previewCache.inspect(entry, mode, inspectOptions);
-    const clearErrorCache = () => clearRuntimeErrorCache(runtime);
+    const clearErrorCache = () => {
+        runtime.loggedErrorKeys.clear();
+        runtime.errorCache.clear();
+    };
     const clearCache = () => clearRuntimeCache(runtime);
 
     const trimMemory = () => {
@@ -112,6 +119,11 @@ export function createExplorerThumbnailService(options) {
         for (const binding of [...runtime.activeInspectorBindings]) {
             binding.trimMemory();
         }
+        try {
+            runtime.pool?.trimMemory?.();
+        } catch {
+            // Ignore host pool trim errors during memory pressure cleanup.
+        }
         if (typeof runtime.thumbnailsApi?.trimMemory === "function") {
             try {
                 runtime.thumbnailsApi.trimMemory();
@@ -119,7 +131,10 @@ export function createExplorerThumbnailService(options) {
                 // Ignore host trimMemory errors during memory pressure cleanup.
             }
         }
-        clearCache();
+        runtime.errorCache.clear();
+        runtime.unsupportedCache.clear();
+        runtime.loggedErrorKeys.clear();
+        runtime.previewCache?.clear();
     };
 
     const restoreTrimmed = (restoreOptions = {}) => {
@@ -175,155 +190,37 @@ export function createExplorerThumbnailService(options) {
     };
 }
 
-/** @param {ThumbnailSingleflightJob} job @param {string} message */
-function abortAndRejectJob(job, message) {
-    job.cancelled = true;
-    job.queued = false;
-    if (job.hostController !== null) {
-        try {
-            job.hostController.abort();
-        } catch {
-            // Ignore abort failures during shutdown.
-        }
-    }
-    for (const waiter of [...job.waiters]) {
-        waiter.cleanup();
-        waiter.reject(createThumbnailCodedError("aborted", message));
-    }
-    job.waiters.clear();
-}
-
-/**
- * Acquires a ref-counted handle for a cached ready thumbnail record, evicting excess unreferenced
- * cache entries immediately when `release()` drops `refCount` to `0` above `maxCacheEntries`.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {CachedReadyThumbnailRecord} record Cached ready record.
- * @returns {Extract<ThumbnailClientResult, { status: "ready" }>}
- */
-function acquireReadyResult(runtime, record) {
-    record.refCount += 1;
-    let released = false;
-    return Object.freeze({
-        animated: record.animated,
-        cacheHit: record.cacheHit,
-        contentType: record.contentType,
-        etag: record.etag,
-        height: record.height,
-        providerId: record.providerId,
-        release() {
-            if (released) {
-                return;
-            }
-            released = true;
-            record.refCount = Math.max(0, record.refCount - 1);
-            if (record.refCount !== 0) {
-                return;
-            }
-            if (record.pendingRelease) {
-                record.pendingRelease = false;
-                invokeReleaseSafe(record.rawRelease);
-            } else if (runtime.thumbnailCache.size > runtime.maxCacheEntries) {
-                evictCacheOverflow(runtime, null);
-            }
-        },
-        sourceHeight: record.sourceHeight,
-        sourceWidth: record.sourceWidth,
-        status: "ready",
-        url: record.url,
-        width: record.width,
-    });
-}
-
-/**
- * Cancels one singleflight waiter, aborting the underlying host call only when the last waiter leaves.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {ThumbnailSingleflightJob} job Active singleflight job.
- * @param {ThumbnailWaiter} waiter Waiter to cancel.
- */
-function cancelWaiter(runtime, job, waiter) {
-    if (!job.waiters.delete(waiter)) {
-        return;
-    }
-    waiter.cleanup();
-    waiter.reject(createThumbnailCodedError("aborted", "Thumbnail request was aborted."));
-    if (job.waiters.size > 0) {
-        return;
-    }
-    job.cancelled = true;
-    deleteInflightThumbnailJob(runtime, job);
-    if (job.queued) {
-        removeJobFromQueue(runtime.highPriorityQueue, job);
-        removeJobFromQueue(runtime.normalPriorityQueue, job);
-        job.queued = false;
-    }
-    if (job.hostController !== null) {
-        try {
-            job.hostController.abort();
-        } catch {
-            // Ignore host AbortController teardown errors.
-        }
-    }
-}
-
-/**
- * Clears all cached thumbnail and preview entries, advances `cacheEpoch`, detaches active inflight
- * jobs into `orphanedThumbnails` so post-clear requests cannot join them, and revokes unreferenced
- * `blob:` URLs immediately.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- */
 function clearRuntimeCache(runtime) {
     runtime.cacheEpoch += 1;
     runtime.loggedErrorKeys.clear();
+    runtime.errorCache.clear();
+    runtime.unsupportedCache.clear();
     runtime.previewCache?.clear();
-    for (const job of runtime.inflightThumbnails.values()) {
-        runtime.orphanedThumbnails.add(job);
-    }
-    runtime.inflightThumbnails.clear();
-    for (const [key, record] of runtime.thumbnailCache) {
-        runtime.thumbnailCache.delete(key);
-        releaseCachedRecord(record);
+    disposeHostPoolSafe(runtime);
+    if (!isRuntimeDead(runtime)) {
+        runtime.pool = runtime.createHostPool();
     }
 }
 
-/** @param {ThumbnailServiceRuntime} runtime */
-function clearRuntimeErrorCache(runtime) {
-    runtime.loggedErrorKeys.clear();
-    for (const [key, record] of runtime.thumbnailCache) {
-        if (record.kind === "error") {
-            runtime.thumbnailCache.delete(key);
-        }
+function disposeHostPoolSafe(runtime) {
+    if (runtime.pool === null) {
+        return;
+    }
+    const previousPool = runtime.pool;
+    runtime.pool = null;
+    try {
+        previousPool.dispose();
+    } catch {
+        // Ignore host pool disposal errors during reset or teardown.
     }
 }
 
-/** @param {ThumbnailServiceRuntime} runtime @param {ThumbnailSingleflightJob} job */
-function deleteInflightThumbnailJob(runtime, job) {
-    if (runtime.inflightThumbnails.get(job.cacheKey) === job) {
-        runtime.inflightThumbnails.delete(job.cacheKey);
-    }
-    runtime.orphanedThumbnails.delete(job);
-}
-
-/**
- * Disposes all in-flight and orphaned jobs, pane scopes, inspector bindings, and cached object URLs
- * idempotently.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- */
 function disposeThumbnailServiceRuntime(runtime) {
     if (runtime.disposed) {
         return;
     }
     runtime.disposed = true;
-    const activeJobs = new Set([
-        ...runtime.inflightThumbnails.values(),
-        ...runtime.orphanedThumbnails,
-    ]);
-    for (const job of activeJobs) {
-        abortAndRejectJob(job, "Thumbnail service disposed.");
-    }
-    runtime.inflightThumbnails.clear();
-    runtime.orphanedThumbnails.clear();
-    runtime.highPriorityQueue.length = 0;
-    runtime.normalPriorityQueue.length = 0;
+    runtime.cacheEpoch += 1;
     for (const scope of [...runtime.activePaneScopes]) {
         scope.dispose();
     }
@@ -332,80 +229,17 @@ function disposeThumbnailServiceRuntime(runtime) {
         binding.dispose();
     }
     runtime.activeInspectorBindings.clear();
-    clearRuntimeCache(runtime);
+    disposeHostPoolSafe(runtime);
+    runtime.loggedErrorKeys.clear();
+    runtime.errorCache.clear();
+    runtime.unsupportedCache.clear();
+    runtime.previewCache?.clear();
 }
 
-/**
- * Evicts unreferenced oldest entries when `runtime.thumbnailCache` exceeds `maxCacheEntries`,
- * preserving `protectedKey` so a freshly settled entry is never revoked before delivery.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {string | null} protectedKey Cache key just inserted, or `null` during release eviction.
- */
-function evictCacheOverflow(runtime, protectedKey) {
-    if (runtime.thumbnailCache.size <= runtime.maxCacheEntries) {
-        return;
-    }
-    for (const [key, record] of runtime.thumbnailCache) {
-        if (runtime.thumbnailCache.size <= runtime.maxCacheEntries) {
-            break;
-        }
-        if (key === protectedKey || (record.kind === "ready" && record.refCount > 0)) {
-            continue;
-        }
-        runtime.thumbnailCache.delete(key);
-        if (record.kind === "ready") {
-            invokeReleaseSafe(record.rawRelease);
-        }
-    }
-}
-
-/** @param {(() => void) | null | undefined} releaseCallback */
-function invokeReleaseSafe(releaseCallback) {
-    if (typeof releaseCallback !== "function") {
-        return;
-    }
-    try {
-        releaseCallback();
-    } catch {
-        // Ignore already-revoked object URL cleanup errors.
-    }
-}
-
-/** @param {ThumbnailServiceRuntime} runtime @returns {boolean} */
 function isRuntimeDead(runtime) {
     return runtime.disposed || Boolean(runtime.lifecycleSignal?.aborted);
 }
 
-/**
- * Drains queued high- and normal-priority thumbnail jobs up to `runtime.maxConcurrent`.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- */
-function pumpQueue(runtime) {
-    while (!isRuntimeDead(runtime) && runtime.activeCount < runtime.maxConcurrent) {
-        const nextJob =
-            runtime.highPriorityQueue.length > 0
-                ? runtime.highPriorityQueue.shift()
-                : runtime.normalPriorityQueue.length > 0
-                  ? runtime.normalPriorityQueue.shift()
-                  : null;
-        if (!nextJob) {
-            return;
-        }
-        if (nextJob.cancelled || nextJob.waiters.size === 0) {
-            deleteInflightThumbnailJob(runtime, nextJob);
-            continue;
-        }
-        nextJob.queued = false;
-        runSingleflightJob(runtime, nextJob);
-    }
-}
-
-/**
- * Emits a deduplicated structured warning log for an operational thumbnail error.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {string} targetKey Canonical target key.
- * @param {unknown} error Caught error.
- */
 function recordDiagnosticError(runtime, targetKey, error) {
     const code = extractErrorCode(error);
     if (isNonDiagnosticThumbnailError(code)) {
@@ -425,259 +259,175 @@ function recordDiagnosticError(runtime, targetKey, error) {
     runtime.logWarning("files.thumbnail_failed", error);
 }
 
-/** @param {CachedThumbnailRecord} record */
-function releaseCachedRecord(record) {
-    if (record.kind !== "ready") {
-        return;
-    }
-    if (record.refCount > 0) {
-        record.pendingRelease = true;
-    } else {
-        invokeReleaseSafe(record.rawRelease);
-    }
-}
-
-/** @param {Array<ThumbnailSingleflightJob>} queue @param {ThumbnailSingleflightJob} job */
-function removeJobFromQueue(queue, job) {
-    const index = queue.indexOf(job);
-    if (index >= 0) {
-        queue.splice(index, 1);
-    }
-}
-
-/**
- * Resolves a cached, deduplicated, or newly queued central thumbnail request.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {ThumbnailRequestParams} request Request parameters.
- * @returns {Promise<ThumbnailClientResult>}
- */
-function requestThumbnailFromRuntime(runtime, request) {
+async function requestThumbnailFromRuntime(runtime, request) {
     if (isRuntimeDead(runtime) || request?.signal?.aborted) {
-        return Promise.reject(createThumbnailCodedError("aborted", "Thumbnail request was aborted."));
+        throw createThumbnailCodedError("aborted", "Thumbnail request was aborted.");
     }
-    if (!runtime.thumbnailsApi) {
-        return Promise.reject(
-            createThumbnailCodedError(
-                "thumbnail_os_backend_unavailable",
-                "Central thumbnail service is unavailable."
-            )
+    const activePool = runtime.pool;
+    if (!runtime.thumbnailsApi || activePool === null) {
+        throw createThumbnailCodedError(
+            "thumbnail_os_backend_unavailable",
+            "Central thumbnail service is unavailable."
         );
     }
     const size = normalizeSizeBucket(request?.size);
     const preserveAnimation = Boolean(request?.preserveAnimation);
     const target = resolveValidatedTargetFromRequest(request);
     if (target === null) {
-        return Promise.resolve(createUnsupportedThumbnailResult());
+        return createUnsupportedThumbnailResult();
     }
     const cacheBustToken = normalizeCacheBustToken(request?.cacheBustToken);
     const targetKey = buildTargetKey(target);
-    const cacheKey = buildThumbnailCacheKey(
+    const policyCacheKey = buildThumbnailCacheKey(
         targetKey,
         request?.entry ?? null,
         size,
         preserveAnimation,
         cacheBustToken
     );
-    const cached = runtime.thumbnailCache.get(cacheKey);
-    if (cached) {
-        if (cached.kind === "error" && request?.bypassErrorCache) {
-            runtime.thumbnailCache.delete(cacheKey);
+
+    const cachedError = runtime.errorCache.get(policyCacheKey);
+    if (cachedError) {
+        if (request?.bypassErrorCache) {
+            runtime.errorCache.delete(policyCacheKey);
         } else {
-            runtime.thumbnailCache.delete(cacheKey);
-            runtime.thumbnailCache.set(cacheKey, cached);
-            if (cached.kind === "ready") {
-                return Promise.resolve(acquireReadyResult(runtime, cached));
-            }
-            if (cached.kind === "unsupported") {
-                return Promise.resolve(createUnsupportedThumbnailResult(cached.animated, cached.mimeType));
-            }
-            return Promise.reject(cached.error);
+            throw cachedError;
         }
     }
-
-    const priority = request?.priority === "high" ? "high" : "normal";
-    let job = runtime.inflightThumbnails.get(cacheKey);
-    if (job && job.cacheEpoch !== runtime.cacheEpoch) {
-        runtime.inflightThumbnails.delete(cacheKey);
-        runtime.orphanedThumbnails.add(job);
-        job = undefined;
-    }
-    if (!job) {
-        job = {
-            cacheBustToken,
-            cacheEpoch: runtime.cacheEpoch,
-            cacheKey,
-            cancelled: false,
-            hostController: null,
-            preserveAnimation,
-            priority,
-            queued: true,
-            size,
-            target,
-            targetKey,
-            waiters: new Set(),
-        };
-        runtime.inflightThumbnails.set(cacheKey, job);
-        if (priority === "high") {
-            runtime.highPriorityQueue.push(job);
-        } else {
-            runtime.normalPriorityQueue.push(job);
-        }
-    } else if (priority === "high" && job.queued && job.priority !== "high") {
-        job.priority = "high";
-        removeJobFromQueue(runtime.normalPriorityQueue, job);
-        runtime.highPriorityQueue.push(job);
+    const cachedUnsupported = runtime.unsupportedCache.get(policyCacheKey);
+    if (cachedUnsupported) {
+        return createUnsupportedThumbnailResult(cachedUnsupported.animated, cachedUnsupported.mimeType);
     }
 
-    return new Promise((resolve, reject) => {
-        const waiter = { cleanup() {}, reject, resolve };
-        const externalSignal = request?.signal ?? null;
-        if (externalSignal) {
-            const onAbort = () => cancelWaiter(runtime, job, waiter);
-            externalSignal.addEventListener("abort", onAbort, { once: true });
-            waiter.cleanup = () => externalSignal.removeEventListener("abort", onAbort);
-        }
-        job.waiters.add(waiter);
-        pumpQueue(runtime);
-    });
-}
-
-/**
- * Executes one singleflight thumbnail RPC against `runtime.thumbnailsApi`.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {ThumbnailSingleflightJob} job Singleflight job.
- */
-function runSingleflightJob(runtime, job) {
-    if (!runtime.thumbnailsApi || isRuntimeDead(runtime) || job.cancelled) {
-        settleJobError(runtime, job, createThumbnailCodedError("aborted", "Thumbnail request was aborted."));
-        return;
-    }
-    runtime.activeCount += 1;
-    const hostController = new AbortController();
-    job.hostController = hostController;
-    const thumbnailsApi = runtime.thumbnailsApi;
-    const requestOptions = {
-        preserveAnimation: job.preserveAnimation,
-        signal: hostController.signal,
-        size: job.size,
-        target: job.target,
-        ...(job.cacheBustToken !== null ? { cacheBustToken: job.cacheBustToken } : {}),
+    const requestEpoch = runtime.cacheEpoch;
+    const poolPriority = request?.priority === "high" ? "high" : "low";
+    const poolRequest = {
+        preserveAnimation,
+        size,
+        target,
+        ...(cacheBustToken !== null ? { cacheBustToken } : {}),
     };
-    void Promise.resolve()
-        .then(() => thumbnailsApi.request(requestOptions))
-        .then(
-            (result) => settleJobSuccess(runtime, job, result),
-            (error) => settleJobError(runtime, job, error)
-        )
-        .finally(() => {
-            runtime.activeCount = Math.max(0, runtime.activeCount - 1);
-            pumpQueue(runtime);
+
+    const composedSignal = createComposedSignal(runtime.lifecycleSignal, request?.signal ?? null);
+    try {
+        const handle = await activePool.acquire(poolRequest, {
+            priority: poolPriority,
+            signal: composedSignal.signal,
         });
-}
-
-/**
- * Rejects all waiters on `job` and caches non-abort operational errors for the active `cacheEpoch`.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {ThumbnailSingleflightJob} job Settling job.
- * @param {unknown} rawError Caught error.
- */
-function settleJobError(runtime, job, rawError) {
-    deleteInflightThumbnailJob(runtime, job);
-    const normalizedError = normalizeThumbnailError(rawError);
-    const code = extractErrorCode(normalizedError);
-    if (
-        !isRuntimeDead(runtime) &&
-        !job.cancelled &&
-        job.cacheEpoch === runtime.cacheEpoch &&
-        !isNonDiagnosticThumbnailError(code)
-    ) {
-        recordDiagnosticError(runtime, job.targetKey, normalizedError);
-        storeCacheRecord(runtime, job.cacheKey, { error: normalizedError, kind: "error" });
-    }
-    for (const waiter of [...job.waiters]) {
-        waiter.cleanup();
-        waiter.reject(normalizedError);
-    }
-    job.waiters.clear();
-}
-
-/**
- * Stores a validated thumbnail result in the ref-counted LRU cache when `job.cacheEpoch` still
- * matches `runtime.cacheEpoch`, and settles all waiters without leaking stale `blob:` URLs.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {ThumbnailSingleflightJob} job Settling job.
- * @param {ThumbnailClientResult | null | undefined} rawResult Host thumbnail response.
- */
-function settleJobSuccess(runtime, job, rawResult) {
-    deleteInflightThumbnailJob(runtime, job);
-    if (isRuntimeDead(runtime) || job.cancelled || job.waiters.size === 0) {
-        if (rawResult?.status === "ready") {
-            invokeReleaseSafe(rawResult.release);
+        if (isRuntimeDead(runtime) || request?.signal?.aborted || requestEpoch !== runtime.cacheEpoch) {
+            if (handle !== null) {
+                try {
+                    handle.release();
+                } catch {
+                    // Ignore release errors during abort or cache-epoch teardown.
+                }
+            }
+            throw createThumbnailCodedError("aborted", "Thumbnail request was aborted.");
         }
-        return;
-    }
-    const isCurrentEpoch = job.cacheEpoch === runtime.cacheEpoch;
-    if (!rawResult || rawResult.status === "unsupported") {
-        const unsupportedResult = rawResult && rawResult.status === "unsupported" ? rawResult : null;
-        const unsupported = createUnsupportedThumbnailResult(
-            unsupportedResult?.animated,
-            unsupportedResult?.mimeType
-        );
-        if (isCurrentEpoch) {
-            storeCacheRecord(runtime, job.cacheKey, {
-                animated: unsupported.animated,
-                kind: "unsupported",
-                mimeType: unsupported.mimeType,
-            });
+        if (handle === null) {
+            const unsupported = createUnsupportedThumbnailResult();
+            if (requestEpoch === runtime.cacheEpoch) {
+                storeBoundedMapEntry(
+                    runtime.unsupportedCache,
+                    policyCacheKey,
+                    { animated: unsupported.animated, mimeType: unsupported.mimeType },
+                    runtime.maxCacheEntries
+                );
+            }
+            return unsupported;
         }
-        for (const waiter of [...job.waiters]) {
-            waiter.cleanup();
-            waiter.resolve(unsupported);
-        }
-        job.waiters.clear();
-        return;
-    }
-    if (!isSafeThumbnailUrl(rawResult.url)) {
-        invokeReleaseSafe(rawResult.release);
-        settleJobError(
-            runtime,
-            job,
-            createThumbnailCodedError(
+        if (!isSafeThumbnailUrl(handle.url)) {
+            try {
+                handle.release();
+            } catch {
+                // Ignore release errors on rejected unsafe URLs.
+            }
+            try {
+                handle.result?.release?.();
+            } catch {
+                // Ignore underlying result revocation errors on rejected unsafe URLs.
+            }
+            throw createThumbnailCodedError(
                 "thumbnail_invalid_output",
                 "Thumbnail provider returned an unsafe or invalid image URL."
-            )
-        );
-        return;
-    }
-    const readyRecord = createCachedReadyRecord(rawResult, !isCurrentEpoch);
-    const waiterDeliveries = [...job.waiters].map((waiter) => ({
-        handle: acquireReadyResult(runtime, readyRecord),
-        waiter,
-    }));
-    job.waiters.clear();
-    if (isCurrentEpoch) {
-        storeCacheRecord(runtime, job.cacheKey, readyRecord);
-    }
-    for (const delivery of waiterDeliveries) {
-        delivery.waiter.cleanup();
-        delivery.waiter.resolve(delivery.handle);
+            );
+        }
+        return Object.freeze({
+            ...handle.result,
+            release: handle.release,
+            status: "ready",
+            url: handle.url,
+        });
+    } catch (rawError) {
+        const normalizedError = normalizeThumbnailError(rawError);
+        const code = extractErrorCode(normalizedError);
+        if (
+            !isRuntimeDead(runtime) &&
+            requestEpoch === runtime.cacheEpoch &&
+            !request?.signal?.aborted &&
+            !isNonDiagnosticThumbnailError(code)
+        ) {
+            recordDiagnosticError(runtime, targetKey, normalizedError);
+            storeBoundedMapEntry(
+                runtime.errorCache,
+                policyCacheKey,
+                normalizedError,
+                MAX_ERROR_CACHE_ENTRIES
+            );
+        }
+        throw normalizedError;
+    } finally {
+        composedSignal.cleanup();
     }
 }
 
 /**
- * Inserts `record` at the MRU tail of `runtime.thumbnailCache` and evicts unreferenced overflow.
- * @param {ThumbnailServiceRuntime} runtime Service runtime.
- * @param {string} cacheKey Target cache key.
- * @param {CachedThumbnailRecord} record Record to store.
+ * Composes `lifecycleSignal` and an optional caller `requestSignal` into one abort signal with
+ * deterministic listener teardown when `AbortSignal.any` is unavailable.
+ * @param {AbortSignal | null | undefined} lifecycleSignal Service lifecycle signal.
+ * @param {AbortSignal | null | undefined} requestSignal Optional caller request signal.
+ * @returns {{ cleanup: () => void, signal: AbortSignal | null }}
  */
-function storeCacheRecord(runtime, cacheKey, record) {
-    const existing = runtime.thumbnailCache.get(cacheKey);
-    if (existing) {
-        runtime.thumbnailCache.delete(cacheKey);
-        releaseCachedRecord(existing);
+function createComposedSignal(lifecycleSignal, requestSignal) {
+    if (!lifecycleSignal && !requestSignal) {
+        return { cleanup() {}, signal: null };
     }
-    runtime.thumbnailCache.set(cacheKey, record);
-    evictCacheOverflow(runtime, cacheKey);
+    if (!lifecycleSignal) {
+        return { cleanup() {}, signal: requestSignal ?? null };
+    }
+    if (!requestSignal || lifecycleSignal === requestSignal) {
+        return { cleanup() {}, signal: lifecycleSignal };
+    }
+    if (typeof AbortSignal.any === "function") {
+        return { cleanup() {}, signal: AbortSignal.any([lifecycleSignal, requestSignal]) };
+    }
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (lifecycleSignal.aborted || requestSignal.aborted) {
+        controller.abort();
+        return { cleanup() {}, signal: controller.signal };
+    }
+    lifecycleSignal.addEventListener("abort", onAbort, { once: true });
+    requestSignal.addEventListener("abort", onAbort, { once: true });
+    return {
+        cleanup() {
+            lifecycleSignal.removeEventListener("abort", onAbort);
+            requestSignal.removeEventListener("abort", onAbort);
+        },
+        signal: controller.signal,
+    };
+}
+
+function storeBoundedMapEntry(map, key, value, maxSize) {
+    if (map.has(key)) {
+        map.delete(key);
+    } else if (map.size >= maxSize) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey !== undefined) {
+            map.delete(oldestKey);
+        }
+    }
+    map.set(key, value);
 }
 
 /** @typedef {import("../adapters/fs_adapter.js").ExplorerEntry} ExplorerEntry */
@@ -686,60 +436,24 @@ function storeCacheRecord(runtime, cacheKey, record) {
 /** @typedef {import("../views/file_browser_thumbnail_bindings.js").InspectorThumbnailBinding} InspectorThumbnailBinding */
 /** @typedef {import("../views/file_browser_thumbnail_bindings.js").PaneThumbnailScope} PaneThumbnailScope */
 /** @typedef {import("../views/file_browser_thumbnail_bindings.js").PaneThumbnailSlotSpec} PaneThumbnailSlotSpec */
-/** @typedef {import("../domain/file_browser_thumbnail_policy.js").CachedReadyThumbnailRecord} CachedReadyThumbnailRecord */
 /** @typedef {import("../domain/file_browser_thumbnail_policy.js").ThumbnailRequestParams} ThumbnailRequestParams */
 
 /**
- * @typedef {CachedReadyThumbnailRecord
- *   | { animated: boolean, kind: "unsupported", mimeType: string }
- *   | { error: Error & { code: string }, kind: "error" }
- * } CachedThumbnailRecord
- */
-
-/**
  * @typedef {{
- *   cleanup: () => void,
- *   reject: (reason?: unknown) => void,
- *   resolve: (value: ThumbnailClientResult) => void,
- * }} ThumbnailWaiter
- */
-
-/**
- * @typedef {{
- *   cacheBustToken: string | number | null,
- *   cacheEpoch: number,
- *   cacheKey: string,
- *   cancelled: boolean,
- *   hostController: AbortController | null,
- *   preserveAnimation: boolean,
- *   priority: "high" | "normal",
- *   queued: boolean,
- *   size: ThumbnailSizeBucket,
- *   target: ThumbnailTarget,
- *   targetKey: string,
- *   waiters: Set<ThumbnailWaiter>,
- * }} ThumbnailSingleflightJob
- */
-
-/**
- * @typedef {{
- *   activeCount: number,
  *   activeInspectorBindings: Set<InspectorThumbnailBinding>,
  *   activePaneScopes: Set<PaneThumbnailScope>,
  *   cacheEpoch: number,
+ *   createHostPool: () => Readonly<PluginThumbnailPool> | null,
  *   disposed: boolean,
- *   highPriorityQueue: Array<ThumbnailSingleflightJob>,
- *   inflightThumbnails: Map<string, ThumbnailSingleflightJob>,
+ *   errorCache: Map<string, Error & { code: string }>,
  *   lifecycleSignal: AbortSignal | null,
  *   logWarning: (eventName: string, error: unknown) => void,
  *   loggedErrorKeys: Set<string>,
  *   maxCacheEntries: number,
- *   maxConcurrent: number,
- *   normalPriorityQueue: Array<ThumbnailSingleflightJob>,
- *   orphanedThumbnails: Set<ThumbnailSingleflightJob>,
+ *   pool: Readonly<PluginThumbnailPool> | null,
  *   previewCache: PreviewCacheController | null,
- *   thumbnailCache: Map<string, CachedThumbnailRecord>,
  *   thumbnailsApi: Readonly<PluginThumbnailsApi> | null,
+ *   unsupportedCache: Map<string, { animated: boolean, mimeType: string }>,
  * }} ThumbnailServiceRuntime
  */
 

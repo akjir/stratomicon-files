@@ -6,8 +6,6 @@
  * trigger capture, dismissal, and local in-iframe fallback routing for `stratomicon-files`.
  */
 
-import { budgetContextMenuItems } from "../domain/file_browser_menu_policy.js";
-
 const FALLBACK_OPEN_CONTEXT_MENU_ERROR_CODES = Object.freeze(
     new Set(["transport_unavailable", "unknown_method"])
 );
@@ -132,16 +130,10 @@ export function showContextMenuItems(options) {
         }
         if (contextMenu && typeof contextMenu.show === "function") {
             contextMenu.show({ clientX, clientY }, items);
-            return;
         }
-        shell?.showContextMenu?.(clientX, clientY, items);
     };
     if (typeof shell?.openContextMenu === "function") {
         contextMenu?.close?.();
-        const budgetedItems = budgetContextMenuItems(items);
-        if (budgetedItems.length === 0) {
-            return;
-        }
         const clearTrackedHostMenu = () => {
             if (state && (requestEpoch === null || state.entryMenuEpoch === requestEpoch)) {
                 OPEN_HOST_MENU_STATES.delete(state);
@@ -151,14 +143,16 @@ export function showContextMenuItems(options) {
             if (state) {
                 OPEN_HOST_MENU_STATES.add(state);
             }
-            const result = shell.openContextMenu({
-                clientX,
-                clientY,
-                context,
-                includeGlobal: false,
-                items: budgetedItems,
-                trigger,
-            });
+            const result = /** @type {unknown} */ (
+                shell.openContextMenu({
+                    clientX,
+                    clientY,
+                    context,
+                    includeGlobal: false,
+                    items,
+                    trigger,
+                })
+            );
             if (result && typeof (/** @type {Promise<unknown>} */ (result)).then === "function") {
                 void Promise.resolve(result).catch((error) => {
                     clearTrackedHostMenu();
