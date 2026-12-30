@@ -1,0 +1,10 @@
+# Enforce LF line endings across all platforms (P-LANG-RULES, .nomp SHA-256 parity).
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.nomp binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.jks binary
+*.keystore binary

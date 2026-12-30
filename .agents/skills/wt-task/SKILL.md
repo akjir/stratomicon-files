@@ -13,7 +13,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 - Never apply commit-time architectural minor version bumps (`0.X.0` -> `0.(X+1).0`) inside `/wt-task` unless the user explicitly instructs a target version jump; version bumps happen strictly when landing into `main` via `/wt-merge` (or `/commit`). Keep `rulesets/config.nom` independent schema version (`0.1.0`) untouched unless the schema changes (`AGENTS.md` Sec 1).
 - **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, `WT: MERGE: RUN: <Title>` while `/wt-merge` runs, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
 - **Script-driven verification and token discipline:** Never decide verification scope by LLM guesswork or run redundant overlapping ad-hoc checks. Always delegate scope calculation to `scripts/verify.sh --changed --since main` (backed by `scripts/impact-scope.py`: static JS ES-module reverse-import graph, manifest/ruleset/packaging fan-out, and script/doc rules) with default quiet failure-only output (`--verbose` only when debugging raw passing traces). Orient via `docs/codebase-map.md` and `grep -n`, range-read large files (`StartLine`/`EndLine`), and batch independent read, search, and edit tool calls in parallel.
-- Run verification and test commands inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds`.
+- Run verification and test commands inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds` (`P-ANTI-HANG`).
 
 ## 1. Sync Conversation Title, Create Branch and Worktree (from Clean `main` HEAD)
 - **Conversation title (always first, before any guard or worktree creation):** Immediately run `scripts/wt.sh title active --fallback "<concise task title>"` (adding `--slug <slug>` when invoked as `continue <slug> ...`). This ensures the conversation title shows `WT: <Title>` on every `/wt-task` start regardless of whether a worktree is created yet, and resets `WT: MERGE: <Title>` back to `WT: <Title>` on `continue`.
@@ -47,7 +47,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 Invest deliberate rigor here rather than rushing through a single superficial check. Operate strictly on `git -C "<worktree>" diff main...HEAD` (three-dot merge-base syntax; inspect touched hunks and only the minimum surrounding lines needed to verify invariants, never re-reading whole unchanged files).
 
 1. **Pass 5a (Automated Diff Pre-Scan + Adversarial Security Lens):**
-   - Run the zero-token mechanical pre-scanner first:
+   - Run the zero-token mechanical pre-scanner first (use `python -B` on Windows hosts where `python3` hits the `WindowsApps` stub):
      ```bash
      cd "<worktree>" && timeout 60 python3 -B scripts/check-rules.py --audit-diff main...HEAD
      ```

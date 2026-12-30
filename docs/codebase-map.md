@@ -24,7 +24,7 @@ Quick-orientation index for documentation, runtime package files, domain-organiz
 
 ## 3. Explorer Modules (`ui/`)
 
-Shared UI kit modules (`components.js`, `dom_helpers.js`, `theme_helpers.js`, `selection_engine.js`, `pointer_drag.js`, `overlay_service.js`, `shortcut_manager.js`, `stratomicon-ui.css`) live in Stratomicon (`stratomicon/frontend/stratomicon-ui/`) and are injected via frozen 7-namespace `context.ui` (`STRAT-UIKIT 0.1.0-draft`).
+Shared UI kit modules (`components.js`, `dom_helpers.js`, `theme_helpers.js`, `selection_engine.js`, `pointer_drag.js`, `overlay_service.js`, `shortcut_manager.js`, `stratomicon-ui.css`) live in Stratomicon (`stratomicon/frontend/stratomicon-ui/`) and are injected via frozen 7-namespace `context.ui` (`STRAT-UIKIT`).
 
 ### Root Entrypoint & Styles (`ui/`)
 

@@ -16,6 +16,7 @@ Run on any project spec (`docs/specs/*.md`, `docs/architecture.md`, design propo
    Later iterations MUST NOT question, reopen, or reverse any `LOCKED` entry.
 5. **Circuit Breaker (`ERR_OSCILLATION_DETECTED`):** Abort immediately at any `iteration >= 2` if a `LOCKED` decision is modified/reopened, a prior defect reappears, or `defect_count >= previous_defect_count`.
 6. **Open Boundaries (`AGENTS.md` Sec 5):** Never silently freeze open areas without explicit user confirmation.
+7. **Version Mirrors:** Do not manually bump `plugin.nom` or spec version mirrors during `/verify-spec`; commit-time minor version bumps happen strictly during `/commit` or `/wt-merge` via `scripts/bump-versions.py`.
 
 ## 2. Pre-Loop Alignment & Pillars
 1. **Inspect:** Range-read target (`read_file`) to establish scope, status, and baselines (`docs/architecture.md`, sibling `docs/specs/*.md`, `AGENTS.md`, and upstream Stratomicon plugin/UI contracts when referenced).
