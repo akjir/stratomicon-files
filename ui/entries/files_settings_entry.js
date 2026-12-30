@@ -8,7 +8,6 @@
  */
 
 import {
-    PLUGIN_ID,
     requireStratomiconUi,
     SETTINGS_SECTION_ID,
 } from "../domain/file_browser_constants.js";
@@ -22,7 +21,6 @@ import { mountStandaloneSettingsSurface } from "../shell/file_browser_settings_s
 export async function activate(context) {
     const ui = requireStratomiconUi(context?.ui);
     const shell = context.shell;
-    const pluginId = typeof context.plugin?.id === "string" ? context.plugin.id : PLUGIN_ID;
     const scope = ui.dom.createDisposableScope(context.signal ?? null);
     /** @type {Set<() => void>} */
     const activeCleanups = new Set();
@@ -49,7 +47,7 @@ export async function activate(context) {
                         if (!scope.isAlive()) {
                             return () => {};
                         }
-                        const rawCleanup = mountStandaloneSettingsSurface(container, context, ui, pluginId);
+                        const rawCleanup = mountStandaloneSettingsSurface(container, context, ui);
                         let cleaned = false;
                         const cleanup = () => {
                             if (cleaned) {

@@ -5,7 +5,7 @@
  * Minimal Mock DOM and ShellPluginContext harness for `stratomicon-files` Node tests.
  * Mirrors Stratomicon's 3-Region Tile App Shell (`STRAT-PLUGIN 0.5.0`), per-window
  * `windowShell.registerStateProvider`, manifest-driven `shell.mountWindowSlot`, host-routed
- * commands/actions, `config.watch`, host-tracked clipboard cut state, `thumbnails.createPool`,
+ * commands/actions, `settings.watch`, host-tracked clipboard cut state, `thumbnails.createPool`,
  * isolated external sandbox async RPCs, and optional desktop System-FS host capability API.
  */
 
@@ -1070,7 +1070,8 @@ export function createMockPluginContext(options = {}) {
     const savedRawTextFiles = [];
     const copiedClipboard = [];
     const spawnedWindows = [];
-    const configStore = new Map(Object.entries(options.initialConfig ?? {}));
+    const configStore = new Map(Object.entries(options.initialSettings ?? options.initialConfig ?? {}));
+    const settingsWriteLog = [];
     const vaultContents = new Map(Object.entries(options.fileContents ?? {}));
 
     let modalOpen = Boolean(options.modalOpen);
@@ -1140,10 +1141,10 @@ export function createMockPluginContext(options = {}) {
         permissions: [
             "clipboard:read",
             "clipboard:write",
-            "config:read",
-            "config:write",
             "file:read",
             "file:write",
+            "settings:read",
+            "settings:write",
             "system_fs:read",
             "system_fs:write",
             "system_fs:trash",
@@ -2869,24 +2870,29 @@ export function createMockPluginContext(options = {}) {
         };
     }
 
-    const configWatchEntries = new Set();
-    const isMatchingPluginConfigEnvelope = (envelope) => {
+    const settingsWatchEntries = new Set();
+    const isMatchingPluginSettingsEnvelope = (envelope) => {
         if (!envelope || typeof envelope !== "object") {
             return true;
+        }
+        const scopeObj = envelope.event?.scope ?? envelope.scope ?? null;
+        if (scopeObj && typeof scopeObj === "object") {
+            if (scopeObj.kind === "global") {
+                return false;
+            }
+            if (scopeObj.kind === "plugin" && typeof scopeObj.name === "string") {
+                return scopeObj.name === pluginDescriptor.id;
+            }
         }
         const scopeName =
             typeof envelope.scope === "string"
                 ? envelope.scope
-                : typeof envelope.event?.scope === "string"
-                  ? envelope.event.scope
-                  : typeof envelope.event?.scope?.name === "string"
-                    ? envelope.event.scope.name
-                    : typeof envelope.pluginId === "string"
-                      ? envelope.pluginId
-                      : null;
-        return scopeName === null || scopeName === pluginDescriptor.id || scopeName.startsWith(`${pluginDescriptor.id}::`);
+                : typeof envelope.pluginId === "string"
+                  ? envelope.pluginId
+                  : null;
+        return scopeName === null || scopeName === pluginDescriptor.id;
     };
-    const scheduleConfigWatcherFetch = (entry, reason = "config_changed") => {
+    const scheduleSettingsWatcherFetch = (entry, reason = "settings_changed", bucket = null, keys = []) => {
         if (entry.disposed || entry.scheduled) {
             return;
         }
@@ -2898,7 +2904,7 @@ export function createMockPluginContext(options = {}) {
             }
             const fetchGen = ++entry.generation;
             const epochBefore = currentVaultEpoch;
-            void Promise.resolve(config.get({ kind: "plugin", name: pluginDescriptor.id }))
+            void Promise.resolve(settings.getAll({ view: entry.view }))
                 .then((fetched) => {
                     if (entry.disposed || fetchGen !== entry.generation || currentVaultEpoch !== epochBefore) {
                         return;
@@ -2911,70 +2917,161 @@ export function createMockPluginContext(options = {}) {
                         entry.callback(
                             snapshot,
                             Object.freeze({
-                                keys: Object.freeze([]),
+                                bucket,
+                                keys: Object.freeze([...keys]),
                                 reason,
                                 scope: Object.freeze({ kind: "plugin", name: pluginDescriptor.id }),
                                 vaultEpoch: currentVaultEpoch,
                             })
                         );
                     } catch {
-                        // Isolate individual config watcher failures.
+                        // Isolate individual settings watcher failures.
                     }
                 })
                 .catch(() => {});
         });
     };
-    const notifyConfigWatchers = (reason = "config_changed") => {
-        for (const entry of [...configWatchEntries]) {
-            scheduleConfigWatcherFetch(entry, reason);
-        }
-    };
 
-    const config = {
-        async get(_scope, key = null) {
-            if (key === null) {
-                return Object.fromEntries(configStore.entries());
+    const settings = {
+        async get(key = null) {
+            if (typeof key === "string" && key.trim().length > 0) {
+                return configStore.has(key) ? configStore.get(key) : undefined;
             }
-            return configStore.has(key) ? configStore.get(key) : null;
+            return Object.fromEntries(configStore.entries());
         },
-        async removeOption(key) {
+        async getAll() {
+            return Object.fromEntries(configStore.entries());
+        },
+        async remove(key, writeOptions = null) {
+            const bucket = writeOptions?.bucket ?? "device";
+            settingsWriteLog.push({ bucket, key, op: "remove", value: null });
             configStore.delete(key);
-            emitEvent("core:config:changed", { pluginId: pluginDescriptor.id, scope: pluginDescriptor.id });
-            return Object.fromEntries(configStore.entries());
+            emitEvent("core:settings:changed", {
+                event: {
+                    bucket,
+                    keys: [key],
+                    scope: { kind: "plugin", name: pluginDescriptor.id },
+                    type: "settings_changed",
+                },
+            });
+            const entries = Object.fromEntries(configStore.entries());
+            return {
+                bucket,
+                bucketEntries: entries,
+                effectiveEntries: entries,
+                scope: { kind: "plugin", name: pluginDescriptor.id },
+            };
         },
-        async setOption(key, value) {
+        async set(key, value, writeOptions = null) {
+            const bucket = writeOptions?.bucket ?? "device";
+            settingsWriteLog.push({ bucket, key, op: "set", value });
             configStore.set(key, value);
-            emitEvent("core:config:changed", { pluginId: pluginDescriptor.id, scope: pluginDescriptor.id });
-            return Object.fromEntries(configStore.entries());
+            emitEvent("core:settings:changed", {
+                event: {
+                    bucket,
+                    keys: [key],
+                    scope: { kind: "plugin", name: pluginDescriptor.id },
+                    type: "settings_changed",
+                },
+            });
+            const entries = Object.fromEntries(configStore.entries());
+            return {
+                bucket,
+                bucketEntries: entries,
+                effectiveEntries: entries,
+                scope: { kind: "plugin", name: pluginDescriptor.id },
+            };
         },
-        ...(options.disableConfigWatch
+        async setBatch(entriesInput, writeOptions = null) {
+            const bucket = writeOptions?.bucket ?? "device";
+            const changedKeys = [];
+            const list = Array.isArray(entriesInput)
+                ? entriesInput
+                : Object.entries(entriesInput ?? {}).map(([key, value]) => ({
+                      key,
+                      remove: value === null,
+                      value,
+                  }));
+            for (const item of list) {
+                if (!item || typeof item.key !== "string") {
+                    continue;
+                }
+                changedKeys.push(item.key);
+                if (item.remove || item.value === null) {
+                    settingsWriteLog.push({ bucket, key: item.key, op: "remove", value: null });
+                    configStore.delete(item.key);
+                } else {
+                    settingsWriteLog.push({ bucket, key: item.key, op: "set", value: item.value });
+                    configStore.set(item.key, item.value);
+                }
+            }
+            emitEvent("core:settings:changed", {
+                event: {
+                    bucket,
+                    keys: changedKeys,
+                    scope: { kind: "plugin", name: pluginDescriptor.id },
+                    type: "settings_changed",
+                },
+            });
+            const entries = Object.fromEntries(configStore.entries());
+            return {
+                bucket,
+                bucketEntries: entries,
+                effectiveEntries: entries,
+                scope: { kind: "plugin", name: pluginDescriptor.id },
+            };
+        },
+        ...(options.disableSettingsWatch || options.disableConfigWatch
             ? {}
             : {
-                  watch(sectionOrCallback, maybeCallback) {
-                      const callback =
-                          typeof sectionOrCallback === "function" ? sectionOrCallback : maybeCallback;
+                  watch(callback, watchOptions = null) {
                       if (typeof callback !== "function") {
                           return () => {};
                       }
+                      const filterBucket =
+                          typeof watchOptions?.bucket === "string" ? watchOptions.bucket : null;
+                      const readView =
+                          typeof watchOptions?.view === "string"
+                              ? watchOptions.view
+                              : (filterBucket ?? "effective");
                       const entry = {
                           callback,
                           disposed: false,
+                          filterBucket,
                           generation: 0,
                           scheduled: false,
+                          view: readView,
                       };
-                      configWatchEntries.add(entry);
-                      const unsubConfig = shell.on("core:config:changed", (envelope) => {
-                          if (isMatchingPluginConfigEnvelope(envelope)) {
-                              scheduleConfigWatcherFetch(entry, "config_changed");
+                      settingsWatchEntries.add(entry);
+                      const unsubSettings = shell.on("core:settings:changed", (envelope) => {
+                          if (isMatchingPluginSettingsEnvelope(envelope)) {
+                              const ev = envelope?.event ?? envelope ?? {};
+                              const evBucket = typeof ev.bucket === "string" ? ev.bucket : null;
+                              if (
+                                  entry.filterBucket !== null &&
+                                  evBucket !== null &&
+                                  evBucket !== entry.filterBucket
+                              ) {
+                                  return;
+                              }
+                              scheduleSettingsWatcherFetch(
+                                  entry,
+                                  "settings_changed",
+                                  evBucket,
+                                  Array.isArray(ev.keys) ? ev.keys : []
+                              );
                           }
                       });
                       const unsubResync = shell.on("core:resync", () => {
-                          scheduleConfigWatcherFetch(entry, "resync");
+                          scheduleSettingsWatcherFetch(entry, "resync", null, []);
                       });
+                      if (watchOptions?.immediate === true) {
+                          scheduleSettingsWatcherFetch(entry, "immediate", null, []);
+                      }
                       return () => {
                           entry.disposed = true;
-                          configWatchEntries.delete(entry);
-                          unsubConfig();
+                          settingsWatchEntries.delete(entry);
+                          unsubSettings();
                           unsubResync();
                       };
                   },
@@ -3030,12 +3127,12 @@ export function createMockPluginContext(options = {}) {
     }
 
     const contextObject = {
-        config,
         documentObject,
         files: filesApi,
         globalObject: mockGlobalObject,
         log,
         plugin: pluginDescriptor,
+        settings,
         shell,
         transport,
         ui: "ui" in options ? options.ui : STRATOMICON_UI,
@@ -3141,6 +3238,7 @@ export function createMockPluginContext(options = {}) {
         configStore,
         consumeHostClipboardCut,
         context: contextObject,
+        settingsWriteLog,
         copiedClipboard,
         copiedFolders,
         copiedVaultFiles,

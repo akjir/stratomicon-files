@@ -125,9 +125,6 @@ test("real Stratomicon Tile Shell createShellHost runs multi-window stratomicon-
             testContext: t,
         });
         const baseTransport = createSkeletonTransport({
-            async getConfigSection() {
-                return {};
-            },
             async listFolders() {
                 return [...sharedVaultFolders];
             },
@@ -481,9 +478,6 @@ test("real Stratomicon Tile Shell verifies Settings iframe auto-height, Settings
         testContext: t,
     });
     const baseTransport = createSkeletonTransport({
-        async getConfigSection() {
-            return {};
-        },
         async listFolders() {
             return [];
         },
@@ -892,9 +886,6 @@ test("real Stratomicon createShellHost + IframeSandbox (plugin-bridge/1) bridges
     };
 
     const baseTransport = createSkeletonTransport({
-        async getConfigSection() {
-            return {};
-        },
         async listFolders() {
             return ["archive", "docs"];
         },
@@ -1208,9 +1199,6 @@ test("real Stratomicon Tile Shell IframeSandbox delivers plugin-bridge/1 central
     const thumbnailRpcCalls = [];
     const previewRpcCalls = [];
     const baseTransport = createSkeletonTransport({
-        async getConfigSection() {
-            return {};
-        },
         async listFolders() {
             return ["assets"];
         },
@@ -1225,10 +1213,10 @@ test("real Stratomicon Tile Shell IframeSandbox delivers plugin-bridge/1 central
                     origin: "external",
                     packageSha256: "test-sha-files-thumbs",
                     permissions: [
-                        "config:read",
-                        "config:write",
                         "file:read",
                         "file:write",
+                        "settings:read",
+                        "settings:write",
                         "system_fs:read",
                         "system_fs:write",
                         "system_fs:trash",
@@ -1452,9 +1440,6 @@ test("real Stratomicon Tile Shell createShellHost routes shell.openExternalLink(
     ];
     const sharedVaultFolders = ["docs", "notes"];
     const baseTransport = createSkeletonTransport({
-        async getConfigSection() {
-            return {};
-        },
         async listFolders() {
             return [...sharedVaultFolders];
         },
@@ -1651,7 +1636,6 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
         "system_fs:write",
     ]);
 
-    let contextMenuMode = "classic";
     let appDocsShell = null;
     const launchedApps = [];
     const fortyApps = Array.from({ length: 40 }, (_, idx) => ({
@@ -1684,12 +1668,6 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
     });
 
     const baseTransport = createSkeletonTransport({
-        async getConfigSection(scope) {
-            if (scope?.kind === "module" && scope?.name === "app") {
-                return { context_menu_mode: contextMenuMode };
-            }
-            return {};
-        },
         async getVaultSnapshot() {
             return {
                 documents: [],
@@ -1715,7 +1693,7 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
                     id: "app-docs",
                     name: "Docs",
                     origin: "core",
-                    permissions: ["config:read", "file:read", "file:write"],
+                    permissions: ["file:read", "file:write", "settings:read"],
                     required: true,
                     riskLevel: "low",
                     status: "active",
@@ -1973,7 +1951,6 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
     assert.deepEqual(launchedApps[0], { appId: "app-15.desktop", filePath: `${vaultRoot}/outside.txt` });
 
     // 2. Radial default mode: unmodified right-click opens host radial pie; Shift+Right-Click falls back to classic.
-    contextMenuMode = "radial_default";
     const modeSelect = documentObject.getElementById("settings-context-menu-mode-select");
     assert.ok(modeSelect !== null);
     modeSelect.value = "radial_default";
@@ -2023,7 +2000,6 @@ test("real Stratomicon Tile Shell verifies STRAT-PLUGIN-023 host openContextMenu
                 ?.some((entry) => entry.id === `${PLUGIN_ID}:open-in-files`),
         80
     );
-    contextMenuMode = "classic";
     modeSelect.value = "classic";
     modeSelect.dispatchEvent({ type: "change" });
     await settleSandboxMessages(5);
@@ -2152,9 +2128,6 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
     });
 
     const baseTransport = createSkeletonTransport({
-        async getConfigSection() {
-            return {};
-        },
         async getVaultSnapshot() {
             return {
                 documents: [],
@@ -2177,7 +2150,7 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
                     id: "app-docs",
                     name: "Docs",
                     origin: "core",
-                    permissions: ["config:read", "file:read", "file:write"],
+                    permissions: ["file:read", "file:write", "settings:read"],
                     required: true,
                     riskLevel: "low",
                     status: "active",
@@ -2470,7 +2443,7 @@ test("real Stratomicon Tile Shell enforces external systemFs activation/focus gu
     sandbox.dispose();
 });
 
-test("official Stratomicon Plugin Dev SDK createPluginTestHost boots stratomicon-files per-slot entries, host-routed commands, and config.watch", async (t) => {
+test("official Stratomicon Plugin Dev SDK createPluginTestHost boots stratomicon-files per-slot entries, host-routed commands, and settings.watch", async (t) => {
     const sdkHost = await loadStratomiconPluginTestHost();
     if (!sdkHost?.createPluginTestHost) {
         t.skip("Official Stratomicon Plugin Dev SDK test host is not present.");
@@ -2540,14 +2513,21 @@ test("official Stratomicon Plugin Dev SDK createPluginTestHost boots stratomicon
         "win2 must navigate back to Vault root"
     );
 
-    // 3. Open isolated Settings slot (`ui/entries/files_settings_entry.js`), toggle show_hidden,
-    // and verify watchVault / config.watch + observeTileVisibility across real plugin-bridge/1.
+    // 3. Open isolated Settings slot (`ui/entries/files_settings_entry.js`), seed a conflicting
+    // vault_shared value (simulating a synced vault), toggle show_hidden, and verify device-bucket
+    // settings.watch + observeTileVisibility are never shadowed by vault_shared across plugin-bridge/1.
+    host.setPluginSettings("show_hidden", false, { bucket: "vault_shared" });
     const settings = await host.openSettings();
     assert.equal(settings.frame.initPayload.entryPath, "ui/entries/files_settings_entry.js");
     await sdkHost.waitForSandboxCondition(
         () => settings.frame.frameDocument.querySelector(".sf-settings-heading")?.textContent === "Files options",
         3000,
         "Settings iframe must render Files options card"
+    );
+    assert.equal(
+        settings.frame.frameDocument.querySelector('[data-settings-scope-badge="device"]')?.textContent,
+        "This device",
+        "Settings iframe must display the This device scope badge"
     );
     win1.container.dispatchEvent({ detail: { hidden: true, visible: false }, type: "stratomicon:tile-visibility" });
     await host.settle();
@@ -2557,7 +2537,12 @@ test("official Stratomicon Plugin Dev SDK createPluginTestHost boots stratomicon
     await sdkHost.waitForSandboxCondition(
         () => win2.frame.frameDocument.querySelector('[data-sf-entry-path=".hidden.md"]') !== null,
         3000,
-        "visible win2 must reveal .hidden.md via config.watch after Settings iframe toggle"
+        "visible win2 must reveal .hidden.md via settings.watch after Settings iframe toggle"
+    );
+    assert.equal(
+        host.getPluginSettings({ bucket: "device" }).show_hidden,
+        true,
+        "Settings iframe toggle must persist show_hidden in the device bucket"
     );
     assert.equal(
         win1.frame.frameDocument.querySelector('[data-sf-entry-path=".hidden.md"]') === null,

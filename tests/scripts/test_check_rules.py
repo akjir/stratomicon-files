@@ -391,13 +391,16 @@ class CheckRulesCssAndRemovedHostTokensTests(unittest.TestCase):
 
             bad_js = ui_dir / "bad.js"
             bad_js.write_text(
-                'export function bad(el, cfg) {\n'
+                'export function bad(el, cfg, context) {\n'
                 '    const a = el.getAttribute("data-density");\n'
                 '    const b = el.dataset.density;\n'
                 '    const c = cfg.uiDensity ?? cfg.ui_density;\n'
                 '    el.className = "skit-card-compact field-stack-compact btn-subtle";\n'
                 '    el.style.setProperty("--header-height", "var(--surface-2)");\n'
-                '    return [a, b, c];\n'
+                '    const legacy = context.config.setOption("k", "v");\n'
+                '    const removed = cfg.removeOption("k");\n'
+                '    const topic = "core:config:changed";\n'
+                '    return [a, b, c, legacy, removed, topic];\n'
                 "}\n",
                 encoding="utf-8",
                 newline="\n",
@@ -414,6 +417,47 @@ class CheckRulesCssAndRemovedHostTokensTests(unittest.TestCase):
             self.assertIn("btn-subtle", joined)
             self.assertIn("--header-height", joined)
             self.assertIn("--surface-2", joined)
+            self.assertIn("context.config", joined)
+            self.assertIn("core:config:changed", joined)
+            self.assertIn("legacy config API method", joined)
+
+    def test_manifest_rules_reject_removed_config_permissions_and_tier_policy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-files-manifest-tokens-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            (root / "plugin.nom").write_text(
+                "NOM 1.0.0\n\n"
+                "plugin 5fIlEbRw01 2026-12-06T00:00:00Z {\n"
+                "    plugin_spec 0.5.0\n"
+                "    id stratomicon-files\n"
+                '    name "Files"\n'
+                "    version 0.20.0\n"
+                "    origin external\n"
+                "    permissions config:read config:write\n"
+                "    config_section cfg-default 2026-12-06T00:00:00Z {\n"
+                "        section config\n"
+                "        tier_policy portable\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "rulesets").mkdir(parents=True, exist_ok=True)
+            (root / "rulesets" / "config.nom").write_text(
+                "NOM 1.0.0\n\n"
+                "ruleset 5fIlRsCf01 2026-12-06T00:00:00Z {\n"
+                "    ruleset_spec 0.5.0\n"
+                "    version 0.1.0\n"
+                "    namespace stratomicon-files\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            CHECK_RULES.check_manifest_and_ruleset_parity(errors, root=root)
+            joined = "\n".join(errors)
+            self.assertIn("config:read", joined)
+            self.assertIn("config:write", joined)
+            self.assertIn("tier_policy", joined)
 
     def test_live_repo_passes_css_rules(self) -> None:
         errors: list[str] = []

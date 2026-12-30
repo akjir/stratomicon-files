@@ -1074,7 +1074,21 @@ test("chrome view renders Settings card, Sort popover, and Right inspector shell
     assert.equal(settingsRefs.hiddenToggle.isChecked(), true);
     assert.equal(settingsRefs.hiddenToggle.button.getAttribute("aria-checked"), "true");
     assert.equal(settingsRefs.resetHiddenButton.disabled, false);
+    assert.equal(
+        settingsRefs.root.querySelector('[data-settings-scope-badge="device"]')?.textContent,
+        "This device",
+        "Settings card must display This device scope badge"
+    );
     assert.ok(settingsRefs.modeNote.textContent.includes("Read, Write, Trash, Launch"));
+    assert.ok(
+        settingsRefs.modeNote.textContent.includes("Preferences apply to this device."),
+        "Desktop System-FS note must reflect device-scoped settings"
+    );
+    assert.equal(
+        settingsRefs.modeNote.textContent.includes("config.nom"),
+        false,
+        "Settings card copy must not reference retired config.nom persistence"
+    );
 
     renderSettingsState(settingsRefs, {
         capabilities: createCapabilities({

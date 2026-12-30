@@ -4,10 +4,10 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
     plugin_spec 0.5.0
     id stratomicon-files
     name "Files"
-    version 0.20.0
+    version 0.21.0
     description "Multi-window desktop file explorer plugin modeled on Folio and Omafile for Stratomicon's Tile App Shell with cross-window drag and drop."
     origin external
-    permissions clipboard:read clipboard:write config:read config:write file:read file:write system_fs:read system_fs:write system_fs:trash os:launch
+    permissions clipboard:read clipboard:write file:read file:write settings:read settings:write system_fs:read system_fs:write system_fs:trash os:launch
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/stratomicon-files.js"
@@ -48,7 +48,7 @@ plugin 5fIlEbRw01 2026-12-06T00:00:00Z {
 
     config_section cfg-default 2026-12-06T00:00:00Z {
         section config
-        tier_policy portable
-        description "File explorer layout, sorting, hidden-file visibility, and sidebar place preferences."
+        storage_bucket device
+        description "Device-local file explorer layout, sorting, hidden-file visibility, and sidebar place preferences."
     }
 }

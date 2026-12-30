@@ -771,7 +771,7 @@ async function toggleSortDirectionAction(deps, persistSortState) {
  *   navigatePane: (location: UiWorkspaceLocationInput, options?: { focusPath?: string | null }) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   overlays: UiOverlayService,
- *   persistOption: (key: string, value: ConfigValue | null) => Promise<void>,
+ *   persistOption: (key: string, value: SettingsValue | null) => Promise<void>,
  *   rebuildAllRows: () => void,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshInspectorApps: () => Promise<boolean>,

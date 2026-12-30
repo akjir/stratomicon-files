@@ -41,8 +41,14 @@ def parse_kv(output: str) -> dict[str, str]:
 class MockConversationServer:
     """Loopback stub for Antigravity ConversationService Get/UpdateConversation."""
 
-    def __init__(self, initial_titles: dict[str, str], csrf_token: str = "test-csrf") -> None:
+    def __init__(
+        self,
+        initial_titles: dict[str, str],
+        csrf_token: str = "test-csrf",
+        initial_run_states: dict[str, str] | None = None,
+    ) -> None:
         self.titles: dict[str, str] = dict(initial_titles)
+        self.run_states: dict[str, str] = dict(initial_run_states or {})
         self.csrf_token = csrf_token
         self.requests: list[tuple[str, dict[str, object]]] = []
         self._lock = threading.Lock()
@@ -73,12 +79,13 @@ class MockConversationServer:
                             self._send_json(404, {"error": "not found"})
                             return
                         title = owner.titles[conversation_id]
+                        run_state = owner.run_states.get(conversation_id, "RUN_STATE_IDLE")
                         self._send_json(
                             200,
                             {
                                 "id": conversation_id,
                                 "annotations": {"title": title} if title else {},
-                                "state": {"summary": "fallback prompt summary"},
+                                "state": {"runState": run_state, "summary": "fallback prompt summary"},
                             },
                         )
                         return
@@ -258,6 +265,9 @@ class WorktreeScriptTests(unittest.TestCase):
             "two..dots",
             "has space",
             "",
+            "all",
+            "list",
+            "discard",
         ]
         for bad_slug in invalid_slugs:
             result = self.run_wt("create", bad_slug, check=False)
@@ -765,6 +775,81 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         forced = self.run_wt("install-hooks", "--force")
         self.assertIn("Installed Stratomicon pre-push hook", forced.stdout)
+
+    def test_ready_list_origin_only_and_wtc_prefix_isolation(self) -> None:
+        """ready-list classifies WT: MERGE: worktrees fail-closed and --origin-only preserves runner titles."""
+        server = MockConversationServer(
+            {
+                "conv-ready": "Ready task",
+                "conv-active": "Active task",
+                "conv-running": "Running task",
+                "conv-campaign": "Campaign task",
+                "conv-runner": "Batch merge",
+            },
+            initial_run_states={
+                "conv-running": "RUN_STATE_RUNNING",
+            },
+        )
+        self.addCleanup(server.close)
+
+        # 1. Create ready, active, running, and WTC campaign worktrees with 1 commit each.
+        for slug, conv_id, extra_args in (
+            ("ready-one", "conv-ready", ()),
+            ("active-one", "conv-active", ()),
+            ("running-one", "conv-running", ()),
+            ("campaign-one", "conv-campaign", ("--prefix", "WTC")),
+        ):
+            created = parse_kv(
+                self.run_wt("create", slug, *extra_args, env=server.env_for(conv_id)).stdout
+            )
+            wt_path = pathlib.Path(created["worktree"])
+            (wt_path / f"{slug}.txt").write_text("done\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_path)
+            run_cmd(["git", "commit", "-m", f"Add {slug}"], cwd=wt_path)
+
+        self.assertEqual(server.titles["conv-campaign"], "WTC: Campaign task")
+        self.run_wt("title", "ready", "--slug", "ready-one", env=server.env_for("conv-ready"))
+        self.run_wt("title", "ready", "--slug", "running-one", env=server.env_for("conv-running"))
+        self.run_wt("title", "ready", "--slug", "campaign-one", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Campaign task")
+
+        # 2. ready-list classifies only ready-one as ready; skips active, running, and WTC campaign.
+        queue_out = self.run_wt(
+            "ready-list", "--porcelain", env=server.env_for("conv-runner")
+        ).stdout.splitlines()
+        rows_by_slug = {line.split("\t")[2]: line.split("\t") for line in queue_out if line.strip()}
+        self.assertEqual(rows_by_slug["ready-one"][0], "ready")
+        self.assertEqual(rows_by_slug["ready-one"][1], "ready")
+        self.assertEqual(rows_by_slug["active-one"][0], "skip")
+        self.assertEqual(rows_by_slug["active-one"][1], "conversation_active")
+        self.assertEqual(rows_by_slug["running-one"][0], "skip")
+        self.assertEqual(rows_by_slug["running-one"][1], "conversation_running")
+        self.assertEqual(rows_by_slug["campaign-one"][0], "skip")
+        self.assertEqual(rows_by_slug["campaign-one"][1], "conversation_campaign")
+
+        # 3. Batch runner uses --origin-only so runner keeps WT: MERGE: RUN: while origin transitions and clears.
+        self.run_wt("title", "merging", env=server.env_for("conv-runner"))
+        self.assertEqual(server.titles["conv-runner"], "WT: MERGE: RUN: Batch merge")
+        self.run_wt(
+            "title",
+            "merging",
+            "--slug",
+            "ready-one",
+            "--origin-only",
+            env=server.env_for("conv-runner"),
+        )
+        self.assertEqual(server.titles["conv-ready"], "WT: MERGE: RUN: Ready task")
+        self.assertEqual(server.titles["conv-runner"], "WT: MERGE: RUN: Batch merge")
+
+        self.run_wt("merge-squash", "ready-one", env=server.env_for("conv-runner"))
+        run_cmd(["git", "commit", "-m", "Land ready-one"], cwd=self.repo_dir)
+        self.run_wt("cleanup", "ready-one", "--origin-only", env=server.env_for("conv-runner"))
+        self.assertEqual(server.titles["conv-ready"], "Ready task")
+        self.assertEqual(server.titles["conv-runner"], "WT: MERGE: RUN: Batch merge")
+
+        # Cleanup remaining test worktrees.
+        for slug in ("active-one", "running-one", "campaign-one"):
+            self.run_wt("discard", slug, env=server.env_for("conv-runner"))
 
 
 if __name__ == "__main__":

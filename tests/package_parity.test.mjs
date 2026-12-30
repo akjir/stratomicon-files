@@ -19,7 +19,7 @@ import {
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_PATH = path.join(REPOSITORY_ROOT, "plugin.nom");
 const RULESET_PATH = path.join(REPOSITORY_ROOT, "rulesets", "config.nom");
-const EXPECTED_PLUGIN_VERSION = "0.20.0";
+const EXPECTED_PLUGIN_VERSION = "0.21.0";
 const EXPECTED_RULESET_SCHEMA_VERSION = "0.1.0";
 const DEFAULT_NOMP_PATH = path.join(
     REPOSITORY_ROOT,
@@ -229,14 +229,19 @@ test("plugin.nom conforms to STRAT-PLUGIN 0.5.0 external manifest invariants wit
     assert.doesNotMatch(manifest, /Stratomicon\s+files/i);
     assert.match(manifest, /\bclipboard:read\b/);
     assert.match(manifest, /\bclipboard:write\b/);
-    assert.match(manifest, /\bconfig:read\b/);
-    assert.match(manifest, /\bconfig:write\b/);
     assert.match(manifest, /\bfile:read\b/);
     assert.match(manifest, /\bfile:write\b/);
+    assert.match(manifest, /\bsettings:read\b/);
+    assert.match(manifest, /\bsettings:write\b/);
     assert.match(manifest, /\bsystem_fs:read\b/);
     assert.match(manifest, /\bsystem_fs:write\b/);
     assert.match(manifest, /\bsystem_fs:trash\b/);
     assert.match(manifest, /\bos:launch\b/);
+    assert.doesNotMatch(manifest, /\bconfig:read\b/);
+    assert.doesNotMatch(manifest, /\bconfig:write\b/);
+    assert.doesNotMatch(manifest, /\btier_policy\b/);
+    assert.doesNotMatch(manifest, /\bsecrets:(?:read|write)\b/);
+    assert.match(manifest, /\bstorage_bucket\s+device\b/);
     assert.doesNotMatch(manifest, /\brequired\s+true\b/);
     assert.doesNotMatch(manifest, /\bribbon_bottom\b/);
     assert.doesNotMatch(manifest, /\blog:read\b/);

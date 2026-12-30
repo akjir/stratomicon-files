@@ -465,10 +465,15 @@ test("plugin isolates Settings from context.state, spawns multi-window siblings,
         "captureCloseState alone must not dispose commands on a still-open window"
     );
 
-    // Unrelated core:config:changed must NOT reload vault files.
+    // Unrelated core:settings:changed must NOT reload vault files.
     const listCallsBeforeConfig = vaultListCalls;
-    harness.emitEvent("core:config:changed", {
-        event: { keys: ["left_panel_open"], scope: { kind: "module", name: "app" } },
+    harness.emitEvent("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["left_panel_open"],
+            scope: { kind: "global", name: "app" },
+            type: "settings_changed",
+        },
     });
     await flushMicrotasks();
     assert.equal(vaultListCalls, listCallsBeforeConfig);
@@ -1402,7 +1407,7 @@ test("createExplorerCommandManager, settings surface re-export, and pre-init nav
     overlays.dispose();
 });
 
-test("deferred config.watch updates arriving during in-flight local persistOption settle cleanly without being dropped", async () => {
+test("deferred settings.watch updates arriving during in-flight local persistOption settle cleanly without being dropped", async () => {
     const harness = createMockPluginContext({
         files: [
             { documentId: "d1", fileName: "visible.nom", isNom: true, relativePath: "visible.nom", sizeBytes: 10 },
@@ -1411,18 +1416,19 @@ test("deferred config.watch updates arriving during in-flight local persistOptio
         folders: ["notes"],
         initialConfig: { show_hidden: false },
     });
-    const origSetOption = harness.context.config.setOption;
+    const origSettingsSet = harness.context.settings.set;
     let releaseControllerWrite = null;
-    harness.context.config.setOption = (key, value) => {
+    harness.context.settings.set = (key, value, writeOptions) => {
+        assert.equal(writeOptions?.bucket, "device", "Files settings writes must target the device bucket");
         if (key === "pinned_paths") {
             return new Promise((resolve) => {
                 releaseControllerWrite = async () => {
-                    await origSetOption(key, value);
-                    resolve();
+                    const snapshot = await origSettingsSet(key, value, writeOptions);
+                    resolve(snapshot);
                 };
             });
         }
-        return origSetOption(key, value);
+        return origSettingsSet(key, value, writeOptions);
     };
 
     const handle = await activate(harness.context);
@@ -1444,21 +1450,21 @@ test("deferred config.watch updates arriving during in-flight local persistOptio
     assert.equal(releaseControllerWrite !== null, true, "Ctrl+P must invoke controller persistOption");
 
     // Sibling Settings flips show_hidden: true while controller's persistOption is still in flight.
-    await origSetOption("show_hidden", true);
+    await origSettingsSet("show_hidden", true, { bucket: "device" });
     await flushMicrotasks(4);
     assert.equal(
         win.getPaneRoot().querySelector('[data-sf-entry-path=".secret.txt"]') === null,
         true,
-        "in-flight local persistOption must defer external config.watch until write settles"
+        "in-flight local persistOption must defer external settings.watch until write settles"
     );
 
-    // Once the local write settles, the deferred config.watch reload must pick up show_hidden: true.
+    // Once the local write settles, the deferred settings.watch reload must pick up show_hidden: true.
     await releaseControllerWrite();
     await flushMicrotasks(12);
     assert.equal(
         win.getPaneRoot().querySelector('[data-sf-entry-path=".secret.txt"]') !== null,
         true,
-        "deferred config.watch update must flush once local controller persistOption settles"
+        "deferred settings.watch update must flush once local controller persistOption settles"
     );
 
     handle.dispose();
@@ -1483,9 +1489,9 @@ test("observeTileVisibility defers hidden stacked tile refreshes and watchVault 
     await flushMicrotasks(12);
     const callsAfterBoot = vaultListCalls;
 
-    // 1. Hiding the stacked tile via stratomicon:tile-visibility defers background vault/config reloads.
+    // 1. Hiding the stacked tile via stratomicon:tile-visibility defers background vault/settings reloads.
     win.windowContainer.dispatchEvent({ detail: { hidden: true, visible: false }, type: "stratomicon:tile-visibility" });
-    await harness.context.config.setOption("show_hidden", true);
+    await harness.context.settings.set("show_hidden", true, { bucket: "device" });
     await flushMicrotasks(8);
     assert.equal(
         vaultListCalls,

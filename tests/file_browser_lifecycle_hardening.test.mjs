@@ -1109,10 +1109,17 @@ test("place Trash/Hide, Settings controls, executable toggle, Trash restore, his
     await flushMicrotasks();
     assert.ok(sys.harness.statusHistory.some((entry) => entry.message.includes("Restored 1 item")));
 
-    // core:config:changed settling after dispose() must not throw or refresh.
+    // core:settings:changed settling after dispose() must not throw or refresh.
     const cfgGate = makeDeferred();
-    sys.harness.context.config.get = async () => await cfgGate.promise;
-    sys.harness.emitEvent("core:config:changed", {});
+    sys.harness.context.settings.getAll = async () => await cfgGate.promise;
+    sys.harness.emitEvent("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["show_hidden"],
+            scope: { kind: "plugin", name: "stratomicon-files" },
+            type: "settings_changed",
+        },
+    });
     const listCountAtDispose = sys.listDirCalls.length;
     handle.dispose();
     cfgGate.resolve({ sort_by: "newest" });
@@ -1939,14 +1946,14 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
 
     // Toggle OFF then immediately ON while the OFF write is paused: stale OFF must not clear persisted session.
     const pauseOffWrite = makeDeferred();
-    const originalSetOption = system.harness.context.config.setOption;
+    const originalSettingsSet = system.harness.context.settings.set;
     let interceptFalseOnce = true;
-    system.harness.context.config.setOption = async (key, value) => {
+    system.harness.context.settings.set = async (key, value, writeOptions) => {
         if (key === "restore_session" && value === false && interceptFalseOnce) {
             interceptFalseOnce = false;
             await pauseOffWrite.promise;
         }
-        return await originalSetOption(key, value);
+        return await originalSettingsSet(key, value, writeOptions);
     };
     restoreToggle.click(); // OFF (paused)
     restoreToggle.click(); // ON (resolves immediately)
@@ -1955,7 +1962,7 @@ test("session persistence preserves directory across Trash/Recents, guards toggl
     await flushImmediate();
     testContext.mock.timers.tick(300);
     await flushImmediate();
-    system.harness.context.config.setOption = originalSetOption;
+    system.harness.context.settings.set = originalSettingsSet;
     assert.equal(
         system.harness.configStore.get("session_path"),
         "/home/stefan/projects",
@@ -2130,5 +2137,30 @@ test("Vault Tab-completion commits cleanly, type-ahead resets after navigation, 
         getPane(system.harness, win1).querySelector(".sf-list-view"),
         "Window 1 must keep List view when sibling Window 2 switches to Grid"
     );
+    handle.dispose();
+});
+
+test("closing a mounted Files window reclaims pane DOM, watches, and in-memory state without affecting siblings", async (testContext) => {
+    const system = createSystemHarness();
+    const handle = await activate(system.harness.context);
+    testContext.after(() => handle.dispose());
+    const win1 = system.harness.mountWindow({ windowId: "win-reclaim-1" });
+    const win2 = system.harness.mountWindow({ windowId: "win-reclaim-2" });
+    await flushMicrotasks();
+
+    assert.equal(win1.getPaneRoot() !== null, true, "Window 1 mounts its pane DOM");
+    assert.equal(win2.getPaneRoot() !== null, true, "Window 2 mounts its pane DOM");
+    const watchesBeforeClose = system.unwatchCalls.length;
+
+    win1.close();
+    await flushMicrotasks();
+
+    assert.equal(win1.windowContainer.children.length, 0, "closing Window 1 must clear its container DOM");
+    assert.equal(
+        system.unwatchCalls.length > watchesBeforeClose,
+        true,
+        "closing Window 1 must dispose its active filesystem watch"
+    );
+    assert.equal(win2.getPaneRoot() !== null, true, "sibling Window 2 remains mounted after Window 1 closes");
     handle.dispose();
 });

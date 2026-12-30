@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Reactive Core (`shell.watchVault` + non-vault Core topics), `context.config.watch`,
+ * Reactive Core (`shell.watchVault` + non-vault Core topics), `context.settings.watch`,
  * host clipboard, link, and sibling FS mutation subscriptions plus vault-transition tracking
  * for `stratomicon-files` (`STRAT-PLUGIN 0.5.0`).
  */
 
-import { normalizeConfigOptions } from "../domain/file_browser_config.js";
+import { DEFAULT_SETTINGS_BUCKET, normalizeConfigOptions } from "../domain/file_browser_config.js";
 import {
     buildPluginEventTopic,
     PLUGIN_EVENT_TOPICS,
@@ -55,7 +55,7 @@ export function resolveVaultTransition(state, shell, rawPayload) {
 }
 
 /**
- * Subscribes to `shell.watchVault`, supplemental Core topics, `context.config.watch`,
+ * Subscribes to `shell.watchVault`, supplemental Core topics, `context.settings.watch`,
  * session-state, clipboard, link, and sibling FS mutation events inside a mounted `files-browser` window.
  * @param {ShellEventDeps} deps Subscription dependencies.
  */
@@ -152,7 +152,7 @@ function areStringListsEqual(left, right) {
 }
 
 function subscribeConfigAndSessionEvents(deps) {
-    const { config = null, controller, disposers, lifecycleSignal, renderChromeOnly, shell, state } = deps;
+    const { controller, disposers, lifecycleSignal, renderChromeOnly, settings = null, shell, state } = deps;
     const applyConfigTransition = (previousConfig) => {
         if (lifecycleSignal.aborted) {
             return;
@@ -221,26 +221,29 @@ function subscribeConfigAndSessionEvents(deps) {
         });
         disposers.push(() => controller.setOnConfigWritesSettled?.(null));
     }
-    if (typeof config?.watch === "function") {
+    if (typeof settings?.watch === "function") {
         disposers.push(
-            config.watch((rawSection) => {
-                if (lifecycleSignal.aborted) {
-                    return;
-                }
-                if (state.pendingConfigWrites > 0) {
-                    deferredConfigReload = true;
-                    return;
-                }
-                deferredConfigReload = false;
-                if (rawSection && typeof rawSection === "object" && !Array.isArray(rawSection)) {
-                    const previousConfig = state.config;
-                    state.configEpoch += 1;
-                    state.config = normalizeConfigOptions(rawSection);
-                    applyConfigTransition(previousConfig);
-                    return;
-                }
-                applyLoadedConfig();
-            })
+            settings.watch(
+                (rawEntries) => {
+                    if (lifecycleSignal.aborted) {
+                        return;
+                    }
+                    if (state.pendingConfigWrites > 0) {
+                        deferredConfigReload = true;
+                        return;
+                    }
+                    deferredConfigReload = false;
+                    if (rawEntries && typeof rawEntries === "object" && !Array.isArray(rawEntries)) {
+                        const previousConfig = state.config;
+                        state.configEpoch += 1;
+                        state.config = normalizeConfigOptions(rawEntries);
+                        applyConfigTransition(previousConfig);
+                        return;
+                    }
+                    applyLoadedConfig();
+                },
+                { bucket: DEFAULT_SETTINGS_BUCKET, view: DEFAULT_SETTINGS_BUCKET }
+            )
         );
     }
     disposers.push(
@@ -381,12 +384,12 @@ function subscribeSiblingFsEvents(deps) {
 
 /**
  * @typedef {{
- *   config?: PluginConfigApi | null,
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   disposers: Array<() => void>,
  *   lifecycleSignal: AbortSignal,
  *   pluginId: string,
  *   renderChromeOnly: () => void,
+ *   settings?: PluginSettingsApi | null,
  *   shell: ShellPluginApi,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
  * }} ShellEventDeps

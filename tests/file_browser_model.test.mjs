@@ -5,8 +5,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+    loadNormalizedConfigOptions,
     normalizeConfigOptions,
     normalizeViewMode,
+    persistConfigOption,
     VALID_VIEW_MODES,
 } from "../ui/domain/file_browser_config.js";
 import {
@@ -1765,4 +1767,92 @@ test("measureUtf8ByteLength, boundOpenSiblingPaths, and buildOpenFileOptions enf
     });
     const longMime = buildOpenFileOptions(`image/${"x".repeat(200)}`, null);
     assert.equal(longMime.mimeType.length, 128);
+});
+
+test("loadNormalizedConfigOptions and persistConfigOption use context.settings device bucket and log diagnostics", async () => {
+    const calls = [];
+    const warnings = [];
+    const lifecycle = new AbortController();
+    const state = { config: normalizeConfigOptions({}), configEpoch: 0 };
+
+    // 1. Reads via getAll({ view: "device" }) first and falls back to get(null, { view: "device" }) when getAll is absent.
+    await loadNormalizedConfigOptions(
+        {
+            async getAll(readOptions) {
+                calls.push(["getAll", readOptions]);
+                return { folders_first: false, show_hidden: true, sort_by: "size", sort_direction: "desc" };
+            },
+        },
+        state,
+        lifecycle.signal,
+        (eventName, error) => warnings.push({ error, eventName })
+    );
+    assert.equal(state.config.showHidden, true);
+    assert.equal(state.config.foldersFirst, false);
+    assert.equal(state.config.sortBy, "size");
+
+    await loadNormalizedConfigOptions(
+        {
+            async get(key, readOptions) {
+                calls.push(["get", key, readOptions]);
+                return { view_mode: "grid" };
+            },
+        },
+        state,
+        lifecycle.signal,
+        (eventName, error) => warnings.push({ error, eventName })
+    );
+    assert.equal(state.config.viewMode, "grid");
+
+    // 2. Persists values via settings.set and clears null/empty arrays via settings.remove in device bucket.
+    const settingsClient = {
+        async remove(key, options) {
+            calls.push(["remove", key, options]);
+        },
+        async set(key, value, options) {
+            calls.push(["set", key, value, options]);
+        },
+    };
+    await persistConfigOption(settingsClient, "show_hidden", true, (eventName, error) =>
+        warnings.push({ error, eventName })
+    );
+    await persistConfigOption(settingsClient, "pinned_paths", [], (eventName, error) =>
+        warnings.push({ error, eventName })
+    );
+    await persistConfigOption(settingsClient, "session_path", null, (eventName, error) =>
+        warnings.push({ error, eventName })
+    );
+    assert.deepEqual(calls, [
+        ["getAll", { view: "device" }],
+        ["get", null, { view: "device" }],
+        ["set", "show_hidden", true, { bucket: "device" }],
+        ["remove", "pinned_paths", { bucket: "device" }],
+        ["remove", "session_path", { bucket: "device" }],
+    ]);
+
+    // 3. Read/write errors emit settings diagnostic event names without throwing.
+    await loadNormalizedConfigOptions(
+        {
+            async getAll() {
+                throw new Error("read boom");
+            },
+        },
+        state,
+        lifecycle.signal,
+        (eventName, error) => warnings.push({ error: error.message, eventName })
+    );
+    await persistConfigOption(
+        {
+            async set() {
+                throw new Error("write boom");
+            },
+        },
+        "sort_by",
+        "name",
+        (eventName, error) => warnings.push({ error: error.message, eventName })
+    );
+    assert.deepEqual(warnings, [
+        { error: "read boom", eventName: "files.settings_read_failed" },
+        { error: "write boom", eventName: "files.settings_write_failed" },
+    ]);
 });

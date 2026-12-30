@@ -10,6 +10,7 @@
 import {
     clearRefreshTimer,
     createInitialExplorerState,
+    resetPaneRuntimeState,
 } from "../domain/file_browser_state.js";
 import { createFileExplorerController } from "./file_browser_controller.js";
 import {
@@ -161,6 +162,14 @@ export function bootExplorerWindowRuntime(deps) {
             cleanup();
         }
         state.mountCleanups.clear();
+        resetPaneRuntimeState(state.pane, ui.selection.clearSelection);
+        state.places = [];
+        state.undoStack = [];
+        state.redoStack = [];
+        state.activeOperations = [];
+        state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
+        state.statusMessage = null;
+        state.statusUndoHandler = null;
         state.pane.refs = null;
         state.leftRefs = null;
         state.leftFooterRefs = null;
@@ -256,12 +265,12 @@ export function bootExplorerWindowRuntime(deps) {
         /** @type {Array<() => void>} */
         const eventDisposers = [];
         subscribeToShellEvents({
-            config: context.config ?? null,
             controller,
             disposers: eventDisposers,
             lifecycleSignal: scope.signal,
             pluginId,
             renderChromeOnly,
+            settings: context.settings ?? null,
             shell,
             state,
         });

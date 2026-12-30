@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Plugin `config.nom` normalization, view-mode validation, and epoch-guarded host config
+ * Plugin settings normalization, view-mode validation, and epoch-guarded host `context.settings`
  * read/write helpers shared by both explorer windows and the standalone Settings surface.
  */
 
@@ -31,38 +31,48 @@ import {
     normalizeSortField,
 } from "./file_browser_sort.js";
 
+/** @type {SettingsBucket} */
+export const DEFAULT_SETTINGS_BUCKET = "device";
+/** @type {Readonly<PluginSettingsReadOptions>} */
+const DEVICE_SETTINGS_READ_OPTIONS = Object.freeze({ view: DEFAULT_SETTINGS_BUCKET });
 const INTERNAL_VIEW_MODES = new Set(["list", "grid"]);
 const MAX_CONFIG_PATH_SCALARS = 512;
 
 export const VALID_VIEW_MODES = createReadonlyStringSet(INTERNAL_VIEW_MODES);
 
 /**
- * Loads and normalizes persisted plugin options from `config.get` guarded by `state.configEpoch`.
- * @param {ShellPluginContext["config"]} config Host config client.
+ * Loads and normalizes persisted device-scoped plugin options from `context.settings`
+ * guarded by `state.configEpoch`.
+ * @param {ShellPluginContext["settings"] | null | undefined} settings Host settings client.
  * @param {{ config: NormalizedPluginConfig, configEpoch: number }} state Target state holding config and epoch.
- * @param {string} pluginId Plugin identifier.
  * @param {AbortSignal} lifecycleSignal Lifecycle abort signal.
  * @param {(eventName: string, error: unknown) => void} logWarning Diagnostic logger.
  */
-export async function loadNormalizedConfigOptions(config, state, pluginId, lifecycleSignal, logWarning) {
-    if (typeof config?.get !== "function" || lifecycleSignal.aborted) {
+export async function loadNormalizedConfigOptions(settings, state, lifecycleSignal, logWarning) {
+    const readEntries =
+        typeof settings?.getAll === "function"
+            ? () => settings.getAll(DEVICE_SETTINGS_READ_OPTIONS)
+            : typeof settings?.get === "function"
+              ? () => settings.get(null, DEVICE_SETTINGS_READ_OPTIONS)
+              : null;
+    if (readEntries === null || lifecycleSignal.aborted) {
         return;
     }
     const epoch = state.configEpoch + 1;
     state.configEpoch = epoch;
     try {
-        const rawSection = await config.get({ kind: "plugin", name: pluginId });
+        const rawEntries = await readEntries();
         if (!lifecycleSignal.aborted && state.configEpoch === epoch) {
-            state.config = normalizeConfigOptions(rawSection);
+            state.config = normalizeConfigOptions(rawEntries);
         }
     } catch (error) {
-        logWarning("files.config_read_failed", error);
+        logWarning("files.settings_read_failed", error);
     }
 }
 
 /**
- * Normalizes persisted `config.nom` plugin preferences safely without prototype pollution.
- * @param {unknown} rawConfig Raw configuration section.
+ * Normalizes persisted plugin preferences safely without prototype pollution.
+ * @param {unknown} rawConfig Raw settings entries record.
  * @returns {NormalizedPluginConfig}
  */
 export function normalizeConfigOptions(rawConfig) {
@@ -109,26 +119,27 @@ export function normalizeViewMode(rawMode) {
 }
 
 /**
- * Persists one plugin configuration option, calling `config.removeOption` for `null` or empty array values.
- * @param {ShellPluginContext["config"]} config Host config client.
+ * Persists one device-scoped plugin preference via `context.settings`, calling `settings.remove`
+ * for `null` or empty array values.
+ * @param {ShellPluginContext["settings"] | null | undefined} settings Host settings client.
  * @param {string} key Option key.
- * @param {ConfigValue | null} value Option value or `null` to remove.
+ * @param {SettingsValue | null} value Option value or `null` to remove.
  * @param {(eventName: string, error: unknown) => void} logWarning Diagnostic logger.
  */
-export async function persistConfigOption(config, key, value, logWarning) {
-    if (typeof config?.setOption !== "function" && typeof config?.removeOption !== "function") {
+export async function persistConfigOption(settings, key, value, logWarning) {
+    if (typeof settings?.set !== "function" && typeof settings?.remove !== "function") {
         return;
     }
     try {
         if (value === null || (Array.isArray(value) && value.length === 0)) {
-            if (typeof config.removeOption === "function") {
-                await config.removeOption(key);
+            if (typeof settings.remove === "function") {
+                await settings.remove(key, { bucket: DEFAULT_SETTINGS_BUCKET });
             }
-        } else if (typeof config.setOption === "function") {
-            await config.setOption(key, value);
+        } else if (typeof settings.set === "function") {
+            await settings.set(key, value, { bucket: DEFAULT_SETTINGS_BUCKET });
         }
     } catch (error) {
-        logWarning("files.config_write_failed", error);
+        logWarning("files.settings_write_failed", error);
     }
 }
 

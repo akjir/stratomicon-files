@@ -1081,9 +1081,31 @@
     border-color: var(--border);
 }
 
+.sf-settings-header {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
 .sf-settings-heading {
     font-size: 13px;
     font-weight: 600;
+}
+
+.sf-settings-scope-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
 }
 
 .sf-settings-row {

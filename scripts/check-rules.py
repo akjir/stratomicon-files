@@ -105,6 +105,9 @@ FORBIDDEN_MANIFEST_TOKENS = (
     (re.compile(r"\blog:read\b"), "forbidden Core-only permission 'log:read'"),
     (re.compile(r"\blog:manage\b"), "forbidden Core-only permission 'log:manage'"),
     (re.compile(r"\bwasm:execute\b"), "forbidden WASM permission 'wasm:execute'"),
+    (re.compile(r"\bconfig:read\b"), "removed permission 'config:read' (use 'settings:read')"),
+    (re.compile(r"\bconfig:write\b"), "removed permission 'config:write' (use 'settings:write')"),
+    (re.compile(r"^tier_policy\b"), "removed config_section field 'tier_policy' (use 'storage_bucket')"),
 )
 
 JS_FORBIDDEN_SINKS = (
@@ -158,6 +161,18 @@ JS_REMOVED_HOST_TOKENS = (
     (
         re.compile(r"(?<![A-Za-z0-9_-])btn-subtle(?![A-Za-z0-9_-])"),
         "removed Stratomicon ghost class 'btn-subtle'",
+    ),
+    (
+        re.compile(r"\bcore:config:changed\b"),
+        "removed Stratomicon event 'core:config:changed' (use 'core:settings:changed' or context.settings.watch)",
+    ),
+    (
+        re.compile(r"\bcontext\.config\b"),
+        "removed Stratomicon namespace 'context.config' (use 'context.settings')",
+    ),
+    (
+        re.compile(r"\.(?:setOption|removeOption)\s*\("),
+        "removed legacy config API method (use context.settings.set / context.settings.remove)",
     ),
 )
 JS_COMMENT_OR_STRING_RE = re.compile(

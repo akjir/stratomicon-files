@@ -2735,3 +2735,37 @@ test("fs_adapter forwards validated, bounded siblings on shell.openVaultFile and
         relativePath: "photos/z.png",
     });
 });
+
+test("Vault adapter displays XMP sidecar files (isSidecar: true) normally when includeHidden is false", async () => {
+    const adapter = createFsAdapter({
+        shell: {
+            async getPlatformCapabilities() {
+                return { externalOpenSupported: false, os: "linux" };
+            },
+            async getVaultSnapshot() {
+                return { fileCount: 3, vaultName: "Vault", vaultPath: "/tmp/vault" };
+            },
+        },
+        transport: {
+            async listFolders() {
+                return ["photos"];
+            },
+            async listVaultFiles() {
+                return [
+                    { fileName: "sunset.jpg", isHidden: false, isNom: false, isSidecar: false, relativePath: "photos/sunset.jpg", sizeBytes: 4096 },
+                    { fileName: "sunset.jpg.xmp", isHidden: false, isNom: false, isSidecar: true, relativePath: "photos/sunset.jpg.xmp", sizeBytes: 512 },
+                    { fileName: ".hidden.xmp", isHidden: true, isNom: false, isSidecar: true, relativePath: "photos/.hidden.xmp", sizeBytes: 128 },
+                ];
+            },
+        },
+    });
+    const listing = await adapter.listDirectory("photos", { includeHidden: false });
+    assert.deepEqual(
+        listing.entries.map((entry) => ({ isHidden: entry.isHidden, name: entry.name })),
+        [
+            { isHidden: false, name: "sunset.jpg" },
+            { isHidden: false, name: "sunset.jpg.xmp" },
+        ],
+        "non-dot XMP sidecars marked isSidecar: true must remain visible normally in Files"
+    );
+});

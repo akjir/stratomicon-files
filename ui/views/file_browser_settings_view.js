@@ -24,10 +24,19 @@ export function buildSettingsDom(documentObject, ui) {
     const scope = getExplorerStyleScope(ui);
     const uiDom = ui.dom;
 
+    const header = uiDom.createElement(documentObject, "div", {
+        className: scope.className("settings-header"),
+    });
     const heading = uiDom.createElement(documentObject, "div", {
         className: scope.className("settings-heading"),
         textContent: "Files options",
     });
+    const scopeBadge = uiDom.createElement(documentObject, "span", {
+        attrs: { "data-settings-scope-badge": "device" },
+        className: scope.className("settings-scope-badge"),
+        textContent: "This device",
+    });
+    header.append(heading, scopeBadge);
     const modeNote = uiDom.createElement(documentObject, "p", {
         attrs: { "data-sf-settings-mode": "true" },
         className: scope.className("muted"),
@@ -58,7 +67,7 @@ export function buildSettingsDom(documentObject, ui) {
 
     const root = ui.components.createCard(documentObject, {
         children: [
-            heading, modeNote, sortRow.row, viewRow.row,
+            header, modeNote, sortRow.row, viewRow.row,
             foldersFirstToggle.root, hiddenToggle.root,
             restoreSessionToggle.root, sessionStateNote, resetRow,
         ],
@@ -109,7 +118,7 @@ export function renderSettingsState(refs, state) {
             if (state.clipboardCapabilities.canWrite) { grants.push("Clipboard write"); }
         }
         refs.modeNote.textContent =
-            `Backend: Desktop System-FS (${state.capabilities.platform}; ${grants.join(", ")}). Preferences persist in config.nom.`;
+            `Backend: Desktop System-FS (${state.capabilities.platform}; ${grants.join(", ")}). Preferences apply to this device.`;
     } else {
         refs.modeNote.textContent =
             `Backend: Vault mode.${clipboardSuffix} Approve desktop host permissions in Settings -> Plugins -> Files to enable full OS filesystem browsing.`;

@@ -3,12 +3,13 @@
 
 /**
  * Standalone `Settings -> Files` iframe surface controller for `stratomicon-files`.
- * Operates strictly on `context.config` and `probeExplorerCapabilities` without touching
+ * Operates strictly on `context.settings` and `probeExplorerCapabilities` without touching
  * `context.state` or importing explorer runtime modules.
  */
 
 import { probeExplorerCapabilities } from "../adapters/fs_adapter_capabilities.js";
 import {
+    DEFAULT_SETTINGS_BUCKET,
     loadNormalizedConfigOptions,
     normalizeConfigOptions,
     normalizeViewMode,
@@ -32,15 +33,15 @@ import { buildSettingsDom, renderSettingsState } from "../views/file_browser_set
 
 /**
  * Mounts the standalone `Settings -> Files` card inside its own isolated Settings iframe.
- * Reads and persists `config.nom` via `context.config`, probes backend capabilities via
- * `probeExplorerCapabilities` with monotonic `probeEpoch` staleness guarding, and never touches `context.state`.
+ * Reads and persists device-scoped plugin preferences via `context.settings`, probes backend
+ * capabilities via `probeExplorerCapabilities` with monotonic `probeEpoch` staleness guarding,
+ * and never touches `context.state`.
  * @param {HTMLElement} container Host settings container.
  * @param {ShellPluginContext} context Plugin activation context.
  * @param {Readonly<StratomiconUiApi>} ui Validated host `context.ui` namespace.
- * @param {string} pluginId Active plugin identifier.
  * @returns {() => void}
  */
-export function mountStandaloneSettingsSurface(container, context, ui, pluginId) {
+export function mountStandaloneSettingsSurface(container, context, ui) {
     const documentObject = context.documentObject ?? globalThis.document;
     const scope = ui.dom.createDisposableScope(context.signal ?? null);
     const signal = scope.signal;
@@ -92,9 +93,8 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
             return;
         }
         await loadNormalizedConfigOptions(
-            context.config,
+            context.settings,
             /** @type {any} */ (localState),
-            pluginId,
             signal,
             logWarning
         );
@@ -117,7 +117,7 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
         applyLocal();
         renderNow();
         try {
-            await persistConfigOption(context.config, key, value, logWarning);
+            await persistConfigOption(context.settings, key, value, logWarning);
         } finally {
             localState.pendingConfigWrites = Math.max(0, localState.pendingConfigWrites - 1);
             flushDeferredConfigWatch();
@@ -132,12 +132,12 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
         localState.config.restoreSession = enabled;
         renderNow();
         try {
-            await persistConfigOption(context.config, OPTION_RESTORE_SESSION, enabled, logWarning);
+            await persistConfigOption(context.settings, OPTION_RESTORE_SESSION, enabled, logWarning);
             if (!scope.isAlive() || localState.configEpoch !== writeEpoch || localState.config.restoreSession !== enabled) {
                 return;
             }
             if (!enabled && !hasHostState) {
-                await persistConfigOption(context.config, OPTION_SESSION_PATH, null, logWarning);
+                await persistConfigOption(context.settings, OPTION_SESSION_PATH, null, logWarning);
             }
         } finally {
             localState.pendingConfigWrites = Math.max(0, localState.pendingConfigWrites - 1);
@@ -145,7 +145,7 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
         }
     };
 
-    const applyWatchedConfig = (rawSection) => {
+    const applyWatchedConfig = (rawEntries) => {
         if (!scope.isAlive()) {
             return;
         }
@@ -154,16 +154,15 @@ export function mountStandaloneSettingsSurface(container, context, ui, pluginId)
             return;
         }
         deferredConfigWatch = false;
-        if (rawSection && typeof rawSection === "object" && !Array.isArray(rawSection)) {
+        if (rawEntries && typeof rawEntries === "object" && !Array.isArray(rawEntries)) {
             localState.configEpoch += 1;
-            localState.config = normalizeConfigOptions(rawSection);
+            localState.config = normalizeConfigOptions(rawEntries);
             renderNow();
             return;
         }
         void loadNormalizedConfigOptions(
-            context.config,
+            context.settings,
             /** @type {any} */ (localState),
-            pluginId,
             signal,
             logWarning
         ).then(() => {
@@ -219,7 +218,7 @@ function appendOpenFilesLauncherRow(cardRoot, documentObject, context, ui, signa
  * Wires Settings card select, toggle, and reset-hidden-places event listeners.
  * @param {import("../views/file_browser_settings_view.js").SettingsRefs} refs Settings DOM refs.
  * @param {{ config: import("../domain/file_browser_config.js").NormalizedPluginConfig }} localState Local settings state.
- * @param {(key: string, value: ConfigValue | null, applyLocal: () => void) => Promise<void>} updateOption Option updater.
+ * @param {(key: string, value: SettingsValue | null, applyLocal: () => void) => Promise<void>} updateOption Option updater.
  * @param {(next: boolean) => Promise<void>} updateRestoreSessionOption Restore-session updater.
  * @param {Readonly<UiDisposableScope>} scope Surface disposable scope.
  */
@@ -260,21 +259,24 @@ function bindSettingsControlListeners(refs, localState, updateOption, updateRest
 }
 
 /**
- * Subscribes the Settings card to `context.config.watch`, plugin-permission, and host session-state events.
+ * Subscribes the Settings card to `context.settings.watch`, plugin-permission, and host session-state events.
  * @param {ShellPluginContext} context Plugin activation context.
- * @param {(rawSection?: unknown) => void} applyWatchedConfig Config update handler.
- * @param {() => Promise<void>} refreshFromHost Capability and config reload callback.
+ * @param {(rawEntries?: unknown) => void} applyWatchedConfig Settings update handler.
+ * @param {() => Promise<void>} refreshFromHost Capability and settings reload callback.
  * @param {() => void} renderNow Immediate card re-render callback.
  * @param {Readonly<UiDisposableScope>} scope Surface disposable scope.
  */
 function subscribeSettingsShellEvents(context, applyWatchedConfig, refreshFromHost, renderNow, scope) {
-    if (typeof context.config?.watch === "function") {
+    if (typeof context.settings?.watch === "function") {
         scope.add(
-            context.config.watch((rawSection) => {
-                if (scope.isAlive()) {
-                    applyWatchedConfig(rawSection);
-                }
-            })
+            context.settings.watch(
+                (rawEntries) => {
+                    if (scope.isAlive()) {
+                        applyWatchedConfig(rawEntries);
+                    }
+                },
+                { bucket: DEFAULT_SETTINGS_BUCKET, view: DEFAULT_SETTINGS_BUCKET }
+            )
         );
     }
     if (typeof context.shell?.on === "function") {

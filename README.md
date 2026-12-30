@@ -1,6 +1,6 @@
 # Stratomicon Files
 
-Stratomicon Files (`0.20.0`) is an external (`origin external`) desktop multi-window file explorer plugin for Stratomicon (`STRAT-PLUGIN 0.5.0` Tile App Shell) on Windows and Linux. Modeled on Folio and Omafile (`omarchy-omafile`), it runs inside Stratomicon's isolated external plugin iframe sandbox (`plugin-bridge/1`) using pure vanilla ES modules (`ui/`), per-slot entrypoints (`ui/entries/`), Stratomicon's host-provided 7-namespace `context.ui` (`stratomicon-ui`, see [ADR 0003](docs/decisions/0003-host-provided-stratomicon-ui.md) through [ADR 0007](docs/decisions/0007-adopt-strat-plugin-050-and-dev-sdk.md)), and zero build step or WASM overhead.
+Stratomicon Files (`0.21.0`) is an external (`origin external`) desktop multi-window file explorer plugin for Stratomicon (`STRAT-PLUGIN 0.5.0` Tile App Shell) on Windows and Linux. Modeled on Folio and Omafile (`omarchy-omafile`), it runs inside Stratomicon's isolated external plugin iframe sandbox (`plugin-bridge/1`) using pure vanilla ES modules (`ui/`), per-slot entrypoints (`ui/entries/`), Stratomicon's host-provided 7-namespace `context.ui` (`stratomicon-ui`, see [ADR 0003](docs/decisions/0003-host-provided-stratomicon-ui.md) through [ADR 0007](docs/decisions/0007-adopt-strat-plugin-050-and-dev-sdk.md)), and zero build step or WASM overhead.
 
 ## Features
 
@@ -39,7 +39,7 @@ Run impact-scoped or fast inner-loop checks:
 
 ```bash
 mkdir -p "<vault>/.stratomicon/plugins"
-cp dist/plugins/stratomicon-files-0.20.0.nomp "<vault>/.stratomicon/plugins/"
+cp dist/plugins/stratomicon-files-0.21.0.nomp "<vault>/.stratomicon/plugins/"
 ```
 
 Enable **Allow external plugins** under **Settings -> Plugins** in Stratomicon, approve the clipboard and desktop host permissions (`clipboard:read`, `clipboard:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`) for full OS browsing and unified clipboard (or leave unapproved for Vault mode), and launch **Files** from the Top Bar launcher, Command Palette, or Settings.

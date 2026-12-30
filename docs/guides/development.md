@@ -1,6 +1,6 @@
 # Development, Packaging, and Manual Verification Guide
 
-This guide covers testing, `.nomp` packaging, dev-mode loading, local Stratomicon installation, and manual verification of `stratomicon-files` (`0.20.0`) on Windows and Linux desktop (`STRAT-PLUGIN 0.5.0` Tile App Shell).
+This guide covers testing, `.nomp` packaging, dev-mode loading, local Stratomicon installation, and manual verification of `stratomicon-files` (`0.21.0`) on Windows and Linux desktop (`STRAT-PLUGIN 0.5.0` Tile App Shell).
 
 ## 1. Prerequisites
 
@@ -12,11 +12,11 @@ This guide covers testing, `.nomp` packaging, dev-mode loading, local Stratomico
 
 ## 2. Packaging a Deterministic `.nomp` Archive
 
-Build `dist/plugins/stratomicon-files-0.20.0.nomp` (or pass a custom output file path as argument 1):
+Build `dist/plugins/stratomicon-files-0.21.0.nomp` (or pass a custom output file path as argument 1):
 
 ```bash
 ./scripts/pack-plugin.sh
-./scripts/pack-plugin.sh /tmp/stratomicon-files-0.20.0.nomp
+./scripts/pack-plugin.sh /tmp/stratomicon-files-0.21.0.nomp
 ```
 
 `scripts/pack-plugin.sh` enforces the zero-WASM guard, delegates to `strat-plugin pack` when available (or runs the portable Python fallback when `STRAT_PLUGIN_BIN=none` or `strat-plugin` is absent), includes only canonical runtime files (`plugin.nom`, `rulesets/config.nom`, `ui/` root entry/CSS and subdirectories `ui/entries/`, `ui/domain/`, `ui/adapters/`, `ui/ops/`, `ui/views/`, `ui/shell/`, 73 files total), enforces `STRAT-PLUGIN 0.5.0` bounds (`<= 4 MiB` per UI/static asset, `<= 32 MiB` `.nomp` archive, `<= 64 MiB` cumulative uncompressed), excludes development trees (`docs/`, `scripts/`, `tests/`, `types/`, `dist/`, `AGENTS.md`), and prints the canonical `stratomicon-plugin-sha256-v1` digest. Shared `stratomicon-ui` modules and `.skit-*` styles come directly from Stratomicon (`context.ui` and `stratomicon-ui.css`).
@@ -89,7 +89,7 @@ After editing JS or CSS files, trigger **Reload plugins** from the Command Palet
 
 ```bash
 mkdir -p "<vault>/.stratomicon/plugins"
-cp dist/plugins/stratomicon-files-0.20.0.nomp "<vault>/.stratomicon/plugins/"
+cp dist/plugins/stratomicon-files-0.21.0.nomp "<vault>/.stratomicon/plugins/"
 ```
 
 2. Launch Stratomicon (`STRAT-PLUGIN 0.5.0` Tile App Shell) on Linux or Windows and open `<vault>`:

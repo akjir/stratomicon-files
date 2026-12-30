@@ -82,7 +82,7 @@ export function createFileExplorerController(options) {
         onResetTypeahead, overlays, pluginId, renderAll, renderChromeOnly, renderPaneOnly: renderSinglePaneView,
         renderSelectionOnly, syncHeader = () => {}, state,
     } = options;
-    const { config, globalObject, log, shell } = context;
+    const { globalObject, log, settings, shell } = context;
     const { clearSelection } = state.ui.selection;
     const adapter = createFsAdapter(context);
     const resetTypeahead = typeof onResetTypeahead === "function" ? onResetTypeahead : () => {};
@@ -212,7 +212,7 @@ export function createFileExplorerController(options) {
             state.configEpoch += 1;
             state.pendingConfigWrites += 1;
             try {
-                await persistConfigOption(config, key, value, logWarning);
+                await persistConfigOption(settings, key, value, logWarning);
             } finally {
                 state.pendingConfigWrites = Math.max(0, state.pendingConfigWrites - 1);
                 if (state.pendingConfigWrites === 0 && !lifecycleSignal.aborted) {
@@ -224,7 +224,7 @@ export function createFileExplorerController(options) {
         renderChromeOnly, renderPaneOnly, resetTypeahead, shell, state, syncAllViews, syncSelectionView, syncShellHeader,
     };
 
-    const loadConfigOptions = () => loadNormalizedConfigOptions(config, state, pluginId, lifecycleSignal, logWarning);
+    const loadConfigOptions = () => loadNormalizedConfigOptions(settings, state, lifecycleSignal, logWarning);
     const navigatePaneWithOutcome = (nextLocation, navigationOptions = {}) =>
         runNavigatePane(runtime, nextLocation, navigationOptions);
     const navigatePane = async (nextLocation, navigationOptions = {}) => {

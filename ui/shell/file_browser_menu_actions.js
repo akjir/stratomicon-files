@@ -525,7 +525,7 @@ function restoreSelectedTrashEntries(options) {
  * @param {{
  *   lifecycleSignal: AbortSignal,
  *   nextPath: string | null,
- *   persistOption: (key: string, value: ConfigValue) => Promise<void>,
+ *   persistOption: (key: string, value: SettingsValue) => Promise<void>,
  *   previousPath: string,
  *   refreshPlaces: () => Promise<void>,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
@@ -667,7 +667,7 @@ function writeLegacyLocalClipboard(deps, entries, mode) {
  *   lifecycleSignal: AbortSignal,
  *   navigatePane: (location: UiWorkspaceLocationInput, options?: { focusPath?: string | null }) => Promise<void>,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
- *   persistOption: (key: string, value: ConfigValue) => Promise<void>,
+ *   persistOption: (key: string, value: SettingsValue) => Promise<void>,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
  *   refreshPlaces: () => Promise<void>,

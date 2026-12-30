@@ -458,7 +458,7 @@ test("multi-window close isolation, out-of-order drawer unmount safety, modal si
     failingSubHandle.dispose();
 });
 
-test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-CONFIG single-string projection, core:config:changed, read-only mode, and stale config reads", async (testContext) => {
+test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-CONFIG single-string projection, core:settings:changed, read-only mode, and stale settings reads", async (testContext) => {
     testContext.mock.timers.enable({ apis: ["Date", "setTimeout"] });
     const entriesByDir = new Map([
         [
@@ -480,19 +480,35 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
             : Array.isArray(value)
               ? [...value]
               : value;
-    context.config.setOption = async (key, value) => {
+    context.settings.set = async (key, value, writeOptions = null) => {
+        const bucket = writeOptions?.bucket ?? "device";
+        assert.equal(bucket, "device", "Files settings writes must target the device bucket");
         configStore.set(key, projectStratConfigValue(value));
-        emitEvent("core:config:changed", {
-            event: { keys: [key], scope: { kind: "plugin", name: "stratomicon-files" }, type: "config_changed" },
+        emitEvent("core:settings:changed", {
+            event: {
+                bucket,
+                keys: [key],
+                scope: { kind: "plugin", name: "stratomicon-files" },
+                type: "settings_changed",
+            },
         });
-        return Object.fromEntries(configStore.entries());
+        const entries = Object.fromEntries(configStore.entries());
+        return { bucket, bucketEntries: entries, effectiveEntries: entries, scope: { kind: "plugin", name: "stratomicon-files" } };
     };
-    context.config.removeOption = async (key) => {
+    context.settings.remove = async (key, writeOptions = null) => {
+        const bucket = writeOptions?.bucket ?? "device";
+        assert.equal(bucket, "device", "Files settings removes must target the device bucket");
         configStore.delete(key);
-        emitEvent("core:config:changed", {
-            event: { keys: [key], scope: { kind: "plugin", name: "stratomicon-files" }, type: "config_changed" },
+        emitEvent("core:settings:changed", {
+            event: {
+                bucket,
+                keys: [key],
+                scope: { kind: "plugin", name: "stratomicon-files" },
+                type: "settings_changed",
+            },
         });
-        return Object.fromEntries(configStore.entries());
+        const entries = Object.fromEntries(configStore.entries());
+        return { bucket, bucketEntries: entries, effectiveEntries: entries, scope: { kind: "plugin", name: "stratomicon-files" } };
     };
 
     const handle = await activate(context);
@@ -591,29 +607,34 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
         "hiding 1 sidebar place must stay hidden after single-string core:config:changed reload"
     );
 
-    // 5. Stale in-flight config.get resolving while a newer local pin write is still pending must not overwrite it.
+    // 5. Stale in-flight settings.getAll resolving while a newer local pin write is still pending must not overwrite it.
     const staleReadGate = makeDeferred();
     const pendingWriteGate = makeDeferred();
-    const originalConfigGet = context.config.get;
-    const originalSetOption = context.config.setOption;
+    const originalSettingsGetAll = context.settings.getAll;
+    const originalSettingsSet = context.settings.set;
     let interceptFirstGet = true;
     let interceptFirstSet = true;
-    context.config.get = async (scope, key = null) => {
+    context.settings.getAll = async () => {
         if (interceptFirstGet) {
             interceptFirstGet = false;
             return await staleReadGate.promise;
         }
-        return originalConfigGet(scope, key);
+        return originalSettingsGetAll();
     };
-    context.config.setOption = async (key, value) => {
+    context.settings.set = async (key, value, writeOptions) => {
         if (interceptFirstSet) {
             interceptFirstSet = false;
             await pendingWriteGate.promise;
         }
-        return originalSetOption(key, value);
+        return originalSettingsSet(key, value, writeOptions);
     };
-    emitEvent("core:config:changed", {
-        event: { keys: ["pinned_paths"], scope: { kind: "plugin", name: "stratomicon-files" }, type: "config_changed" },
+    emitEvent("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["pinned_paths"],
+            scope: { kind: "plugin", name: "stratomicon-files" },
+            type: "settings_changed",
+        },
     });
     const musicRowForRace = getPane(system.harness, "left").querySelector('[data-sf-entry-path="/home/stefan/music"]');
     assert.ok(musicRowForRace);
@@ -626,16 +647,16 @@ test("pinning via drag-and-drop, Ctrl+P, and context menu persists across STRAT-
     assert.deepEqual(
         getPinnedDomPaths(),
         ["/home/stefan/projects", "/home/stefan/videos", "/home/stefan/music"],
-        "stale in-flight config.get resolving before pending write finishes must not overwrite local pin state"
+        "stale in-flight settings.getAll resolving before pending write finishes must not overwrite local pin state"
     );
     pendingWriteGate.resolve();
     await flushImmediate();
-    context.config.get = originalConfigGet;
-    context.config.setOption = originalSetOption;
+    context.settings.getAll = originalSettingsGetAll;
+    context.settings.set = originalSettingsSet;
     assert.deepEqual(
         getPinnedDomPaths(),
         ["/home/stefan/projects", "/home/stefan/videos", "/home/stefan/music"],
-        "committed local pin write must remain intact after post-write core:config:changed"
+        "committed local pin write must remain intact after post-write core:settings:changed"
     );
     handle.dispose();
 
@@ -1004,10 +1025,10 @@ test("shell events reload config after close->stripped open, guard async snapsho
         initialVaultEpoch: 1,
         vaultPath: "/vault-a",
     });
-    const origConfigGet = vaultHarness.context.config.get;
-    vaultHarness.context.config.get = async (scope, key = null) => {
+    const origSettingsGetAll = vaultHarness.context.settings.getAll;
+    vaultHarness.context.settings.getAll = async () => {
         configGetCalls += 1;
-        return await origConfigGet(scope, key);
+        return await origSettingsGetAll();
     };
     const origGetSnapshot = vaultHarness.context.shell.getVaultSnapshot;
     vaultHarness.context.shell.getVaultSnapshot = async () => {
@@ -1354,15 +1375,20 @@ test("interactions, menu actions, and sort persistence harden marquee capture/vi
     assert.equal(multiAppsCalls, appsCallsBeforeMultiRightClick);
     sys.harness.context.documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
 
-    // Sort persistence survives mid-write core:config:changed reload carrying stale sort_direction.
-    const origSetOpt = sys.harness.context.config.setOption;
-    sys.harness.context.config.setOption = async (key, value) => {
-        const res = await origSetOpt(key, value);
+    // Sort persistence survives mid-write core:settings:changed reload carrying stale sort_direction.
+    const origSettingsSet = sys.harness.context.settings.set;
+    sys.harness.context.settings.set = async (key, value, writeOptions) => {
+        const res = await origSettingsSet(key, value, writeOptions);
         if (key === "sort_by") {
-            // Simulate host config reload with stale sort_direction before sort_direction write completes.
+            // Simulate host settings reload with stale sort_direction before sort_direction write completes.
             sys.harness.configStore.set("sort_direction", "asc");
-            sys.harness.emitEvent("core:config:changed", {
-                event: { keys: ["sort_by"], scope: { kind: "plugin", name: "stratomicon-files" } },
+            sys.harness.emitEvent("core:settings:changed", {
+                event: {
+                    bucket: "device",
+                    keys: ["sort_by"],
+                    scope: { kind: "plugin", name: "stratomicon-files" },
+                    type: "settings_changed",
+                },
             });
             await flushImmediate();
         }

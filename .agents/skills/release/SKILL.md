@@ -29,7 +29,7 @@ Never create `CHANGELOG.md` unless explicitly requested by the user.
 
 ## 4. Post-Bump Verification, Commit, Tag & Push
 1. Re-run `./scripts/verify.sh --full` (which builds the deterministic `dist/plugins/stratomicon-files-<VERSION>.nomp` archive and verifies rules, tests, and CI-pinned `tsc`; abort and fix or roll back on failure).
-2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
+2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `settings.json`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
 3. Commit, create an annotated tag (no `v`), verify clean `git status --porcelain`, and push:
    ```bash
    git commit -m "Release <VERSION>"

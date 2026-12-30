@@ -135,8 +135,7 @@ export async function activate(context) {
             const rawCleanup = cachedSettingsSurfaceModule.mountStandaloneSettingsSurface(
                 container,
                 context,
-                ui,
-                pluginId
+                ui
             );
             let cleaned = false;
             const cleanup = () => {
@@ -168,7 +167,7 @@ export async function activate(context) {
                 activeWindowCleanups.delete(cleanup);
                 return;
             }
-            mountedCleanup = settingsModule.mountStandaloneSettingsSurface(container, context, ui, pluginId);
+            mountedCleanup = settingsModule.mountStandaloneSettingsSurface(container, context, ui);
         });
         if (activating) {
             pendingInitialMounts.push(mountPromise);

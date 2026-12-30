@@ -28,7 +28,7 @@ const SESSION_WRITE_EPOCHS = new WeakMap();
 const SESSION_SAVE_DEBOUNCE_MS = 250;
 
 /**
- * Applies validated legacy `config.nom` session restoration when host `context.state` is unavailable.
+ * Applies validated legacy plugin-settings session restoration when host `context.state` is unavailable.
  * @param {SessionRuntime} runtime Controller session runtime context.
  * @param {import("../adapters/fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
  * @param {UiWorkspaceLocation} homeLocation Default home location fallback.
@@ -278,7 +278,7 @@ async function resolveValidatedSessionRestore(adapter, state, homeLocation, life
 
 /**
  * Marks host workspace session state dirty (when `context.state` is available) or debounces
- * legacy `config.nom` session persistence when `restore_session` is enabled.
+ * legacy plugin-settings session persistence when `restore_session` is enabled.
  * @param {SessionRuntime} runtime Controller session runtime context.
  */
 export function scheduleSessionPersist(runtime) {
@@ -500,7 +500,7 @@ function resolveRestoredLocation(validatedPath, homeLocation, capabilities) {
  *   loader: import("./file_browser_loader.js").PaneLoaderApi,
  *   markHostStateDirty?: () => void,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
- *   persistOption: (key: string, value: ConfigValue | null) => Promise<void>,
+ *   persistOption: (key: string, value: SettingsValue | null) => Promise<void>,
  *   renderChromeOnly: () => void,
  *   state: ExplorerRuntimeState,
  *   syncSelectionView: () => void,
