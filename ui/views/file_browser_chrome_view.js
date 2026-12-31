@@ -8,7 +8,7 @@
  */
 
 import { SORT_MENU_OPTIONS } from "../domain/file_browser_constants.js";
-import { getLocationPath, normalizePathCompareKey } from "../domain/file_browser_paths.js";
+import { getLocationPath, normalizePathCompareKey, resolvePathMode } from "../domain/file_browser_paths.js";
 import { defaultSortDirectionForField } from "../domain/file_browser_sort.js";
 import { getExplorerStyleScope, getFirstElementChild } from "../domain/file_browser_ui_helpers.js";
 import { createUiIcon } from "./file_icons.js";
@@ -25,7 +25,6 @@ const VIEW_MODE_CYCLE_META = Object.freeze({
     grid: Object.freeze({ icon: "grid", nextLabel: "Show as list", nextMode: "list" }),
     list: Object.freeze({ icon: "list", nextLabel: "Show as grid", nextMode: "grid" }),
 });
-const WINDOWS_DRIVE_START_PATTERN = /^[A-Za-z]:/;
 
 /**
  * Builds the Left panel footer (`?` shortcuts, view-mode toggle, Sort popover trigger).
@@ -182,7 +181,8 @@ export function renderLeftFooterState(documentObject, ui, refs, activeViewMode) 
 
 /**
  * Renders the Left panel `HOME`, `PINNED`, `DEVICES`, and `VIEWS` (`Recents`, `Trash`) sections.
- * Preserves existing DOM and SVG icons across unchanged selection-only chrome renders.
+ * Short-circuits in `O(1)` when unchanged and toggles `.sf-sidebar-item-active` in place across
+ * folder/view navigation whenever `places`, `showTrash`, and `mode` remain unchanged.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {LeftPanelRefs} refs Left panel DOM refs.
@@ -191,31 +191,71 @@ export function renderLeftFooterState(documentObject, ui, refs, activeViewMode) 
 export function renderLeftSidebar(documentObject, ui, refs, model) {
     const places = Array.isArray(model.places) ? model.places : [];
     const showTrash = model.showTrash !== false;
-    const mode = resolveSidebarPathMode(model, places);
+    const activeKind = model.activeLocation?.kind ?? "directory";
     const activePath = getLocationPath(model.activeLocation);
-    const renderContext = {
-        activeCompareKey: normalizePathCompareKey(activePath, mode),
-        activeKind: model.activeLocation?.kind ?? "directory",
-        mode,
-    };
-    const partitioned = partitionSidebarPlaces(places);
-    const signature = buildSidebarSignature(places, renderContext, showTrash);
-    const expectedCounts = {
-        devices: partitioned.devicePlaces.length,
-        home: partitioned.homePlaces.length,
-        pinned: partitioned.pinnedPlaces.length > 0 ? partitioned.pinnedPlaces.length : 1,
-        views: showTrash ? SIDEBAR_VIEW_ITEMS.length : SIDEBAR_VIEW_ITEMS.length - 1,
-    };
+    const explicitMode = resolveExplicitSidebarMode(model);
     const cached = refs.root ? SIDEBAR_STATE_CACHE.get(refs.root) : undefined;
-    if (cached && cached.signature === signature && hasExpectedSidebarDom(refs, cached, expectedCounts)) {
+
+    if (
+        cached &&
+        cached.placesRef === places &&
+        cached.placesLength === places.length &&
+        cached.showTrash === showTrash &&
+        (explicitMode === null || cached.mode === explicitMode) &&
+        cached.activeKind === activeKind &&
+        cached.activePathRaw === activePath &&
+        hasExpectedSidebarDom(refs, cached, cached.counts)
+    ) {
         return;
     }
 
+    const mode = explicitMode ?? resolveSidebarPathMode(activePath, places);
+    const activeCompareKey = normalizePathCompareKey(activePath, mode);
+    const structureMatches = Boolean(
+        cached &&
+            cached.showTrash === showTrash &&
+            cached.mode === mode &&
+            hasExpectedSidebarDom(refs, cached, cached.counts) &&
+            ((cached.placesRef === places && cached.placesLength === places.length) ||
+                isSamePlacesSnapshot(cached.placesSnapshot, places))
+    );
+
+    if (structureMatches && cached) {
+        updateSidebarActiveButtonsInPlace(cached, activeKind, activeCompareKey, activePath, places);
+        return;
+    }
+
+    const renderContext = { activeCompareKey, activeKind, mode };
+    const partitioned = partitionSidebarPlaces(places);
+    /** @type {Map<string, Array<HTMLElement>>} */
+    const buttonsByCompareKey = new Map();
+    /** @type {Map<string, HTMLElement>} */
+    const buttonByViewKind = new Map();
+    /** @type {Array<HTMLElement>} */
+    const activeButtons = [];
+
     const firstPlaceChild = refs.placesList
-        ? renderSidebarPlaceButtons(documentObject, ui.dom, refs.placesList, partitioned.homePlaces, renderContext, false)
+        ? renderSidebarPlaceButtons(
+              documentObject,
+              ui.dom,
+              refs.placesList,
+              partitioned.homePlaces,
+              renderContext,
+              false,
+              buttonsByCompareKey,
+              activeButtons
+          )
         : null;
     const firstPinnedChild = refs.pinnedList
-        ? renderSidebarPinned(documentObject, ui.dom, refs.pinnedList, partitioned.pinnedPlaces, renderContext)
+        ? renderSidebarPinned(
+              documentObject,
+              ui.dom,
+              refs.pinnedList,
+              partitioned.pinnedPlaces,
+              renderContext,
+              buttonsByCompareKey,
+              activeButtons
+          )
         : null;
     const devicesHidden = partitioned.devicePlaces.length === 0;
     if (refs.devicesHeading) {
@@ -230,19 +270,45 @@ export function renderLeftSidebar(documentObject, ui, refs, model) {
             refs.devicesList,
             partitioned.devicePlaces,
             renderContext,
-            false
+            false,
+            buttonsByCompareKey,
+            activeButtons
         );
     }
     const firstViewChild = refs.viewsList
-        ? renderSidebarViews(documentObject, ui.dom, refs.viewsList, renderContext.activeKind, showTrash)
+        ? renderSidebarViews(
+              documentObject,
+              ui.dom,
+              refs.viewsList,
+              renderContext.activeKind,
+              showTrash,
+              buttonByViewKind,
+              activeButtons
+          )
         : null;
     if (refs.root) {
         SIDEBAR_STATE_CACHE.set(refs.root, {
+            activeButtons,
+            activeCompareKey,
+            activeKind,
+            activePathRaw: activePath,
+            buttonByViewKind,
+            buttonsByCompareKey,
+            counts: {
+                devices: partitioned.devicePlaces.length,
+                home: partitioned.homePlaces.length,
+                pinned: partitioned.pinnedPlaces.length > 0 ? partitioned.pinnedPlaces.length : 1,
+                views: showTrash ? SIDEBAR_VIEW_ITEMS.length : SIDEBAR_VIEW_ITEMS.length - 1,
+            },
             firstDeviceChild,
             firstPinnedChild,
             firstPlaceChild,
             firstViewChild,
-            signature,
+            mode,
+            placesLength: places.length,
+            placesRef: places,
+            placesSnapshot: snapshotSidebarPlaces(places),
+            showTrash,
         });
     }
 }
@@ -304,24 +370,6 @@ function buildSidebarSection(documentObject, uiDom, scope, spec) {
         hidden: spec.hidden,
     });
     return { heading, list };
-}
-
-/**
- * Computes a deterministic structural signature for sidebar places (including `kind`), active location, and Trash gating.
- * @param {ReadonlyArray<SystemPlaceEntry>} places Sidebar place entries.
- * @param {SidebarRenderContext} renderContext Active location and path comparison mode.
- * @param {boolean} showTrash Whether Trash view is shown.
- * @returns {string}
- */
-function buildSidebarSignature(places, renderContext, showTrash) {
-    const placeRows = [];
-    for (const place of places) {
-        const isActive =
-            renderContext.activeKind === "directory" &&
-            normalizePathCompareKey(place.path, renderContext.mode) === renderContext.activeCompareKey;
-        placeRows.push([place.kind ?? "", place.path, place.label, place.icon || "folder", isActive]);
-    }
-    return JSON.stringify([renderContext.mode, showTrash, renderContext.activeKind, placeRows]);
 }
 
 /**
@@ -420,15 +468,28 @@ function hasExpectedSidebarDom(refs, cached, expectedCounts) {
 }
 
 /**
- * Returns true when `candidatePath` uses POSIX root or Windows drive syntax.
- * @param {unknown} candidatePath Candidate directory path.
+ * Compares a snapshotted place descriptor list against incoming `places` without `JSON.stringify`.
+ * @param {ReadonlyArray<SidebarPlaceSnapshot>} snapshot Cached place descriptors.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Candidate places array.
  * @returns {boolean}
  */
-function isSystemStylePath(candidatePath) {
-    return (
-        typeof candidatePath === "string" &&
-        (candidatePath.startsWith("/") || WINDOWS_DRIVE_START_PATTERN.test(candidatePath))
-    );
+function isSamePlacesSnapshot(snapshot, places) {
+    if (snapshot.length !== places.length) {
+        return false;
+    }
+    for (let index = 0; index < places.length; index += 1) {
+        const previous = snapshot[index];
+        const current = places[index];
+        if (
+            previous.kind !== (current.kind ?? "") ||
+            previous.path !== current.path ||
+            previous.label !== current.label ||
+            previous.icon !== (current.icon || "folder")
+        ) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -462,9 +523,19 @@ function partitionSidebarPlaces(places) {
  * @param {HTMLElement} pinnedList Destination pinned list element.
  * @param {ReadonlyArray<SystemPlaceEntry>} pinnedPlaces Pinned place entries.
  * @param {SidebarRenderContext} renderContext Active location and path comparison mode.
+ * @param {Map<string, Array<HTMLElement>>} buttonsByCompareKey Index collecting buttons by normalized path.
+ * @param {Array<HTMLElement>} activeButtons Accumulator for active sidebar buttons.
  * @returns {HTMLElement | null}
  */
-function renderSidebarPinned(documentObject, uiDom, pinnedList, pinnedPlaces, renderContext) {
+function renderSidebarPinned(
+    documentObject,
+    uiDom,
+    pinnedList,
+    pinnedPlaces,
+    renderContext,
+    buttonsByCompareKey,
+    activeButtons
+) {
     if (pinnedPlaces.length === 0) {
         const hintNode = uiDom.createElement(documentObject, "div", {
             attrs: { "data-sf-drop-pin-zone": "true" },
@@ -474,7 +545,16 @@ function renderSidebarPinned(documentObject, uiDom, pinnedList, pinnedPlaces, re
         pinnedList.replaceChildren(hintNode);
         return hintNode;
     }
-    return renderSidebarPlaceButtons(documentObject, uiDom, pinnedList, pinnedPlaces, renderContext, true);
+    return renderSidebarPlaceButtons(
+        documentObject,
+        uiDom,
+        pinnedList,
+        pinnedPlaces,
+        renderContext,
+        true,
+        buttonsByCompareKey,
+        activeButtons
+    );
 }
 
 /**
@@ -485,16 +565,27 @@ function renderSidebarPinned(documentObject, uiDom, pinnedList, pinnedPlaces, re
  * @param {ReadonlyArray<SystemPlaceEntry>} places Places to render.
  * @param {SidebarRenderContext} renderContext Active location and path comparison mode.
  * @param {boolean} markPinned Whether to attach `data-sf-pinned-path` for pinned reordering.
+ * @param {Map<string, Array<HTMLElement>>} buttonsByCompareKey Index collecting buttons by normalized path.
+ * @param {Array<HTMLElement>} activeButtons Accumulator for active sidebar buttons.
  * @returns {HTMLElement | null}
  */
-function renderSidebarPlaceButtons(documentObject, uiDom, listElement, places, renderContext, markPinned) {
+function renderSidebarPlaceButtons(
+    documentObject,
+    uiDom,
+    listElement,
+    places,
+    renderContext,
+    markPinned,
+    buttonsByCompareKey,
+    activeButtons
+) {
     const fragment = documentObject.createDocumentFragment();
     /** @type {HTMLElement | null} */
     let firstChild = null;
     for (const place of places) {
+        const compareKey = normalizePathCompareKey(place.path, renderContext.mode);
         const isActive =
-            renderContext.activeKind === "directory" &&
-            normalizePathCompareKey(place.path, renderContext.mode) === renderContext.activeCompareKey;
+            renderContext.activeKind === "directory" && compareKey === renderContext.activeCompareKey;
         /** @type {Record<string, string>} */
         const attrs = { "data-sf-drop-dir": place.path, "data-sf-place-path": place.path };
         if (markPinned) {
@@ -510,6 +601,15 @@ function renderSidebarPlaceButtons(documentObject, uiDom, listElement, places, r
             createUiIcon(documentObject, uiDom, place.icon || "folder", "sf-sidebar-icon"),
             uiDom.createElement(documentObject, "span", { className: "sf-sidebar-label", textContent: place.label })
         );
+        let bucket = buttonsByCompareKey.get(compareKey);
+        if (!bucket) {
+            bucket = [];
+            buttonsByCompareKey.set(compareKey, bucket);
+        }
+        bucket.push(button);
+        if (isActive) {
+            activeButtons.push(button);
+        }
         firstChild ??= button;
         fragment.appendChild(button);
     }
@@ -524,9 +624,19 @@ function renderSidebarPlaceButtons(documentObject, uiDom, listElement, places, r
  * @param {HTMLElement} viewsList Destination views list element.
  * @param {string} activeKind Active workspace location kind.
  * @param {boolean} showTrash Whether Trash view is shown.
+ * @param {Map<string, HTMLElement>} buttonByViewKind Index collecting view buttons by kind.
+ * @param {Array<HTMLElement>} activeButtons Accumulator for active sidebar buttons.
  * @returns {HTMLElement | null}
  */
-function renderSidebarViews(documentObject, uiDom, viewsList, activeKind, showTrash) {
+function renderSidebarViews(
+    documentObject,
+    uiDom,
+    viewsList,
+    activeKind,
+    showTrash,
+    buttonByViewKind,
+    activeButtons
+) {
     const viewsFragment = documentObject.createDocumentFragment();
     /** @type {HTMLElement | null} */
     let firstChild = null;
@@ -549,6 +659,10 @@ function renderSidebarViews(documentObject, uiDom, viewsList, activeKind, showTr
             createUiIcon(documentObject, uiDom, view.icon, "sf-sidebar-icon"),
             uiDom.createElement(documentObject, "span", { className: "sf-sidebar-label", textContent: view.label })
         );
+        buttonByViewKind.set(view.kind, button);
+        if (isActive) {
+            activeButtons.push(button);
+        }
         firstChild ??= button;
         viewsFragment.appendChild(button);
     }
@@ -557,23 +671,32 @@ function renderSidebarViews(documentObject, uiDom, viewsList, activeKind, showTr
 }
 
 /**
- * Resolves the path comparison mode (`"system"` or `"vault"`) for `renderLeftSidebar`.
+ * Returns the explicit sidebar mode from `model.mode` or `model.capabilities.mode`, or `null` if unspecified.
  * @param {LeftSidebarModel} model Sidebar state snapshot.
- * @param {ReadonlyArray<SystemPlaceEntry>} places Normalized sidebar places array.
- * @returns {"system" | "vault"}
+ * @returns {"system" | "vault" | null}
  */
-function resolveSidebarPathMode(model, places) {
+function resolveExplicitSidebarMode(model) {
     if (model.mode === "system" || model.mode === "vault") {
         return model.mode;
     }
     if (model.capabilities?.mode === "system" || model.capabilities?.mode === "vault") {
         return model.capabilities.mode;
     }
-    if (isSystemStylePath(getLocationPath(model.activeLocation))) {
+    return null;
+}
+
+/**
+ * Infers the path comparison mode (`"system"` or `"vault"`) for `renderLeftSidebar` via `resolvePathMode`.
+ * @param {string} activePath Active location path.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Normalized sidebar places array.
+ * @returns {"system" | "vault"}
+ */
+function resolveSidebarPathMode(activePath, places) {
+    if (resolvePathMode(activePath) === "system") {
         return "system";
     }
     for (const place of places) {
-        if (isSystemStylePath(place.path)) {
+        if (resolvePathMode(place.path) === "system") {
             return "system";
         }
     }
@@ -590,6 +713,63 @@ function resolveViewModeCycleMeta(rawMode) {
         return VIEW_MODE_CYCLE_META[/** @type {"grid" | "list"} */ (rawMode)];
     }
     return VIEW_MODE_CYCLE_META.list;
+}
+
+/**
+ * Snapshots sidebar place identity fields for zero-`JSON.stringify` structural comparisons.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Sidebar places list.
+ * @returns {Array<SidebarPlaceSnapshot>}
+ */
+function snapshotSidebarPlaces(places) {
+    const snapshot = new Array(places.length);
+    for (let index = 0; index < places.length; index += 1) {
+        const place = places[index];
+        snapshot[index] = {
+            icon: place.icon || "folder",
+            kind: place.kind ?? "",
+            label: place.label,
+            path: place.path,
+        };
+    }
+    return snapshot;
+}
+
+/**
+ * Toggles `.sf-sidebar-item-active` in place on cached sidebar buttons when only the active location changed.
+ * @param {SidebarStateCacheEntry} cached Mounted sidebar cache entry.
+ * @param {string} activeKind Next location kind.
+ * @param {string} activeCompareKey Normalized next directory comparison key.
+ * @param {string} activePath Raw next location path.
+ * @param {ReadonlyArray<SystemPlaceEntry>} places Current places reference.
+ */
+function updateSidebarActiveButtonsInPlace(cached, activeKind, activeCompareKey, activePath, places) {
+    cached.placesRef = places;
+    cached.activePathRaw = activePath;
+    if (cached.activeKind === activeKind && cached.activeCompareKey === activeCompareKey) {
+        return;
+    }
+    for (let index = 0; index < cached.activeButtons.length; index += 1) {
+        cached.activeButtons[index].classList.remove("sf-sidebar-item-active");
+    }
+    /** @type {Array<HTMLElement>} */
+    let nextActive = [];
+    if (activeKind === "directory") {
+        const matched = cached.buttonsByCompareKey.get(activeCompareKey);
+        if (matched) {
+            nextActive = [...matched];
+        }
+    } else {
+        const viewButton = cached.buttonByViewKind.get(activeKind);
+        if (viewButton) {
+            nextActive = [viewButton];
+        }
+    }
+    for (let index = 0; index < nextActive.length; index += 1) {
+        nextActive[index].classList.add("sf-sidebar-item-active");
+    }
+    cached.activeButtons = nextActive;
+    cached.activeKind = activeKind;
+    cached.activeCompareKey = activeCompareKey;
 }
 
 /**
@@ -612,6 +792,7 @@ function resolveViewModeCycleMeta(rawMode) {
  *   showTrash?: boolean,
  * }} LeftSidebarModel
  * @typedef {import("./file_browser_settings_view.js").SettingsRefs} SettingsRefs
+ * @typedef {{ icon: string, kind: string, label: string, path: string }} SidebarPlaceSnapshot
  * @typedef {{ activeCompareKey: string, activeKind: string, mode: "system" | "vault" }} SidebarRenderContext
  * @typedef {{
  *   extraListClass?: string,
@@ -621,11 +802,22 @@ function resolveViewModeCycleMeta(rawMode) {
  *   listAttrs: Readonly<Record<string, string>>,
  * }} SidebarSectionSpec
  * @typedef {{
+ *   activeButtons: Array<HTMLElement>,
+ *   activeCompareKey: string,
+ *   activeKind: string,
+ *   activePathRaw: string,
+ *   buttonByViewKind: Map<string, HTMLElement>,
+ *   buttonsByCompareKey: Map<string, Array<HTMLElement>>,
+ *   counts: { devices: number, home: number, pinned: number, views: number },
  *   firstDeviceChild: HTMLElement | null,
  *   firstPinnedChild: HTMLElement | null,
  *   firstPlaceChild: HTMLElement | null,
  *   firstViewChild: HTMLElement | null,
- *   signature: string,
+ *   mode: "system" | "vault",
+ *   placesLength: number,
+ *   placesRef: ReadonlyArray<SystemPlaceEntry>,
+ *   placesSnapshot: Array<SidebarPlaceSnapshot>,
+ *   showTrash: boolean,
  * }} SidebarStateCacheEntry
  * @typedef {{
  *   foldersFirst: boolean,

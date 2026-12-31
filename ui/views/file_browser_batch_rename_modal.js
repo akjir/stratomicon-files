@@ -33,7 +33,12 @@ const TOKEN_CHIPS = Object.freeze([
  */
 export function openBatchRenameModal(options) {
     const { entries, lifecycleSignal, overlays } = options;
-    if (lifecycleSignal?.aborted || !Array.isArray(entries) || entries.length === 0) {
+    if (
+        lifecycleSignal?.aborted ||
+        typeof overlays?.showCustomModal !== "function" ||
+        !Array.isArray(entries) ||
+        entries.length === 0
+    ) {
         return Promise.resolve(null);
     }
 
@@ -47,6 +52,7 @@ export function openBatchRenameModal(options) {
             resolve(plan);
         };
 
+        let bodyMounted = false;
         /** @type {{ close: () => void } | null} */
         let modalHandle = null;
         let pendingClose = false;
@@ -59,14 +65,21 @@ export function openBatchRenameModal(options) {
         };
 
         modalHandle = overlays.showCustomModal({
-            body: (container) => mountBatchRenameModalBody(options, container, finish, closeModal),
+            body: (container) => {
+                bodyMounted = true;
+                return mountBatchRenameModalBody(options, container, finish, closeModal);
+            },
             title: `Rename ${entries.length} items`,
             width: "lg",
         });
 
         if (pendingClose) {
             pendingClose = false;
-            modalHandle.close();
+            modalHandle?.close();
+            return;
+        }
+        if (!bodyMounted) {
+            finish(null);
         }
     });
 }
@@ -161,8 +174,9 @@ function buildBatchRenameControls(deps) {
     });
 
     const handleInputKeyDown = (event) => {
-        if (event?.key === "Enter") {
+        if (event?.key === "Enter" && !event?.isComposing) {
             event.preventDefault?.();
+            event.stopPropagation?.();
             onSubmit();
         }
     };
@@ -532,7 +546,7 @@ function mountBatchRenameModalBody(options, container, finish, closeModal) {
                 siblingsIncomplete = result.incomplete;
             })
             .finally(() => {
-                if (!signal.aborted && !lifecycleSignal.aborted) {
+                if (!signal.aborted && !lifecycleSignal?.aborted) {
                     probingSiblings = false;
                     recomputeAndRender();
                 }
@@ -543,9 +557,9 @@ function mountBatchRenameModalBody(options, container, finish, closeModal) {
         finish(null);
         closeModal();
     };
-    if (lifecycleSignal.aborted) {
+    if (lifecycleSignal?.aborted) {
         onLifecycleAbort();
-    } else {
+    } else if (typeof lifecycleSignal?.addEventListener === "function") {
         lifecycleSignal.addEventListener("abort", onLifecycleAbort, { once: true, signal });
     }
 
@@ -565,7 +579,7 @@ function mountBatchRenameModalBody(options, container, finish, closeModal) {
  * @param {"system" | "vault"} pathMode Active path mode.
  * @param {boolean} caseInsensitive Whether sibling names fold to lowercase.
  * @param {AbortSignal} modalSignal Modal abort signal.
- * @param {AbortSignal} lifecycleSignal Plugin lifecycle abort signal.
+ * @param {AbortSignal | null | undefined} lifecycleSignal Optional plugin lifecycle abort signal.
  * @returns {Promise<{ incomplete: boolean }>}
  */
 async function probeExistingSiblings(
@@ -582,7 +596,7 @@ async function probeExistingSiblings(
         return { incomplete };
     }
     for (let offset = 0; offset < parentDirs.length; offset += MAX_SIBLING_PROBE_CONCURRENCY) {
-        if (modalSignal.aborted || lifecycleSignal.aborted) {
+        if (modalSignal.aborted || lifecycleSignal?.aborted) {
             return { incomplete };
         }
         const chunk = parentDirs.slice(offset, offset + MAX_SIBLING_PROBE_CONCURRENCY);
@@ -600,7 +614,7 @@ async function probeExistingSiblings(
                 }
             })
         );
-        if (modalSignal.aborted || lifecycleSignal.aborted) {
+        if (modalSignal.aborted || lifecycleSignal?.aborted) {
             return { incomplete };
         }
         for (const result of results) {
@@ -763,7 +777,7 @@ function selectPreviewRows(items, limit) {
  *   adapter: Partial<import("../adapters/fs_adapter.js").ExplorerFsAdapter>,
  *   documentObject: Document,
  *   entries: ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>,
- *   lifecycleSignal: AbortSignal,
+ *   lifecycleSignal?: AbortSignal,
  *   overlays: UiOverlayService,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
  * }} BatchRenameModalOptions

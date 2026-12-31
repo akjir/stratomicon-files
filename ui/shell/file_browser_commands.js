@@ -178,6 +178,9 @@ export function createExplorerCommandManager(deps) {
  */
 function executeExplorerCommand(commandId, controller, state) {
     if (commandId === "new-window") {
+        if (!state.initialized) {
+            return;
+        }
         controller.actions.openNewWindow();
     } else if (commandId === "new-folder") {
         void controller.actions.menuActions.createFolder();
@@ -279,6 +282,12 @@ async function executeContextualExplorerAction(actionId, actionContext, deps) {
         return;
     }
     const callEpoch = ++actionEpochState.value;
+    if (!state.initialized) {
+        if (typeof controller.queuePendingVaultAction === "function") {
+            controller.queuePendingVaultAction(actionContext);
+        }
+        return;
+    }
     const startHistoryEpoch = state.historyEpoch;
     const readVaultEpoch = () => {
         if (typeof shell?.getVaultEpoch !== "function") {

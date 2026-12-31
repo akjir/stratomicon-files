@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -276,7 +278,7 @@ class BumpVersionsScriptTests(unittest.TestCase):
         next_dry = self.run_bump("--paths", "ui/stratomicon-files.js")
         self.assertIn("Versions: stratomicon-files 0.11.0", next_dry.stdout)
 
-        for bad_version in ("v0.10.0", "0.10", "01.0.0", "0.10.0-rc.1", "abc", ""):
+        for bad_version in ("v0.10.0", "0.10", "01.0.0", "0.10.0-rc.1", "1.2.3\n", "abc", ""):
             rejected = self.run_bump("--set", bad_version, check=False)
             self.assertEqual(rejected.returncode, 2, f"Expected exit 2 for {bad_version!r}")
             self.assertIn("Invalid SemVer", rejected.stderr)
@@ -363,6 +365,59 @@ class BumpVersionsScriptTests(unittest.TestCase):
             self.assertIn(mirror, real_dry.stdout)
         self.assertNotIn("rulesets/config.nom", real_dry.stdout)
         self.assertNotIn("docs/decisions/", real_dry.stdout)
+
+    def test_check_json_flag_injection_and_removed_plain_version_regex(self) -> None:
+        """--check detects mirror drift without writing, --json emits valid JSON, and -since refs fail closed."""
+        # Aligned repo passes --check --json cleanly.
+        aligned = self.run_bump("--check", "--json")
+        aligned_payload = json.loads(aligned.stdout)
+        self.assertTrue(aligned_payload["ok"])
+        self.assertEqual(aligned_payload["drifts"], [])
+        self.assertEqual(aligned_payload["current_version"], "0.1.0")
+
+        # Introduce mirror drift in README.md and verify --check exits 1 without modifying files.
+        readme_path = self.root / "README.md"
+        drifted_text = readme_path.read_text(encoding="utf-8").replace("0.1.0", "0.0.9")
+        readme_path.write_text(drifted_text, encoding="utf-8", newline="\n")
+        drift_res = self.run_bump("--check", "--json", check=False)
+        self.assertEqual(drift_res.returncode, 1)
+        drift_payload = json.loads(drift_res.stdout)
+        self.assertFalse(drift_payload["ok"])
+        self.assertTrue(any("README.md" in item for item in drift_payload["drifts"]))
+        self.assertEqual(readme_path.read_text(encoding="utf-8"), drifted_text)
+
+        # --check cannot be combined with --apply.
+        bad_combo = self.run_bump("--check", "--apply", check=False)
+        self.assertEqual(bad_combo.returncode, 2)
+
+        # Option-like --since ref fails closed with exit 2.
+        bad_since = self.run_bump("--since", "--output=/tmp/pwn", check=False)
+        self.assertEqual(bad_since.returncode, 2)
+
+        # Unrelated plain `version 0.1.0` prose inside package_parity.test.mjs is NOT rewritten
+        # now that PARITY_PLAIN_VERSION_RE has been removed.
+        parity_path = self.root / "tests/package_parity.test.mjs"
+        parity_path.write_text(
+            parity_path.read_text(encoding="utf-8") + '// schema version 0.1.0 must stay untouched\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        applied_json = self.run_bump("--set", "0.2.0", "--apply", "--json")
+        applied_payload = json.loads(applied_json.stdout)
+        self.assertTrue(applied_payload["applied"])
+        self.assertEqual(applied_payload["target_version"], "0.2.0")
+        self.assertIn("plugin.nom", applied_payload["modified_files"])
+        updated_parity = parity_path.read_text(encoding="utf-8")
+        self.assertIn('EXPECTED_PLUGIN_VERSION = "0.2.0"', updated_parity)
+        self.assertIn("// schema version 0.1.0 must stay untouched\n", updated_parity)
+        if os.name != "nt":
+            self.assertEqual((self.root / "plugin.nom").stat().st_mode & 0o777, 0o644)
+
+        # No-op --json reports bump_required=False.
+        noop_json = self.run_bump("--paths", "README.md", "--json")
+        noop_payload = json.loads(noop_json.stdout)
+        self.assertFalse(noop_payload["bump_required"])
+        self.assertEqual(noop_payload["trigger"], "none")
 
 
 if __name__ == "__main__":

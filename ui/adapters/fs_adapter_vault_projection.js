@@ -2,20 +2,22 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure Stratomicon Vault directory projection, file normalization, sibling-list bounding,
- * and recents LRU cache helpers extracted from `fs_adapter_vault.js`.
+ * Pure Stratomicon Vault directory projection, lazy lookup indexing, file normalization,
+ * sibling-list bounding, and recents LRU cache helpers extracted from `fs_adapter_vault.js`.
  */
 
-import { MAX_JOB_ID_LENGTH, MAX_RECENTS } from "../domain/file_browser_constants.js";
+import { MAX_RECENTS } from "../domain/file_browser_constants.js";
 import { boundOpenSiblingPaths } from "../domain/file_browser_formatters.js";
 import { isSafeSingleSegment, isSafeVaultRelativePath } from "../domain/file_browser_path_security.js";
-import { extractLowercaseExtension, getParentPath } from "../domain/file_browser_paths.js";
+import { extractLowercaseExtension } from "../domain/file_browser_paths.js";
+import { isFailClosedHostError } from "./fs_adapter_outcome_helpers.js";
 
 const MAX_TRACKED_VAULTS = 16;
 const MAX_VAULT_ENTRIES = 20_000;
 
 /**
- * Projects flat vault file and folder lists into per-directory child maps, lookup indices, and folder item counts.
+ * Projects flat vault file and folder lists into per-directory child maps, folder item counts,
+ * and lazily memoized lookup indices (`entryByPath`, `entryByLowerPath`, `allEntries`).
  * @param {Array<VaultFileEntry>} rawFiles Flat vault file list.
  * @param {Array<string>} rawFolders Flat vault folder list.
  * @param {boolean} includeHidden Whether dot-prefixed entries are retained.
@@ -24,21 +26,102 @@ const MAX_VAULT_ENTRIES = 20_000;
 export function buildVaultDirectoryProjection(rawFiles, rawFolders, includeHidden) {
     const truncated = rawFiles.length > MAX_VAULT_ENTRIES || rawFolders.length > MAX_VAULT_ENTRIES;
     const { fileRecords, folderSet } = collectProjectionInputs(rawFiles, rawFolders, includeHidden);
-    const indexed = indexProjectionEntries(folderSet, fileRecords);
-    return { ...indexed, truncated };
+    return indexProjectionEntries(folderSet, fileRecords, truncated);
 }
 
 /**
- * Loads raw vault files and folders via transport with snapshot fallback.
+ * Constructs a monomorphic synthetic `ExplorerEntry` representing the Vault root directory (`""`).
+ * @param {number | null} [childCount] Direct root child count when known.
+ * @returns {import("./fs_adapter.js").ExplorerEntry}
+ */
+export function createVaultRootEntry(childCount = null) {
+    return {
+        childCount,
+        createdAtMs: null,
+        documentId: null,
+        extension: "",
+        isDir: true,
+        isExecutable: false,
+        isHidden: false,
+        isNom: false,
+        isReadonly: false,
+        isSymlink: false,
+        mimeType: "inode/directory",
+        modifiedAtMs: null,
+        name: "Vault",
+        originalPath: null,
+        path: "",
+        permissionsText: null,
+        sizeBytes: 0,
+        symlinkTarget: null,
+        trashId: null,
+    };
+}
+
+/**
+ * Extracts unique, safe, non-hidden top-level vault folder names directly from raw snapshot lists
+ * without normalizing or projecting every file entry.
+ * @param {Array<VaultFileEntry>} rawFiles Flat vault file list.
+ * @param {Array<string>} rawFolders Flat vault folder list.
+ * @returns {Array<string>}
+ */
+export function extractRootVaultFolders(rawFiles, rawFolders) {
+    const rootFolders = new Set();
+    const cappedFolders = Math.min(rawFolders.length, MAX_VAULT_ENTRIES);
+    for (let index = 0; index < cappedFolders; index += 1) {
+        const folderPath = rawFolders[index];
+        if (typeof folderPath !== "string" || folderPath.length === 0) {
+            continue;
+        }
+        const slashIndex = folderPath.indexOf("/");
+        const rootName = slashIndex >= 0 ? folderPath.slice(0, slashIndex) : folderPath;
+        if (rootName.length === 0 || rootFolders.has(rootName)) {
+            continue;
+        }
+        if (!isHiddenVaultPath(folderPath) && isSafeVaultRelativePath(folderPath)) {
+            rootFolders.add(rootName);
+        }
+    }
+
+    const cappedFiles = Math.min(rawFiles.length, MAX_VAULT_ENTRIES);
+    for (let index = 0; index < cappedFiles; index += 1) {
+        const raw = rawFiles[index];
+        if (!raw || typeof raw !== "object" || raw.isHidden || typeof raw.relativePath !== "string") {
+            continue;
+        }
+        const slashIndex = raw.relativePath.indexOf("/");
+        if (slashIndex <= 0) {
+            continue;
+        }
+        const rootName = raw.relativePath.slice(0, slashIndex);
+        if (rootFolders.has(rootName)) {
+            continue;
+        }
+        if (!isHiddenVaultPath(raw.relativePath) && isSafeVaultRelativePath(raw.relativePath)) {
+            rootFolders.add(rootName);
+        }
+    }
+
+    return [...rootFolders];
+}
+
+/**
+ * Loads raw vault files and folders via transport, rethrowing fail-closed auth/lifecycle errors
+ * (`permission_denied`, `plugin_disabled`) and falling back to `shell.getVaultSnapshot()` only
+ * when transport lacks listing methods or fails transiently AND the snapshot carries list arrays.
  * @param {Readonly<ScopedPluginTransport>} transport Scoped host transport.
  * @param {ShellPluginApi} shell Host Shell API.
  * @returns {Promise<{ files: Array<VaultFileEntry>, folders: Array<string> }>}
  */
 export async function loadRawVaultSnapshot(transport, shell) {
-    try {
-        const hasFiles = typeof transport?.listVaultFiles === "function";
-        const hasFolders = typeof transport?.listFolders === "function";
-        if (hasFiles || hasFolders) {
+    const hasFiles = typeof transport?.listVaultFiles === "function";
+    const hasFolders = typeof transport?.listFolders === "function";
+    /** @type {unknown} */
+    let transportError = null;
+    let hasTransportError = false;
+
+    if (hasFiles || hasFolders) {
+        try {
             const [filesList, foldersList] = await Promise.all([
                 hasFiles ? transport.listVaultFiles() : Promise.resolve([]),
                 hasFolders ? transport.listFolders() : Promise.resolve([]),
@@ -47,28 +130,30 @@ export async function loadRawVaultSnapshot(transport, shell) {
                 files: Array.isArray(filesList) ? filesList : [],
                 folders: Array.isArray(foldersList) ? foldersList : [],
             };
+        } catch (error) {
+            if (isFailClosedHostError(error)) {
+                throw error;
+            }
+            transportError = error;
+            hasTransportError = true;
         }
-    } catch {
-        // Fall through to cached vault snapshot if transport listing transiently fails.
     }
-    const snapshot = await Promise.resolve(shell.getVaultSnapshot?.()).catch(() => null);
-    return {
-        files: Array.isArray(snapshot?.files) ? snapshot.files : [],
-        folders: Array.isArray(snapshot?.folders) ? snapshot.folders : [],
-    };
-}
 
-/**
- * Normalizes a caller-supplied Vault job identifier into a bounded trimmed string.
- * @param {unknown} rawJobId Candidate job ID.
- * @returns {string}
- */
-export function normalizeVaultJobId(rawJobId) {
-    if (typeof rawJobId !== "string") {
-        return "";
+    const snapshot = await Promise.resolve(shell?.getVaultSnapshot?.()).catch(() => null);
+    const hasSnapshotArrays =
+        snapshot !== null &&
+        typeof snapshot === "object" &&
+        (Array.isArray(snapshot.files) || Array.isArray(snapshot.folders));
+    if (hasSnapshotArrays) {
+        return {
+            files: Array.isArray(snapshot.files) ? snapshot.files : [],
+            folders: Array.isArray(snapshot.folders) ? snapshot.folders : [],
+        };
     }
-    const trimmed = rawJobId.trim();
-    return trimmed.length > 0 && trimmed.length <= MAX_JOB_ID_LENGTH ? trimmed : "";
+    if (hasTransportError) {
+        throw transportError;
+    }
+    return { files: [], folders: [] };
 }
 
 /**
@@ -165,7 +250,44 @@ function addVaultAncestorFolders(folderPath, targetSet) {
 }
 
 /**
- * Deduplicates raw vault files, precomputes parent paths once, and collects all safe ancestor folders.
+ * Lazily indexes all projected folder and file entries by lowercased vault-relative path.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} folderEntries Folder entries.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} fileEntries File entries.
+ * @returns {Map<string, import("./fs_adapter.js").ExplorerEntry>}
+ */
+function buildEntryByLowerPathMap(folderEntries, fileEntries) {
+    const map = new Map();
+    for (const folderEntry of folderEntries) {
+        map.set(folderEntry.path.toLowerCase(), folderEntry);
+    }
+    for (const fileEntry of fileEntries) {
+        const lowerPath = fileEntry.path.toLowerCase();
+        if (!map.has(lowerPath)) {
+            map.set(lowerPath, fileEntry);
+        }
+    }
+    return map;
+}
+
+/**
+ * Lazily indexes all projected folder and file entries by exact vault-relative path.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} folderEntries Folder entries.
+ * @param {ReadonlyArray<import("./fs_adapter.js").ExplorerEntry>} fileEntries File entries.
+ * @returns {Map<string, import("./fs_adapter.js").ExplorerEntry>}
+ */
+function buildEntryByPathMap(folderEntries, fileEntries) {
+    const map = new Map();
+    for (const folderEntry of folderEntries) {
+        map.set(folderEntry.path, folderEntry);
+    }
+    for (const fileEntry of fileEntries) {
+        map.set(fileEntry.path, fileEntry);
+    }
+    return map;
+}
+
+/**
+ * Deduplicates raw vault files, reuses parent slices once, and collects all safe ancestor folders.
  * @param {Array<VaultFileEntry>} rawFiles Flat vault file list.
  * @param {Array<string>} rawFolders Flat vault folder list.
  * @param {boolean} includeHidden Whether dot-prefixed entries are retained.
@@ -179,14 +301,13 @@ function collectProjectionInputs(rawFiles, rawFolders, includeHidden) {
     const cappedFiles = Math.min(rawFiles.length, MAX_VAULT_ENTRIES);
 
     for (let index = 0; index < cappedFiles; index += 1) {
-        const entry = normalizeVaultFile(rawFiles[index], includeHidden);
-        if (entry === null || seenFilePaths.has(entry.path)) {
+        const record = normalizeVaultFileRecord(rawFiles[index], includeHidden);
+        if (record === null || seenFilePaths.has(record.entry.path)) {
             continue;
         }
-        seenFilePaths.add(entry.path);
-        const parentPath = getParentPath(entry.path, "vault") ?? "";
-        fileRecords.push({ entry, parentPath });
-        addVaultAncestorFolders(parentPath, folderSet);
+        seenFilePaths.add(record.entry.path);
+        fileRecords.push(record);
+        addVaultAncestorFolders(record.parentPath, folderSet);
     }
 
     const cappedFolders = Math.min(rawFolders.length, MAX_VAULT_ENTRIES);
@@ -201,101 +322,117 @@ function collectProjectionInputs(rawFiles, rawFolders, includeHidden) {
 }
 
 /**
- * Constructs a monomorphic synthetic `ExplorerEntry` for a vault directory path.
+ * Constructs a monomorphic synthetic `ExplorerEntry` and parent path for a vault directory path.
  * @param {string} folderPath Normalized vault-relative folder path.
- * @returns {import("./fs_adapter.js").ExplorerEntry}
+ * @returns {{ entry: import("./fs_adapter.js").ExplorerEntry, parentPath: string }}
  */
-function createVaultFolderEntry(folderPath) {
+function createVaultFolderRecord(folderPath) {
     const slashIndex = folderPath.lastIndexOf("/");
     const name = slashIndex >= 0 ? folderPath.slice(slashIndex + 1) : folderPath;
+    const parentPath = slashIndex >= 0 ? folderPath.slice(0, slashIndex) : "";
     return {
-        childCount: 0,
-        createdAtMs: null,
-        documentId: null,
-        extension: "",
-        isDir: true,
-        isExecutable: false,
-        isHidden: name.startsWith("."),
-        isNom: false,
-        isReadonly: false,
-        isSymlink: false,
-        mimeType: "inode/directory",
-        modifiedAtMs: null,
-        name,
-        originalPath: null,
-        path: folderPath,
-        permissionsText: null,
-        sizeBytes: 0,
-        symlinkTarget: null,
-        trashId: null,
+        entry: {
+            childCount: 0,
+            createdAtMs: null,
+            documentId: null,
+            extension: "",
+            isDir: true,
+            isExecutable: false,
+            isHidden: name.startsWith("."),
+            isNom: false,
+            isReadonly: false,
+            isSymlink: false,
+            mimeType: "inode/directory",
+            modifiedAtMs: null,
+            name,
+            originalPath: null,
+            path: folderPath,
+            permissionsText: null,
+            sizeBytes: 0,
+            symlinkTarget: null,
+            trashId: null,
+        },
+        parentPath,
     };
 }
 
 /**
- * Builds directory child lists, `O(1)` exact/case-insensitive lookup maps, and direct folder child counts.
+ * Builds directory child lists, direct folder child counts, and lazily memoized lookup maps.
  * @param {Set<string>} folderSet Unique safe folder paths.
  * @param {Array<{ entry: import("./fs_adapter.js").ExplorerEntry, parentPath: string }>} fileRecords Deduplicated file records.
- * @returns {{
- *   allEntries: Array<import("./fs_adapter.js").ExplorerEntry>,
- *   childrenByDir: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>,
- *   entryByLowerPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
- *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
- * }}
+ * @param {boolean} truncated True when raw snapshot exceeded `MAX_VAULT_ENTRIES`.
+ * @returns {VaultProjection}
  */
-function indexProjectionEntries(folderSet, fileRecords) {
+function indexProjectionEntries(folderSet, fileRecords, truncated) {
     const childrenByDir = new Map();
-    const entryByPath = new Map();
-    const entryByLowerPath = new Map();
+    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
     const folderEntries = [];
 
     for (const folderPath of folderSet) {
-        const folderEntry = createVaultFolderEntry(folderPath);
-        const parentPath = getParentPath(folderPath, "vault") ?? "";
+        const { entry: folderEntry, parentPath } = createVaultFolderRecord(folderPath);
         folderEntries.push(folderEntry);
         registerDirectoryChild(childrenByDir, parentPath, folderEntry);
-        entryByPath.set(folderEntry.path, folderEntry);
-        entryByLowerPath.set(folderEntry.path.toLowerCase(), folderEntry);
     }
 
+    /** @type {Array<import("./fs_adapter.js").ExplorerEntry>} */
     const fileEntries = [];
     for (const record of fileRecords) {
         fileEntries.push(record.entry);
         registerDirectoryChild(childrenByDir, record.parentPath, record.entry);
-        entryByPath.set(record.entry.path, record.entry);
-        const lowerPath = record.entry.path.toLowerCase();
-        if (!entryByLowerPath.has(lowerPath)) {
-            entryByLowerPath.set(lowerPath, record.entry);
-        }
     }
 
     for (const folderEntry of folderEntries) {
         folderEntry.childCount = (childrenByDir.get(folderEntry.path) ?? []).length;
     }
 
+    /** @type {Array<import("./fs_adapter.js").ExplorerEntry> | null} */
+    let cachedAllEntries = null;
+    /** @type {Map<string, import("./fs_adapter.js").ExplorerEntry> | null} */
+    let cachedEntryByPath = null;
+    /** @type {Map<string, import("./fs_adapter.js").ExplorerEntry> | null} */
+    let cachedEntryByLowerPath = null;
+
     return {
-        allEntries: [...folderEntries, ...fileEntries],
+        get allEntries() {
+            if (cachedAllEntries === null) {
+                cachedAllEntries = [...folderEntries, ...fileEntries];
+            }
+            return cachedAllEntries;
+        },
         childrenByDir,
-        entryByLowerPath,
-        entryByPath,
+        get entryByLowerPath() {
+            if (cachedEntryByLowerPath === null) {
+                cachedEntryByLowerPath = buildEntryByLowerPathMap(folderEntries, fileEntries);
+            }
+            return cachedEntryByLowerPath;
+        },
+        get entryByPath() {
+            if (cachedEntryByPath === null) {
+                cachedEntryByPath = buildEntryByPathMap(folderEntries, fileEntries);
+            }
+            return cachedEntryByPath;
+        },
+        truncated,
     };
 }
 
 /**
- * Returns true when any segment of a vault-relative path starts with `.`.
+ * Returns true when any segment of a vault-relative path starts with `.` without array allocation.
  * @param {string} relativePath Vault-relative path.
  * @returns {boolean}
  */
 function isHiddenVaultPath(relativePath) {
-    return relativePath.split("/").some((segment) => segment.startsWith("."));
+    return relativePath.startsWith(".") || relativePath.includes("/.");
 }
 
 /**
- * Normalizes one raw `VaultFileEntry` into an `ExplorerEntry` or `null`.
+ * Normalizes one raw `VaultFileEntry` into `{ entry, parentPath }` or `null`, reusing `slashIndex`
+ * and skipping redundant `isSafeSingleSegment` checks when `raw.fileName === basename`.
  * @param {VaultFileEntry | null | undefined} raw Raw vault file entry.
  * @param {boolean} includeHidden Whether dot-prefixed entries are retained.
- * @returns {import("./fs_adapter.js").ExplorerEntry | null}
+ * @returns {{ entry: import("./fs_adapter.js").ExplorerEntry, parentPath: string } | null}
  */
-function normalizeVaultFile(raw, includeHidden) {
+function normalizeVaultFileRecord(raw, includeHidden) {
     if (!raw || typeof raw !== "object" || !isSafeVaultRelativePath(raw.relativePath)) {
         return null;
     }
@@ -305,8 +442,11 @@ function normalizeVaultFile(raw, includeHidden) {
     }
     const slashIndex = raw.relativePath.lastIndexOf("/");
     const basename = slashIndex >= 0 ? raw.relativePath.slice(slashIndex + 1) : raw.relativePath;
+    const parentPath = slashIndex >= 0 ? raw.relativePath.slice(0, slashIndex) : "";
     const name =
-        typeof raw.fileName === "string" && isSafeSingleSegment(raw.fileName) ? raw.fileName : basename;
+        typeof raw.fileName === "string" && raw.fileName !== basename && isSafeSingleSegment(raw.fileName)
+            ? raw.fileName
+            : basename;
     const extension = extractLowercaseExtension(name);
     const legacyDocumentId = /** @type {{ documentId?: unknown }} */ (raw).documentId;
     const entityId =
@@ -316,32 +456,35 @@ function normalizeVaultFile(raw, includeHidden) {
               ? legacyDocumentId
               : null;
     return {
-        childCount: null,
-        createdAtMs:
-            typeof raw.createdAtMs === "number" && Number.isFinite(raw.createdAtMs) ? raw.createdAtMs : null,
-        documentId: entityId,
-        extension,
-        isDir: false,
-        isExecutable: false,
-        isHidden: hidden,
-        isNom: Boolean(raw.isNom || extension === "nom"),
-        isReadonly: false,
-        isSymlink: false,
-        mimeType: typeof raw.mimeType === "string" ? raw.mimeType : "",
-        modifiedAtMs:
-            typeof raw.modifiedAtMs === "number" && Number.isFinite(raw.modifiedAtMs)
-                ? raw.modifiedAtMs
-                : null,
-        name,
-        originalPath: null,
-        path: raw.relativePath,
-        permissionsText: null,
-        sizeBytes:
-            typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
-                ? raw.sizeBytes
-                : 0,
-        symlinkTarget: null,
-        trashId: null,
+        entry: {
+            childCount: null,
+            createdAtMs:
+                typeof raw.createdAtMs === "number" && Number.isFinite(raw.createdAtMs) ? raw.createdAtMs : null,
+            documentId: entityId,
+            extension,
+            isDir: false,
+            isExecutable: false,
+            isHidden: hidden,
+            isNom: Boolean(raw.isNom || extension === "nom"),
+            isReadonly: false,
+            isSymlink: false,
+            mimeType: typeof raw.mimeType === "string" ? raw.mimeType : "",
+            modifiedAtMs:
+                typeof raw.modifiedAtMs === "number" && Number.isFinite(raw.modifiedAtMs)
+                    ? raw.modifiedAtMs
+                    : null,
+            name,
+            originalPath: null,
+            path: raw.relativePath,
+            permissionsText: null,
+            sizeBytes:
+                typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
+                    ? raw.sizeBytes
+                    : 0,
+            symlinkTarget: null,
+            trashId: null,
+        },
+        parentPath,
     };
 }
 
@@ -362,10 +505,10 @@ function registerDirectoryChild(childrenByDir, parentPath, child) {
 
 /**
  * @typedef {{
- *   allEntries: Array<import("./fs_adapter.js").ExplorerEntry>,
+ *   readonly allEntries: Array<import("./fs_adapter.js").ExplorerEntry>,
  *   childrenByDir: Map<string, Array<import("./fs_adapter.js").ExplorerEntry>>,
- *   entryByLowerPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
- *   entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
+ *   readonly entryByLowerPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
+ *   readonly entryByPath: Map<string, import("./fs_adapter.js").ExplorerEntry>,
  *   truncated: boolean,
  * }} VaultProjection
  */

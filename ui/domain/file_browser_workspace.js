@@ -245,7 +245,10 @@ export function serializeWindowNavigation(navigation, serializeOptions = null) {
     const rawHistory = Array.isArray(navigation.history) && navigation.history.length > 0
         ? navigation.history
         : [navigation.location];
-    const clampedIndex = Math.max(0, Math.min(rawHistory.length - 1, Math.trunc(navigation.historyIndex)));
+    const rawHistoryIndex = Number.isFinite(navigation.historyIndex)
+        ? Math.trunc(navigation.historyIndex)
+        : 0;
+    const clampedIndex = Math.max(0, Math.min(rawHistory.length - 1, rawHistoryIndex));
     const serializedState = serializeViewState
         ? cloneSafeRecord(serializeViewState(navigation.state, navigation.location))
         : isPlainObject(navigation.state)
@@ -447,6 +450,7 @@ function reconcileHistory(rawHistory, rawIndex, activeLocation, options, reconci
     /** @type {Array<UiWorkspaceLocation>} */
     const history = [];
     let resolvedIndex = -1;
+    let activeSlotReconciled = false;
     for (let offset = 0; offset < windowLength; offset += 1) {
         const reconciled = reconcileSingleLocation(rawHistory[windowStart + offset], options, reconcileLocation);
         if (!reconciled) {
@@ -458,6 +462,9 @@ function reconcileHistory(rawHistory, rawIndex, activeLocation, options, reconci
         }
         if (offset <= adjustedRawIndex) {
             resolvedIndex = history.length - 1;
+            if (offset === adjustedRawIndex) {
+                activeSlotReconciled = true;
+            }
         }
     }
     if (history.length === 0) {
@@ -467,9 +474,16 @@ function reconcileHistory(rawHistory, rawIndex, activeLocation, options, reconci
             location: cloneLocation(activeLocation, options.cloneLocationData),
         };
     }
-    let clampedIndex = Math.max(0, Math.min(history.length - 1, resolvedIndex < 0 ? 0 : resolvedIndex));
-    if (!options.isSameLocation(history[clampedIndex], activeLocation)) {
-        history[clampedIndex] = cloneLocation(activeLocation, options.cloneLocationData);
+    let clampedIndex;
+    if (!activeSlotReconciled) {
+        const insertIndex = resolvedIndex + 1;
+        history.splice(insertIndex, 0, cloneLocation(activeLocation, options.cloneLocationData));
+        clampedIndex = insertIndex;
+    } else {
+        clampedIndex = Math.max(0, Math.min(history.length - 1, resolvedIndex < 0 ? 0 : resolvedIndex));
+        if (!options.isSameLocation(history[clampedIndex], activeLocation)) {
+            history[clampedIndex] = cloneLocation(activeLocation, options.cloneLocationData);
+        }
     }
     clampedIndex = collapseAdjacentHistoryDuplicates(history, null, clampedIndex, options.isSameLocation);
     return {

@@ -1,38 +1,84 @@
-# Host Sandbox, File Handling, Clipboard, and Context-Menu Invariants
+# Host Sandbox, File Handling, Clipboard, and Context-Menu Traps
 
-Load when editing `ui/entries/*.js` / `ui/stratomicon-files.js` mounts, `plugin-bridge/1` host integration, `STRAT-PLUGIN-023` host context menus and Action Registry, `STRAT-PLUGIN-024` cross-window transfer, `STRAT-PLUGIN-025` unified Shell clipboard, `Settings -> File handling`, thumbnail pooling and visibility restoration, CSS theme alignment, or `tests/shell_iframe_sandbox.test.mjs`.
+Load when editing `ui/entries/*.js`, `ui/stratomicon-files.js`, `plugin-bridge/1` integration,
+`STRAT-PLUGIN-023`/`024`/`025`, File handling, thumbnail restore, CSS alignment, or
+`tests/shell_iframe_sandbox.test.mjs`. Full host API specs live in
+`docs/specs/stratomicon-host-api-extensions.md`; retired host/CSS tokens are enforced by
+`scripts/check-rules.py` and `strat-plugin check .`.
 
-## 1. Post-Host-Change Contract Audit
-Whenever Stratomicon Core lands host changes, inspect `git -C ../stratomicon show <commit>` read-only and verify:
-1. **RPC ordering and activation gating:** Keep `shell.spawnWindow` before `shell.closeSettings` so `isAuthorizedInteractive()` stays valid; avoid extra pre-launch `await` RPCs before `shell.openSystemFile`, `systemFs.openWithApp`, and `systemFs.openTerminal`. External `plugin-bridge/1` (`frontend/plugin-host/iframe_rpc_system_fs.js`) gates `systemFs.openWithApp`/`openTerminal` on active focus plus `navigator.userActivation.isActive`, and gates destructive RPCs (`systemFs.deletePermanently`/`emptyTrash`/`setExecutable`) on active focus (`isInteractiveAuthorized()`).
-2. **External `plugin-bridge/1` async safety:** Skip sibling `shell.emit(...)` when `parentSignal.aborted` during teardown, wrap every `shell.emit(...)` in `Promise.resolve(...).catch(() => {})`, and keep per-window overrides (`viewMode`) local to window state rather than broadcasting device-scoped `context.settings` mutations to sibling windows.
-3. **Host error-toast side effects:** Skip `Settings -> File handling` routing for symlinks and dot-prefixed vault segments so Stratomicon does not emit `SystemFsInvalidPath` or `PathExcluded` error toasts.
-4. **TypeScript parity:** Keep `types/stratomicon-plugin-sdk.d.ts` synced from `../stratomicon/sdk/types/stratomicon-plugin-sdk.d.ts` (with `scripts/check-rules.py` guarding against truncated unions and sibling drift) and keep plugin-local ambient typedefs isolated in `types/stratomicon-files-local.d.ts`.
-5. **End-to-end `IframeSandbox` and Dev SDK test parity (`tests/shell_iframe_sandbox.test.mjs` and `tests/architecture_optimization.test.mjs`):**
-   - Load the live manifest descriptor via `loadPluginDescriptorFromDir(REPOSITORY_ROOT, { approvedHostPermissions })` and exercise `createPluginTestHost` from Stratomicon's Dev SDK (`STRATOMICON_SDK_DIR` / sibling `../stratomicon/sdk/plugin-test-host/index.mjs`); resolve per-slot entrypoints (`ui/entries/files_window_entry.js` and `ui/entries/files_settings_entry.js`) via `resolveModule(initPayload)`. Note that Stratomicon's `sdk/plugin-test-host` reads the live `vault_epoch` from `baseTransport.getRuntimeStatus()` after `shellHost.bootstrap()` and single-sources sandbox UI kit + shared runtime modules (`sandbox_kit_entry.js` -> `frontend/stratomicon-ui/*` + `frontend/shared/plugin_*.js`) inside live iframes and Node test harnesses.
-   - Core stubs use `shell.mountWindowSlot(...)` (never removed `registerWindowType`), Core window IDs use `<pluginId>:<slotId>`, and mounted frame surfaces live on `sandbox.frames.at(-1).surface`.
-   - Set explicit `clientWidth`/`clientHeight` and `getBoundingClientRect` on `#tile-stage` before spawning tiled windows or running `STRAT-PLUGIN-024` drop hit-tests; external window iframes mount Left/Right drawers in the same `localX`/`localY` CSS viewport coordinate space as the pane.
-   - Mock `baseTransport.pluginMoveVaultFile(pluginId, oldPath, newPath)` for Vault moves, verify `STRAT-PLUGIN-025` clipboard round-trips and host `getCutState()`/`onCutStateChange()` across sibling windows and `app-docs`, and `await settleSandboxMessages(...)` between `shell.dispose()` and `sandbox.dispose()` so iframe cleanup clears timers cleanly.
-   - `MockDocumentFragment` implements `appendChild`/`append` rather than `insertBefore`; build fragment children in final display order.
+## 1. Post-Host-Change & Activation Traps
+After Stratomicon Core updates, inspect `git -C ../stratomicon show <commit>` read-only:
+- **RPC ordering & `userActivation`:** Call `shell.spawnWindow` before `shell.closeSettings` so
+  `isAuthorizedInteractive()` holds. Avoid extra pre-launch `await` RPCs before `shell.openSystemFile`,
+  `systemFs.openWithApp`, and `systemFs.openTerminal` (`iframe_rpc_system_fs.js` requires active focus
+  + `navigator.userActivation.isActive`; destructive `deletePermanently`/`emptyTrash`/`setExecutable`
+  require active focus).
+- **`plugin-bridge/1` async safety:** Skip sibling `shell.emit(...)` if `parentSignal.aborted`, wrap
+  every `shell.emit(...)` in `Promise.resolve(...).catch(() => {})`, and keep per-window overrides
+  (`viewMode`) local rather than mutating device-scoped `context.settings`.
+- **Error-toast traps:** Skip `Settings -> File handling` routing for symlinks and dot-prefixed vault
+  segments so Stratomicon does not emit `SystemFsInvalidPath` or `PathExcluded` toasts.
+- **SDK type parity:** Sync `types/stratomicon-plugin-sdk.d.ts` from
+  `../stratomicon/sdk/types/stratomicon-plugin-sdk.d.ts` (drift checked by `scripts/check-rules.py`);
+  keep plugin-local typedefs in `types/stratomicon-files-local.d.ts`.
 
-## 2. Clipboard, Context Menus, Overlays, and Visibility Contracts
-- **Unified Shell clipboard (`STRAT-PLUGIN-025`):**
-  - `surfaceContext` crossing the iframe boundary is structured data only (host strips callback functions via `sanitizeExternalSurfaceContext()`).
-  - External `registerAction` enforces per-plugin `actionId` ownership and the plugin-scoped `16`-action cap across all frames (`sharedClipboardActionState`) while isolating external `resolvePasteMenu*`/`executeAction`/`dispatchPasteToFocusedWindow` callers to their own `pluginId`.
-  - Host clipboard broker guards `syncFromOs`, `hydrateOsIfNeeded`, `write`, and `writeText` post-`await` mutations with monotonic `mutationSeq`, snapshots baseline OS fingerprints on internal-only writes, coalesces concurrent `syncFromOs()`, hashes browser fallback fingerprints non-reversibly, and cleans up `clipboardController.unregisterPlugin(pluginId)` on lazy runtime disposal.
-  - `"cut"` consumption is single-flight (`consumeCut` only after successful paste, syncing sibling `.sf-item-cut` dimming via bounded `cutKeys` + host `shell.clipboard.getCutState()` / `onCutStateChange()`, clearing on `clipboard:changed`/`clipboard:consumed`/`clipboard:cut-changed`/vault switch); unapproved `clipboard:read`/`clipboard:write` fail closed with `permission_denied`; clipboard paths reject traversal (`.`, `..`, leading `/`, `\`), NUL/C0/DEL, and BiDi overrides.
-- **Host context menus and Action Registry (`STRAT-PLUGIN-023`):**
-  - The host registry exposes `listAllActions(filter?)`, while the plugin-scoped shell API exposes `shell.listActions(filter?)`. Persisted custom radial profiles index live `targetItems` by `actionId` first so contextual slices execute their bound live target closure (carrying `ownerData`/entity context), and skip unmatched non-global actions outside preview mode.
-  - Sandboxed external `shell.openContextMenu` is gated on active focus (`isInteractiveAuthorized()`), translates and clamps iframe-local coordinates strictly within host-measured `iframe.getBoundingClientRect()`, forces `ownerPluginId` to the calling plugin, enforces one shared total budget (`32` items, depth `<= 4`, cycle-safe) across nested submenus on both sandbox (`sandbox_context.js`) and host (`iframe_rpc_methods.js`) sides, allocates monotonic per-sandbox callback tokens (`cm-<seq>`) cleared on rejected RPCs and unmount, and keeps host-to-sandbox control topics (`shell:overlay-state`, `shell:command-run`, `shell:context-menu-select`, `shell:open-system-file`, `clipboard:cut-changed`, `memory:trim`, `window:tile-visibility`) in `RESERVED_SHELL_EVENT_TOPICS` and `EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS` (while `QUEUEABLE_PRE_MOUNT_EVENTS` queues cold-boot `shell:open-system-file` and `shell:command-run` before `mountWindowSlot` runs).
-  - Cascading submenus (`ui/views/file_browser_context_menu.js`) use `{ children: [...], label }` (never `{ type: "submenu", items }`), and items with `shortcut` render `.sf-context-menu-label` and `.sf-context-menu-shortcut` as sibling spans (DOM tests asserting labels should read `.sf-context-menu-label` rather than concatenated `textContent`).
-- **Overlays, frozen `WindowShellApi`, close-state, visibility, and CSS coherence:**
-  - Stratomicon's `overlay_service.js` / `sandbox_ui_overlays.js` enforce capture-phase `event.defaultPrevented` checks, `Tab` focus trapping, and popover `onClose`/scroll/resize repositioning (keep `tests/helpers/mock_dom.mjs` dispatching capture listeners before bubble listeners).
-  - `WindowShellApi` stays frozen at 19 methods (including `registerStateProvider` in `0.5.0`; host-to-tile lifecycle notices bridge via `window:tile-visibility` -> non-bubbling `stratomicon:tile-visibility` `CustomEvent` on the tile surface, and deduplicated header RPCs use monotonic per-field sequence guards in `sandbox_window_shell.js`), and host `window` `blur` observers ignore focus transitions into embedded plugin `<iframe>`s without blanking visible plugin UI.
-  - `windowShell.onCaptureCloseState` round-trips across iframes via `host:capture-close-state` -> `sandbox:capture-close-state-result` (`<= 64 KiB`) for window Undo and layout-preset restore.
-  - `visibilitychange` thumbnail restoration MUST pass `{ requireVisible: true }` so detached, `[hidden]`, `[inert]`, `aria-hidden="true"`, or `.is-hidden-tile` containers never trigger background reloads.
-  - Follow Stratomicon's single fixed interface scale (`STRAT-UI-003` / `strat-ui-design-spec.md` `0.13.0`: only `data-theme="light"` and `data-motion="reduce"`/`"no-preference"` exist on `<html>`; never write `html[data-density]` or `:root[data-density]`, rejected by `strat-plugin check` as `css_removed_host_density` and by `scripts/check-rules.py`). Avoid retired Stratomicon density/CSS/config tokens (`data-density`/`.dataset.density`/`uiDensity`/`ui_density`, `.skit-card-compact`, `.field-stack-compact`, `--header-height`, `--surface-2`, `.btn-subtle`, `context.config`, `core:config:changed`, `config:read`/`config:write`, `tier_policy`), inherit light/dark hover from `.skit-btn-solid` instead of hardcoding `brightness(1.08)`, display the `"This device"` scope badge (`data-settings-scope-badge="device"`) on device-scoped Settings surfaces, and pair `html[data-motion="reduce"]` with `@media (prefers-reduced-motion: reduce)`.
+## 2. `IframeSandbox` & Dev SDK Test Traps
+Applies to `tests/shell_iframe_sandbox.test.mjs` and `tests/architecture_optimization.test.mjs`:
+- Load live manifest via `loadPluginDescriptorFromDir(REPOSITORY_ROOT, { approvedHostPermissions })`
+  and `createPluginTestHost` (`STRATOMICON_SDK_DIR` / `../stratomicon/sdk/plugin-test-host/index.mjs`);
+  resolve per-slot entries (`files_window_entry.js`, `files_settings_entry.js`) via
+  `resolveModule(initPayload)`. Test host reads `vault_epoch` from `baseTransport.getRuntimeStatus()`.
+- Stubs use `shell.mountWindowSlot(...)` (never `registerWindowType`), IDs are `<pluginId>:<slotId>`,
+  and frame surfaces live on `sandbox.frames.at(-1).surface`.
+- Set `clientWidth`/`clientHeight` and `getBoundingClientRect` on `#tile-stage` before spawning
+  tiled windows or `STRAT-PLUGIN-024` hit-tests (`ui/shell/file_browser_transfer_hit_test.js`);
+  Left/Right drawers share the pane's `localX`/`localY` CSS viewport coordinates.
+- Mock `baseTransport.pluginMoveVaultFile(pluginId, oldPath, newPath)` for Vault moves; verify
+  `STRAT-PLUGIN-025` clipboard + `getCutState()`/`onCutStateChange()`; call
+  `await settleSandboxMessages(...)` between `shell.dispose()` and `sandbox.dispose()`.
+- `MockDocumentFragment` implements `appendChild`/`append` (not `insertBefore`); assemble children in
+  display order. Keep `tests/helpers/mock_dom.mjs` firing capture listeners before bubble listeners.
 
-## 3. Per-Slot Entrypoints, Dynamic `import()`, and External Iframe Mount Lifecycle
-- `STRAT-PLUGIN 0.5.0` loads `ui/entries/files_window_entry.js` directly in `files-browser` iframes (using `shell.mountWindowSlot`) and `ui/entries/files_settings_entry.js` directly in `files-settings` iframes (using `shell.registerSettingsSection`). In the combined fallback `ui/stratomicon-files.js`, because `sandbox_context.js` calls `spec.mount(...)` synchronously during `mountWindowSlot`/`registerSettingsSection` and `sandbox_bootstrap.js` emits `sandbox:mounted` and attaches Settings auto-height once `activate()` resolves, await all initial dynamic slot mounts (`pendingInitialMounts`) before `activate()` resolves while returning synchronous idempotent cleanups.
-- Register mounted cleanups symmetrically across both cached and uncached dynamic-import paths (deleting placeholder entries on early abort or runtime handoff and short-circuiting when already disposed/aborted) so `instance.dispose()` never leaks Settings DOM or `shell.on` listeners.
-- For `void`-dispatched lazy UI chunks (`compress`, `batch_rename`, fallback `context_menu`), enforce singleflight promise deduplication, `try/catch` error reporting via `notifyStatus`, upfront in-progress plus `overlays.isModalOpen?.()` re-entrancy guards set before `await import(...)` and cleared in `finally`, and post-`await` modal/popover/visibility guards before opening lazily loaded overlays.
+## 3. Sandbox, Overlay, Menu, and Visibility Traps
+- **`surfaceContext` stripping:** Iframe boundary data is structured-data-only; host strips callbacks
+  via `sanitizeExternalSurfaceContext()`.
+- **Context menus (`STRAT-PLUGIN-023`):** External `shell.openContextMenu` needs active focus, clamps
+  iframe coords to host `iframe.getBoundingClientRect()`, forces `ownerPluginId`, shares a `32`-item /
+  depth-`4` submenu budget, and forbids emitting reserved host topics (`shell:context-menu-select`, etc.).
+  Fallback submenus (`file_browser_context_menu.js`) use `{ children: [...], label }`; shortcut rows
+  split `.sf-context-menu-label` and `.sf-context-menu-shortcut` (assert `.sf-context-menu-label`).
+- **Frozen `WindowShellApi`, close-state, visibility, CSS:** `WindowShellApi` is frozen at 19 methods
+  (incl. `registerStateProvider`); tile visibility bridges via `window:tile-visibility` ->
+  `stratomicon:tile-visibility`; `onCaptureCloseState` caps at `<= 64 KiB`. `visibilitychange`
+  thumbnail restore MUST pass `{ requireVisible: true }` so detached/`[hidden]`/`[inert]`/`aria-hidden`
+  /`.is-hidden-tile` containers skip reloads. Inherit `.skit-btn-solid` hover (no hardcoded
+  `brightness(1.08)`), keep `"This device"` (`data-settings-scope-badge="device"`) on Settings, and
+  pair `html[data-motion="reduce"]` with `prefers-reduced-motion: reduce`.
+
+## 4. Per-Slot Entrypoints & Lazy `import()` Symmetry
+- Combined fallback `ui/stratomicon-files.js` MUST await `pendingInitialMounts` before `activate()`
+  resolves (`sandbox_bootstrap.js` emits `sandbox:mounted` and attaches Settings auto-height on
+  resolution) while returning sync cleanups.
+- Track cleanups symmetrically across cached/uncached `import()` paths (drop placeholders on abort or
+  handoff; short-circuit if disposed/aborted) so `dispose()` never leaks DOM or listeners.
+- Lazy `void` UI chunks (`compress`, `batch_rename`, fallback `context_menu`): enforce singleflight
+  dedup, `try/catch` `notifyStatus`, upfront in-progress + `overlays.isModalOpen?.()` re-entrancy
+  guards (`finally` cleared), and post-`await` modal/popover/visibility checks.
+
+## 5. DOM Reuse, Caching, Event Filtering & Path-Security Traps
+- **DOM reuse vs errored-thumbnail retries:** Because non-virtualized panes reuse surviving DOM
+  nodes across refreshes (`tryReuseNonVirtualizedView`), `runRefreshPane` MUST call
+  `clearErrorCache({ retryMounted: false })` before `fetchNavigationEntries(...)` and invoke
+  `retryErroredSlots()` strictly after `commitPaneRender(...)` so navigating away from a folder
+  never re-queues RPCs for departed slots while `Ctrl+R` retries surviving errored tiles.
+- **Short-TTL adapter cache invalidation:** Call `controller.adapter?.invalidateCache?.()` in
+  `file_browser_shell_events.js` before scheduling refreshes on external vault/FS/sibling events so
+  updates arriving inside the `35 ms` Vault projection cache window are never served stale.
+- **Targeted event filtering completeness:** Broadcast `affectedDirs` (destination + moved source
+  parent dirs + renamed/deleted folders) and `affectsPlaces`; match descendant `activeDir` /
+  `expandedDirs`, evaluate `mayAffectPlacesForPaths` independently of `relevant`, and fall back to
+  a pane refresh when `rawPaths.length > 0` produces `0` mappable paths.
+- **POSIX paths, truncated self-copy & `blob:` test mocks:** Gate case-folding on
+  `separator === "\\"`; reject `\\` in POSIX vault paths; still probe `existing` on truncated
+  directories when `mode === "copy" && isSameRel`; use `blob:null/<id>` (never bare `blob:<id>`) in
+  synthetic thumbnail test fixtures (`isSafeThumbnailUrl` validates `blob:` inner origins).

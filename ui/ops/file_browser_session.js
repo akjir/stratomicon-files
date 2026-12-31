@@ -208,7 +208,11 @@ export function invalidateSessionPersistEpoch(state) {
 async function persistPlacesOptionAndRefresh(runtime, key, values) {
     const { lifecycleSignal, loader, persistOption, syncSelectionView } = runtime;
     const persistPromise = persistOption(key, values);
-    await loader.refreshPlaces();
+    const reprojected =
+        typeof loader?.reprojectPlaces === "function" ? Boolean(loader.reprojectPlaces()) : false;
+    if (!reprojected) {
+        await loader.refreshPlaces({ useCachedRaw: true });
+    }
     if (!lifecycleSignal.aborted) {
         syncSelectionView();
     }

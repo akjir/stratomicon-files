@@ -1,23 +1,52 @@
 ---
 name: commit
-description: Applies commit-time architectural minor version bumps for production changes, verifies, stages, and commits open workspace changes (guarding against build artifacts or secrets), and optionally pushes to origin. Triggered by /commit [force] [push] [<message>].
+description: >-
+  Commit-time minor version bumps, impact verification, artifact/secret staging guards, commit,
+  and optional push. Trigger: /commit [force] [push] [<message>].
 ---
 
-# Commit Workflow
+# Commit Workflow (`/commit`)
 
-Trigger: `/commit [force] [push] [<message>]`. Invoking `/commit` is the explicit instruction to commit (and push when `push` is set). Never fix code, refactor logic, or edit `CHANGELOG.md` during this workflow; the sole permitted pre-commit edit is the Step 2 architectural minor version bump and its required version-mirror sync.
+Trigger: `/commit [force] [push] [<message>]`. Authorizes committing (and pushing if `push` is set).
+Never fix code, refactor, or edit `CHANGELOG.md` here; only Step 2 version bumping is permitted.
 - `force`: Skip Step 3 verification.
-- `push`: Push to `origin` (Step 5), including pushing existing local commits when the working tree is clean. May combine with `force`.
-- `<message>`: Explicit commit subject (overrides auto-generated subject).
+- `push`: Push to `origin` (Step 5), including existing local commits on a clean tree.
+- `<message>`: Explicit subject overriding the auto-generated subject.
 
-1. **Pre-Flight:** Run `git rev-parse --is-inside-work-tree`; abort if not a Git repo. When `push` is set, verify `git remote get-url origin` succeeds; abort if `origin` is missing. Run `git status --porcelain`. If empty: stop cleanly when `push` is not set; when `push` is set, skip Steps 2-4 and proceed directly to Step 5.
-2. **Architectural Minor Version Bump (Commit Time Only):** Inspect the open diff (`git status --porcelain` and `git diff --stat`) to determine whether production runtime files (`plugin.nom`, `rulesets/`, `ui/`, `assets/`) changed functionally. Pure documentation, comment, formatting, script, type, or test-only edits do not bump versions. Skip bumping if an explicit target version bump was already applied in the working tree.
-   - Preview via `python3 -B scripts/bump-versions.py` (or `python -B scripts/bump-versions.py` on Windows hosts where `python3` hits the `WindowsApps` stub, refreshing `$env:PATH` from User+Machine registry if Python was recently installed), then apply via `python3 -B scripts/bump-versions.py --apply` when production changes warrant a minor bump (`0.X.0` -> `0.(X+1).0`).
-   - `scripts/bump-versions.py` updates depth-1 `version` in `plugin.nom` and syncs all version mirrors (`README.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`, `docs/specs/stratomicon-host-api-extensions.md`, `tests/package_parity.test.mjs`) while keeping `rulesets/config.nom` independent schema version (`0.1.0`) and historical `docs/decisions/*.md` untouched.
-   - Complete all Step 2 edits before running Step 3 verification.
-3. **Verify (skip if `force`):**
-   - **Without `push` (local commit):** Run `./scripts/verify.sh --changed --mode merge` (with `NotificationTimeoutSeconds`) so `scripts/impact-scope.py` deterministically verifies the exact impacted JS ES-module reverse-import cluster, rules/hygiene, `.nomp` packaging (when runtime files changed), `tsc`, and affected script tests.
-   - **With `push` (pre-push full gate):** Run `./scripts/verify.sh --push` (with `NotificationTimeoutSeconds`; on Windows hosts hitting CPU contention timeouts, pass `--serial` with `STRATOMICON_RULES_TIMEOUT_SECS=180` instead of bypassing verification with `force`). When `build/.verify-stamp` matches the exact current workspace tree hash, it skips redundant re-execution; otherwise it runs the full verification gate.
-   - On non-zero exit, abort immediately without staging, committing, or pushing; report the exact failure.
-4. **Stage & Commit:** Run `git add -A`, then inspect `git status --short` and `git diff --cached --stat`. Abort immediately without committing or pushing if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `settings.json`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged. Choose subject per `P-LANG-RULES` (`<message>` or concise factual imperative English, zero emojis or filler). When Step 2 bumped the plugin version, include `Versions: stratomicon-files <X.Y.Z>` in the commit body (`git commit -m "<subject>" -m "Versions: stratomicon-files <X.Y.Z>"`); otherwise run `git commit -m "<subject>"`. Report `git log -n 1 --oneline` and `git status --short`.
-5. **Push (only if `push`):** If Step 1 saw a clean working tree (skipping Steps 2-4) and `force` is not set, run `./scripts/verify.sh --push` before pushing so unpushed local commits pass the full gate once. Then run `git push origin HEAD`; report the push result and `git status -sb`.
+## 1. Pre-Flight
+Verify `git rev-parse --is-inside-work-tree`; if `push`, verify `git remote get-url origin`.
+Check `git status --porcelain`: if empty, stop cleanly without `push`, or jump to Step 5 if `push`.
+
+## 2. Architectural Minor Version Bump (Commit Time Only)
+Check `git status --porcelain` and `git diff --stat`. Only functional edits to `plugin.nom`,
+`rulesets/`, `ui/`, or `assets/` bump (`0.X.0` -> `0.(X+1).0`). Pure doc, comment, formatting,
+script, type, or test edits do not bump. Skip if an explicit target bump is already present.
+- Preview: `python3 -B scripts/bump-versions.py` (`python -B` on Windows when `python3` hits the
+  `WindowsApps` stub; refresh `$env:PATH` from User+Machine registry if newly installed).
+- Apply: `python3 -B scripts/bump-versions.py --apply` (`scripts/_common.py` `VERSION_MIRRORS`
+  syncs all mirrors; `rulesets/config.nom` `0.1.0` and `docs/decisions/*.md` stay untouched).
+- Verify parity: `python3 -B scripts/bump-versions.py --check --json`.
+- Finish all Step 2 edits before Step 3 (separate tool turn).
+
+## 3. Verify (Skip if `force`)
+- **Local commit:** `./scripts/verify.sh --changed --mode merge` (with `NotificationTimeoutSeconds`).
+- **With `push`:** `./scripts/verify.sh --push` (reuses `build/.verify-stamp` on matching tree hash;
+  on Windows CPU contention use `--serial` + `STRATOMICON_RULES_TIMEOUT_SECS=180`, not `force`).
+- On failure: abort without staging, committing, or pushing; report exact failure.
+
+## 4. Stage & Commit (Canonical Staging Guard)
+Run `git add -A`, inspect `git status --short` and `git diff --cached --stat`. Abort if any blocked
+path is staged:
+
+| Category | Blocked Paths |
+| :--- | :--- |
+| Build / package | `build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks` |
+| Local / secrets | `.stratomicon/`, `*.sqlite3`, `settings.json`, non-`rulesets/` `config.nom`, `.env`, keys |
+
+Use a factual imperative subject (`P-LANG-RULES`). If Step 2 bumped the version, pass
+`-m "<subject>" -m "Versions: stratomicon-files <X.Y.Z>"`. Report `git log -n 1 --oneline` and
+`git status --short`.
+
+## 5. Push (Only if `push`)
+If Step 1 saw a clean tree and not `force`, run `./scripts/verify.sh --push` first. Then run
+`git push origin HEAD` and report output + `git status -sb`.

@@ -123,12 +123,12 @@ export function hasWindowStateProvider(windowShell) {
 
 /**
  * Reads an own property safely via `Object.hasOwn`.
- * @param {Record<string, unknown>} record Source record.
+ * @param {Record<string, unknown> | null | undefined} record Source record.
  * @param {string} key Property key.
  * @returns {unknown}
  */
 export function readOwnValue(record, key) {
-    return Object.hasOwn(record, key) ? record[key] : undefined;
+    return record && typeof record === "object" && Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
 /**

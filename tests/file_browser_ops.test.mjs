@@ -11,17 +11,32 @@ import {
     createPaneRuntimeState,
     resetPaneRuntimeState,
     trimPaneRuntimeCaches,
+    usesStratomiconFileHandling,
 } from "../ui/domain/file_browser_state.js";
 import { navigateLocation } from "../ui/domain/file_browser_workspace.js";
+import {
+    applyInitialLocalPathTarget,
+    createOpenLinkCoordinationState,
+    recordPendingLaunchLinkEcho,
+    runOpenLocalPathLink,
+} from "../ui/ops/file_browser_links.js";
 import { createPaneLoader } from "../ui/ops/file_browser_loader.js";
 import { createFileOperations } from "../ui/ops/file_browser_ops.js";
 import {
     collectOpenSiblingPaths,
     copyPathText,
     createMoveUndoAction,
+    createUndoHistoryController,
     deduplicateValidSystemPaths,
 } from "../ui/ops/file_browser_ops_helpers.js";
-import { MockDocument } from "./helpers/mock_dom.mjs";
+import {
+    hideSidebarPlace,
+    pinSidebarFolders,
+    reorderSidebarPinnedPath,
+    toggleSidebarPin,
+} from "../ui/ops/file_browser_session.js";
+import { createExplorerThumbnailService } from "../ui/ops/file_browser_thumbnails.js";
+import { createMockThumbnailsApi, MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
 const { createOverlayService } = STRATOMICON_UI.overlays;
@@ -1995,4 +2010,638 @@ test("collectOpenSiblingPaths and fileOps.openEntry forward category-matched vis
         openOptions: undefined,
         path: "/home/stefan/Pictures/newest.webp",
     });
+});
+
+test("createUndoHistoryController guards stackRevision on pushUndoAction and createMoveUndoAction rejects skipped or partial move batches", async (t) => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+
+    // 1. Pushing a new undo action while runUndo is awaiting must skip pushing the undone action onto redoStack.
+    const state = createInitialExplorerState(STRATOMICON_UI);
+    let resolveSlowUndo = null;
+    const history = createUndoHistoryController({
+        lifecycleSignal: abort.signal,
+        notifyStatus: () => {},
+        refreshAllPanes: async () => {},
+        state,
+    });
+    const slowAction = {
+        label: "slow move",
+        redo: async () => {},
+        undo: () =>
+            new Promise((resolve) => {
+                resolveSlowUndo = resolve;
+            }),
+    };
+    const newerAction = { label: "newer rename", redo: async () => {}, undo: async () => {} };
+    history.pushUndoAction(slowAction);
+    const undoPromise = history.runUndo();
+    history.pushUndoAction(newerAction);
+    resolveSlowUndo();
+    await undoPromise;
+    assert.equal(state.redoStack.length, 0, "intervening pushUndoAction must prevent stale undo from populating redoStack");
+    assert.equal(state.undoStack.length, 1);
+
+    // 2. createMoveUndoAction rejects skipped items and partial succeeded counts.
+    const recA = { entry: makeEntry({ name: "a.txt", path: "/s/a.txt" }), movedPath: "/d/a.txt", parentDir: "/s" };
+    const recB = { entry: makeEntry({ name: "b.txt", path: "/s/b.txt" }), movedPath: "/d/b.txt", parentDir: "/s" };
+    const skippedMoveUndo = createMoveUndoAction(
+        /** @type {any} */ ({
+            async moveEntries() {
+                return {
+                    failed: [],
+                    outcomes: [],
+                    skipped: [{ destinationPath: null, errorCode: null, sourcePath: "/d/b.txt", status: "skipped" }],
+                    succeeded: [{ destinationPath: "/s/a.txt", errorCode: null, sourcePath: "/d/a.txt", status: "ok" }],
+                };
+            },
+        }),
+        [recA, recB],
+        "/d"
+    );
+    await assert.rejects(() => skippedMoveUndo.undo(), /skipped/i);
+
+    const partialMoveRedo = createMoveUndoAction(
+        /** @type {any} */ ({
+            async moveEntries() {
+                return {
+                    failed: [],
+                    outcomes: [],
+                    skipped: [],
+                    succeeded: [{ destinationPath: "/d/a.txt", errorCode: null, sourcePath: "/s/a.txt", status: "ok" }],
+                };
+            },
+        }),
+        [recA, recB],
+        "/d"
+    );
+    await assert.rejects(() => partialMoveRedo.redo(), /moved 1 of 2/i);
+});
+
+test("deduplicateValidSystemPaths caps at 2000, importExternalDrop warns on truncation, usesStratomiconFileHandling respects canOpenSystemFile: false, and legacy paste syncs view", async (t) => {
+    // 1. deduplicateValidSystemPaths bounds output to 2000 by default.
+    const rawMany = Array.from({ length: 2050 }, (_, idx) => `/tmp/drop-${idx}.txt`);
+    assert.equal(deduplicateValidSystemPaths(rawMany).length, 2000, "deduplicateValidSystemPaths must default cap at 2000");
+
+    // 2. importExternalDrop warns when unique dropped paths exceed 2000 and copies only first 2000.
+    let importedCount = 0;
+    const dropHarness = createOpsHarness({
+        adapter: {
+            async copyEntries(entries, targetDir) {
+                importedCount = entries.length;
+                const ok = entries.map((e) => ({
+                    destinationPath: `${targetDir}/${e.name}`,
+                    errorCode: null,
+                    sourcePath: e.path,
+                    status: "ok",
+                }));
+                return { failed: [], outcomes: ok, skipped: [], succeeded: ok };
+            },
+            async statPath() {
+                return null;
+            },
+        },
+    });
+    t.after(() => dropHarness.lifecycleController.abort());
+    await dropHarness.ops.importExternalDrop(rawMany);
+    assert.equal(importedCount, 2000, "importExternalDrop must bound transfer to 2000 unique paths");
+    assert.equal(
+        dropHarness.statuses.some((item) => item.tone === "warn" && item.message.includes("2000")),
+        true,
+        "importExternalDrop must emit a warning when dropped paths are truncated"
+    );
+
+    // 3. usesStratomiconFileHandling respects explicit canOpenSystemFile: false (Wave 1A).
+    const sysState = createInitialExplorerState(STRATOMICON_UI);
+    sysState.capabilities = makeCapabilities({
+        canOpenSystemFile: false,
+        canOpenVaultFile: false,
+        mode: "system",
+    });
+    sysState.activeVaultPath = "/home/stefan/Vault";
+    const outsideEntry = makeEntry({ name: "photo.png", path: "/tmp/photo.png" });
+    const shellWithOpenSystemFile = { openSystemFile: async () => {}, openVaultFile: async () => {} };
+    assert.equal(
+        usesStratomiconFileHandling(outsideEntry, sysState, shellWithOpenSystemFile),
+        false,
+        "explicit canOpenSystemFile: false must disable File handling even when shell.openSystemFile exists"
+    );
+    sysState.capabilities.canOpenSystemFile = true;
+    assert.equal(usesStratomiconFileHandling(outsideEntry, sysState, shellWithOpenSystemFile), true);
+
+    // 4. fileOps.paste respects lifecycleSignal.aborted and invokes syncSelectionView on legacy cut completion.
+    const cutFile = makeEntry({ name: "cut.txt", path: "/src/cut.txt" });
+    let syncSelectionCalls = 0;
+    const pasteAbort = new AbortController();
+    t.after(() => pasteAbort.abort());
+    const pasteState = createInitialExplorerState(STRATOMICON_UI);
+    pasteState.capabilities = makeCapabilities();
+    pasteState.clipboard = { clipboardId: null, entries: [cutFile], mode: "cut", paths: [cutFile.path] };
+    const pasteOps = createFileOperations({
+        adapter: dropHarness.adapter,
+        documentObject: dropHarness.documentObject,
+        globalObject: undefined,
+        lifecycleSignal: pasteAbort.signal,
+        navigatePane: async () => {},
+        notifyStatus: () => {},
+        overlays: dropHarness.overlays,
+        refreshAllPanes: async () => {},
+        shell: null,
+        state: pasteState,
+        syncSelectionView: () => {
+            syncSelectionCalls += 1;
+        },
+    });
+    await pasteOps.paste("/dest");
+    assert.equal(pasteState.clipboard.mode, "copy");
+    assert.equal(syncSelectionCalls, 1, "legacy fileOps.paste cut cleanup must invoke syncSelectionView()");
+});
+
+test("file_browser_links deduplicates spawn echoes during initial listing (pendingFocusPath) and hidden-file reveals", async (t) => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+
+    // 1. Spawn echo arriving after applyInitialLocalPathTarget while pendingFocusPath is still pending (before listDirectory finishes).
+    const state = createInitialExplorerState(STRATOMICON_UI, "win-link");
+    state.initialized = true;
+    state.capabilities = makeCapabilities({ mode: "system" });
+    const linkState = createOpenLinkCoordinationState();
+    const statuses = [];
+    let statCalls = 0;
+    let navigateCalls = 0;
+    const adapter = /** @type {any} */ ({
+        async statPath(candidatePath) {
+            statCalls += 1;
+            if (candidatePath === "/home/stefan/docs/readme.md") {
+                return makeEntry({ isHidden: false, name: "readme.md", path: candidatePath });
+            }
+            if (candidatePath === "/home/stefan/docs/.env") {
+                return makeEntry({ isHidden: true, name: ".env", path: candidatePath });
+            }
+            return null;
+        },
+    });
+    const runtime = {
+        lifecycleSignal: abort.signal,
+        linkState,
+        notifyStatus: (message, tone) => statuses.push({ message, tone }),
+        state,
+    };
+
+    recordPendingLaunchLinkEcho(linkState, { kind: "local_path", target: "/home/stefan/docs/readme.md" });
+    const applied = await applyInitialLocalPathTarget(runtime, adapter, "/home/stefan/docs/readme.md");
+    assert.equal(applied.applied, true);
+    assert.equal(state.pane.pendingFocusPath, "/home/stefan/docs/readme.md");
+    assert.equal(state.pane.selection.cursorId, null);
+
+    await runOpenLocalPathLink(
+        runtime,
+        adapter,
+        { kind: "local_path", target: "/home/stefan/docs/readme.md", windowId: "win-link" },
+        async () => {
+            navigateCalls += 1;
+            return "ok";
+        }
+    );
+    assert.equal(statCalls, 1, "spawn echo while pendingFocusPath matches must NOT re-stat");
+    assert.equal(navigateCalls, 0, "spawn echo while pendingFocusPath matches must NOT re-navigate");
+
+    // 2. Hidden file reveal while showHidden is false: pendingFocusPath cleared by refresh and cursorId stays null.
+    state.config.showHidden = false;
+    state.pane.pendingFocusPath = null;
+    state.pane.selection.cursorId = null;
+    recordPendingLaunchLinkEcho(linkState, { kind: "local_path", target: "/home/stefan/docs/.env" });
+    const hiddenApplied = await applyInitialLocalPathTarget(runtime, adapter, "/home/stefan/docs/.env");
+    assert.equal(hiddenApplied.applied, true);
+    // Simulate refreshAllPanes consuming pendingFocusPath when .env is filtered out (cursorId remains null).
+    state.pane.pendingFocusPath = null;
+    state.pane.selection.cursorId = null;
+    const statsBeforeHiddenEcho = statCalls;
+    await runOpenLocalPathLink(
+        runtime,
+        adapter,
+        { kind: "local_path", target: "/home/stefan/docs/.env", windowId: "win-link" },
+        async () => {
+            navigateCalls += 1;
+            return "ok";
+        }
+    );
+    assert.equal(statCalls, statsBeforeHiddenEcho, "hidden-file spawn echo must be deduplicated when showHidden is false");
+    assert.equal(navigateCalls, 0);
+    assert.equal(statuses.length, 0);
+});
+
+test("createPaneLoader caches raw host places for 0-RPC pin/hide edits, skips places on subfolder mutations, uses canonical preview keys, and supports targeted expandSubtree/collapseSubtree", async (t) => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+
+    const state = createInitialExplorerState(STRATOMICON_UI);
+    state.capabilities = makeCapabilities({ homeLabel: "Vault", homePath: "", mode: "vault" });
+    navigateLocation(state.navigation, createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault"), {
+        replaceHistory: true,
+    });
+
+    let listPlacesCalls = 0;
+    const listedDirs = [];
+    let previewCalls = 0;
+    let renderPaneCalls = 0;
+    const dirEntries = new Map([
+        [
+            "",
+            [
+                makeEntry({ isDir: true, name: "a", path: "a" }),
+                makeEntry({ isDir: true, name: "b", path: "b" }),
+                makeEntry({ isDir: true, name: "c", path: "c" }),
+                makeEntry({ isDir: true, name: "d", path: "d" }),
+            ],
+        ],
+        ["a", [makeEntry({ isDir: true, name: "sub", path: "a/sub" }), makeEntry({ name: "a1.txt", path: "a/a1.txt" })]],
+        ["a/sub", [makeEntry({ name: "deep.txt", path: "a/sub/deep.txt" })]],
+        ["b", [makeEntry({ name: "b1.txt", path: "b/b1.txt" })]],
+        ["c", [makeEntry({ name: "c1.txt", path: "c/c1.txt" })]],
+        ["d", [makeEntry({ name: "d1.txt", path: "d/d1.txt" })]],
+    ]);
+
+    let selectedEntries = [];
+    const adapter = /** @type {any} */ ({
+        async cancelJob() {
+            return false;
+        },
+        async createFile() {},
+        async listDirectory(dirPath) {
+            listedDirs.push(dirPath);
+            return { entries: dirEntries.get(dirPath) ?? [], parentPath: null, path: dirPath, truncated: false };
+        },
+        async listOpenWithApps() {
+            return [];
+        },
+        async listPlaces() {
+            listPlacesCalls += 1;
+            return [
+                { icon: "home", id: "vault-root", kind: "home", label: "Vault", path: "" },
+                { icon: "folder", id: "folder:a", kind: "user_dir", label: "a", path: "a" },
+                { icon: "folder", id: "folder:b", kind: "user_dir", label: "b", path: "b" },
+            ];
+        },
+        async statPath() {
+            return null;
+        },
+        async unwatchDirectory() {},
+        async watchDirectory() {
+            return null;
+        },
+    });
+
+    state.thumbnailService = /** @type {any} */ ({
+        clearErrorCache() {},
+        hasPreviews: true,
+        async inspectEntryPreview(entry) {
+            previewCalls += 1;
+            return {
+                animated: false,
+                coverRelativePath: null,
+                excerptLines: [],
+                fileName: entry.name,
+                height: null,
+                kind: entry.isDir ? "folder" : "text",
+                metadata: [],
+                mimeType: entry.isDir ? "inode/directory" : "text/plain",
+                sizeBytes: entry.sizeBytes,
+                thumbnailSupported: false,
+                title: entry.name,
+                width: null,
+            };
+        },
+    });
+
+    const loader = createPaneLoader({
+        adapter,
+        getSelected: () => selectedEntries,
+        isActiveOwner: () => true,
+        isInitialized: () => true,
+        lifecycleSignal: abort.signal,
+        logWarning: () => {},
+        notifyStatus: () => {},
+        renderPaneOnly: () => {
+            renderPaneCalls += 1;
+        },
+        resolveViewMode: () => "list",
+        state,
+        syncSelectionView: () => {},
+    });
+
+    // 1. Initial refreshAllPanes populates raw host places cache (1 listPlaces RPC).
+    await loader.refreshAllPanes();
+    assert.equal(listPlacesCalls, 1);
+
+    // 2. Pin, reorder, hide edits via file_browser_session.js use loader.reprojectPlaces() -> 0 listPlaces RPCs!
+    const sessionRuntime = {
+        lifecycleSignal: abort.signal,
+        loader,
+        notifyStatus: () => {},
+        persistOption: async () => {},
+        renderChromeOnly: () => {},
+        state,
+        syncSelectionView: () => {},
+    };
+    await toggleSidebarPin(sessionRuntime, "a");
+    await pinSidebarFolders(sessionRuntime, ["b"]);
+    await reorderSidebarPinnedPath(sessionRuntime, "b", "a", "before");
+    await hideSidebarPlace(sessionRuntime, "b");
+    assert.equal(listPlacesCalls, 1, "pin/reorder/hide edits must re-project cached raw places in 0 RPCs");
+    assert.deepEqual(
+        state.places.filter((place) => place.kind === "pinned").map((place) => place.path),
+        ["b", "a"]
+    );
+    assert.equal(
+        state.places.some((place) => place.id === "folder:b"),
+        false,
+        "hidden place must be filtered by reprojectPlaces"
+    );
+
+    // 3. Vault switch (historyEpoch bump) invalidates cached raw places so reprojectPlaces returns false.
+    state.historyEpoch += 1;
+    assert.equal(loader.reprojectPlaces(), false, "historyEpoch bump must invalidate cached raw host places");
+    await loader.refreshPlaces({ useCachedRaw: true });
+    assert.equal(listPlacesCalls, 2, "cold/invalidated cache must fetch fresh host places");
+
+    // 4. refreshAllPanes({ includePlaces: false }) skips listPlaces; subfolder mutation in fileOps skips listPlaces, root mutation includes places.
+    await loader.refreshAllPanes({ includePlaces: false });
+    assert.equal(listPlacesCalls, 2, "includePlaces: false must skip adapter.listPlaces()");
+
+    const opsRefreshOptions = [];
+    const docObj = new MockDocument();
+    const opsOverlays = createOverlayService({ documentObject: docObj, shell: {} });
+    t.after(() => opsOverlays.dispose());
+    const ops = createFileOperations({
+        adapter,
+        documentObject: docObj,
+        globalObject: undefined,
+        lifecycleSignal: abort.signal,
+        navigatePane: async () => {},
+        notifyStatus: () => {},
+        overlays: opsOverlays,
+        refreshAllPanes: async (opts) => {
+            opsRefreshOptions.push(opts);
+            await loader.refreshAllPanes(opts);
+        },
+        shell: null,
+        state,
+    });
+    navigateLocation(state.navigation, createExplorerLocation({ kind: "directory", path: "a", title: "a" }, "Vault"), {
+        replaceHistory: true,
+    });
+    opsOverlays.prompt = async () => "new.txt";
+    await ops.createFile();
+    assert.equal(listPlacesCalls, 2, "subfolder Vault mutation must skip adapter.listPlaces()");
+    assert.deepEqual(opsRefreshOptions.at(-1), { includePlaces: false });
+
+    navigateLocation(state.navigation, createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault"), {
+        replaceHistory: true,
+    });
+    opsOverlays.prompt = async () => "root.txt";
+    await ops.createFile();
+    assert.equal(listPlacesCalls, 3, "Vault root '' mutation must refresh places");
+
+    // 5. refreshInspectorPreview uses canonical buildPreviewCacheKey distinguishing file vs dir with same path/size/mtime.
+    selectedEntries = [makeEntry({ isDir: false, modifiedAtMs: 1000, name: "item", path: "item", sizeBytes: 0 })];
+    assert.equal(await loader.refreshInspectorPreview(), true);
+    assert.equal(previewCalls, 1);
+    assert.equal(state.pane.inspectorPreview?.kind, "text");
+
+    selectedEntries = [makeEntry({ isDir: true, modifiedAtMs: 1000, name: "item", path: "item", sizeBytes: 0 })];
+    assert.equal(await loader.refreshInspectorPreview(), true, "dir vs file at same path/size/mtime must invalidate preview key");
+    assert.equal(previewCalls, 2);
+    assert.equal(state.pane.inspectorPreview?.kind, "folder");
+
+    // 6. Targeted expandSubtree loads ONLY dirPath (1 RPC) and collapseSubtree prunes descendants + updates focus in 0 RPCs!
+    const viewState = getExplorerViewState(state.navigation);
+    viewState.expandedDirs.add("a");
+    viewState.expandedDirs.add("a/sub");
+    viewState.expandedDirs.add("b");
+    viewState.expandedDirs.add("c");
+    await loader.refreshPane();
+    listedDirs.length = 0;
+
+    const expandOutcome = await loader.expandSubtree("d");
+    assert.equal(expandOutcome, "ok");
+    assert.deepEqual(listedDirs, ["d"], "expandSubtree must fetch ONLY the newly expanded directory (1 RPC)");
+    assert.equal(
+        state.pane.visibleRows.some((row) => row.entry.path === "d/d1.txt"),
+        true,
+        "expandSubtree must display newly loaded child rows"
+    );
+    assert.equal(
+        state.pane.visibleRows.some((row) => row.entry.path === "a/sub/deep.txt"),
+        true,
+        "expandSubtree must preserve previously expanded subtrees"
+    );
+
+    // Select deep child inside a/sub, then collapse "a" -> 0 RPCs, prunes "a" and "a/sub", focuses "a"!
+    STRATOMICON_UI.selection.selectSingle(state.pane.selection, "a/sub/deep.txt");
+    listedDirs.length = 0;
+    const rendersBeforeCollapse = renderPaneCalls;
+    const collapsed = loader.collapseSubtree("a");
+    assert.equal(collapsed, true);
+    assert.equal(listedDirs.length, 0, "collapseSubtree must make 0 RPCs");
+    assert.equal(state.pane.expandedChildren.has("a"), false);
+    assert.equal(state.pane.expandedChildren.has("a/sub"), false, "collapseSubtree must prune descendant caches");
+    assert.equal(viewState.expandedDirs.has("a"), false);
+    assert.equal(viewState.expandedDirs.has("a/sub"), false, "collapseSubtree must prune descendant expandedDirs");
+    assert.equal(state.pane.selection.cursorId, "a", "collapseSubtree must move focus up to collapsed parent");
+    assert.equal(state.pane.visibleRows.some((row) => row.entry.path === "a/sub/deep.txt"), false);
+    assert.equal(renderPaneCalls, rendersBeforeCollapse + 1);
+});
+
+test("runRefreshPane skips retrying departed folder errored thumbnails on navigation and retries surviving errored slots strictly after render", async (t) => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+
+    const documentObject = new MockDocument();
+    /** @type {Array<{ event: string, path?: string }>} */
+    const timeline = [];
+    /** @type {Set<string>} */
+    const failingPaths = new Set(["/home/stefan/folder-a/broken-a.png", "/home/stefan/folder-b/flaky-b.png"]);
+    /** @type {Array<string>} */
+    const requestedThumbPaths = [];
+
+    const state = createInitialExplorerState(STRATOMICON_UI);
+    state.capabilities = makeCapabilities({ mode: "system" });
+    navigateLocation(
+        state.navigation,
+        createExplorerLocation({ kind: "directory", path: "/home/stefan/folder-a", title: "folder-a" }, "~"),
+        { replaceHistory: true }
+    );
+
+    const thumbnailService = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: createMockThumbnailsApi({
+                async request(options) {
+                    const targetPath = options.target.path;
+                    requestedThumbPaths.push(targetPath);
+                    timeline.push({ event: "thumb_request", path: targetPath });
+                    if (failingPaths.has(targetPath)) {
+                        throw Object.assign(new Error("Transient thumbnail failure"), { code: "thumbnail_timeout" });
+                    }
+                    return {
+                        animated: false,
+                        cacheHit: false,
+                        contentType: "image/png",
+                        etag: `"ok-${targetPath}"`,
+                        height: 64,
+                        providerId: "os:linux:glycin",
+                        release() {},
+                        sourceHeight: 64,
+                        sourceWidth: 64,
+                        status: "ready",
+                        url: `blob:null/${encodeURIComponent(targetPath)}`,
+                        width: 64,
+                    };
+                },
+            }),
+        }),
+        globalObject: {},
+        lifecycleSignal: abort.signal,
+    });
+    t.after(() => thumbnailService.dispose());
+    state.thumbnailService = thumbnailService;
+
+    const paneScope = thumbnailService.createPaneScope({
+        documentObject,
+        globalObject: {},
+    });
+    t.after(() => paneScope.dispose());
+    paneScope.observeAll();
+
+    /** @type {Map<string, { img: any, placeholder: any, tile: any }>} */
+    const mountedSlots = new Map();
+    const renderMountedSlotsForVisibleRows = () => {
+        timeline.push({ event: "render", path: state.navigation.location.data?.path ?? "" });
+        const nextPaths = new Set(state.pane.visibleRows.map((row) => row.entry.path));
+        for (const [existingPath, slotNodes] of [...mountedSlots.entries()]) {
+            if (!nextPaths.has(existingPath)) {
+                paneScope.unregisterSlot(slotNodes.tile);
+                mountedSlots.delete(existingPath);
+            }
+        }
+        for (const row of state.pane.visibleRows) {
+            if (!mountedSlots.has(row.entry.path)) {
+                const tile = documentObject.createElement("div");
+                const img = documentObject.createElement("img");
+                const placeholder = documentObject.createElement("span");
+                tile.append(placeholder, img);
+                mountedSlots.set(row.entry.path, { img, placeholder, tile });
+                paneScope.registerSlot({
+                    entry: row.entry,
+                    imageElement: img,
+                    mode: "system",
+                    placeholderElement: placeholder,
+                    size: "md",
+                    tileElement: tile,
+                });
+            }
+        }
+    };
+
+    const dirEntries = new Map([
+        [
+            "/home/stefan/folder-a",
+            [makeEntry({ extension: "png", mimeType: "image/png", name: "broken-a.png", path: "/home/stefan/folder-a/broken-a.png" })],
+        ],
+        [
+            "/home/stefan/folder-b",
+            [makeEntry({ extension: "png", mimeType: "image/png", name: "flaky-b.png", path: "/home/stefan/folder-b/flaky-b.png" })],
+        ],
+    ]);
+    /** @type {(() => void) | null} */
+    let releaseBlockedList = null;
+    let blockNextList = false;
+
+    const loader = createPaneLoader({
+        adapter: /** @type {any} */ ({
+            async cancelJob() {
+                return false;
+            },
+            async listDirectory(dirPath) {
+                if (blockNextList) {
+                    blockNextList = false;
+                    await new Promise((resolve) => {
+                        releaseBlockedList = resolve;
+                    });
+                }
+                return { entries: dirEntries.get(dirPath) ?? [], parentPath: "/home/stefan", path: dirPath, truncated: false };
+            },
+            async listOpenWithApps() {
+                return [];
+            },
+            async listPlaces() {
+                return [];
+            },
+            async unwatchDirectory() {},
+            async watchDirectory() {
+                return null;
+            },
+        }),
+        getSelected: () => [],
+        isActiveOwner: () => true,
+        isInitialized: () => true,
+        lifecycleSignal: abort.signal,
+        logWarning: () => {},
+        notifyStatus: () => {},
+        renderPaneOnly: renderMountedSlotsForVisibleRows,
+        resolveViewMode: () => "list",
+        state,
+        syncSelectionView: () => {},
+    });
+
+    // 1. Initial load of Folder A mounts broken-a.png which enters error state.
+    await loader.refreshPane();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(mountedSlots.get("/home/stefan/folder-a/broken-a.png")?.tile.getAttribute("data-sf-thumb-state"), "error");
+    assert.deepEqual(requestedThumbPaths, ["/home/stefan/folder-a/broken-a.png"]);
+
+    // 2. Navigate from Folder A to Folder B: ZERO retry RPCs must be issued for departed Folder A's broken-a.png!
+    requestedThumbPaths.length = 0;
+    navigateLocation(
+        state.navigation,
+        createExplorerLocation({ kind: "directory", path: "/home/stefan/folder-b", title: "folder-b" }, "~")
+    );
+    await loader.refreshPane();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+        requestedThumbPaths.includes("/home/stefan/folder-a/broken-a.png"),
+        false,
+        "navigating from Folder A to Folder B must issue ZERO retry RPCs for departed Folder A errored slots"
+    );
+    assert.deepEqual(requestedThumbPaths, ["/home/stefan/folder-b/flaky-b.png"]);
+    assert.equal(mountedSlots.get("/home/stefan/folder-b/flaky-b.png")?.tile.getAttribute("data-sf-thumb-state"), "error");
+
+    // 3. Same-folder refresh retries surviving errored slot strictly AFTER commitPaneRender (render).
+    failingPaths.delete("/home/stefan/folder-b/flaky-b.png");
+    requestedThumbPaths.length = 0;
+    timeline.length = 0;
+    await loader.refreshPane();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(requestedThumbPaths, ["/home/stefan/folder-b/flaky-b.png"]);
+    const renderIndex = timeline.findIndex((item) => item.event === "render");
+    const retryRequestIndex = timeline.findIndex(
+        (item) => item.event === "thumb_request" && item.path === "/home/stefan/folder-b/flaky-b.png"
+    );
+    assert.equal(renderIndex >= 0 && retryRequestIndex > renderIndex, true, "same-folder retry must run strictly AFTER render");
+    assert.equal(mountedSlots.get("/home/stefan/folder-b/flaky-b.png")?.tile.getAttribute("data-sf-thumb-state"), "ready");
+
+    // 4. Superseded refresh before commitPaneRender must not retry errored slots for the aborted refresh.
+    failingPaths.add("/home/stefan/folder-b/flaky-b.png");
+    const flakySlot = mountedSlots.get("/home/stefan/folder-b/flaky-b.png");
+    flakySlot?.tile.setAttribute("data-sf-thumb-state", "error");
+    requestedThumbPaths.length = 0;
+    blockNextList = true;
+    const supersededRefresh = loader.refreshPane();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // Supersede by bumping epoch before blocked listing resolves.
+    state.pane.refreshEpoch += 1;
+    releaseBlockedList?.();
+    assert.equal(await supersededRefresh, "aborted");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(requestedThumbPaths, [], "aborted/superseded refresh must not trigger errored-slot retries");
 });

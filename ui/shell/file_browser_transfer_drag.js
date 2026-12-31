@@ -23,7 +23,7 @@ import {
     canPinDirectoryPaths,
     nudgeScrollContainerEdge,
     resolveIncomingTransferTarget,
-} from "../domain/file_browser_transfer_hit_test.js";
+} from "./file_browser_transfer_hit_test.js";
 
 const CLICK_SUPPRESS_MS = 250;
 const DROP_TARGET_CLASS = "sf-drop-target";
@@ -376,7 +376,7 @@ function collectUniqueEntryKinds(entries) {
  *   adapter: import("../adapters/fs_adapter.js").ExplorerFsAdapter,
  *   controller: import("./file_browser_controller.js").FileExplorerController,
  *   lifecycleSignal: AbortSignal,
- *   match: import("../domain/file_browser_transfer_hit_test.js").ResolvedIncomingTarget,
+ *   match: import("./file_browser_transfer_hit_test.js").ResolvedIncomingTarget,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
  *   transfer: Readonly<WindowTransferDropPayload>,
  * }} args Drop commit dependencies.

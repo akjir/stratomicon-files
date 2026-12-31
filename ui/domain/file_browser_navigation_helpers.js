@@ -7,6 +7,7 @@
  * mode-scoped path compatibility checks, and session restore planning.
  */
 
+import { readOwnValue } from "./file_browser_constants.js";
 import {
     isSafeSystemPath,
     isSafeVaultRelativePath,
@@ -314,10 +315,10 @@ export function resolveLocalPathLinkCandidate(rawTarget, capabilities, activeVau
  */
 export function resolveSessionRestorePlan(config, capabilities) {
     const mode = capabilities?.mode === "system" || capabilities?.mode === "vault" ? capabilities.mode : null;
-    if (readOwnProperty(config, "restoreSession") !== true || mode === null) {
+    if (readOwnValue(config, "restoreSession") !== true || mode === null) {
         return { path: null };
     }
-    const rawPath = readOwnProperty(config, "sessionPath");
+    const rawPath = readOwnValue(config, "sessionPath");
     const path = isPathCompatibleWithMode(rawPath, mode) ? /** @type {string} */ (rawPath) : null;
     return { path };
 }
@@ -508,22 +509,6 @@ function computeVaultCompletionSeed(rawInput) {
 }
 
 /**
- * Extracts lowercased name and path from either a `VisiblePaneRow` or a flat entry object.
- * @param {TypeaheadRowInput | null | undefined} row Candidate visible row.
- * @returns {{ lowerName: string, path: string } | null}
- */
-function extractTypeaheadRowFields(row) {
-    if (!row || typeof row !== "object") {
-        return null;
-    }
-    const source = "entry" in row && row.entry && typeof row.entry === "object" ? row.entry : row;
-    if (typeof source.name !== "string" || typeof source.path !== "string") {
-        return null;
-    }
-    return { lowerName: source.name.toLowerCase(), path: source.path };
-}
-
-/**
  * Locates distinct dragged and target pin indices inside `pinnedPaths` under normalized comparison.
  * @param {ReadonlyArray<string>} pinnedPaths Current pinned paths.
  * @param {string} draggedKey Normalized dragged path key.
@@ -554,7 +539,8 @@ function findPinDragIndices(pinnedPaths, draggedKey, targetKey, mode) {
 }
 
 /**
- * Scans `rows` circularly starting from `startIndex` and returns the first path matching `prefix`.
+ * Scans `rows` circularly starting from `startIndex` and returns the first path matching `prefix`
+ * without allocating intermediate `{ lowerName, path }` objects or calling `.toLowerCase()` on non-matching ASCII rows.
  * @param {ReadonlyArray<TypeaheadRowInput>} rows Visible rows in display order.
  * @param {string} prefix Lowercase prefix to match.
  * @param {number} startIndex First row index to inspect.
@@ -562,11 +548,37 @@ function findPinDragIndices(pinnedPaths, draggedKey, targetKey, mode) {
  */
 function findPrefixMatchPath(rows, prefix, startIndex) {
     const count = rows.length;
+    if (count === 0 || prefix.length === 0) {
+        return null;
+    }
     const normalizedStart = startIndex >= 0 && startIndex < count ? startIndex : 0;
+    const firstPrefixCode = prefix.charCodeAt(0);
+    const hasAsciiFirstPrefix = firstPrefixCode < 0x80;
+    const isSingleCharPrefix = prefix.length === 1;
     for (let offset = 0; offset < count; offset += 1) {
-        const fields = extractTypeaheadRowFields(rows[(normalizedStart + offset) % count]);
-        if (fields !== null && fields.lowerName.startsWith(prefix)) {
-            return fields.path;
+        const source = resolveTypeaheadRowSource(rows[(normalizedStart + offset) % count]);
+        if (source === null || typeof source.name !== "string" || typeof source.path !== "string") {
+            continue;
+        }
+        const name = source.name;
+        if (name.length === 0) {
+            continue;
+        }
+        if (hasAsciiFirstPrefix) {
+            const firstNameCode = name.charCodeAt(0);
+            if (firstNameCode < 0x80) {
+                const foldedFirst =
+                    firstNameCode >= 0x41 && firstNameCode <= 0x5a ? firstNameCode + 32 : firstNameCode;
+                if (foldedFirst !== firstPrefixCode) {
+                    continue;
+                }
+                if (isSingleCharPrefix) {
+                    return source.path;
+                }
+            }
+        }
+        if (name.toLowerCase().startsWith(prefix)) {
+            return source.path;
         }
     }
     return null;
@@ -583,8 +595,8 @@ function findRowIndexByPath(rows, targetPath) {
         return -1;
     }
     for (let index = 0; index < rows.length; index += 1) {
-        const fields = extractTypeaheadRowFields(rows[index]);
-        if (fields !== null && fields.path === targetPath) {
+        const source = resolveTypeaheadRowSource(rows[index]);
+        if (source !== null && typeof source.name === "string" && source.path === targetPath) {
             return index;
         }
     }
@@ -632,16 +644,6 @@ function isRepeatedCharacter(text, segment) {
         }
     }
     return true;
-}
-
-/**
- * Safely reads an own property from a plain object without walking the prototype chain.
- * @param {Record<string, unknown> | null | undefined} record Source object.
- * @param {string} key Property key.
- * @returns {unknown}
- */
-function readOwnProperty(record, key) {
-    return record && typeof record === "object" && Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
 /**
@@ -694,6 +696,18 @@ function resolveTypeaheadMatch(rows, nextBuffer, lowerKey, currentIndex) {
     }
     const searchStartIndex = nextBuffer === lowerKey ? nextStartIndex : Math.max(0, currentIndex);
     return { buffer: nextBuffer, matchedPath: findPrefixMatchPath(rows, nextBuffer, searchStartIndex) };
+}
+
+/**
+ * Extracts the flat row/entry object from either a `VisiblePaneRow` or a flat entry object.
+ * @param {TypeaheadRowInput | null | undefined} row Candidate visible row.
+ * @returns {{ name?: unknown, path?: unknown } | null}
+ */
+function resolveTypeaheadRowSource(row) {
+    if (!row || typeof row !== "object") {
+        return null;
+    }
+    return "entry" in row && row.entry && typeof row.entry === "object" ? row.entry : row;
 }
 
 /**

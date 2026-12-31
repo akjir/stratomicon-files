@@ -22,6 +22,7 @@ import {
     mountExplorerWindowSurface,
     renderChromeViews,
     renderMountedPane,
+    renderStatusChrome,
     syncMountedPaneSelection,
     syncWindowShellHeader,
 } from "./file_browser_shell_surfaces.js";
@@ -57,12 +58,13 @@ export function bootExplorerWindowRuntime(deps) {
     const overlays = ui.overlays.createOverlayService({ documentObject, globalObject, shell });
     /** @type {Readonly<UiTileVisibilityHandle> | null} */
     let tileVisibility = null;
+    const isWindowHidden = () =>
+        documentObject?.visibilityState === "hidden" || Boolean(tileVisibility?.isHidden());
     const contextMenu = createLazyFallbackContextMenuController({
         canShow: () =>
             scope.isAlive() &&
             state.windowMounted &&
-            documentObject?.visibilityState !== "hidden" &&
-            !tileVisibility?.isHidden() &&
+            !isWindowHidden() &&
             !shell.isModalOpen?.() &&
             !overlays.isModalOpen() &&
             !overlays.isPopoverOpen?.() &&
@@ -106,13 +108,28 @@ export function bootExplorerWindowRuntime(deps) {
         }
     };
 
-    const renderAllMountedViews = () => {
+    const renderPaneOnly = () => {
         if (!scope.isAlive() || !controller) {
             return;
         }
         renderMountedPane(documentObject, state, controller, globalObject);
         syncHeader();
+    };
+
+    const renderAllMountedViews = () => {
+        if (!scope.isAlive() || !controller) {
+            return;
+        }
+        renderPaneOnly();
         renderChromeOnly();
+    };
+
+    const renderPaneSelectionOnly = () => {
+        if (!scope.isAlive() || !controller) {
+            return;
+        }
+        syncMountedPaneSelection(state);
+        renderStatusChrome(state);
     };
 
     const renderSelectionOnly = () => {
@@ -131,11 +148,7 @@ export function bootExplorerWindowRuntime(deps) {
     };
 
     const restoreVisibleWindow = () => {
-        if (
-            !scope.isAlive() ||
-            documentObject?.visibilityState === "hidden" ||
-            tileVisibility?.isHidden()
-        ) {
+        if (!scope.isAlive() || isWindowHidden()) {
             return;
         }
         state.thumbnailService?.restoreTrimmed({ requireVisible: true });
@@ -143,6 +156,34 @@ export function bootExplorerWindowRuntime(deps) {
             state.dirtyWhileInactive = false;
             void controller?.refreshAllPanes();
         }
+    };
+
+    const clearPendingTrimTimer = () => {
+        if (state.trimMemoryTimerId !== null) {
+            clearTimeout(state.trimMemoryTimerId);
+            state.trimMemoryTimerId = null;
+        }
+    };
+
+    const syncWindowVisibility = () => {
+        if (!scope.isAlive()) {
+            clearPendingTrimTimer();
+            return;
+        }
+        if (isWindowHidden()) {
+            shortcutManager?.resetTypeahead?.();
+            if (state.trimMemoryTimerId === null) {
+                state.trimMemoryTimerId = setTimeout(() => {
+                    state.trimMemoryTimerId = null;
+                    if (scope.isAlive() && isWindowHidden()) {
+                        trimWindowMemory();
+                    }
+                }, VISIBILITY_TRIM_DELAY_MS);
+            }
+            return;
+        }
+        clearPendingTrimTimer();
+        restoreVisibleWindow();
     };
 
     const cleanupWindow = () => scope.dispose();
@@ -200,7 +241,8 @@ export function bootExplorerWindowRuntime(deps) {
         pluginId,
         renderAll: renderAllMountedViews,
         renderChromeOnly,
-        renderPaneOnly: renderAllMountedViews,
+        renderPaneOnly,
+        renderPaneSelectionOnly,
         renderSelectionOnly,
         state,
         syncHeader,
@@ -224,28 +266,11 @@ export function bootExplorerWindowRuntime(deps) {
     try {
         shortcutManager.attach(documentObject, scope.signal);
         tileVisibility = ui.dom.observeTileVisibility(windowContext.container, {
-            onTrim: trimWindowMemory,
-            onVisibilityChange: (visible) => {
-                if (!visible) {
-                    shortcutManager?.resetTypeahead?.();
-                } else {
-                    restoreVisibleWindow();
-                }
-            },
+            onVisibilityChange: syncWindowVisibility,
             signal: scope.signal,
-            trimDelayMs: VISIBILITY_TRIM_DELAY_MS,
         });
         scope.add(() => tileVisibility?.dispose());
-        bindVisibilityMemoryTrim(
-            documentObject,
-            state,
-            trimWindowMemory,
-            restoreVisibleWindow,
-            () => {
-                shortcutManager?.resetTypeahead?.();
-            },
-            scope
-        );
+        scope.on(documentObject, "visibilitychange", syncWindowVisibility);
 
         const mountedSurface = mountExplorerWindowSurface({
             controller,
@@ -254,7 +279,7 @@ export function bootExplorerWindowRuntime(deps) {
             globalObject,
             onCaptureCloseState: () => controller.captureCloseState(),
             renderChromeOnly,
-            renderPaneOnly: renderAllMountedViews,
+            renderPaneOnly,
             shell,
             state,
             transferDrag,
@@ -316,34 +341,6 @@ export function bootExplorerWindowRuntime(deps) {
         });
 
     return cleanupWindow;
-}
-
-/**
- * Schedules deferred memory trimming when the document hides, cancels pending trims on return,
- * and re-hydrates deferred dirty state when returning to visible.
- * @param {Document} documentObject DOM document target.
- * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer runtime state.
- * @param {() => void} trimMemory Active instance trim callback.
- * @param {() => void} onVisibleReturn Callback invoked when returning to visible.
- * @param {() => void} onHidden Callback invoked when document hides.
- * @param {Readonly<UiDisposableScope>} scope Lifecycle disposable scope.
- */
-function bindVisibilityMemoryTrim(documentObject, state, trimMemory, onVisibleReturn, onHidden, scope) {
-    scope.on(documentObject, "visibilitychange", () => {
-        if (state.trimMemoryTimerId !== null) {
-            clearTimeout(state.trimMemoryTimerId);
-            state.trimMemoryTimerId = null;
-        }
-        if (documentObject.visibilityState === "hidden") {
-            onHidden();
-            state.trimMemoryTimerId = setTimeout(() => {
-                state.trimMemoryTimerId = null;
-                trimMemory();
-            }, VISIBILITY_TRIM_DELAY_MS);
-        } else {
-            onVisibleReturn();
-        }
-    });
 }
 
 /**

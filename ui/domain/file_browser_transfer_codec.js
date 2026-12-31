@@ -12,7 +12,7 @@ import { supportsFolderCopy } from "./file_browser_constants.js";
 import {
     isSafeVaultRelativePath,
     isStrictAbsoluteSystemPath,
-    UTF8_ENCODER,
+    measureUtf8ByteLength,
 } from "./file_browser_path_security.js";
 import {
     extractBasename,
@@ -22,14 +22,14 @@ import {
 } from "./file_browser_paths.js";
 import { buildStubEntry } from "./file_browser_transfer_summary.js";
 
+const DEFAULT_STAT_CONCURRENCY = 8;
 const MAX_CLIPBOARD_CUT_KEY_BYTES = 256;
 const MAX_CLIPBOARD_CUT_KEYS = 256;
-const MAX_CLIPBOARD_TEXT_CHARS = 262_144;
 const MAX_CLIPBOARD_META_BYTES = 24_000;
+const MAX_CLIPBOARD_TEXT_CHARS = 262_144;
 
 export const CLIPBOARD_MIME_NOM_ENTITIES = "stratomicon/nom-entities";
 export const CLIPBOARD_MIME_TEXT = "text/plain";
-const DEFAULT_STAT_CONCURRENCY = 8;
 export const MAX_TRANSFER_CANDIDATES = 256;
 export const TRANSFER_MIME_SYSTEM_FS = "stratomicon/system-fs-entries";
 export const TRANSFER_MIME_VAULT_FILES = "stratomicon/vault-files";
@@ -80,30 +80,6 @@ export function buildClipboardWriteSpec(state, entries, effect) {
         types,
     };
     return { entries: cleanEntries, spec };
-}
-
-/**
- * Extracts bounded UTF-8 cut keys (`<= 256` keys, each `<= 256` UTF-8 bytes) for Stratomicon's
- * host-tracked `shell.clipboard.getCutState()` / `onCutStateChange()` API.
- * @param {ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>} entries Validated cut entries.
- * @returns {Array<string>}
- */
-function buildBoundedCutKeys(entries) {
-    /** @type {Array<string>} */
-    const keys = [];
-    for (const entry of entries) {
-        if (keys.length >= MAX_CLIPBOARD_CUT_KEYS) {
-            break;
-        }
-        if (typeof entry.path !== "string" || entry.path.length === 0) {
-            continue;
-        }
-        const byteLength = UTF8_ENCODER ? UTF8_ENCODER.encode(entry.path).byteLength : entry.path.length * 3;
-        if (byteLength <= MAX_CLIPBOARD_CUT_KEY_BYTES) {
-            keys.push(entry.path);
-        }
-    }
-    return keys;
 }
 
 /**
@@ -251,7 +227,7 @@ export function measureUtf8Bytes(value) {
     if (typeof encoded !== "string") {
         return 0;
     }
-    return UTF8_ENCODER ? UTF8_ENCODER.encode(encoded).byteLength : encoded.length * 3;
+    return measureUtf8ByteLength(encoded);
 }
 
 /**
@@ -317,45 +293,6 @@ export async function resolveClipboardPayloadEntries(adapter, state, payload, li
 }
 
 /**
- * Resolves one validated path in the active backend path space from an untrusted record,
- * strictly rejecting `~`, `~/...`, and `~\...` tilde shorthands in Desktop System-FS mode.
- * @param {Record<string, unknown>} record Untrusted payload entry object.
- * @param {CandidateResolutionOptions} options Active backend mode and vault-bridge options.
- * @returns {string | null}
- */
-function resolveIncomingCandidatePath(record, options) {
-    if (options.mode === "vault") {
-        const candidate =
-            typeof record.relativePath === "string"
-                ? record.relativePath
-                : options.allowVaultPathFallback === true && typeof record.path === "string"
-                  ? record.path
-                  : "";
-        return isSafeVaultRelativePath(candidate) ? candidate : null;
-    }
-    if (
-        options.allowSystemPath &&
-        typeof record.path === "string" &&
-        isStrictAbsoluteSystemPath(record.path)
-    ) {
-        return record.path;
-    }
-    if (
-        options.allowVaultPath &&
-        typeof record.relativePath === "string" &&
-        isSafeVaultRelativePath(record.relativePath) &&
-        isStrictAbsoluteSystemPath(options.activeVaultPath)
-    ) {
-        return resolveSystemPathFromVaultRelativePath(
-            record.relativePath,
-            options.activeVaultPath,
-            options.pathSeparator
-        );
-    }
-    return null;
-}
-
-/**
  * Validates and bounds sibling-window cut path lists for `.sf-item-cut` visual dimming,
  * strictly rejecting tilde shorthands in Desktop System-FS mode.
  * @param {ReadonlyArray<unknown>} rawPaths Untrusted sibling path array.
@@ -404,6 +341,29 @@ function buildBoundedClipboardMeta(entries, mode) {
         usedBytes = nextBytes;
     }
     return { mode, paths };
+}
+
+/**
+ * Extracts bounded UTF-8 cut keys (`<= 256` keys, each `<= 256` UTF-8 bytes) for Stratomicon's
+ * host-tracked `shell.clipboard.getCutState()` / `onCutStateChange()` API.
+ * @param {ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>} entries Validated cut entries.
+ * @returns {Array<string>}
+ */
+function buildBoundedCutKeys(entries) {
+    /** @type {Array<string>} */
+    const keys = [];
+    for (const entry of entries) {
+        if (keys.length >= MAX_CLIPBOARD_CUT_KEYS) {
+            break;
+        }
+        if (typeof entry.path !== "string" || entry.path.length === 0) {
+            continue;
+        }
+        if (measureUtf8ByteLength(entry.path) <= MAX_CLIPBOARD_CUT_KEY_BYTES) {
+            keys.push(entry.path);
+        }
+    }
+    return keys;
 }
 
 /**
@@ -519,15 +479,19 @@ function filterClipboardEntriesForEffect(entries, capabilities, effect) {
 }
 
 /**
- * Stats a single validated candidate or builds a safe fallback stub entry.
+ * Stats a single validated candidate, dropping trashed hits when `rejectTrashed` is true
+ * and falling back to a stub entry only when `statPath` returns `null` or fails.
  * @param {Pick<import("../adapters/fs_adapter.js").ExplorerFsAdapter, "statPath">} adapter Active FS adapter.
  * @param {ValidatedTransferCandidate} candidate Validated candidate descriptor.
- * @param {boolean} rejectTrashed When true, trashed stat hits fall back to a stub entry.
- * @returns {Promise<import("../adapters/fs_adapter.js").ExplorerEntry>}
+ * @param {boolean} rejectTrashed When true, trashed stat hits return `null`.
+ * @returns {Promise<import("../adapters/fs_adapter.js").ExplorerEntry | null>}
  */
 async function hydrateSingleCandidate(adapter, candidate, rejectTrashed) {
     const statted = await adapter.statPath(candidate.path).catch(() => null);
-    if (statted && (!rejectTrashed || statted.trashId === null)) {
+    if (statted !== null && statted !== undefined) {
+        if (rejectTrashed && statted.trashId !== null && statted.trashId !== undefined) {
+            return null;
+        }
         return statted;
     }
     const stub = buildStubEntry(
@@ -562,6 +526,45 @@ function joinBoundedPlainTextPaths(entries) {
         length = nextLength;
     }
     return lines.join("\n");
+}
+
+/**
+ * Resolves one validated path in the active backend path space from an untrusted record,
+ * strictly rejecting `~`, `~/...`, and `~\...` tilde shorthands in Desktop System-FS mode.
+ * @param {Record<string, unknown>} record Untrusted payload entry object.
+ * @param {CandidateResolutionOptions} options Active backend mode and vault-bridge options.
+ * @returns {string | null}
+ */
+function resolveIncomingCandidatePath(record, options) {
+    if (options.mode === "vault") {
+        const candidate =
+            typeof record.relativePath === "string"
+                ? record.relativePath
+                : options.allowVaultPathFallback === true && typeof record.path === "string"
+                  ? record.path
+                  : "";
+        return isSafeVaultRelativePath(candidate) ? candidate : null;
+    }
+    if (
+        options.allowSystemPath &&
+        typeof record.path === "string" &&
+        isStrictAbsoluteSystemPath(record.path)
+    ) {
+        return record.path;
+    }
+    if (
+        options.allowVaultPath &&
+        typeof record.relativePath === "string" &&
+        isSafeVaultRelativePath(record.relativePath) &&
+        isStrictAbsoluteSystemPath(options.activeVaultPath)
+    ) {
+        return resolveSystemPathFromVaultRelativePath(
+            record.relativePath,
+            options.activeVaultPath,
+            options.pathSeparator
+        );
+    }
+    return null;
 }
 
 /**

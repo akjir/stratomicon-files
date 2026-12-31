@@ -61,6 +61,7 @@ export async function applyInitialLocalPathTarget(runtime, adapter, initialTarge
                 if (linkState.pendingLaunchLinkEcho !== null) {
                     linkState.pendingLaunchLinkEcho = {
                         focusPath: resolution.focusPath,
+                        isHidden: Boolean(resolution.isHidden),
                         target: linkState.pendingLaunchLinkEcho.target,
                     };
                 }
@@ -132,7 +133,7 @@ export function recordPendingLaunchLinkEcho(linkState, launchParams) {
     ) {
         const trimmedTarget = launchParams.target.trim();
         if (trimmedTarget.length > 0) {
-            linkState.pendingLaunchLinkEcho = { focusPath: null, target: trimmedTarget };
+            linkState.pendingLaunchLinkEcho = { focusPath: null, isHidden: false, target: trimmedTarget };
         }
     }
 }
@@ -299,7 +300,12 @@ function isMatchingPendingSpawnEcho(linkState, state, trimmedTarget) {
     if (!state.initialized || linkState.initializingLaunchLink) {
         return true;
     }
-    return echo.focusPath === null || state.pane.selection.cursorId === echo.focusPath;
+    return (
+        echo.focusPath === null ||
+        state.pane.selection.cursorId === echo.focusPath ||
+        state.pane.pendingFocusPath === echo.focusPath ||
+        (echo.isHidden && !state.config.showHidden && state.pane.selection.cursorId === null)
+    );
 }
 
 /**
@@ -314,7 +320,7 @@ function isMatchingPendingSpawnEcho(linkState, state, trimmedTarget) {
  * @typedef {{
  *   initializingLaunchLink: boolean,
  *   openLinkEpoch: number,
- *   pendingLaunchLinkEcho: { focusPath: string | null, target: string } | null,
+ *   pendingLaunchLinkEcho: { focusPath: string | null, isHidden: boolean, target: string } | null,
  *   pendingOpenLinkTarget: string | null,
  * }} OpenLinkCoordinationState
  */

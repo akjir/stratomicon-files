@@ -10,6 +10,7 @@ import { createInitialExplorerState } from "../ui/domain/file_browser_state.js";
 import {
     buildClipboardWriteSpec,
     canPasteFromClipboardInfo,
+    hydrateTransferCandidates,
     resolveClipboardPayloadEntries,
     sanitizeSiblingCutPaths,
 } from "../ui/domain/file_browser_transfer_codec.js";
@@ -1015,4 +1016,284 @@ test("staged registerWindowClipboardTarget survives unrelated clipboard:changed 
     });
     assert.equal(state.clipboard.mode, "copy", "malformed cutState from another item must clear stale cut state");
     abort.abort();
+});
+
+test("concurrent cut paste deduplicates by payload id and legacy lock, preserves superseding cut dimming, invalidates stale pendingTargetWrite on vault switch, and avoids getInfo in write-only mode", async (t) => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+
+    // 1. Concurrent double pasteEntries() for same cut payload.id must reject the second call immediately.
+    const state = makeSystemState({ currentDir: "/home/stefan/Vault/dest", windowId: "win-race" });
+    let transferCalls = 0;
+    let resolveTransfer = null;
+    const consumeCutIds = [];
+    const cutPayload = {
+        dataByType: {
+            [CLIPBOARD_TYPE_SYSTEM_FS]: {
+                entries: [{ isDir: false, name: "a.txt", path: "/home/stefan/Vault/src/a.txt" }],
+            },
+        },
+        effect: "cut",
+        id: "clip-cut-1",
+        types: [CLIPBOARD_TYPE_SYSTEM_FS],
+    };
+    const ctrl = createExplorerClipboardController({
+        adapter: {
+            async statPath(candidatePath) {
+                return makeEntry({ name: "a.txt", path: candidatePath });
+            },
+        },
+        context: {
+            plugin: {
+                approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+                origin: "external",
+                permissions: ["clipboard:read", "clipboard:write"],
+            },
+            shell: {
+                clipboard: {
+                    async consumeCut(id) {
+                        consumeCutIds.push(id);
+                    },
+                    getInfo: () => ({
+                        effect: "cut",
+                        hasContent: true,
+                        id: "clip-cut-1",
+                        sourcePluginId: PLUGIN_ID,
+                        sourceWindowId: "win-race",
+                        types: [CLIPBOARD_TYPE_SYSTEM_FS],
+                    }),
+                    async read() {
+                        return cutPayload;
+                    },
+                    async write() {
+                        return null;
+                    },
+                },
+            },
+        },
+        fileOps: {
+            executeTransfer() {
+                transferCalls += 1;
+                return new Promise((resolve) => {
+                    resolveTransfer = resolve;
+                });
+            },
+        },
+        getSelectedEntries: () => [makeEntry({ name: "staged.txt", path: "/home/stefan/Vault/src/staged.txt" })],
+        isInteractionBlocked: () => false,
+        lifecycleSignal: abort.signal,
+        notifyStatus: () => {},
+        pluginId: PLUGIN_ID,
+        scheduleRefresh: () => {},
+        state,
+        syncSelectionView: () => {},
+    });
+
+    state.clipboard = {
+        clipboardId: "clip-cut-1",
+        entries: [makeEntry({ name: "a.txt", path: "/home/stefan/Vault/src/a.txt" })],
+        mode: "cut",
+        paths: ["/home/stefan/Vault/src/a.txt"],
+    };
+
+    const pasteFirst = ctrl.pasteEntries();
+    await Promise.resolve();
+    const pasteWhileStatting = await ctrl.pasteEntries();
+    assert.equal(
+        pasteWhileStatting.accepted,
+        false,
+        "concurrent double paste during payload hydration must be rejected immediately"
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(transferCalls, 1, "first paste must start exactly one move batch");
+    const pasteWhileTransferring = await ctrl.pasteEntries();
+    assert.equal(
+        pasteWhileTransferring.accepted,
+        false,
+        "concurrent double paste while transfer is in-flight must be rejected immediately"
+    );
+    assert.equal(transferCalls, 1, "concurrent double paste must not start a second move batch");
+
+    // 2. Superseding cut made while pasteFirst is in-flight must NOT lose .sf-item-cut dimming after consumeCut.
+    state.clipboard = {
+        clipboardId: "clip-cut-2",
+        entries: [makeEntry({ name: "b.txt", path: "/home/stefan/Vault/src/b.txt" })],
+        mode: "cut",
+        paths: ["/home/stefan/Vault/src/b.txt"],
+    };
+    resolveTransfer({
+        cancelled: false,
+        failed: [],
+        outcomes: [
+            {
+                destinationPath: "/home/stefan/Vault/dest/a.txt",
+                errorCode: null,
+                sourcePath: "/home/stefan/Vault/src/a.txt",
+                status: "ok",
+            },
+        ],
+        skipped: [],
+        succeeded: [
+            {
+                destinationPath: "/home/stefan/Vault/dest/a.txt",
+                errorCode: null,
+                sourcePath: "/home/stefan/Vault/src/a.txt",
+                status: "ok",
+            },
+        ],
+    });
+    const firstResult = await pasteFirst;
+    assert.equal(firstResult.accepted, true);
+    assert.equal(firstResult.consumeCut, true);
+    assert.deepEqual(consumeCutIds, ["clip-cut-1"]);
+    assert.equal(state.clipboard.mode, "cut", "superseding cut must preserve cut dimming after prior consumeCut");
+    assert.equal(state.clipboard.clipboardId, "clip-cut-2");
+    assert.deepEqual(state.clipboard.paths, ["/home/stefan/Vault/src/b.txt"]);
+
+    // 3. Vault switch (historyEpoch bump) invalidates pendingTargetWrite; clearCutState() also clears pendingTargetWrite.
+    let registeredTarget = null;
+    ctrl.registerWindowClipboardTarget({
+        registerClipboardTarget(spec) {
+            registeredTarget = spec;
+            return () => {};
+        },
+    });
+    assert.ok(registeredTarget !== null);
+    assert.ok(registeredTarget.onCut() !== null);
+    state.historyEpoch += 1;
+    state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
+    ctrl.handleClipboardChanged({
+        effect: "cut",
+        hasContent: true,
+        id: "clip-vault-a",
+        sourcePluginId: PLUGIN_ID,
+        sourceWindowId: "win-race",
+        types: [CLIPBOARD_TYPE_SYSTEM_FS],
+    });
+    assert.equal(state.clipboard.mode, "copy", "vault switch must prevent committing stale Vault A pendingTargetWrite");
+    assert.deepEqual(state.clipboard.paths, []);
+
+    assert.ok(registeredTarget.onCut() !== null);
+    ctrl.clearCutState();
+    ctrl.handleClipboardChanged({
+        effect: "cut",
+        hasContent: true,
+        id: "clip-cleared-pending",
+        sourcePluginId: PLUGIN_ID,
+        sourceWindowId: "win-race",
+        types: [CLIPBOARD_TYPE_SYSTEM_FS],
+    });
+    assert.equal(state.clipboard.mode, "copy", "clearCutState must clear staged pendingTargetWrite");
+
+    // 4. Legacy local cut-paste lock prevents simultaneous move batches on double pasteEntries().
+    const legacyState = makeSystemState({ currentDir: "/home/stefan/Vault/dest", windowId: "win-legacy-lock" });
+    legacyState.clipboard = {
+        clipboardId: null,
+        entries: [makeEntry({ name: "legacy.txt", path: "/home/stefan/Vault/src/legacy.txt" })],
+        mode: "cut",
+        paths: ["/home/stefan/Vault/src/legacy.txt"],
+    };
+    let legacyCalls = 0;
+    let resolveLegacy = null;
+    const legacyCtrl = createExplorerClipboardController({
+        adapter: { async statPath() { return null; } },
+        context: { shell: {} },
+        fileOps: {
+            executeTransfer() {
+                legacyCalls += 1;
+                return new Promise((resolve) => {
+                    resolveLegacy = resolve;
+                });
+            },
+        },
+        getSelectedEntries: () => [],
+        isInteractionBlocked: () => false,
+        lifecycleSignal: abort.signal,
+        notifyStatus: () => {},
+        pluginId: PLUGIN_ID,
+        scheduleRefresh: () => {},
+        state: legacyState,
+        syncSelectionView: () => {},
+    });
+    const legacyFirst = legacyCtrl.pasteEntries();
+    const legacySecond = await legacyCtrl.pasteEntries();
+    assert.equal(legacySecond.accepted, false, "legacy cut-paste lock must reject concurrent double paste");
+    assert.equal(legacyCalls, 1);
+    resolveLegacy({ cancelled: false, failed: [], outcomes: [], skipped: [], succeeded: [] });
+    await legacyFirst;
+
+    // 5. Write-only grant (canRead: false, canWrite: true) must NOT call shell.clipboard.getInfo() inside copyEntries/cutEntries.
+    let getInfoCalls = 0;
+    const writeOnlyState = makeSystemState({ windowId: "win-wo" });
+    const writeOnlyCtrl = createExplorerClipboardController({
+        adapter: { async statPath() { return null; } },
+        context: {
+            plugin: {
+                approvedHostPermissions: ["clipboard:write"],
+                origin: "external",
+                permissions: ["clipboard:read", "clipboard:write"],
+            },
+            shell: {
+                clipboard: {
+                    getInfo() {
+                        getInfoCalls += 1;
+                        throw Object.assign(new Error("permission_denied"), { code: "permission_denied" });
+                    },
+                    async read() {
+                        return null;
+                    },
+                    async write() {
+                        return {
+                            effect: "cut",
+                            hasContent: true,
+                            id: "clip-wo-1",
+                            sourcePluginId: PLUGIN_ID,
+                            sourceWindowId: "win-wo",
+                            types: [CLIPBOARD_TYPE_SYSTEM_FS],
+                        };
+                    },
+                },
+            },
+        },
+        fileOps: { async executeTransfer() { return { cancelled: false, failed: [], outcomes: [], skipped: [], succeeded: [] }; } },
+        getSelectedEntries: () => [],
+        isInteractionBlocked: () => false,
+        lifecycleSignal: abort.signal,
+        notifyStatus: () => {},
+        pluginId: PLUGIN_ID,
+        scheduleRefresh: () => {},
+        state: writeOnlyState,
+        syncSelectionView: () => {},
+    });
+    const woOk = await writeOnlyCtrl.cutEntries([makeEntry({ name: "wo.txt", path: "/home/stefan/Vault/wo.txt" })]);
+    assert.equal(woOk, true, "write-only cutEntries must succeed without calling getInfo()");
+    assert.equal(getInfoCalls, 0, "isClipboardWriteStillCurrent must skip getInfo() when clipboardCaps.canRead is false");
+    assert.equal(writeOnlyState.clipboard.mode, "cut");
+});
+
+test("hydrateTransferCandidates drops trashed entries by default (Wave 1A regression)", async (t) => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+    const adapter = {
+        async statPath(candidatePath) {
+            if (candidatePath.endsWith("trashed.txt")) {
+                return makeEntry({ name: "trashed.txt", path: candidatePath, trashId: "trash-42" });
+            }
+            return makeEntry({ name: "live.txt", path: candidatePath, trashId: null });
+        },
+    };
+    const hydrated = await hydrateTransferCandidates(
+        adapter,
+        [
+            { entityId: null, isDir: false, name: "trashed.txt", path: "/home/stefan/Vault/trashed.txt" },
+            { entityId: null, isDir: false, name: "live.txt", path: "/home/stefan/Vault/live.txt" },
+        ],
+        abort.signal
+    );
+    assert.ok(Array.isArray(hydrated));
+    assert.deepEqual(
+        hydrated.map((entry) => entry.path),
+        ["/home/stefan/Vault/live.txt"],
+        "hydrateTransferCandidates must drop statted entries with non-null trashId"
+    );
 });

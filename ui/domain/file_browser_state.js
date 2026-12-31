@@ -515,7 +515,10 @@ export function usesStratomiconFileHandling(entry, state, shell = null) {
     if (entry.isSymlink) {
         return false;
     }
-    if (state.capabilities.canOpenSystemFile || typeof shell?.openSystemFile === "function") {
+    if (
+        state.capabilities.canOpenSystemFile === true ||
+        (state.capabilities.canOpenSystemFile !== false && typeof shell?.openSystemFile === "function")
+    ) {
         return true;
     }
     if (

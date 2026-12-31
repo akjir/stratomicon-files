@@ -941,6 +941,26 @@ test("navigation helpers harden UNC seeds, safe LCP, astral LCP, control/BiDi ty
         matchedPath: "/istanbul",
     });
 
+    // ASCII "i" still matches Unicode "İstanbul" when rows mix malformed entries and flat entries.
+    const mixedRows = [
+        null,
+        { entry: null },
+        { name: "", path: "/empty" },
+        makePaneRow("Alpha", "/alpha"),
+        makePaneRow("\u0130stanbul", "/istanbul"),
+        { name: "Beta", path: "/beta" },
+    ];
+    controller.reset();
+    assert.deepEqual(controller.handleKey("left", "i", mixedRows, "/alpha"), {
+        buffer: "i",
+        matchedPath: "/istanbul",
+    });
+    controller.reset();
+    assert.deepEqual(controller.handleKey("left", "b", mixedRows, "/alpha"), {
+        buffer: "b",
+        matchedPath: "/beta",
+    });
+
     const doubleTurkishRows = [
         makePaneRow("\u0130stanbul", "/istanbul"),
         makePaneRow("\u0130\u0130double", "/iidouble"),

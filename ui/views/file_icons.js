@@ -10,6 +10,7 @@ import { stripControlCharacters } from "../domain/file_browser_path_security.js"
 import { extractLowercaseExtension } from "../domain/file_browser_paths.js";
 import { classifyFileCategory } from "../domain/file_browser_sort.js";
 
+const BASE_UI_ICON_CLASS = "skit-icon sf-ui-icon";
 const CATEGORY_TO_ICON = Object.freeze({
     archive: "archive",
     audio: "audio",
@@ -22,6 +23,17 @@ const CATEGORY_TO_ICON = Object.freeze({
     pdf: "document",
     video: "video",
 });
+const ICON_SIZE_CLASSES = Object.freeze({
+    md: "",
+    sm: "skit-icon-sm",
+    xs: "skit-icon-xs",
+});
+/** @type {WeakSet<Document>} */
+const NON_CLONABLE_DOCUMENTS = new WeakSet();
+/** @type {WeakMap<Document, Map<string, Element>>} */
+const PLACEHOLDER_TEMPLATE_CACHE = new WeakMap();
+/** @type {WeakMap<Document, Map<string, Element>>} */
+const UI_ICON_TEMPLATE_CACHE = new WeakMap();
 
 /** @type {Map<string, ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>>} */
 const UI_ICON_SHAPES = new Map([
@@ -404,12 +416,15 @@ const UI_ICON_TUPLES = buildIconAttributeTuples(UI_ICON_SHAPES);
 export function createEntryRowIcon(documentObject, uiDom, entry, extraClass = "") {
     const category = classifyFileCategory(entry);
     const token = CATEGORY_TO_ICON[category] ?? "file";
-    return createUiIcon(documentObject, uiDom, token, `sf-cat-${category} ${extraClass}`.trim());
+    const classSuffix = extraClass.length > 0 ? `sf-cat-${category} ${extraClass}` : `sf-cat-${category}`;
+    return createUiIcon(documentObject, uiDom, token, classSuffix);
 }
 
 /**
  * Creates a large Folio-aligned SVG placeholder graphic (folder silhouette or badged file card)
  * used in Grid view, Right panel Inspector, and Quick Preview modal.
+ * Clones per-document cached base templates on `cloneNode`-capable documents and updates only
+ * the extension badge width and text.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.
@@ -418,24 +433,44 @@ export function createEntryRowIcon(documentObject, uiDom, entry, extraClass = ""
  */
 export function createPreviewPlaceholderSvg(documentObject, uiDom, entry, variant = "tile") {
     const category = classifyFileCategory(entry);
-    const createSvgNode = createSvgNodeFactory(documentObject, uiDom.SVG_NAMESPACE);
-    const svg = createSvgNode("svg");
-    svg.setAttribute("class", `sf-placeholder-svg sf-placeholder-${variant} sf-cat-${category}`);
-    svg.setAttribute("viewBox", "0 0 120 96");
-    svg.setAttribute("aria-hidden", "true");
-
-    if (category === "folder") {
-        appendFolderSilhouette(createSvgNode, svg);
-        return svg;
+    const badgeText = category === "folder" ? "" : resolveExtensionBadge(entry, category);
+    if (NON_CLONABLE_DOCUMENTS.has(documentObject)) {
+        return buildPreviewPlaceholderElement(documentObject, uiDom.SVG_NAMESPACE, category, variant, badgeText);
     }
 
-    const badgeText = resolveExtensionBadge(entry, category);
-    appendFileCardPlaceholder(createSvgNode, svg, category, badgeText);
-    return svg;
+    const docCache = getDocumentTemplateCache(PLACEHOLDER_TEMPLATE_CACHE, documentObject);
+    const cacheKey = `${variant}:${category}`;
+    let template = docCache.get(cacheKey);
+    if (!template) {
+        const built = buildPreviewPlaceholderElement(
+            documentObject,
+            uiDom.SVG_NAMESPACE,
+            category,
+            variant,
+            category === "folder" ? "" : "FILE"
+        );
+        if (typeof built.cloneNode !== "function") {
+            NON_CLONABLE_DOCUMENTS.add(documentObject);
+            if (category !== "folder") {
+                updatePlaceholderBadge(built, badgeText);
+            }
+            return built;
+        }
+        docCache.set(cacheKey, built);
+        template = built;
+    }
+
+    const cloned = /** @type {Element} */ (template.cloneNode(true));
+    if (category !== "folder") {
+        updatePlaceholderBadge(cloned, badgeText);
+    }
+    return cloned;
 }
 
 /**
  * Creates a compact monochrome 24x24 UI icon from the local icon registry (`STRAT-UI-012`).
+ * Clones per-document cached base `<svg>` templates when supported and fast-paths direct safe
+ * SVG node creation on minimal DOMs without `cloneNode`.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
  * @param {string} iconName Canonical UI icon name.
@@ -444,13 +479,37 @@ export function createPreviewPlaceholderSvg(documentObject, uiDom, entry, varian
  * @returns {Element}
  */
 export function createUiIcon(documentObject, uiDom, iconName, extraClass = "", size = undefined) {
-    const shapes = UI_ICON_SHAPES.get(iconName) ?? UI_ICON_SHAPES.get("file");
-    return uiDom.createSvgIcon(documentObject, shapes, {
-        className: `sf-ui-icon ${extraClass}`.trim(),
-        fill: "none",
-        size,
-        strokeWidth: "1.8",
-    });
+    const resolvedToken = UI_ICON_SHAPES.has(iconName) ? iconName : "file";
+    const className = formatUiIconClass(uiDom, extraClass, size);
+    if (NON_CLONABLE_DOCUMENTS.has(documentObject)) {
+        return buildFastUiIcon(documentObject, uiDom.SVG_NAMESPACE, resolvedToken, className);
+    }
+
+    const docCache = getDocumentTemplateCache(UI_ICON_TEMPLATE_CACHE, documentObject);
+    let template = docCache.get(resolvedToken);
+    if (!template) {
+        const shapes = UI_ICON_SHAPES.get(resolvedToken);
+        const built = uiDom.createSvgIcon(documentObject, shapes, {
+            className: "sf-ui-icon",
+            fill: "none",
+            strokeWidth: "1.8",
+        });
+        if (typeof built.cloneNode !== "function") {
+            NON_CLONABLE_DOCUMENTS.add(documentObject);
+            if (className !== BASE_UI_ICON_CLASS) {
+                built.setAttribute("class", className);
+            }
+            return built;
+        }
+        docCache.set(resolvedToken, built);
+        template = built;
+    }
+
+    const cloned = /** @type {Element} */ (template.cloneNode(true));
+    if (className !== BASE_UI_ICON_CLASS) {
+        cloned.setAttribute("class", className);
+    }
+    return cloned;
 }
 
 /**
@@ -497,7 +556,7 @@ function appendFileCardPlaceholder(createSvgNode, svg, category, badgeText) {
         badgeRect.setAttribute("class", "sf-svg-badge-bg");
         badgeRect.setAttribute("x", "28");
         badgeRect.setAttribute("y", "62");
-        badgeRect.setAttribute("width", String(Math.min(54, Math.max(28, badgeText.length * 8 + 12))));
+        badgeRect.setAttribute("width", computeBadgeWidth(badgeText));
         badgeRect.setAttribute("height", "18");
         badgeRect.setAttribute("rx", "2");
         svg.appendChild(badgeRect);
@@ -538,6 +597,33 @@ function applySvgAttributes(node, attributePairs) {
 }
 
 /**
+ * Builds one safe monochrome 24x24 SVG icon directly from pre-flattened static `UI_ICON_TUPLES`
+ * when `documentObject` does not support `Node.prototype.cloneNode`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} svgNamespace Canonical SVG XML namespace URI.
+ * @param {string} resolvedToken Validated icon key inside `UI_ICON_TUPLES`.
+ * @param {string} className Resolved SVG class attribute value.
+ * @returns {Element}
+ */
+function buildFastUiIcon(documentObject, svgNamespace, resolvedToken, className) {
+    const createSvgNode = createSvgNodeFactory(documentObject, svgNamespace);
+    const svg = createSvgNode("svg");
+    svg.setAttribute("class", className);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke-width", "1.8");
+    const shapes = UI_ICON_TUPLES.get(resolvedToken) ?? UI_ICON_TUPLES.get("file");
+    for (let index = 0; index < shapes.length; index += 1) {
+        const [shapeTag, attributePairs] = shapes[index];
+        const node = createSvgNode(shapeTag);
+        applySvgAttributes(node, attributePairs);
+        svg.appendChild(node);
+    }
+    return svg;
+}
+
+/**
  * Pre-flattens icon attribute objects into frozen `[key, value]` tuple arrays once at module load.
  * @param {Map<string, ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>>} shapeMap Source icon shape map.
  * @returns {Map<string, ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]>>}
@@ -549,6 +635,38 @@ function buildIconAttributeTuples(shapeMap) {
         tupleMap.set(iconName, flattenShapeAttributes(shapes));
     }
     return tupleMap;
+}
+
+/**
+ * Builds one full preview placeholder `<svg>` element from static safe primitives.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} svgNamespace Canonical SVG XML namespace URI.
+ * @param {string} category Canonical entry file category.
+ * @param {"preview" | "tile"} variant Visual sizing preset.
+ * @param {string} badgeText Uppercase extension badge label (empty for folders).
+ * @returns {Element}
+ */
+function buildPreviewPlaceholderElement(documentObject, svgNamespace, category, variant, badgeText) {
+    const createSvgNode = createSvgNodeFactory(documentObject, svgNamespace);
+    const svg = createSvgNode("svg");
+    svg.setAttribute("class", `sf-placeholder-svg sf-placeholder-${variant} sf-cat-${category}`);
+    svg.setAttribute("viewBox", "0 0 120 96");
+    svg.setAttribute("aria-hidden", "true");
+    if (category === "folder") {
+        appendFolderSilhouette(createSvgNode, svg);
+    } else {
+        appendFileCardPlaceholder(createSvgNode, svg, category, badgeText);
+    }
+    return svg;
+}
+
+/**
+ * Computes the badge background width for an extension label.
+ * @param {string} badgeText Sanitized uppercase badge label.
+ * @returns {string}
+ */
+function computeBadgeWidth(badgeText) {
+    return String(Math.min(54, Math.max(28, badgeText.length * 8 + 12)));
 }
 
 /**
@@ -580,6 +698,51 @@ function flattenShapeAttributes(shapes) {
 }
 
 /**
+ * Formats the combined SVG icon class attribute without `Set` allocation on common call sites.
+ * @param {Readonly<StratomiconUiDomApi>} uiDom Host-provided `context.ui.dom` helpers.
+ * @param {string} extraClass Optional extra CSS class names.
+ * @param {"md" | "sm" | "xs" | undefined} size Optional size preset.
+ * @returns {string}
+ */
+function formatUiIconClass(uiDom, extraClass, size) {
+    const sizeClass =
+        typeof size === "string" && Object.hasOwn(ICON_SIZE_CLASSES, size)
+            ? ICON_SIZE_CLASSES[size]
+            : "";
+    const baseClass = sizeClass.length > 0 ? `skit-icon ${sizeClass} sf-ui-icon` : BASE_UI_ICON_CLASS;
+    if (typeof extraClass !== "string" || extraClass.length === 0) {
+        return baseClass;
+    }
+    const trimmed = extraClass.trim();
+    if (trimmed.length === 0) {
+        return baseClass;
+    }
+    if (
+        !trimmed.includes("skit-icon") &&
+        !trimmed.includes("sf-ui-icon") &&
+        !trimmed.includes("  ")
+    ) {
+        return `${baseClass} ${trimmed}`;
+    }
+    return uiDom.composeClasses(baseClass, trimmed);
+}
+
+/**
+ * Returns or initializes the per-`Document` SVG template map inside `cache`.
+ * @param {WeakMap<Document, Map<string, Element>>} cache Backing WeakMap cache.
+ * @param {Document} documentObject Target document instance.
+ * @returns {Map<string, Element>}
+ */
+function getDocumentTemplateCache(cache, documentObject) {
+    let docMap = cache.get(documentObject);
+    if (!docMap) {
+        docMap = new Map();
+        cache.set(documentObject, docMap);
+    }
+    return docMap;
+}
+
+/**
  * Derives a short sanitized uppercase badge label (`ZIP`, `PNG`, `NOM`, `PDF`, `RS`) for the SVG placeholder card.
  * @param {{ extension?: unknown, name?: unknown }} entry Explorer entry.
  * @param {string} category File category token.
@@ -600,4 +763,20 @@ function resolveExtensionBadge(entry, category) {
         return resolved.slice(0, 5).toUpperCase();
     }
     return category === "generic" ? "FILE" : category.slice(0, 5).toUpperCase();
+}
+
+/**
+ * Updates the cloned file-card placeholder badge `<rect width>` and `<text>.textContent` in place.
+ * @param {Element} svg Cloned file-card placeholder `<svg>` element.
+ * @param {string} badgeText Sanitized uppercase extension badge text.
+ */
+function updatePlaceholderBadge(svg, badgeText) {
+    const badgeRect = svg.children[2];
+    const badgeLabel = svg.children[3];
+    if (badgeRect) {
+        badgeRect.setAttribute("width", computeBadgeWidth(badgeText));
+    }
+    if (badgeLabel) {
+        badgeLabel.textContent = badgeText;
+    }
 }

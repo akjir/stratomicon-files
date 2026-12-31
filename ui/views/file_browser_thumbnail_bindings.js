@@ -11,7 +11,7 @@ const OBSERVER_ROOT_MARGIN = "200px 0px";
 
 /**
  * Creates a managed high-priority Inspector / Quick Preview stage thumbnail binding with
- * strict error reporting and an optional manual Retry button.
+ * strict error reporting, image decode error recovery, and an optional manual Retry button.
  * @param {ManagedInspectorBindingOptions} options Stage binding options.
  * @returns {InspectorThumbnailBinding}
  */
@@ -32,6 +32,7 @@ export function createManagedInspectorThumbnailBinding(options) {
         targetOverride = null,
         ui,
     } = options;
+    const bindingAbort = new AbortController();
     const imgElement = /** @type {HTMLImageElement} */ (documentObject.createElement("img"));
     imgElement.className = "sf-inspector-thumb-img";
     imgElement.alt = "";
@@ -51,6 +52,7 @@ export function createManagedInspectorThumbnailBinding(options) {
     let disposed = false;
     let trimmed = false;
     let generation = 0;
+    let loadedGeneration = 0;
 
     const clearRelease = () => {
         if (activeRelease !== null) {
@@ -79,6 +81,7 @@ export function createManagedInspectorThumbnailBinding(options) {
     };
 
     const resetToPlaceholder = () => {
+        loadedGeneration = 0;
         clearRelease();
         imgElement.removeAttribute("src");
         imgElement.hidden = true;
@@ -100,11 +103,24 @@ export function createManagedInspectorThumbnailBinding(options) {
         stageElement.appendChild(overlay);
     };
 
+    imgElement.addEventListener(
+        "error",
+        () => {
+            if (disposed || trimmed || isServiceDead() || loadedGeneration === 0 || loadedGeneration !== generation) {
+                return;
+            }
+            loadedGeneration = 0;
+            renderErrorState("thumbnail_load_failed", "Thumbnail image failed to decode.");
+        },
+        { signal: bindingAbort.signal }
+    );
+
     const load = async (bypassErrorCache = false) => {
         if (disposed || trimmed || isServiceDead()) {
             return;
         }
         const loadGeneration = ++generation;
+        loadedGeneration = 0;
         abortInflight();
         removeOverlays();
         const controller = new AbortController();
@@ -138,6 +154,7 @@ export function createManagedInspectorThumbnailBinding(options) {
             }
             clearRelease();
             activeRelease = result.release;
+            loadedGeneration = loadGeneration;
             imgElement.src = result.url;
             imgElement.hidden = false;
             if (placeholderElement) {
@@ -162,6 +179,9 @@ export function createManagedInspectorThumbnailBinding(options) {
                 loadGeneration !== generation ||
                 controller.signal.aborted
             ) {
+                if (loadGeneration === generation) {
+                    resetToPlaceholder();
+                }
                 return;
             }
             renderErrorState(helpers.extractErrorCode(error), helpers.extractErrorMessage(error));
@@ -180,6 +200,7 @@ export function createManagedInspectorThumbnailBinding(options) {
             }
             disposed = true;
             generation += 1;
+            bindingAbort.abort();
             abortInflight();
             removeOverlays();
             resetToPlaceholder();
@@ -223,7 +244,8 @@ export function createManagedInspectorThumbnailBinding(options) {
 
 /**
  * Creates a pane-scoped lazy `IntersectionObserver` thumbnail coordinator for List and Grid
- * views, supporting virtualized slice teardown, offscreen trimming, and visibility restore.
+ * views, supporting batched post-mount observation, virtualized slice teardown, `O(1)` slot
+ * registration/removal, image decode error recovery, offscreen trimming, and visibility restore.
  * @param {ManagedPaneScopeOptions} options Scope dependencies.
  * @returns {PaneThumbnailScope}
  */
@@ -236,12 +258,15 @@ export function createManagedPaneThumbnailScope(options) {
         requestThumbnail,
         scrollContainer,
     } = options;
-    /** @type {Array<ManagedPaneSlot>} */
-    const slots = [];
+    /** @type {Set<ManagedPaneSlot>} */
+    const slots = new Set();
+    /** @type {Set<ManagedPaneSlot>} */
+    const pendingBatchSlots = new Set();
     /** @type {WeakMap<Element, ManagedPaneSlot>} */
     const slotByTarget = new WeakMap();
     /** @type {IntersectionObserver | null} */
     let observer = null;
+    let batchDepth = 0;
     let disposed = false;
     let observed = false;
     let trimmed = false;
@@ -259,6 +284,7 @@ export function createManagedPaneThumbnailScope(options) {
 
     const detachSlot = (slot) => {
         slot.generation += 1;
+        slot.readyGeneration = 0;
         if (slot.abortController !== null) {
             try {
                 slot.abortController.abort();
@@ -267,11 +293,7 @@ export function createManagedPaneThumbnailScope(options) {
             }
             slot.abortController = null;
         }
-        if (slot.release !== null) {
-            const release = slot.release;
-            slot.release = null;
-            release();
-        }
+        releaseSlotHandle(slot);
         slot.imageElement.removeAttribute("src");
         slot.imageElement.hidden = true;
         if (slot.placeholderElement) {
@@ -282,12 +304,28 @@ export function createManagedPaneThumbnailScope(options) {
         slot.onDetach?.();
     };
 
+    const transitionSlotToError = (slot, error, code) => {
+        slot.readyGeneration = 0;
+        releaseSlotHandle(slot);
+        slot.imageElement.removeAttribute("src");
+        slot.imageElement.hidden = true;
+        if (slot.placeholderElement) {
+            slot.placeholderElement.hidden = false;
+        }
+        const hostNode = slot.tileElement ?? slot.imageElement;
+        hostNode.setAttribute("data-sf-thumb-state", "error");
+        hostNode.setAttribute("data-sf-thumb-error-code", code);
+        hostNode.removeAttribute("data-sf-thumb-animated");
+        slot.onError?.(error, code);
+    };
+
     const loadSlot = async (slot) => {
         if (disposed || trimmed || isServiceDead() || slot.loaded) {
             return;
         }
         slot.loaded = true;
         const loadGeneration = ++slot.generation;
+        slot.readyGeneration = 0;
         const controller = new AbortController();
         slot.abortController = controller;
         const hostNode = slot.tileElement ?? slot.imageElement;
@@ -321,10 +359,9 @@ export function createManagedPaneThumbnailScope(options) {
                 slot.onUnsupported?.(result);
                 return;
             }
-            if (slot.release !== null) {
-                slot.release();
-            }
+            releaseSlotHandle(slot);
             slot.release = result.release;
+            slot.readyGeneration = loadGeneration;
             slot.imageElement.src = result.url;
             slot.imageElement.hidden = false;
             if (slot.placeholderElement) {
@@ -334,6 +371,10 @@ export function createManagedPaneThumbnailScope(options) {
             hostNode.setAttribute("data-sf-thumb-animated", result.animated ? "true" : "false");
             slot.onReady?.(result);
         } catch (error) {
+            if (loadGeneration === slot.generation) {
+                slot.readyGeneration = 0;
+                releaseSlotHandle(slot);
+            }
             if (
                 disposed ||
                 trimmed ||
@@ -343,15 +384,8 @@ export function createManagedPaneThumbnailScope(options) {
             ) {
                 return;
             }
-            slot.imageElement.removeAttribute("src");
-            slot.imageElement.hidden = true;
-            if (slot.placeholderElement) {
-                slot.placeholderElement.hidden = false;
-            }
             const code = helpers.extractErrorCode(error);
-            hostNode.setAttribute("data-sf-thumb-state", "error");
-            hostNode.setAttribute("data-sf-thumb-error-code", code);
-            slot.onError?.(error, code);
+            transitionSlotToError(slot, error, code);
         } finally {
             if (slot.abortController === controller) {
                 slot.abortController = null;
@@ -367,6 +401,7 @@ export function createManagedPaneThumbnailScope(options) {
         if (!existingSlot) {
             return;
         }
+        pendingBatchSlots.delete(existingSlot);
         if (observer !== null && typeof observer.unobserve === "function") {
             try {
                 observer.unobserve(observeTarget);
@@ -374,16 +409,14 @@ export function createManagedPaneThumbnailScope(options) {
                 // Ignore observer unobserve errors in minimal DOMs.
             }
         }
+        existingSlot.imageElement.removeEventListener("error", existingSlot.onImageError);
         detachSlot(existingSlot);
-        const existingIndex = slots.indexOf(existingSlot);
-        if (existingIndex >= 0) {
-            slots.splice(existingIndex, 1);
-        }
+        slots.delete(existingSlot);
         slotByTarget.delete(observeTarget);
     };
 
     const startObservation = () => {
-        if (disposed || trimmed || isServiceDead() || slots.length === 0) {
+        if (disposed || trimmed || isServiceDead() || slots.size === 0) {
             return;
         }
         disconnectObserver();
@@ -416,32 +449,98 @@ export function createManagedPaneThumbnailScope(options) {
             }
             return;
         }
-        const cap = Math.min(slots.length, EAGER_FALLBACK_CAP);
-        for (let index = 0; index < cap; index += 1) {
-            void loadSlot(slots[index]);
+        let started = 0;
+        for (const slot of slots) {
+            if (started >= EAGER_FALLBACK_CAP) {
+                break;
+            }
+            started += 1;
+            void loadSlot(slot);
+        }
+    };
+
+    const observeSingleSlotNow = (slot) => {
+        if (observer !== null) {
+            observer.observe(slot.observeTarget);
+        } else if (typeof globalObject?.IntersectionObserver === "function") {
+            startObservation();
+        } else if (slots.size <= EAGER_FALLBACK_CAP) {
+            void loadSlot(slot);
         }
     };
 
     /** @type {PaneThumbnailScope} */
     const scope = {
+        beginBatch() {
+            if (!disposed) {
+                batchDepth += 1;
+            }
+        },
         dispose() {
             if (disposed) {
                 return;
             }
             disposed = true;
+            batchDepth = 0;
+            pendingBatchSlots.clear();
             disconnectObserver();
             for (const slot of slots) {
+                slot.imageElement.removeEventListener("error", slot.onImageError);
                 detachSlot(slot);
                 slotByTarget.delete(slot.observeTarget);
             }
-            slots.length = 0;
+            slots.clear();
             activePaneScopes.delete(scope);
+        },
+        flushBatch() {
+            if (batchDepth > 0) {
+                batchDepth -= 1;
+            }
+            if (disposed || trimmed) {
+                pendingBatchSlots.clear();
+                return;
+            }
+            if (batchDepth > 0 || !observed || pendingBatchSlots.size === 0) {
+                return;
+            }
+            const queued = [...pendingBatchSlots];
+            pendingBatchSlots.clear();
+            if (observer !== null) {
+                for (let index = 0; index < queued.length; index += 1) {
+                    const slot = queued[index];
+                    if (slots.has(slot)) {
+                        observer.observe(slot.observeTarget);
+                    }
+                }
+                return;
+            }
+            if (typeof globalObject?.IntersectionObserver === "function") {
+                startObservation();
+                return;
+            }
+            let eagerLoadedCount = 0;
+            for (const slot of slots) {
+                if (slot.loaded) {
+                    eagerLoadedCount += 1;
+                }
+            }
+            for (let index = 0; index < queued.length; index += 1) {
+                if (eagerLoadedCount >= EAGER_FALLBACK_CAP) {
+                    break;
+                }
+                const slot = queued[index];
+                if (slots.has(slot) && !slot.loaded) {
+                    eagerLoadedCount += 1;
+                    void loadSlot(slot);
+                }
+            }
         },
         observeAll() {
             if (disposed) {
                 return;
             }
             observed = true;
+            pendingBatchSlots.clear();
             if (trimmed) {
                 return;
             }
@@ -467,23 +566,40 @@ export function createManagedPaneThumbnailScope(options) {
                 observeTarget,
                 onDetach: slotSpec.onDetach,
                 onError: slotSpec.onError,
+                onImageError: () => {},
                 onReady: slotSpec.onReady,
                 onUnsupported: slotSpec.onUnsupported,
                 placeholderElement: slotSpec.placeholderElement ?? null,
                 preserveAnimation: Boolean(slotSpec.preserveAnimation),
+                readyGeneration: 0,
                 release: null,
                 size: helpers.normalizeSizeBucket(slotSpec.size),
                 tileElement: slotSpec.tileElement ?? null,
             };
-            slots.push(slot);
+            slot.onImageError = () => {
+                if (
+                    disposed ||
+                    trimmed ||
+                    isServiceDead() ||
+                    slot.readyGeneration === 0 ||
+                    slot.readyGeneration !== slot.generation
+                ) {
+                    return;
+                }
+                const decodeError = /** @type {Error & { code?: string }} */ (
+                    new Error("Thumbnail image failed to decode.")
+                );
+                decodeError.code = "thumbnail_load_failed";
+                transitionSlotToError(slot, decodeError, "thumbnail_load_failed");
+            };
+            slot.imageElement.addEventListener("error", slot.onImageError);
+            slots.add(slot);
             slotByTarget.set(observeTarget, slot);
             if (observed && !trimmed) {
-                if (observer !== null) {
-                    observer.observe(observeTarget);
-                } else if (typeof globalObject?.IntersectionObserver === "function") {
-                    startObservation();
-                } else if (slots.length <= EAGER_FALLBACK_CAP) {
-                    void loadSlot(slot);
+                if (batchDepth > 0) {
+                    pendingBatchSlots.add(slot);
+                } else {
+                    observeSingleSlotNow(slot);
                 }
             }
         },
@@ -494,14 +610,47 @@ export function createManagedPaneThumbnailScope(options) {
             if (restoreOptions?.requireVisible) {
                 const hostVisible = scrollContainer
                     ? isThumbnailHostVisibleForRestore(scrollContainer)
-                    : slots.some((slot) => isThumbnailHostVisibleForRestore(slot.observeTarget));
+                    : hasVisiblePaneSlot(slots);
                 if (!hostVisible) {
                     return;
                 }
             }
             trimmed = false;
+            pendingBatchSlots.clear();
             if (observed) {
                 startObservation();
+            }
+        },
+        retryErroredSlots() {
+            if (disposed || trimmed || isServiceDead()) {
+                return;
+            }
+            /** @type {Array<ManagedPaneSlot>} */
+            const erroredSlots = [];
+            for (const slot of slots) {
+                const hostNode = slot.tileElement ?? slot.imageElement;
+                if (hostNode.getAttribute("data-sf-thumb-state") === "error") {
+                    erroredSlots.push(slot);
+                }
+            }
+            if (erroredSlots.length === 0) {
+                return;
+            }
+            for (let index = 0; index < erroredSlots.length; index += 1) {
+                const slot = erroredSlots[index];
+                detachSlot(slot);
+                if (observed) {
+                    if (observer !== null) {
+                        try {
+                            observer.unobserve(slot.observeTarget);
+                        } catch {
+                            // Ignore unobserve failures in minimal DOMs.
+                        }
+                        observer.observe(slot.observeTarget);
+                    } else {
+                        observeSingleSlotNow(slot);
+                    }
+                }
             }
         },
         trimMemory() {
@@ -509,6 +658,7 @@ export function createManagedPaneThumbnailScope(options) {
                 return;
             }
             trimmed = true;
+            pendingBatchSlots.clear();
             disconnectObserver();
             for (const slot of slots) {
                 detachSlot(slot);
@@ -524,6 +674,23 @@ export function createManagedPaneThumbnailScope(options) {
 
     activePaneScopes.add(scope);
     return scope;
+}
+
+/**
+ * Derives a compact revision token from `entry`'s size and mtime so disk edits bust host thumbnail pools.
+ * @param {ExplorerEntry | null | undefined} entry Explorer entry metadata.
+ * @returns {string | null}
+ */
+function buildEntryRevisionToken(entry) {
+    if (!entry || typeof entry !== "object") {
+        return null;
+    }
+    const hasSize = typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes);
+    const hasMtime = typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs);
+    if (!hasSize && !hasMtime) {
+        return null;
+    }
+    return `${hasSize ? entry.sizeBytes : "na"}:${hasMtime ? entry.modifiedAtMs : "na"}`;
 }
 
 /**
@@ -559,23 +726,6 @@ function buildInspectorErrorOverlay(documentObject, ui, helpers, code, message, 
 }
 
 /**
- * Derives a compact revision token from `entry`'s size and mtime so disk edits bust host thumbnail pools.
- * @param {ExplorerEntry | null | undefined} entry Explorer entry metadata.
- * @returns {string | null}
- */
-function buildEntryRevisionToken(entry) {
-    if (!entry || typeof entry !== "object") {
-        return null;
-    }
-    const hasSize = typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes);
-    const hasMtime = typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs);
-    if (!hasSize && !hasMtime) {
-        return null;
-    }
-    return `${hasSize ? entry.sizeBytes : "na"}:${hasMtime ? entry.modifiedAtMs : "na"}`;
-}
-
-/**
  * Clears thumbnail status attributes from `element` during detach, trim, or disposal.
  * @param {Element} element Target thumbnail host element.
  */
@@ -583,6 +733,20 @@ function clearThumbnailStateAttrs(element) {
     element.removeAttribute("data-sf-thumb-state");
     element.removeAttribute("data-sf-thumb-animated");
     element.removeAttribute("data-sf-thumb-error-code");
+}
+
+/**
+ * Returns true when at least one registered pane slot target is visible for restore.
+ * @param {ReadonlySet<ManagedPaneSlot>} slots Active registered pane slots.
+ * @returns {boolean}
+ */
+function hasVisiblePaneSlot(slots) {
+    for (const slot of slots) {
+        if (isThumbnailHostVisibleForRestore(slot.observeTarget)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -614,6 +778,18 @@ function isThumbnailHostVisibleForRestore(element) {
     return true;
 }
 
+/**
+ * Releases and nulls any acquired thumbnail handle stored on `slot`.
+ * @param {ManagedPaneSlot} slot Managed pane thumbnail slot.
+ */
+function releaseSlotHandle(slot) {
+    if (slot.release !== null) {
+        const release = slot.release;
+        slot.release = null;
+        release();
+    }
+}
+
 /** @typedef {import("../adapters/fs_adapter.js").ExplorerEntry} ExplorerEntry */
 
 /**
@@ -637,10 +813,12 @@ function isThumbnailHostVisibleForRestore(element) {
  *   observeTarget: Element,
  *   onDetach?: () => void,
  *   onError?: (error: unknown, code: string) => void,
+ *   onImageError: () => void,
  *   onReady?: (result: Extract<ThumbnailClientResult, { status: "ready" }>) => void,
  *   onUnsupported?: (result: Extract<ThumbnailClientResult, { status: "unsupported" }>) => void,
  *   placeholderElement: HTMLElement | null,
  *   preserveAnimation: boolean,
+ *   readyGeneration: number,
  *   release: (() => void) | null,
  *   size: ThumbnailSizeBucket,
  *   tileElement: HTMLElement | null,
@@ -671,10 +849,13 @@ function isThumbnailHostVisibleForRestore(element) {
 
 /**
  * @typedef {{
+ *   beginBatch?: () => void,
  *   dispose: () => void,
+ *   flushBatch?: () => void,
  *   observeAll: () => void,
  *   registerSlot: (slotSpec: PaneThumbnailSlotSpec) => void,
  *   restoreIfTrimmed: (options?: ThumbnailRestoreOptions) => void,
+ *   retryErroredSlots?: () => void,
  *   trimMemory: () => void,
  *   unregisterSlot: (observeTarget: Element | null | undefined) => void,
  * }} PaneThumbnailScope

@@ -24,7 +24,9 @@ import {
     TRANSFER_MIME_SYSTEM_FS,
     TRANSFER_MIME_VAULT_FILES,
 } from "../domain/file_browser_transfer_codec.js";
+import { pruneCompletedCutClipboardEntries } from "./file_browser_ops_helpers.js";
 
+const ANONYMOUS_CUT_PASTE_LOCK_KEY = "__anonymous_cut__";
 const PENDING_TARGET_WRITE_TTL_MS = 5000;
 const REJECTED_PASTE_RESULT = Object.freeze({
     accepted: false,
@@ -54,6 +56,7 @@ export function createExplorerClipboardController(deps) {
 
     /** @type {ClipboardControllerRuntime} */
     const runtime = {
+        activeCutPasteIds: new Set(),
         adapter,
         applyCutState(clipboardId, entries, paths) {
             state.clipboard = { clipboardId, entries: [...entries], mode: "cut", paths: [...paths] };
@@ -63,6 +66,7 @@ export function createExplorerClipboardController(deps) {
         fileOps,
         getSelectedEntries,
         isInteractionBlocked,
+        legacyCutPasteInFlight: false,
         lifecycleSignal,
         notifyStatus,
         pendingTargetWrite: null,
@@ -180,7 +184,7 @@ async function executeClipboardWrite(runtime, entries, effect) {
             notifyStatus("Clipboard write was rejected. Focus this window and try again.", "warn");
             return false;
         }
-        if (!isClipboardWriteStillCurrent(shell, written)) {
+        if (!isClipboardWriteStillCurrent(shell, clipboardCaps.canRead, written)) {
             return false;
         }
         commitClipboardEffectState(runtime, effect, written.id ?? null, built.entries, cutPaths);
@@ -225,36 +229,60 @@ async function executePasteEntries(runtime, explicitTargetDir, explicitPayload) 
     if (!payload || lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
         return REJECTED_PASTE_RESULT;
     }
-    const resolvedEntries = await resolveClipboardPayloadEntries(adapter, state, payload, lifecycleSignal);
-    if (resolvedEntries.length === 0 || lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
-        return REJECTED_PASTE_RESULT;
-    }
-    const transferMode = payload.effect === "cut" ? "move" : "copy";
-    const result = await fileOps.executeTransfer(resolvedEntries, targetDir, transferMode);
-    if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
-        return REJECTED_PASTE_RESULT;
-    }
-    const accepted = result.succeeded.length > 0;
-    const shouldConsumeCut =
-        payload.effect === "cut" &&
-        !result.cancelled &&
-        result.succeeded.length > 0 &&
-        result.failed.length === 0 &&
-        result.skipped.length === 0;
-    if (explicitPayload === null && shouldConsumeCut) {
-        try {
-            await Promise.resolve(shell?.clipboard?.consumeCut?.(payload.id)).catch(() => {});
-        } catch {
-            // Ignore isolated test double consumeCut errors.
+    const cutLockKey =
+        payload.effect === "cut"
+            ? typeof payload.id === "string" && payload.id.length > 0
+                ? payload.id
+                : ANONYMOUS_CUT_PASTE_LOCK_KEY
+            : null;
+    if (cutLockKey !== null) {
+        if (runtime.activeCutPasteIds.has(cutLockKey)) {
+            return REJECTED_PASTE_RESULT;
         }
-        resetCutState(false);
+        runtime.activeCutPasteIds.add(cutLockKey);
     }
-    return Object.freeze({
-        accepted,
-        consumeCut: shouldConsumeCut,
-        effect: accepted ? (transferMode === "move" ? "cut" : "copy") : "none",
-        message: null,
-    });
+    try {
+        const resolvedEntries = await resolveClipboardPayloadEntries(adapter, state, payload, lifecycleSignal);
+        if (resolvedEntries.length === 0 || lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+            return REJECTED_PASTE_RESULT;
+        }
+        const transferMode = payload.effect === "cut" ? "move" : "copy";
+        const result = await fileOps.executeTransfer(resolvedEntries, targetDir, transferMode);
+        if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+            return REJECTED_PASTE_RESULT;
+        }
+        const accepted = result.succeeded.length > 0;
+        const shouldConsumeCut =
+            payload.effect === "cut" &&
+            !result.cancelled &&
+            result.succeeded.length > 0 &&
+            result.failed.length === 0 &&
+            result.skipped.length === 0;
+        if (explicitPayload === null && shouldConsumeCut) {
+            try {
+                await Promise.resolve(shell?.clipboard?.consumeCut?.(payload.id)).catch(() => {});
+            } catch {
+                // Ignore isolated test double consumeCut errors.
+            }
+            if (
+                !lifecycleSignal.aborted &&
+                state.historyEpoch === expectedEpoch &&
+                (state.clipboard.clipboardId === null || state.clipboard.clipboardId === payload.id)
+            ) {
+                resetCutState(false);
+            }
+        }
+        return Object.freeze({
+            accepted,
+            consumeCut: shouldConsumeCut,
+            effect: accepted ? (transferMode === "move" ? "cut" : "copy") : "none",
+            message: null,
+        });
+    } finally {
+        if (cutLockKey !== null) {
+            runtime.activeCutPasteIds.delete(cutLockKey);
+        }
+    }
 }
 
 function formatClipboardStatus(verb, count, appendSuffix) {
@@ -270,7 +298,9 @@ function handleHostClipboardChanged(runtime, rawInfo) {
     const info = /** @type {Readonly<ClipboardInfo> | null | undefined} */ (rawInfo);
     if (runtime.pendingTargetWrite !== null) {
         const pending = runtime.pendingTargetWrite;
-        const isFresh = Date.now() - pending.createdAtMs <= PENDING_TARGET_WRITE_TTL_MS;
+        const isFresh =
+            pending.historyEpoch === state.historyEpoch &&
+            Date.now() - pending.createdAtMs <= PENDING_TARGET_WRITE_TTL_MS;
         if (!isFresh) {
             runtime.pendingTargetWrite = null;
         } else if (matchesPendingTargetWrite(info, pending, pluginId, state.windowId)) {
@@ -360,7 +390,10 @@ function handleHostCutStateChanged(runtime, rawCutState) {
     applyCutState(incomingId, [], validPaths);
 }
 
-function isClipboardWriteStillCurrent(shell, written) {
+function isClipboardWriteStillCurrent(shell, canRead, written) {
+    if (!canRead) {
+        return true;
+    }
     const currentInfo = shell?.clipboard?.getInfo?.() ?? null;
     return !currentInfo || !currentInfo.id || !written.id || currentInfo.id === written.id;
 }
@@ -426,31 +459,39 @@ async function runLegacyLocalPaste(runtime, targetDir) {
     const expectedEpoch = state.historyEpoch;
     const entries = [...state.clipboard.entries];
     const mode = state.clipboard.mode;
-    const result = await fileOps.executeTransfer(entries, targetDir, mode === "cut" ? "move" : "copy", {
-        onBeforeRefresh(transferResult) {
-            if (mode !== "cut" || state.clipboard.mode !== "cut" || transferResult.succeeded.length === 0) {
-                return;
-            }
-            const movedSources = new Set(transferResult.succeeded.map((item) => item.sourcePath));
-            state.clipboard.entries = state.clipboard.entries.filter((item) => !movedSources.has(item.path));
-            state.clipboard.paths = state.clipboard.entries.map((item) => item.path);
-            if (state.clipboard.entries.length === 0) {
-                resetCutState(false);
-                return;
-            }
-            syncSelectionView();
-        },
-    });
-    if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
-        return REJECTED_PASTE_RESULT;
+    const isCut = mode === "cut";
+    if (isCut) {
+        if (runtime.legacyCutPasteInFlight) {
+            return REJECTED_PASTE_RESULT;
+        }
+        runtime.legacyCutPasteInFlight = true;
     }
-    const accepted = result.succeeded.length > 0;
-    return Object.freeze({
-        accepted,
-        consumeCut: accepted && mode === "cut" && state.clipboard.entries.length === 0,
-        effect: accepted ? (mode === "cut" ? "cut" : "copy") : "none",
-        message: null,
-    });
+    try {
+        const result = await fileOps.executeTransfer(entries, targetDir, isCut ? "move" : "copy", {
+            onBeforeRefresh(transferResult) {
+                pruneCompletedCutClipboardEntries(state, mode, transferResult, {
+                    expectedEpoch,
+                    lifecycleSignal,
+                    onCleared: () => resetCutState(false),
+                    syncSelectionView,
+                });
+            },
+        });
+        if (lifecycleSignal.aborted || state.historyEpoch !== expectedEpoch) {
+            return REJECTED_PASTE_RESULT;
+        }
+        const accepted = result.succeeded.length > 0;
+        return Object.freeze({
+            accepted,
+            consumeCut: accepted && isCut && state.clipboard.entries.length === 0,
+            effect: accepted ? (isCut ? "cut" : "copy") : "none",
+            message: null,
+        });
+    } finally {
+        if (isCut) {
+            runtime.legacyCutPasteInFlight = false;
+        }
+    }
 }
 
 function stageOrCommitTargetWrite(runtime, effect) {
@@ -474,6 +515,7 @@ function stageOrCommitTargetWrite(runtime, effect) {
         createdAtMs: Date.now(),
         effect,
         entries: [...built.entries],
+        historyEpoch: state.historyEpoch,
         paths: cutPaths,
         previousClipboardId,
     };
@@ -485,6 +527,7 @@ function stageOrCommitTargetWrite(runtime, effect) {
  *   createdAtMs: number,
  *   effect: ClipboardEffect,
  *   entries: Array<import("../adapters/fs_adapter.js").ExplorerEntry>,
+ *   historyEpoch: number,
  *   paths: Array<string>,
  *   previousClipboardId: string | null,
  * }} PendingTargetWrite
@@ -492,6 +535,7 @@ function stageOrCommitTargetWrite(runtime, effect) {
 
 /**
  * @typedef {{
+ *   activeCutPasteIds: Set<string>,
  *   adapter: Pick<import("../adapters/fs_adapter.js").ExplorerFsAdapter, "statPath">,
  *   applyCutState: (
  *       clipboardId: string | null,
@@ -502,6 +546,7 @@ function stageOrCommitTargetWrite(runtime, effect) {
  *   fileOps: Pick<import("./file_browser_ops.js").FileOperationsApi, "executeTransfer">,
  *   getSelectedEntries: () => Array<import("../adapters/fs_adapter.js").ExplorerEntry>,
  *   isInteractionBlocked: () => boolean,
+ *   legacyCutPasteInFlight: boolean,
  *   lifecycleSignal: AbortSignal,
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   pendingTargetWrite: PendingTargetWrite | null,

@@ -42,8 +42,8 @@ export function disposeInspectorThumbnails(container) {
 
 /**
  * Renders the Details, Central Thumbnail, and Tier B Preview Inspector into `container`.
- * Updates Open With `<select>` options, active selection, Tier B preview, and stage thumbnails
- * in place to prevent focus loss and thumbnail flicker on async refreshes.
+ * Patches volatile entry metadata, Open With `<select>` options, active selection, Tier B
+ * preview, and stage thumbnails in place to prevent focus loss and thumbnail flicker on refreshes.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {HTMLElement} container Destination inspector container.
@@ -66,8 +66,6 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
     const openWithApps = Array.isArray(model.openWithApps) ? model.openWithApps : [];
     const useFileHandling = Boolean(model.useFileHandling) && !entry.isDir;
     const activeApp = resolveSelectedApp(openWithApps, model.selectedAppId ?? null, useFileHandling);
-    const signature = buildInspectorSignature(entry, model, useFileHandling);
-    const appsSignature = buildOpenWithAppsSignature(openWithApps);
     const preview = model.preview ?? null;
     const thumbnailService = model.thumbnailService ?? null;
     if (
@@ -76,8 +74,6 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
             ui,
             scope,
             container,
-            signature,
-            appsSignature,
             entry,
             model,
             openWithApps,
@@ -105,18 +101,52 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
     /** @type {InspectorDomCacheEntry} */
     const cacheEntry = {
         appSelect: built.appSelect,
-        appsSignature,
+        canOpenWith: Boolean(model.capabilities?.canOpenWith),
+        childCount: normalizeNullableFinite(entry.childCount),
+        createdAtMs: normalizeNullableFinite(entry.createdAtMs),
+        createdNode: built.createdNode,
+        entryExtension: entry.extension ?? "",
+        entryName: entry.name ?? "",
+        entryPath: entry.path ?? "",
+        hasSymlinkTarget: Boolean(entry.isSymlink && entry.symlinkTarget),
+        homeLabel: model.capabilities?.homeLabel ?? "",
+        inQuickPreview: Boolean(model.inQuickPreview),
+        isDir: Boolean(entry.isDir),
+        isReadonly: Boolean(entry.isReadonly),
+        isSymlink: Boolean(entry.isSymlink),
+        kind: "single",
         lastPreview: undefined,
+        locationNode: built.locationNode,
+        mode: model.capabilities?.mode ?? "vault",
+        modifiedAtMs: normalizeNullableFinite(entry.modifiedAtMs),
+        modifiedNode: built.modifiedNode,
+        multiCount: 0,
+        multiFileCount: 0,
+        multiFolderCount: 0,
+        multiSelectedRef: null,
+        multiTotalBytes: 0,
+        openWithAppsRef: openWithApps,
+        openWithAppsSnapshot: snapshotOpenWithApps(openWithApps),
+        originalPath: entry.originalPath ?? null,
+        permissionsNode: built.permissionsNode,
+        permissionsText: entry.permissionsText ?? null,
         placeholderElement: built.placeholderElement,
         previewSection: built.previewSection,
         previewSignature: "",
         primaryButton: built.primaryButton,
         primaryLabelNode: built.primaryLabelNode,
         rootElement: built.rootElement,
-        signature,
+        showPrimaryButton: model.showPrimaryButton !== false,
+        sizeBytes: normalizeNullableFinite(entry.sizeBytes),
         stageElement: built.stageElement,
+        subtitleNode: built.subtitleNode,
+        symlinkTarget: entry.symlinkTarget ?? null,
+        symlinkTargetNode: built.symlinkTargetNode,
+        tableElement: built.tableElement,
         thumbnailBindKey: null,
         thumbnailBinding: null,
+        trashId: entry.trashId ?? null,
+        useFileHandling,
     };
     INSPECTOR_DOM_CACHE.set(container, cacheEntry);
     syncTierBPreviewSection(documentObject, ui.dom, scope, cacheEntry, preview);
@@ -124,7 +154,7 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
 }
 
 /**
- * Builds the key-value metadata definition list matching Folio screenshot `10-46-49`.
+ * Builds the key-value metadata definition list and returns text node refs for in-place patching.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
@@ -134,7 +164,15 @@ export function renderDetailsInspector(documentObject, ui, container, model) {
  * @param {SystemAppInfo | null} activeApp Currently selected or default launch app.
  * @param {boolean} primaryDisabled True when launching the file is disabled.
  * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
- * @returns {{ appSelect: HTMLSelectElement | null, table: HTMLElement }}
+ * @returns {{
+ *   appSelect: HTMLSelectElement | null,
+ *   createdNode: HTMLElement,
+ *   locationNode: HTMLElement,
+ *   modifiedNode: HTMLElement,
+ *   permissionsNode: HTMLElement,
+ *   symlinkTargetNode: HTMLElement | null,
+ *   table: HTMLElement,
+ * }}
  */
 function buildInspectorMetadataTable(
     documentObject,
@@ -149,23 +187,47 @@ function buildInspectorMetadataTable(
 ) {
     const uiDom = ui.dom;
     const table = uiDom.createElement(documentObject, "dl", { className: scope.className("inspector-dl") });
-    const pairs = [
-        ["Created", formatDetailedTimestamp(entry.createdAtMs)],
-        ["Modified", formatDetailedTimestamp(entry.modifiedAtMs)],
-        ["Permissions", entry.permissionsText || (entry.isReadonly ? "r--r--r--" : "Standard")],
-        ["Location", entry.originalPath || entry.path || model.capabilities.homeLabel],
-    ];
+    const createdNode = uiDom.createElement(documentObject, "dd", {
+        textContent: formatDetailedTimestamp(entry.createdAtMs),
+    });
+    const modifiedNode = uiDom.createElement(documentObject, "dd", {
+        textContent: formatDetailedTimestamp(entry.modifiedAtMs),
+    });
+    const permissionsNode = uiDom.createElement(documentObject, "dd", {
+        textContent: formatPermissionsText(entry),
+    });
+    const locationNode = uiDom.createElement(documentObject, "dd", {
+        textContent: formatLocationText(entry, model.capabilities.homeLabel),
+    });
+    table.append(
+        uiDom.createElement(documentObject, "dt", { textContent: "Created" }),
+        createdNode,
+        uiDom.createElement(documentObject, "dt", { textContent: "Modified" }),
+        modifiedNode,
+        uiDom.createElement(documentObject, "dt", { textContent: "Permissions" }),
+        permissionsNode,
+        uiDom.createElement(documentObject, "dt", { textContent: "Location" }),
+        locationNode
+    );
+    /** @type {HTMLElement | null} */
+    let symlinkTargetNode = null;
     if (entry.isSymlink && entry.symlinkTarget) {
-        pairs.push(["Symlink target", entry.symlinkTarget]);
-    }
-    for (const [label, value] of pairs) {
+        symlinkTargetNode = uiDom.createElement(documentObject, "dd", { textContent: entry.symlinkTarget });
         table.append(
-            uiDom.createElement(documentObject, "dt", { textContent: label }),
-            uiDom.createElement(documentObject, "dd", { textContent: value })
+            uiDom.createElement(documentObject, "dt", { textContent: "Symlink target" }),
+            symlinkTargetNode
         );
     }
     if (entry.isDir) {
-        return { appSelect: null, table };
+        return {
+            appSelect: null,
+            createdNode,
+            locationNode,
+            modifiedNode,
+            permissionsNode,
+            symlinkTargetNode,
+            table,
+        };
     }
     const openWithRow = buildOpenWithRow(
         documentObject,
@@ -178,59 +240,15 @@ function buildInspectorMetadataTable(
         useFileHandling
     );
     table.append(openWithRow.dt, openWithRow.dd);
-    return { appSelect: openWithRow.select, table };
-}
-
-/**
- * Computes a collision-free structural signature for single-entry inspector DOM reuse.
- * Intentionally excludes `openWithApps` so async app discovery updates `<select>` in place.
- * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Selected entry.
- * @param {InspectorRenderModel} model Inspector render context.
- * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
- * @returns {string}
- */
-function buildInspectorSignature(entry, model, useFileHandling) {
-    return JSON.stringify([
-        entry.path ?? "",
-        entry.name ?? "",
-        entry.extension ?? "",
-        Boolean(entry.isDir),
-        entry.trashId ?? null,
-        Number.isFinite(entry.sizeBytes) ? entry.sizeBytes : null,
-        Number.isFinite(entry.modifiedAtMs) ? entry.modifiedAtMs : null,
-        Number.isFinite(entry.createdAtMs) ? entry.createdAtMs : null,
-        Number.isFinite(entry.childCount) ? entry.childCount : null,
-        Boolean(entry.isExecutable),
-        Boolean(entry.isReadonly),
-        Boolean(entry.isSymlink),
-        entry.symlinkTarget ?? null,
-        entry.originalPath ?? null,
-        entry.permissionsText ?? null,
-        model.capabilities?.mode ?? "vault",
-        Boolean(model.capabilities?.canOpenWith),
-        model.capabilities?.homeLabel ?? "",
-        Boolean(model.inQuickPreview),
-        model.showPrimaryButton !== false,
-        useFileHandling,
-    ]);
-}
-
-/**
- * Computes a deterministic structural signature for the candidate `openWithApps` list.
- * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
- * @returns {string}
- */
-function buildOpenWithAppsSignature(openWithApps) {
-    const appRows = [];
-    for (const app of openWithApps) {
-        appRows.push([
-            app.id ?? "",
-            app.name ?? "",
-            /** @type {{ label?: string }} */ (app).label ?? "",
-            Boolean(app.isDefault),
-        ]);
-    }
-    return JSON.stringify(appRows);
+    return {
+        appSelect: openWithRow.select,
+        createdNode,
+        locationNode,
+        modifiedNode,
+        permissionsNode,
+        symlinkTargetNode,
+        table,
+    };
 }
 
 /**
@@ -327,7 +345,7 @@ function buildPrimaryCtaLabel(entry, activeApp, useFileHandling = false) {
 }
 
 /**
- * Builds the full single-entry inspector fragment along with reusable interactive node refs.
+ * Builds the full single-entry inspector fragment along with reusable interactive and metadata node refs.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
@@ -338,13 +356,20 @@ function buildPrimaryCtaLabel(entry, activeApp, useFileHandling = false) {
  * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
  * @returns {{
  *   appSelect: HTMLSelectElement | null,
+ *   createdNode: HTMLElement,
  *   fragment: DocumentFragment,
+ *   locationNode: HTMLElement,
+ *   modifiedNode: HTMLElement,
+ *   permissionsNode: HTMLElement,
  *   placeholderElement: HTMLElement,
  *   previewSection: HTMLElement,
  *   primaryButton: HTMLButtonElement | null,
  *   primaryLabelNode: HTMLElement | null,
  *   rootElement: HTMLElement,
  *   stageElement: HTMLElement,
+ *   subtitleNode: HTMLElement,
+ *   symlinkTargetNode: HTMLElement | null,
+ *   tableElement: HTMLElement,
  * }}
  */
 function buildSingleEntryInspector(documentObject, ui, scope, entry, model, openWithApps, activeApp, useFileHandling) {
@@ -368,12 +393,9 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
         className: scope.className("inspector-title"),
         textContent: entry.name,
     });
-    const metaSubtitle = entry.isDir
-        ? `Folder · ${formatFolderItemCount(entry.childCount) || "Directory"}`
-        : `${formatFileKindLabel(entry)} · ${formatFileSize(entry.sizeBytes)}`;
     const subtitle = uiDom.createElement(documentObject, "div", {
         className: uiDom.composeClasses(scope.className("inspector-subtitle"), "skit-tabular"),
-        textContent: metaSubtitle,
+        textContent: formatInspectorSubtitle(entry),
     });
     const previewSection = uiDom.createElement(documentObject, "div", {
         attrs: { "data-sf-preview-section": "true" },
@@ -384,7 +406,15 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
     const primaryDisabled =
         isEntryTrashed(entry) ||
         (!entry.isDir && !useFileHandling && model.capabilities.mode === "system" && !model.capabilities.canOpenWith);
-    const { appSelect, table } = buildInspectorMetadataTable(
+    const {
+        appSelect,
+        createdNode,
+        locationNode,
+        modifiedNode,
+        permissionsNode,
+        symlinkTargetNode,
+        table,
+    } = buildInspectorMetadataTable(
         documentObject,
         ui,
         scope,
@@ -400,13 +430,20 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
     if (model.showPrimaryButton === false) {
         return {
             appSelect,
+            createdNode,
             fragment,
+            locationNode,
+            modifiedNode,
+            permissionsNode,
             placeholderElement,
             previewSection,
             primaryButton: null,
             primaryLabelNode: null,
             rootElement: previewStage,
             stageElement: previewStage,
+            subtitleNode: subtitle,
+            symlinkTargetNode,
+            tableElement: table,
         };
     }
     const footer = uiDom.createElement(documentObject, "div", { className: scope.className("inspector-footer") });
@@ -423,25 +460,188 @@ function buildSingleEntryInspector(documentObject, ui, scope, entry, model, open
     fragment.appendChild(footer);
     return {
         appSelect,
+        createdNode,
         fragment,
+        locationNode,
+        modifiedNode,
+        permissionsNode,
         placeholderElement,
         previewSection,
         primaryButton,
         primaryLabelNode,
         rootElement: previewStage,
         stageElement: previewStage,
+        subtitleNode: subtitle,
+        symlinkTargetNode,
+        tableElement: table,
     };
 }
 
 /**
- * Returns true when `container` already holds the mounted DOM matching static cache `signature`.
- * @param {HTMLElement} container Mounted inspector container.
- * @param {string} signature Static cache signature (`"empty"` or `"multi:..."`).
+ * Formats the subtitle line (`Folder · N items` or `<Kind> · <Size>`) for a single entry.
+ * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Selected entry.
+ * @returns {string}
+ */
+function formatInspectorSubtitle(entry) {
+    return entry.isDir
+        ? `Folder · ${formatFolderItemCount(entry.childCount) || "Directory"}`
+        : `${formatFileKindLabel(entry)} · ${formatFileSize(entry.sizeBytes)}`;
+}
+
+/**
+ * Formats the Location metadata cell text.
+ * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Selected entry.
+ * @param {string} homeLabel Fallback root label.
+ * @returns {string}
+ */
+function formatLocationText(entry, homeLabel) {
+    return entry.originalPath || entry.path || homeLabel;
+}
+
+/**
+ * Formats the Permissions metadata cell text.
+ * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Selected entry.
+ * @returns {string}
+ */
+function formatPermissionsText(entry) {
+    return entry.permissionsText || (entry.isReadonly ? "r--r--r--" : "Standard");
+}
+
+/**
+ * Compares `openWithApps` against a previously snapshotted app list without `JSON.stringify`.
+ * @param {ReadonlyArray<{ id: string, isDefault: boolean, label: string, name: string }>} snapshot Cached snapshot.
+ * @param {ReadonlyArray<SystemAppInfo>} nextApps Candidate app list.
  * @returns {boolean}
  */
-function hasMatchingStaticCache(container, signature) {
-    const cached = INSPECTOR_DOM_CACHE.get(container);
-    return Boolean(cached && cached.signature === signature && getFirstElementChild(container) === cached.rootElement);
+function isSameOpenWithApps(snapshot, nextApps) {
+    if (snapshot.length !== nextApps.length) {
+        return false;
+    }
+    for (let index = 0; index < nextApps.length; index += 1) {
+        const previous = snapshot[index];
+        const current = nextApps[index];
+        if (
+            previous.id !== (current.id ?? "") ||
+            previous.name !== (current.name ?? "") ||
+            previous.label !== (/** @type {{ label?: string }} */ (current).label ?? "") ||
+            previous.isDefault !== Boolean(current.isDefault)
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Checks whether immutable structural keys of `cached` match the incoming single-entry render inputs.
+ * Excludes volatile metadata (`sizeBytes`, `modifiedAtMs`, `createdAtMs`, `childCount`, `permissionsText`)
+ * so background metadata updates patch `<dd>` and subtitle cells in place without stealing `<select>` focus.
+ * @param {InspectorDomCacheEntry} cached Cached inspector state.
+ * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Selected entry.
+ * @param {InspectorRenderModel} model Inspector render context.
+ * @param {boolean} useFileHandling True when default open routes through Stratomicon File handling.
+ * @returns {boolean}
+ */
+function matchesSingleInspectorStructure(cached, entry, model, useFileHandling) {
+    return (
+        cached.kind === "single" &&
+        cached.entryPath === (entry.path ?? "") &&
+        cached.entryName === (entry.name ?? "") &&
+        cached.entryExtension === (entry.extension ?? "") &&
+        cached.isDir === Boolean(entry.isDir) &&
+        cached.trashId === (entry.trashId ?? null) &&
+        cached.isSymlink === Boolean(entry.isSymlink) &&
+        cached.hasSymlinkTarget === Boolean(entry.isSymlink && entry.symlinkTarget) &&
+        cached.mode === (model.capabilities?.mode ?? "vault") &&
+        cached.canOpenWith === Boolean(model.capabilities?.canOpenWith) &&
+        cached.inQuickPreview === Boolean(model.inQuickPreview) &&
+        cached.showPrimaryButton === (model.showPrimaryButton !== false) &&
+        cached.useFileHandling === useFileHandling
+    );
+}
+
+/**
+ * Normalizes an optional numeric metadata field into a finite number or `null`.
+ * @param {unknown} value Candidate number.
+ * @returns {number | null}
+ */
+function normalizeNullableFinite(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Patches volatile entry metadata cells (`subtitle`, `Created`, `Modified`, `Permissions`, `Location`,
+ * `Symlink target`) in place when any underlying field changed.
+ * @param {InspectorDomCacheEntry} cached Cached inspector record.
+ * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Selected entry.
+ * @param {InspectorRenderModel} model Inspector render context.
+ */
+function patchVolatileInspectorMetadata(cached, entry, model) {
+    const nextSizeBytes = normalizeNullableFinite(entry.sizeBytes);
+    const nextChildCount = normalizeNullableFinite(entry.childCount);
+    if (cached.sizeBytes !== nextSizeBytes || cached.childCount !== nextChildCount) {
+        cached.sizeBytes = nextSizeBytes;
+        cached.childCount = nextChildCount;
+        if (cached.subtitleNode !== null) {
+            const nextSubtitle = formatInspectorSubtitle(entry);
+            if (cached.subtitleNode.textContent !== nextSubtitle) {
+                cached.subtitleNode.textContent = nextSubtitle;
+            }
+        }
+    }
+    const nextCreatedAtMs = normalizeNullableFinite(entry.createdAtMs);
+    if (cached.createdAtMs !== nextCreatedAtMs) {
+        cached.createdAtMs = nextCreatedAtMs;
+        if (cached.createdNode !== null) {
+            const nextCreated = formatDetailedTimestamp(entry.createdAtMs);
+            if (cached.createdNode.textContent !== nextCreated) {
+                cached.createdNode.textContent = nextCreated;
+            }
+        }
+    }
+    const nextModifiedAtMs = normalizeNullableFinite(entry.modifiedAtMs);
+    if (cached.modifiedAtMs !== nextModifiedAtMs) {
+        cached.modifiedAtMs = nextModifiedAtMs;
+        if (cached.modifiedNode !== null) {
+            const nextModified = formatDetailedTimestamp(entry.modifiedAtMs);
+            if (cached.modifiedNode.textContent !== nextModified) {
+                cached.modifiedNode.textContent = nextModified;
+            }
+        }
+    }
+    const nextPermissionsText = entry.permissionsText ?? null;
+    const nextIsReadonly = Boolean(entry.isReadonly);
+    if (cached.permissionsText !== nextPermissionsText || cached.isReadonly !== nextIsReadonly) {
+        cached.permissionsText = nextPermissionsText;
+        cached.isReadonly = nextIsReadonly;
+        if (cached.permissionsNode !== null) {
+            const nextPermissions = formatPermissionsText(entry);
+            if (cached.permissionsNode.textContent !== nextPermissions) {
+                cached.permissionsNode.textContent = nextPermissions;
+            }
+        }
+    }
+    const nextOriginalPath = entry.originalPath ?? null;
+    const nextHomeLabel = model.capabilities?.homeLabel ?? "";
+    if (cached.originalPath !== nextOriginalPath || cached.homeLabel !== nextHomeLabel) {
+        cached.originalPath = nextOriginalPath;
+        cached.homeLabel = nextHomeLabel;
+        if (cached.locationNode !== null) {
+            const nextLocation = formatLocationText(entry, nextHomeLabel);
+            if (cached.locationNode.textContent !== nextLocation) {
+                cached.locationNode.textContent = nextLocation;
+            }
+        }
+    }
+    const nextSymlinkTarget = entry.symlinkTarget ?? null;
+    if (cached.symlinkTarget !== nextSymlinkTarget) {
+        cached.symlinkTarget = nextSymlinkTarget;
+        if (cached.symlinkTargetNode !== null && typeof nextSymlinkTarget === "string") {
+            if (cached.symlinkTargetNode.textContent !== nextSymlinkTarget) {
+                cached.symlinkTargetNode.textContent = nextSymlinkTarget;
+            }
+        }
+    }
 }
 
 /**
@@ -452,8 +652,8 @@ function hasMatchingStaticCache(container, signature) {
  * @param {HTMLElement} container Destination inspector container.
  */
 function renderEmptyInspector(documentObject, ui, scope, container) {
-    const signature = "empty";
-    if (hasMatchingStaticCache(container, signature)) {
+    const cached = INSPECTOR_DOM_CACHE.get(container);
+    if (cached && cached.kind === "empty" && getFirstElementChild(container) === cached.rootElement) {
         return;
     }
     disposeInspectorThumbnails(container);
@@ -462,21 +662,7 @@ function renderEmptyInspector(documentObject, ui, scope, container) {
         title: "Select a file or folder to view details.",
     });
     container.replaceChildren(emptyState);
-    INSPECTOR_DOM_CACHE.set(container, {
-        appSelect: null,
-        appsSignature: "",
-        lastPreview: undefined,
-        placeholderElement: null,
-        previewSection: null,
-        previewSignature: "",
-        primaryButton: null,
-        primaryLabelNode: null,
-        rootElement: emptyState,
-        signature,
-        stageElement: null,
-        thumbnailBindKey: null,
-        thumbnailBinding: null,
-    });
+    INSPECTOR_DOM_CACHE.set(container, createStaticInspectorCacheEntry("empty", emptyState));
 }
 
 /**
@@ -488,9 +674,21 @@ function renderEmptyInspector(documentObject, ui, scope, container) {
  * @param {ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>} entries Selected entries.
  */
 function renderMultiSelectionInspector(documentObject, ui, scope, container, entries) {
+    const cached = INSPECTOR_DOM_CACHE.get(container);
+    const rootMatches = Boolean(cached && cached.kind === "multi" && getFirstElementChild(container) === cached.rootElement);
+    if (rootMatches && cached && cached.multiSelectedRef === entries && cached.multiCount === entries.length) {
+        return;
+    }
     const { fileCount, folderCount, totalBytes } = computeSelectionByteSummary(entries);
-    const signature = `multi:${entries.length}:${folderCount}:${fileCount}:${totalBytes}`;
-    if (hasMatchingStaticCache(container, signature)) {
+    if (
+        rootMatches &&
+        cached &&
+        cached.multiCount === entries.length &&
+        cached.multiFolderCount === folderCount &&
+        cached.multiFileCount === fileCount &&
+        cached.multiTotalBytes === totalBytes
+    ) {
+        cached.multiSelectedRef = entries;
         return;
     }
     disposeInspectorThumbnails(container);
@@ -505,21 +703,13 @@ function renderMultiSelectionInspector(documentObject, ui, scope, container, ent
     });
     fragment.append(summaryTitle, detail);
     container.replaceChildren(fragment);
-    INSPECTOR_DOM_CACHE.set(container, {
-        appSelect: null,
-        appsSignature: "",
-        lastPreview: undefined,
-        placeholderElement: null,
-        previewSection: null,
-        previewSignature: "",
-        primaryButton: null,
-        primaryLabelNode: null,
-        rootElement: summaryTitle,
-        signature,
-        stageElement: null,
-        thumbnailBindKey: null,
-        thumbnailBinding: null,
-    });
+    const nextCache = createStaticInspectorCacheEntry("multi", summaryTitle);
+    nextCache.multiCount = entries.length;
+    nextCache.multiFileCount = fileCount;
+    nextCache.multiFolderCount = folderCount;
+    nextCache.multiSelectedRef = entries;
+    nextCache.multiTotalBytes = totalBytes;
+    INSPECTOR_DOM_CACHE.set(container, nextCache);
 }
 
 /**
@@ -568,6 +758,25 @@ function resolveSelectedApp(openWithApps, selectedAppId, useFileHandling = false
 }
 
 /**
+ * Captures a compact structural snapshot of `openWithApps` for allocation-free equality checks.
+ * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
+ * @returns {Array<{ id: string, isDefault: boolean, label: string, name: string }>}
+ */
+function snapshotOpenWithApps(openWithApps) {
+    const snapshot = new Array(openWithApps.length);
+    for (let index = 0; index < openWithApps.length; index += 1) {
+        const app = openWithApps[index];
+        snapshot[index] = {
+            id: app.id ?? "",
+            isDefault: Boolean(app.isDefault),
+            label: /** @type {{ label?: string }} */ (app).label ?? "",
+            name: app.name ?? "",
+        };
+    }
+    return snapshot;
+}
+
+/**
  * Synchronizes `<option>.selected` flags inside `selectElement` to match `nextValue`.
  * @param {HTMLSelectElement} selectElement Mounted select element.
  * @param {string} nextValue Target option value.
@@ -580,14 +789,12 @@ function syncSelectOptionsSelection(selectElement, nextValue) {
 }
 
 /**
- * Updates cached inspector interactive controls, `<select>` options, Tier B preview, and thumbnail
- * binding in place when `signature` matches the mounted DOM.
+ * Updates cached inspector volatile metadata, interactive controls, `<select>` options, Tier B preview,
+ * and thumbnail binding in place when structural keys match the mounted DOM.
  * @param {Document} documentObject DOM document factory.
  * @param {Readonly<StratomiconUiApi>} ui Host-provided `context.ui` namespace.
  * @param {Readonly<UiStyleScope>} scope Plugin CSS scope.
  * @param {HTMLElement} container Mounted inspector container.
- * @param {string} signature Current structural signature.
- * @param {string} appsSignature Current `openWithApps` structural signature.
  * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Selected entry.
  * @param {InspectorRenderModel} model Inspector render context.
  * @param {ReadonlyArray<SystemAppInfo>} openWithApps Candidate launch apps.
@@ -602,8 +809,6 @@ function tryUpdateCachedInspector(
     ui,
     scope,
     container,
-    signature,
-    appsSignature,
     entry,
     model,
     openWithApps,
@@ -613,7 +818,11 @@ function tryUpdateCachedInspector(
     thumbnailService
 ) {
     const cached = INSPECTOR_DOM_CACHE.get(container);
-    if (!cached || cached.signature !== signature || getFirstElementChild(container) !== cached.rootElement) {
+    if (
+        !cached ||
+        !matchesSingleInspectorStructure(cached, entry, model, useFileHandling) ||
+        getFirstElementChild(container) !== cached.rootElement
+    ) {
         return false;
     }
     if (cached.primaryButton !== null && !container.contains(cached.primaryButton)) {
@@ -622,9 +831,18 @@ function tryUpdateCachedInspector(
     if (cached.appSelect !== null && !container.contains(cached.appSelect)) {
         return false;
     }
+    if (cached.tableElement !== null && !container.contains(cached.tableElement)) {
+        return false;
+    }
+
+    patchVolatileInspectorMetadata(cached, entry, model);
+
     const nextSelectValue = activeApp ? activeApp.id : "";
     if (cached.appSelect !== null) {
-        if (cached.appsSignature !== appsSignature) {
+        const appsUnchanged =
+            cached.openWithAppsRef === openWithApps ||
+            isSameOpenWithApps(cached.openWithAppsSnapshot, openWithApps);
+        if (!appsUnchanged) {
             replaceSelectOptions(
                 documentObject,
                 ui.dom,
@@ -632,10 +850,14 @@ function tryUpdateCachedInspector(
                 buildOpenWithSelectOptions(openWithApps, useFileHandling),
                 nextSelectValue
             );
-            cached.appsSignature = appsSignature;
-        } else if (cached.appSelect.value !== nextSelectValue) {
-            cached.appSelect.value = nextSelectValue;
-            syncSelectOptionsSelection(cached.appSelect, nextSelectValue);
+            cached.openWithAppsRef = openWithApps;
+            cached.openWithAppsSnapshot = snapshotOpenWithApps(openWithApps);
+        } else {
+            cached.openWithAppsRef = openWithApps;
+            if (cached.appSelect.value !== nextSelectValue) {
+                cached.appSelect.value = nextSelectValue;
+                syncSelectOptionsSelection(cached.appSelect, nextSelectValue);
+            }
         }
     }
     if (cached.primaryLabelNode !== null) {
@@ -650,20 +872,112 @@ function tryUpdateCachedInspector(
 }
 
 /**
+ * Builds a monomorphic `InspectorDomCacheEntry` for empty or multi-selection inspector states.
+ * @param {"empty" | "multi"} kind Static inspector view kind.
+ * @param {HTMLElement} rootElement First mounted element inside `container`.
+ * @returns {InspectorDomCacheEntry}
+ */
+function createStaticInspectorCacheEntry(kind, rootElement) {
+    return {
+        appSelect: null,
+        canOpenWith: false,
+        childCount: null,
+        createdAtMs: null,
+        createdNode: null,
+        entryExtension: "",
+        entryName: "",
+        entryPath: "",
+        hasSymlinkTarget: false,
+        homeLabel: "",
+        inQuickPreview: false,
+        isDir: false,
+        isReadonly: false,
+        isSymlink: false,
+        kind,
+        lastPreview: undefined,
+        locationNode: null,
+        mode: "vault",
+        modifiedAtMs: null,
+        modifiedNode: null,
+        multiCount: 0,
+        multiFileCount: 0,
+        multiFolderCount: 0,
+        multiSelectedRef: null,
+        multiTotalBytes: 0,
+        openWithAppsRef: null,
+        openWithAppsSnapshot: [],
+        originalPath: null,
+        permissionsNode: null,
+        permissionsText: null,
+        placeholderElement: null,
+        previewSection: null,
+        previewSignature: "",
+        primaryButton: null,
+        primaryLabelNode: null,
+        rootElement,
+        showPrimaryButton: false,
+        sizeBytes: null,
+        stageElement: null,
+        subtitleNode: null,
+        symlinkTarget: null,
+        symlinkTargetNode: null,
+        tableElement: null,
+        thumbnailBindKey: null,
+        thumbnailBinding: null,
+        trashId: null,
+        useFileHandling: false,
+    };
+}
+
+/**
  * @typedef {{
  *   appSelect: HTMLSelectElement | null,
- *   appsSignature: string,
+ *   canOpenWith: boolean,
+ *   childCount: number | null,
+ *   createdAtMs: number | null,
+ *   createdNode: HTMLElement | null,
+ *   entryExtension: string,
+ *   entryName: string,
+ *   entryPath: string,
+ *   hasSymlinkTarget: boolean,
+ *   homeLabel: string,
+ *   inQuickPreview: boolean,
+ *   isDir: boolean,
+ *   isReadonly: boolean,
+ *   isSymlink: boolean,
+ *   kind: "empty" | "multi" | "single",
  *   lastPreview: FilePreview | null | undefined,
+ *   locationNode: HTMLElement | null,
+ *   mode: "system" | "vault",
+ *   modifiedAtMs: number | null,
+ *   modifiedNode: HTMLElement | null,
+ *   multiCount: number,
+ *   multiFileCount: number,
+ *   multiFolderCount: number,
+ *   multiSelectedRef: ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry> | null,
+ *   multiTotalBytes: number,
+ *   openWithAppsRef: ReadonlyArray<SystemAppInfo> | null,
+ *   openWithAppsSnapshot: Array<{ id: string, isDefault: boolean, label: string, name: string }>,
+ *   originalPath: string | null,
+ *   permissionsNode: HTMLElement | null,
+ *   permissionsText: string | null,
  *   placeholderElement: HTMLElement | null,
  *   previewSection: HTMLElement | null,
  *   previewSignature: string,
  *   primaryButton: HTMLButtonElement | null,
  *   primaryLabelNode: HTMLElement | null,
  *   rootElement: HTMLElement,
- *   signature: string,
+ *   showPrimaryButton: boolean,
+ *   sizeBytes: number | null,
  *   stageElement: HTMLElement | null,
+ *   subtitleNode: HTMLElement | null,
+ *   symlinkTarget: string | null,
+ *   symlinkTargetNode: HTMLElement | null,
+ *   tableElement: HTMLElement | null,
  *   thumbnailBindKey: string | null,
  *   thumbnailBinding: import("../ops/file_browser_thumbnails.js").InspectorThumbnailBinding | null,
+ *   trashId: string | null,
+ *   useFileHandling: boolean,
  * }} InspectorDomCacheEntry
  */
 

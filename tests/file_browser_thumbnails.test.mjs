@@ -308,12 +308,12 @@ test("thumbnail service enforces bounded concurrency, high priority ordering, si
         sourceHeight: 400,
         sourceWidth: 600,
         status: "ready",
-        url: "blob:thumb-1",
+        url: "blob:null/thumb-1",
         width: 192,
     });
     const r1b = await p1b;
     assert.equal(r1b.status, "ready");
-    assert.equal(r1b.url, "blob:thumb-1");
+    assert.equal(r1b.url, "blob:null/thumb-1");
     await flushMicrotasks();
     assert.deepEqual(
         callOrder,
@@ -334,7 +334,7 @@ test("thumbnail service enforces bounded concurrency, high priority ordering, si
             sourceHeight: 128,
             sourceWidth: 128,
             status: "ready",
-            url: `blob:${key}`,
+            url: `blob:null/${key}`,
             width: 128,
         });
     }
@@ -390,7 +390,7 @@ test("ref-counted LRU cache keeps referenced blobs alive, revokes evicted unrefe
                             width: 64,
                         };
                     }
-                    const url = `blob:thumb-${rpcCalls}`;
+                    const url = `blob:null/thumb-${rpcCalls}`;
                     return {
                         animated: false,
                         cacheHit: false,
@@ -485,7 +485,7 @@ test("pane thumbnail scope observes post-mount via IntersectionObserver, trims o
             thumbnails: createMockThumbnailsApi({
                 async request(options) {
                     rpcSeq += 1;
-                    const url = `blob:pane-${rpcSeq}`;
+                    const url = `blob:null/pane-${rpcSeq}`;
                     return {
                         animated: options.target.path.endsWith(".gif"),
                         cacheHit: false,
@@ -545,7 +545,7 @@ test("pane thumbnail scope observes post-mount via IntersectionObserver, trims o
     trigger(tile, true);
     await flushMicrotasks();
     assert.equal(rpcSeq, 1);
-    assert.equal(img.src, "blob:pane-1");
+    assert.equal(img.src, "blob:null/pane-1");
     assert.equal(img.hidden, false);
     assert.equal(placeholder.hidden, true);
     assert.equal(tile.getAttribute("data-sf-thumb-state"), "ready");
@@ -556,20 +556,20 @@ test("pane thumbnail scope observes post-mount via IntersectionObserver, trims o
     assert.equal(img.getAttribute("src"), null);
     assert.equal(img.hidden, true);
     assert.equal(placeholder.hidden, false);
-    assert.deepEqual(releasedUrls, ["blob:pane-1"]);
+    assert.deepEqual(releasedUrls, ["blob:null/pane-1"]);
 
     // Returning to visible re-observes and reloads thumbnail cleanly.
     service.restoreTrimmed();
     trigger(tile, true);
     await flushMicrotasks();
     assert.equal(rpcSeq, 2);
-    assert.equal(img.src, "blob:pane-2");
+    assert.equal(img.src, "blob:null/pane-2");
     assert.equal(img.hidden, false);
 
     scope.dispose();
     assert.equal(instances.every((item) => item.disconnected), true);
     service.dispose();
-    assert.deepEqual(releasedUrls, ["blob:pane-1", "blob:pane-2"]);
+    assert.deepEqual(releasedUrls, ["blob:null/pane-1", "blob:null/pane-2"]);
 });
 
 test("bindInspectorStage supports strict error caption + manual Retry and inspectEntryPreview caches sanitized Tier B previews", async () => {
@@ -617,7 +617,7 @@ test("bindInspectorStage supports strict error caption + manual Retry and inspec
                         sourceHeight: 800,
                         sourceWidth: 1200,
                         status: "ready",
-                        url: "blob:inspector-ok",
+                        url: "blob:null/inspector-ok",
                         width: 384,
                     };
                 },
@@ -655,7 +655,7 @@ test("bindInspectorStage supports strict error caption + manual Retry and inspec
     assert.equal(stage.getAttribute("data-sf-thumb-state"), "ready");
     assert.equal(stage.querySelector("[data-sf-thumb-retry]") === null, true);
     const stageImage = stage.querySelector("img");
-    assert.equal(stageImage?.src, "blob:inspector-ok");
+    assert.equal(stageImage?.src, "blob:null/inspector-ok");
     assert.equal(placeholder.hidden, true);
     binding.dispose();
 
@@ -690,7 +690,7 @@ test("LRU overflow never revokes a newly settled thumbnail when existing entries
             thumbnails: createMockThumbnailsApi({
                 async request() {
                     sequence += 1;
-                    const url = `blob:overflow-${sequence}`;
+                    const url = `blob:null/overflow-${sequence}`;
                     return {
                         animated: true,
                         cacheHit: false,
@@ -896,7 +896,7 @@ test("cacheBustToken is normalized once before cache keying and host RPC forward
                         sourceHeight: 64,
                         sourceWidth: 64,
                         status: "ready",
-                        url: `blob:bust-${rpcCount}`,
+                        url: `blob:null/bust-${rpcCount}`,
                         width: 64,
                     };
                 },
@@ -980,7 +980,7 @@ test("release() immediately evicts excess unreferenced cache entries when thumbn
             thumbnails: createMockThumbnailsApi({
                 async request() {
                     sequence += 1;
-                    const url = `blob:immediate-${sequence}`;
+                    const url = `blob:null/immediate-${sequence}`;
                     return {
                         animated: false,
                         cacheHit: false,
@@ -1106,12 +1106,12 @@ test("cacheEpoch guards clearCache races across inflight thumbnails, inflight pr
         sourceHeight: 64,
         sourceWidth: 64,
         status: "ready",
-        url: "blob:fresh-post-clear",
+        url: "blob:null/fresh-post-clear",
         width: 64,
     });
     const [postA, postB] = await Promise.all([postThumbPromiseA, postThumbPromiseB]);
-    assert.equal(postA.url, "blob:fresh-post-clear");
-    assert.equal(postB.url, "blob:fresh-post-clear");
+    assert.equal(postA.url, "blob:null/fresh-post-clear");
+    assert.equal(postB.url, "blob:null/fresh-post-clear");
     postA.release();
     postB.release();
 
@@ -1263,7 +1263,7 @@ test("pane thumbnail scope handles observeAll while trimmed, late registerSlot w
                 async request(options) {
                     rpcSeq += 1;
                     requestedPaths.push(options.target.path);
-                    const url = `blob:binding-${rpcSeq}`;
+                    const url = `blob:null/binding-${rpcSeq}`;
                     return {
                         animated: false,
                         cacheHit: false,
@@ -1319,7 +1319,7 @@ test("pane thumbnail scope handles observeAll while trimmed, late registerSlot w
     );
     trigger(trimmedTile, true);
     await flushMicrotasks();
-    assert.equal(trimmedImg.src, "blob:binding-1");
+    assert.equal(trimmedImg.src, "blob:null/binding-1");
     trimmedScope.dispose();
 
     // 2. Calling observeAll() before any slots exist must still start IntersectionObserver on late registerSlot()
@@ -1360,7 +1360,7 @@ test("pane thumbnail scope handles observeAll while trimmed, late registerSlot w
     trigger(reusedTile, true);
     await flushMicrotasks();
     assert.equal(rpcSeq, 2);
-    assert.equal(reusedImg.src, "blob:binding-2");
+    assert.equal(reusedImg.src, "blob:null/binding-2");
     assert.equal(requestedPaths.at(-1), "/home/stefan/first.png");
 
     // 3. Re-registering a replacement slot on the same observeTarget must detach and remove the prior slot.
@@ -1384,9 +1384,9 @@ test("pane thumbnail scope handles observeAll while trimmed, late registerSlot w
     await flushMicrotasks();
     assert.equal(rpcSeq, 3);
     assert.equal(requestedPaths.at(-1), "/home/stefan/second.png");
-    assert.equal(reusedImg.src, "blob:binding-3");
+    assert.equal(reusedImg.src, "blob:null/binding-3");
     assert.ok(
-        releasedUrls.includes("blob:binding-2"),
+        releasedUrls.includes("blob:null/binding-2"),
         "replaced slot's released handle must allow old blob URL to be evicted"
     );
 
@@ -1485,12 +1485,12 @@ test("extracted thumbnail policy and preview cache helpers enforce normalization
         sourceHeight: 64,
         sourceWidth: 64,
         status: "ready",
-        url: "blob:post-err-ok",
+        url: "blob:null/post-err-ok",
         width: 64,
     });
     const [okA, okB] = await Promise.all([postErrPromiseA, postErrPromiseB]);
-    assert.equal(okA.url, "blob:post-err-ok");
-    assert.equal(okB.url, "blob:post-err-ok");
+    assert.equal(okA.url, "blob:null/post-err-ok");
+    assert.equal(okB.url, "blob:null/post-err-ok");
     okA.release();
     okB.release();
 
@@ -1527,12 +1527,12 @@ test("extracted thumbnail policy and preview cache helpers enforce normalization
         sourceHeight: 64,
         sourceWidth: 64,
         status: "ready",
-        url: "blob:post-abort-ok",
+        url: "blob:null/post-abort-ok",
         width: 64,
     });
     const [abA, abB] = await Promise.all([postAbortPromiseA, postAbortPromiseB]);
-    assert.equal(abA.url, "blob:post-abort-ok");
-    assert.equal(abB.url, "blob:post-abort-ok");
+    assert.equal(abA.url, "blob:null/post-abort-ok");
+    assert.equal(abB.url, "blob:null/post-abort-ok");
     abA.release();
     abB.release();
 
@@ -1624,7 +1624,7 @@ test("PaneThumbnailScope.unregisterSlot unobserves targets, releases acquired UR
                 request(options) {
                     const targetPath = options.target.path;
                     seq += 1;
-                    const url = `blob:unreg-${seq}`;
+                    const url = `blob:null/unreg-${seq}`;
                     if (targetPath.endsWith("slow.png")) {
                         const deferred = createDeferred();
                         inflightByPath.set(targetPath, { deferred, signal: options.signal });
@@ -1722,7 +1722,7 @@ test("PaneThumbnailScope.unregisterSlot unobserves targets, releases acquired UR
     trigger(tileA, true);
     trigger(tileB, true);
     await flushMicrotasks();
-    assert.equal(imgA.src, "blob:unreg-1");
+    assert.equal(imgA.src, "blob:null/unreg-1");
     assert.equal(imgA.hidden, false);
     assert.equal(placeholderA.hidden, true);
     assert.equal(inflightByPath.get("/home/stefan/slow.png")?.signal.aborted, false);
@@ -1739,7 +1739,7 @@ test("PaneThumbnailScope.unregisterSlot unobserves targets, releases acquired UR
     // Load tileC with maxCacheEntries=1 -> evicts tileA's URL because unregisterSlot released its reference.
     trigger(tileC, true);
     await flushMicrotasks();
-    assert.deepEqual(releasedUrls, ["blob:unreg-1"], "released slot URL must become eligible for LRU eviction");
+    assert.deepEqual(releasedUrls, ["blob:null/unreg-1"], "released slot URL must become eligible for LRU eviction");
 
     // Unregister inflight tileB -> unobserves and aborts inflight host request.
     scope.unregisterSlot(tileB);
@@ -1784,7 +1784,7 @@ test("restoreTrimmed({ requireVisible: true }) gates reload on connected non-hid
                         sourceHeight: 64,
                         sourceWidth: 64,
                         status: "ready",
-                        url: `blob:vis-${rpcSeq}`,
+                        url: `blob:null/vis-${rpcSeq}`,
                         width: 64,
                     };
                 },
@@ -1953,10 +1953,10 @@ test("thumbnail service composes lifecycleSignal with caller signal and releases
             sourceHeight: 64,
             sourceWidth: 64,
             status: "ready",
-            url: "blob:stale-epoch",
+            url: "blob:null/stale-epoch",
             width: 64,
         },
-        url: "blob:stale-epoch",
+        url: "blob:null/stale-epoch",
     });
     await assert.rejects(() => stalePromise, (error) => error?.code === "aborted");
     assert.equal(staleHandleReleased, true, "stale-epoch resolved handle must be released before throwing aborted");
@@ -1976,5 +1976,287 @@ test("thumbnail service composes lifecycleSignal with caller signal and releases
     pendingResolvers[1](null);
     await assert.rejects(() => livePromise, (error) => error?.code === "aborted");
 
+    service.dispose();
+});
+
+test("requestThumbnail rejects symlinks, Trash items, directories, and tilde paths before pool acquire, and enforces tightened blob origin matrix", async (t) => {
+    const lifecycle = new AbortController();
+    t.after(() => lifecycle.abort());
+    let acquireCalls = 0;
+
+    const service = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: {
+                createPool() {
+                    return {
+                        async acquire() {
+                            acquireCalls += 1;
+                            return null;
+                        },
+                        dispose() {},
+                        trimMemory() {},
+                    };
+                },
+                trimMemory() {},
+            },
+        }),
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    const rejectedRequests = [
+        { entry: createEntry({ isSymlink: true, name: "link.png", path: "/home/stefan/link.png" }), mode: "system" },
+        { entry: createEntry({ name: "gone.png", path: "/home/stefan/gone.png", trashId: "t-1" }), mode: "system" },
+        { entry: createEntry({ isDir: true, name: "folder", path: "/home/stefan/folder" }), mode: "system" },
+        { entry: createEntry({ name: "home.png", path: "~/home.png" }), mode: "system" },
+        { entry: createEntry({ name: "home", path: "~" }), mode: "system" },
+        { entry: createEntry({ name: "win.png", path: "~\\win.png" }), mode: "system" },
+    ];
+    for (const req of rejectedRequests) {
+        const res = await service.requestThumbnail(/** @type {any} */ ({ ...req, size: "md" }));
+        assert.equal(res.status, "unsupported", `expected unsupported for ${req.entry.path}`);
+    }
+    assert.equal(acquireCalls, 0, "symlink/Trash/dir/tilde requests must short-circuit before activePool.acquire");
+    service.dispose();
+
+    // Tightened blob: URL origin allowlist matrix.
+    const allowedBlobs = [
+        "blob:null/ok",
+        "blob:https://localhost/1234-5678",
+        "blob:http://127.0.0.1:3847/1234-5678",
+        "blob:stratomicon-plugin://localhost/1234-5678",
+        "blob:nodedata:12345678-1234-1234-1234-1234567890ab",
+    ];
+    for (const candidate of allowedBlobs) {
+        assert.equal(isSafeThumbnailUrl(candidate), true, `expected safe blob URL: ${candidate}`);
+    }
+    const rejectedBlobs = [
+        "blob:https://evil.com/x",
+        "blob:http://192.168.1.5/x",
+        "blob:https://user:pass@localhost/x",
+        "blob:null/",
+        "blob:https://localhost",
+        "blob:https://localhost/",
+        "blob:javascript:alert(1)",
+        "blob:null/bad space",
+    ];
+    for (const candidate of rejectedBlobs) {
+        assert.equal(isSafeThumbnailUrl(candidate), false, `expected rejected blob URL: ${candidate}`);
+    }
+});
+
+test("in-flight thumbnail error/unsupported and preview inspect promises settling after trimMemory() do not repopulate cleared caches", async (t) => {
+    const lifecycle = new AbortController();
+    t.after(() => lifecycle.abort());
+    /** @type {Array<ReturnType<typeof createDeferred>>} */
+    const previewDeferreds = [];
+    /** @type {Array<ReturnType<typeof createDeferred>>} */
+    const acquireDeferreds = [];
+    const loggedWarnings = [];
+
+    const service = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            previews: {
+                inspect() {
+                    const deferred = createDeferred();
+                    previewDeferreds.push(deferred);
+                    return deferred.promise;
+                },
+            },
+            thumbnails: {
+                createPool() {
+                    return {
+                        acquire() {
+                            const deferred = createDeferred();
+                            acquireDeferreds.push(deferred);
+                            return deferred.promise;
+                        },
+                        dispose() {},
+                        trimMemory() {},
+                    };
+                },
+                trimMemory() {},
+            },
+        }),
+        lifecycleSignal: lifecycle.signal,
+        logWarning: (eventName, error) => loggedWarnings.push({ code: error?.code, eventName }),
+    });
+
+    const docEntry = createEntry({ isNom: true, name: "note.nom", path: "docs/note.nom", sizeBytes: 128 });
+    const unsupEntry = createEntry({ name: "unsup.png", path: "/home/stefan/unsup.png" });
+    const errEntry = createEntry({ name: "err.png", path: "/home/stefan/err.png" });
+
+    // Start in-flight preview, unsupported thumbnail, and failing thumbnail BEFORE trimMemory().
+    const prePreview = service.inspectEntryPreview(docEntry, "vault");
+    const preUnsup = service.requestThumbnail({ entry: unsupEntry, mode: "system", size: "md" });
+    const preErr = service.requestThumbnail({ entry: errEntry, mode: "system", size: "md" });
+    await flushMicrotasks();
+    assert.equal(previewDeferreds.length, 1);
+    assert.equal(acquireDeferreds.length, 2);
+
+    // Trim memory while all three promises are in-flight.
+    service.trimMemory();
+
+    // Settle all three pre-trim promises.
+    previewDeferreds[0].resolve({
+        animated: false,
+        coverRelativePath: null,
+        excerptLines: ["Pre-trim"],
+        fileName: "note.nom",
+        height: null,
+        kind: "document",
+        metadata: [],
+        mimeType: "text/plain",
+        sizeBytes: 128,
+        thumbnailSupported: false,
+        title: "Pre-trim",
+        width: null,
+    });
+    acquireDeferreds[0].resolve(null);
+    acquireDeferreds[1].reject(Object.assign(new Error("Timed out"), { code: "thumbnail_timeout" }));
+
+    assert.equal((await prePreview)?.title, "Pre-trim");
+    assert.equal((await preUnsup).status, "unsupported");
+    await assert.rejects(() => preErr, (error) => error?.code === "thumbnail_timeout");
+    assert.equal(loggedWarnings.length, 0, "pre-trim error settling after trimMemory must not repopulate loggedErrorKeys");
+
+    // Subsequent calls MUST NOT hit stale previewCache, unsupportedCache, or errorCache.
+    const postPreview = service.inspectEntryPreview(docEntry, "vault");
+    const postUnsup = service.requestThumbnail({ entry: unsupEntry, mode: "system", size: "md" });
+    const postErr = service.requestThumbnail({ entry: errEntry, mode: "system", size: "md" });
+    await flushMicrotasks();
+
+    assert.equal(previewDeferreds.length, 2, "post-trim inspectEntryPreview must miss cleared previewCache");
+    assert.equal(acquireDeferreds.length, 4, "post-trim requests must miss cleared unsupportedCache and errorCache");
+
+    previewDeferreds[1].resolve({
+        animated: false,
+        coverRelativePath: null,
+        excerptLines: ["Post-trim"],
+        fileName: "note.nom",
+        height: null,
+        kind: "document",
+        metadata: [],
+        mimeType: "text/plain",
+        sizeBytes: 128,
+        thumbnailSupported: false,
+        title: "Post-trim",
+        width: null,
+    });
+    acquireDeferreds[2].resolve(null);
+    acquireDeferreds[3].resolve(null);
+    assert.equal((await postPreview)?.title, "Post-trim");
+    assert.equal((await postUnsup).status, "unsupported");
+    assert.equal((await postErr).status, "unsupported");
+
+    service.dispose();
+});
+
+test("clearErrorCache({ retryMounted: false }) defers pane slot retries until retryErroredSlots() while default clearErrorCache() retries immediately", async (t) => {
+    const lifecycle = new AbortController();
+    t.after(() => lifecycle.abort());
+    const documentObject = new MockDocument();
+    const { FakeIntersectionObserver, trigger } = createFakeIntersectionObserverClass();
+    let shouldFail = true;
+    /** @type {Array<string>} */
+    const requestedPaths = [];
+
+    const service = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: createMockThumbnailsApi({
+                async request(options) {
+                    requestedPaths.push(options.target.path);
+                    if (shouldFail) {
+                        throw Object.assign(new Error("Transient failure"), { code: "thumbnail_timeout" });
+                    }
+                    return {
+                        animated: false,
+                        cacheHit: false,
+                        contentType: "image/png",
+                        etag: '"recovered"',
+                        height: 64,
+                        providerId: "os:linux:glycin",
+                        release() {},
+                        sourceHeight: 64,
+                        sourceWidth: 64,
+                        status: "ready",
+                        url: "blob:null/recovered-thumb",
+                        width: 64,
+                    };
+                },
+            }),
+        }),
+        globalObject: { IntersectionObserver: FakeIntersectionObserver },
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    assert.equal(typeof service.retryErroredSlots, "function", "service must expose retryErroredSlots()");
+
+    const scope = service.createPaneScope({
+        documentObject,
+        globalObject: { IntersectionObserver: FakeIntersectionObserver },
+    });
+    const tile = documentObject.createElement("div");
+    const img = documentObject.createElement("img");
+    const placeholder = documentObject.createElement("span");
+    tile.append(placeholder, img);
+    const entry = createEntry({ name: "flaky.png", path: "/home/stefan/flaky.png" });
+
+    scope.registerSlot({
+        entry,
+        imageElement: img,
+        mode: "system",
+        placeholderElement: placeholder,
+        size: "md",
+        tileElement: tile,
+    });
+    scope.observeAll();
+    trigger(tile, true);
+    await flushMicrotasks();
+    assert.equal(tile.getAttribute("data-sf-thumb-state"), "error");
+    assert.deepEqual(requestedPaths, ["/home/stefan/flaky.png"]);
+
+    // 1. clearErrorCache({ retryMounted: false }) clears errorCache WITHOUT retrying mounted errored slots.
+    service.clearErrorCache({ retryMounted: false });
+    await flushMicrotasks();
+    assert.deepEqual(
+        requestedPaths,
+        ["/home/stefan/flaky.png"],
+        "clearErrorCache({ retryMounted: false }) must not trigger retry RPCs on currently mounted errored slots"
+    );
+    assert.equal(tile.getAttribute("data-sf-thumb-state"), "error");
+
+    // 2. Explicit retryErroredSlots() re-observes mounted errored slots; when intersecting, retry succeeds.
+    shouldFail = false;
+    service.retryErroredSlots();
+    trigger(tile, true);
+    await flushMicrotasks();
+    assert.deepEqual(requestedPaths, ["/home/stefan/flaky.png", "/home/stefan/flaky.png"]);
+    assert.equal(tile.getAttribute("data-sf-thumb-state"), "ready");
+
+    // 3. Default clearErrorCache() (no options) preserves retryMounted: true behavior for standalone callers.
+    shouldFail = true;
+    const secondTile = documentObject.createElement("div");
+    const secondImg = documentObject.createElement("img");
+    const secondPlaceholder = documentObject.createElement("span");
+    secondTile.append(secondPlaceholder, secondImg);
+    scope.registerSlot({
+        entry: createEntry({ name: "second.png", path: "/home/stefan/second.png" }),
+        imageElement: secondImg,
+        mode: "system",
+        placeholderElement: secondPlaceholder,
+        size: "md",
+        tileElement: secondTile,
+    });
+    trigger(secondTile, true);
+    await flushMicrotasks();
+    assert.equal(secondTile.getAttribute("data-sf-thumb-state"), "error");
+
+    shouldFail = false;
+    service.clearErrorCache();
+    trigger(secondTile, true);
+    await flushMicrotasks();
+    assert.equal(secondTile.getAttribute("data-sf-thumb-state"), "ready");
+
+    scope.dispose();
     service.dispose();
 });

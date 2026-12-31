@@ -319,3 +319,101 @@ test("navigateLocation with replaceHistory collapses adjacent duplicates and kee
     assert.equal(canGoBack(bothNav), false);
     assert.equal(canGoForward(bothNav), false);
 });
+
+test("reconcileHistory preserves back history when active slot fails to reconcile and serializeWindowNavigation guards non-finite historyIndex", () => {
+    // 1. [A, B_deleted, C] at index 1 with reconciled activeLocation X -> inserts X between A and C (preserving A!).
+    const midPruned = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/a"), dirLoc("/deleted"), dirLoc("/c")],
+            historyIndex: 1,
+            location: dirLoc("/fallback"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home"),
+        {
+            reconcileLocation: (loc) => (loc.data?.path === "/deleted" ? null : loc),
+        }
+    );
+    assert.ok(midPruned);
+    assert.deepEqual(
+        midPruned.history.map((loc) => loc.key),
+        ["dir:/a", "dir:/fallback", "dir:/c"]
+    );
+    assert.equal(midPruned.historyIndex, 1);
+    assert.equal(midPruned.location.key, "dir:/fallback");
+    assert.equal(canGoBack(midPruned), true);
+    assert.equal(canGoForward(midPruned), true);
+
+    // 2. [B_deleted, C] at index 0 with activeLocation X -> inserts X before C (preserving C!).
+    const headPruned = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/deleted"), dirLoc("/c")],
+            historyIndex: 0,
+            location: dirLoc("/fallback"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home"),
+        {
+            reconcileLocation: (loc) => (loc.data?.path === "/deleted" ? null : loc),
+        }
+    );
+    assert.ok(headPruned);
+    assert.deepEqual(
+        headPruned.history.map((loc) => loc.key),
+        ["dir:/fallback", "dir:/c"]
+    );
+    assert.equal(headPruned.historyIndex, 0);
+
+    // 3. [A, B_deleted] at index 1 with activeLocation X -> appends X after A.
+    const tailPruned = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/a"), dirLoc("/deleted")],
+            historyIndex: 1,
+            location: dirLoc("/fallback"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home"),
+        {
+            reconcileLocation: (loc) => (loc.data?.path === "/deleted" ? null : loc),
+        }
+    );
+    assert.ok(tailPruned);
+    assert.deepEqual(
+        tailPruned.history.map((loc) => loc.key),
+        ["dir:/a", "dir:/fallback"]
+    );
+    assert.equal(tailPruned.historyIndex, 1);
+
+    // 4. [A, B_deleted, A] at index 1 with activeLocation A -> collapses consecutive duplicates cleanly to [A].
+    const dupPruned = hydrateWindowNavigation(
+        {
+            history: [dirLoc("/a"), dirLoc("/deleted"), dirLoc("/a")],
+            historyIndex: 1,
+            location: dirLoc("/a"),
+            state: {},
+            version: 1,
+        },
+        dirLoc("/home"),
+        {
+            reconcileLocation: (loc) => (loc.data?.path === "/deleted" ? null : loc),
+        }
+    );
+    assert.ok(dupPruned);
+    assert.deepEqual(
+        dupPruned.history.map((loc) => loc.key),
+        ["dir:/a"]
+    );
+    assert.equal(dupPruned.historyIndex, 0);
+
+    // 5. serializeWindowNavigation clamps non-finite historyIndex values to 0.
+    const nav = createWindowNavigation(dirLoc("/a"));
+    navigateLocation(nav, dirLoc("/b"));
+    for (const invalidIndex of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, undefined]) {
+        nav.historyIndex = /** @type {any} */ (invalidIndex);
+        const serialized = serializeWindowNavigation(nav);
+        assert.equal(serialized.historyIndex, 0, `expected non-finite historyIndex ${String(invalidIndex)} to default to 0`);
+    }
+});

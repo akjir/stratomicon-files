@@ -145,6 +145,8 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
         !isActiveOwner() ||
         shell.isModalOpen?.() ||
         overlays.isModalOpen() ||
+        overlays.isPopoverOpen?.() ||
+        state.pane.editingAddress ||
         typeof entryPath !== "string" ||
         entryPath.length === 0
     ) {
@@ -211,6 +213,7 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
             isActiveOwner,
             items: buildEntryContextMenu(currentEntry, {
                 actions: menuActions,
+                canCompressInLocation: currentLoc.kind === "directory",
                 canPaste: clipboard ? clipboard.canPaste() : state.clipboard.entries.length > 0,
                 capabilities: state.capabilities,
                 clipboard: clipboard ? undefined : state.clipboard,
@@ -269,7 +272,13 @@ export function openEntryContextMenuAction(deps, menuActions, entryPath, event) 
  */
 export function openPlaceContextMenuAction(deps, menuActions, placePath, event) {
     const { contextMenu = null, isActiveOwner, lifecycleSignal, overlays, shell, state } = deps;
-    if (!isActiveOwner() || shell.isModalOpen?.() || overlays.isModalOpen()) {
+    if (
+        !isActiveOwner() ||
+        shell.isModalOpen?.() ||
+        overlays.isModalOpen() ||
+        overlays.isPopoverOpen?.() ||
+        state.pane.editingAddress
+    ) {
         return;
     }
     const place = state.places.find((item) => item.path === placePath);
@@ -420,11 +429,12 @@ function buildNavigationMenuHandlers(deps) {
 function buildPlaceMenuHandlers(deps) {
     const {
         fileOps, handleHidePlace, handleTogglePin, lifecycleSignal, persistOption, refreshPlaces,
-        state, syncSelectionView,
+        reprojectPlaces = null, state, syncSelectionView,
     } = deps;
     const syncPinAfterMutation = (previousPath, nextPath) =>
         syncPinnedPathMutation({
-            lifecycleSignal, nextPath, persistOption, previousPath, refreshPlaces, state, syncSelectionView,
+            lifecycleSignal, nextPath, persistOption, previousPath, refreshPlaces, reprojectPlaces,
+            state, syncSelectionView,
         });
     return {
         hidePlace: (path) => void handleHidePlace(path),
@@ -527,14 +537,17 @@ function restoreSelectedTrashEntries(options) {
  *   nextPath: string | null,
  *   persistOption: (key: string, value: SettingsValue) => Promise<void>,
  *   previousPath: string,
- *   refreshPlaces: () => Promise<void>,
+ *   refreshPlaces: (options?: { useCachedRaw?: boolean }) => Promise<void>,
+ *   reprojectPlaces?: (() => boolean) | null,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
  *   syncSelectionView: () => void,
  * }} options Pin sync options.
  */
 async function syncPinnedPathMutation(options) {
-    const { lifecycleSignal, nextPath, persistOption, previousPath, refreshPlaces, state, syncSelectionView } =
-        options;
+    const {
+        lifecycleSignal, nextPath, persistOption, previousPath, refreshPlaces, reprojectPlaces = null,
+        state, syncSelectionView,
+    } = options;
     const mode = state.capabilities.mode;
     const normalizedTarget = normalizePathCompareKey(previousPath, mode);
     let changed = false;
@@ -563,14 +576,15 @@ async function syncPinnedPathMutation(options) {
         return;
     }
     state.config.pinnedPaths = updatedPins;
-    await persistOption(OPTION_PINNED_PATHS, updatedPins);
-    if (lifecycleSignal.aborted) {
-        return;
+    const persistPromise = persistOption(OPTION_PINNED_PATHS, updatedPins);
+    const reprojected = typeof reprojectPlaces === "function" ? Boolean(reprojectPlaces()) : false;
+    if (!reprojected) {
+        await refreshPlaces({ useCachedRaw: true });
     }
-    await refreshPlaces();
     if (!lifecycleSignal.aborted) {
         syncSelectionView();
     }
+    await persistPromise;
 }
 
 /**
@@ -670,7 +684,8 @@ function writeLegacyLocalClipboard(deps, entries, mode) {
  *   persistOption: (key: string, value: SettingsValue) => Promise<void>,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
- *   refreshPlaces: () => Promise<void>,
+ *   refreshPlaces: (options?: { useCachedRaw?: boolean }) => Promise<void>,
+ *   reprojectPlaces?: (() => boolean) | null,
  *   setShowHidden: (nextValue: boolean) => Promise<void>,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
  *   syncSelectionView: () => void,

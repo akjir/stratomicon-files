@@ -31,6 +31,8 @@ import {
 import { normalizeSortField } from "../domain/file_browser_sort.js";
 import { buildSettingsDom, renderSettingsState } from "../views/file_browser_settings_view.js";
 
+const NO_DEFERRED_RAW_ENTRIES = Symbol("no-deferred-raw-entries");
+
 /**
  * Mounts the standalone `Settings -> Files` card inside its own isolated Settings iframe.
  * Reads and persists device-scoped plugin preferences via `context.settings`, probes backend
@@ -81,33 +83,33 @@ export function mountStandaloneSettingsSurface(container, context, ui) {
     let probeEpoch = 0;
     const refreshFromHost = async () => {
         const currentProbeEpoch = ++probeEpoch;
-        try {
-            const caps = await probeExplorerCapabilities(context);
-            if (scope.isAlive() && currentProbeEpoch === probeEpoch) {
-                localState.capabilities = caps;
-            }
-        } catch {
-            // Keep default vault capability summary on probe failure.
-        }
+        const [caps] = await Promise.all([
+            probeExplorerCapabilities(context).catch(() => null),
+            loadNormalizedConfigOptions(
+                context.settings,
+                /** @type {any} */ (localState),
+                signal,
+                logWarning
+            ),
+        ]);
         if (!scope.isAlive() || currentProbeEpoch !== probeEpoch) {
             return;
         }
-        await loadNormalizedConfigOptions(
-            context.settings,
-            /** @type {any} */ (localState),
-            signal,
-            logWarning
-        );
-        if (scope.isAlive() && currentProbeEpoch === probeEpoch) {
-            renderNow();
+        if (caps !== null) {
+            localState.capabilities = caps;
         }
+        renderNow();
     };
 
     let deferredConfigWatch = false;
+    /** @type {unknown} */
+    let deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
     const flushDeferredConfigWatch = () => {
         if (deferredConfigWatch && localState.pendingConfigWrites === 0 && scope.isAlive()) {
+            const captured = deferredRawEntries;
             deferredConfigWatch = false;
-            applyWatchedConfig();
+            deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
+            applyWatchedConfig(captured === NO_DEFERRED_RAW_ENTRIES ? undefined : captured);
         }
     };
 
@@ -151,9 +153,14 @@ export function mountStandaloneSettingsSurface(container, context, ui) {
         }
         if (localState.pendingConfigWrites > 0) {
             deferredConfigWatch = true;
+            deferredRawEntries =
+                rawEntries && typeof rawEntries === "object" && !Array.isArray(rawEntries)
+                    ? rawEntries
+                    : NO_DEFERRED_RAW_ENTRIES;
             return;
         }
         deferredConfigWatch = false;
+        deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
         if (rawEntries && typeof rawEntries === "object" && !Array.isArray(rawEntries)) {
             localState.configEpoch += 1;
             localState.config = normalizeConfigOptions(rawEntries);

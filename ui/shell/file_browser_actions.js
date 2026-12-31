@@ -45,10 +45,9 @@ import {
     resetAddressCompletionState,
     resolveCurrentFocusPath,
 } from "../domain/file_browser_state.js";
-import { isPointInPositiveRect } from "../domain/file_browser_ui_helpers.js";
 import { setFocusPath } from "../domain/file_browser_workspace.js";
-import { nextViewModeInCycle } from "../views/file_browser_chrome_view.js";
-import { getPaneScrollContainer, scrollPaneCursorIntoView } from "../views/file_browser_pane_content.js";
+import { nextViewModeInCycle, renderLeftFooterState } from "../views/file_browser_chrome_view.js";
+import { scrollPaneCursorIntoView } from "../views/file_browser_pane_content.js";
 import {
     buildMenuActionHandlers,
     openEmptyContextMenuAction,
@@ -57,6 +56,7 @@ import {
     openSortPopoverAction,
     openTerminalForPaneAction,
 } from "./file_browser_menu_actions.js";
+import { resolveHoveredDropDirPath } from "./file_browser_transfer_hit_test.js";
 
 /**
  * Creates the full UI actions map for `createFileExplorerController`.
@@ -206,17 +206,11 @@ export function buildExplorerActions(deps) {
             if (lifecycleSignal.aborted || !state.windowMounted || !target || typeof target.directoryPath !== "string") {
                 return;
             }
-            const loc = createExplorerLocation(
-                { kind: "directory", path: target.directoryPath },
-                state.capabilities.homeLabel
+            await navigatePane(
+                createExplorerLocation({ kind: "directory", path: target.directoryPath }, state.capabilities.homeLabel),
+                { focusPath: target.focusPath ?? null }
             );
-            await navigatePane(loc, { focusPath: target.focusPath ?? null });
-            if (
-                !lifecycleSignal.aborted &&
-                state.windowMounted &&
-                state.windowId &&
-                typeof deps.shell?.focusWindow === "function"
-            ) {
+            if (!lifecycleSignal.aborted && state.windowMounted && state.windowId && typeof deps.shell?.focusWindow === "function") {
                 void Promise.resolve(deps.shell.focusWindow(state.windowId)).catch(() => {});
             }
         },
@@ -225,14 +219,14 @@ export function buildExplorerActions(deps) {
         resetAddressCompletion: () => resetAddressCompletionState(state.pane),
         resetHiddenPlaces: async () => {
             state.config.hiddenPlaces = [];
-            await persistOption(OPTION_HIDDEN_PLACES, []);
-            if (lifecycleSignal.aborted) {
-                return;
+            const persistPromise = persistOption(OPTION_HIDDEN_PLACES, []);
+            if (!(typeof deps.reprojectPlaces === "function" && deps.reprojectPlaces())) {
+                await refreshPlaces({ useCachedRaw: true });
             }
-            await refreshPlaces();
             if (!lifecycleSignal.aborted) {
                 syncSelectionView();
             }
+            await persistPromise;
         },
         selectAllInPane() {
             const paneState = state.pane;
@@ -535,15 +529,35 @@ function hasSelectionInsideDirectory(selection, dirPath, capabilities) {
  * @param {() => number} getCurrentEpoch Callback reading the latest active sort epoch.
  */
 async function persistSortStateAction(deps, nextSortBy, nextSortDirection, epoch, getCurrentEpoch) {
-    const { lifecycleSignal, persistOption, rebuildAllRows, state, syncAllViews } = deps;
+    const {
+        lifecycleSignal, persistOption, persistOptionsBatch = null, rebuildAllRows, state, syncAllViews,
+    } = deps;
     state.config.sortBy = nextSortBy;
     state.config.sortDirection = nextSortDirection;
-    await persistOption(OPTION_SORT_BY, nextSortBy);
-    if (lifecycleSignal.aborted || epoch !== getCurrentEpoch()) {
-        return;
+    rebuildAllRows();
+    syncAllViews();
+    if (typeof persistOptionsBatch === "function") {
+        await persistOptionsBatch([
+            [OPTION_SORT_BY, nextSortBy],
+            [OPTION_SORT_DIRECTION, nextSortDirection],
+        ]);
+    } else {
+        state.pendingConfigWrites += 1;
+        try {
+            await persistOption(OPTION_SORT_BY, nextSortBy);
+            if (lifecycleSignal.aborted || epoch !== getCurrentEpoch()) {
+                return;
+            }
+            await persistOption(OPTION_SORT_DIRECTION, nextSortDirection);
+        } finally {
+            state.pendingConfigWrites = Math.max(0, state.pendingConfigWrites - 1);
+        }
     }
-    await persistOption(OPTION_SORT_DIRECTION, nextSortDirection);
-    if (!lifecycleSignal.aborted && epoch === getCurrentEpoch()) {
+    if (
+        !lifecycleSignal.aborted &&
+        epoch === getCurrentEpoch() &&
+        (state.config.sortBy !== nextSortBy || state.config.sortDirection !== nextSortDirection)
+    ) {
         state.config.sortBy = nextSortBy;
         state.config.sortDirection = nextSortDirection;
         rebuildAllRows();
@@ -565,31 +579,6 @@ function refreshExpandedListIfNeeded(deps) {
     if (needsListRefresh) {
         void refreshPane();
     }
-}
-
-/**
- * Resolves a hovered `[data-sf-drop-dir]` path inside `refs` for external OS file drops.
- * @param {import("../views/file_browser_pane_view.js").PaneDomRefs | null} refs Mounted pane DOM refs.
- * @param {number} clientX Pointer viewport X coordinate.
- * @param {number} clientY Pointer viewport Y coordinate.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
- * @returns {string | null}
- */
-function resolveHoveredDropDirPath(refs, clientX, clientY, readBoundingRect) {
-    if (!refs?.root || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
-        return null;
-    }
-    const clipContainer = getPaneScrollContainer(refs);
-    const clipRect = clipContainer ? readBoundingRect(clipContainer) : null;
-    for (const candidate of refs.root.querySelectorAll("[data-sf-drop-dir]")) {
-        if (clipContainer && clipRect && clipContainer.contains(candidate) && !isPointInPositiveRect(clipRect, clientX, clientY)) {
-            continue;
-        }
-        if (isPointInPositiveRect(readBoundingRect(candidate), clientX, clientY)) {
-            return candidate.getAttribute("data-sf-drop-dir");
-        }
-    }
-    return null;
 }
 
 /**
@@ -616,7 +605,10 @@ async function setSortByAction(deps, nextSort, persistSortState) {
  * @param {boolean} perWindowOverride True when triggered from this window's footer/shortcut.
  */
 async function setViewModeAction(deps, nextMode, perWindowOverride) {
-    const { lifecycleSignal, markSessionStateDirty, persistOption, rebuildAllRows, renderPaneOnly, state, syncAllViews } = deps;
+    const {
+        documentObject, lifecycleSignal, markSessionStateDirty, persistOption, rebuildAllRows,
+        renderPaneOnly, state, syncAllViews,
+    } = deps;
     const normalized = normalizeViewMode(nextMode);
     getExplorerViewState(state.navigation).viewMode = perWindowOverride ? normalized : null;
     markSessionStateDirty?.();
@@ -630,6 +622,9 @@ async function setViewModeAction(deps, nextMode, perWindowOverride) {
     rebuildAllRows();
     if (perWindowOverride) {
         renderPaneOnly();
+        if (state.leftFooterRefs) {
+            renderLeftFooterState(documentObject, state.ui, state.leftFooterRefs, normalized);
+        }
     } else {
         syncAllViews();
     }
@@ -655,19 +650,23 @@ function syncAddressBarDom(state, editing) {
  * @param {string | null} dirPath Target folder path.
  */
 function toggleExpandFolderAction(deps, dirPath) {
-    const { refreshPane, state } = deps;
-    if (typeof dirPath !== "string" || dirPath.length === 0) {
-        return;
-    }
-    if (state.navigation.location.kind !== "directory") {
+    const { collapseSubtree = null, expandSubtree = null, refreshPane, state } = deps;
+    if (typeof dirPath !== "string" || dirPath.length === 0 || state.navigation.location.kind !== "directory") {
         return;
     }
     const viewState = getExplorerViewState(state.navigation);
     if (viewState.expandedDirs.has(dirPath)) {
+        if (typeof collapseSubtree === "function") {
+            collapseSubtree(dirPath);
+            return;
+        }
         viewState.expandedDirs.delete(dirPath);
         if (hasSelectionInsideDirectory(state.pane.selection, dirPath, state.capabilities)) {
             state.pane.pendingFocusPath = dirPath;
         }
+    } else if (typeof expandSubtree === "function") {
+        void expandSubtree(dirPath);
+        return;
     } else {
         viewState.expandedDirs.add(dirPath);
     }
@@ -754,8 +753,10 @@ async function toggleSortDirectionAction(deps, persistSortState) {
  *   adapter: import("../adapters/fs_adapter.js").ExplorerFsAdapter,
  *   cancelPaneSearchJob: () => void,
  *   clipboard?: import("../ops/file_browser_clipboard.js").ExplorerClipboardController | null,
+ *   collapseSubtree?: ((dirPath: string) => boolean) | null,
  *   contextMenu?: import("../views/file_browser_context_menu.js").ExplorerContextMenuController | null,
  *   documentObject: Document,
+ *   expandSubtree?: ((dirPath: string) => Promise<"aborted" | "error" | "ok">) | null,
  *   fileOps: import("../ops/file_browser_ops.js").FileOperationsApi,
  *   getSelected: () => Array<import("../adapters/fs_adapter.js").ExplorerEntry>,
  *   handleHidePlace: (placePath: string) => Promise<void>,
@@ -772,13 +773,15 @@ async function toggleSortDirectionAction(deps, persistSortState) {
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   overlays: UiOverlayService,
  *   persistOption: (key: string, value: SettingsValue | null) => Promise<void>,
+ *   persistOptionsBatch?: ((entries: ReadonlyArray<[string, SettingsValue | null]>) => Promise<void>) | null,
  *   rebuildAllRows: () => void,
  *   refreshAllPanes: () => Promise<void>,
  *   refreshInspectorApps: () => Promise<boolean>,
  *   refreshInspectorPreview?: () => Promise<boolean>,
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
- *   refreshPlaces: () => Promise<void>,
+ *   refreshPlaces: (options?: { useCachedRaw?: boolean }) => Promise<void>,
  *   renderPaneOnly: () => void,
+ *   reprojectPlaces?: (() => boolean) | null,
  *   resolveViewMode: () => "grid" | "list",
  *   schedulePaneSearch: () => void,
  *   shell: ShellPluginApi,

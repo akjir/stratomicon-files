@@ -6,11 +6,10 @@
  */
 
 import { PLUGIN_ID, supportsFolderCopy } from "../domain/file_browser_constants.js";
-import { getParentPath } from "../domain/file_browser_paths.js";
+import { getParentPath, resolvePathMode } from "../domain/file_browser_paths.js";
 
 export const MAX_OPEN_WITH_MENU_APPS = 8;
 const PLUGIN_ID_PREFIX = PLUGIN_ID;
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
 
 /**
  * Builds the context menu when right-clicking empty space inside a directory window.
@@ -166,7 +165,10 @@ function buildArchiveAndRevealItems(entry, options) {
         { type: "separator" },
         {
             actionId: `${PLUGIN_ID_PREFIX}:menu-compress`,
-            disabled: !capabilities.canCompress || selectedEntries.length === 0,
+            disabled:
+                !capabilities.canCompress ||
+                options.canCompressInLocation === false ||
+                selectedEntries.length === 0,
             icon: "archive",
             label: "Compress",
             onSelect: () => actions.compressEntries(selectedEntries),
@@ -670,10 +672,7 @@ function resolvePlacePathMode(placePath, capabilities, mode) {
     if (mode === "system" || mode === "vault") {
         return mode;
     }
-    if (typeof placePath === "string" && (placePath.startsWith("/") || WINDOWS_DRIVE_PREFIX_PATTERN.test(placePath))) {
-        return "system";
-    }
-    return "vault";
+    return resolvePathMode(placePath);
 }
 
 /**
@@ -738,6 +737,7 @@ function resolveSelectionCapabilities(entry, selectedEntries, capabilities) {
 /**
  * @typedef {{
  *   actions: MenuActionHandlers,
+ *   canCompressInLocation?: boolean,
  *   canPaste?: boolean,
  *   capabilities: import("../adapters/fs_adapter.js").ExplorerCapabilities,
  *   clipboard?: ClipboardMenuState,

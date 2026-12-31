@@ -8,8 +8,8 @@
  */
 
 import {
-    isSafeSystemPath,
     isSafeVaultRelativePath,
+    isStrictAbsoluteSystemPath,
     stripControlCharacters,
 } from "./file_browser_path_security.js";
 import { resolveLowercaseExtension } from "./file_browser_sort.js";
@@ -19,6 +19,8 @@ const LOOPBACK_HOSTS = Object.freeze(
 );
 const MAX_CACHE_BUST_TOKEN_CHARS = 128;
 const MAX_THUMBNAIL_URL_CHARS = 12 * 1024 * 1024;
+const NODE_BLOB_UUID_PATTERN =
+    /^nodedata:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NON_DIAGNOSTIC_ERROR_CODES = Object.freeze(new Set(["aborted", "plugin_unloaded"]));
 const SAFE_DATA_IMAGE_PREFIXES = Object.freeze([
     "data:image/apng;base64,",
@@ -27,7 +29,8 @@ const SAFE_DATA_IMAGE_PREFIXES = Object.freeze([
     "data:image/png;base64,",
     "data:image/webp;base64,",
 ]);
-const THUMBNAIL_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const THUMBNAIL_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
+const THUMBNAIL_WHITESPACE_PATTERN = /\s/;
 const THUMBNAIL_ELIGIBLE_EXTENSIONS = Object.freeze(
     new Set([
         "3gp", "3mf", "aac", "ai", "arw", "avi", "avif", "blend", "bmp", "cbr", "cbz", "cr2",
@@ -170,13 +173,11 @@ export function createThumbnailWarningLogger(context, customLogger) {
     }
     return (eventName, error) => {
         if (typeof context?.log?.warn === "function") {
+            const code = extractThumbnailErrorCode(error);
             void context.log
                 .warn(eventName, {
-                    code: extractErrorCode(error),
-                    reason: formatThumbnailErrorSummary(
-                        extractErrorCode(error),
-                        extractErrorMessage(error)
-                    ),
+                    code,
+                    reason: formatThumbnailErrorSummary(code, extractErrorMessage(error)),
                 })
                 .catch(() => {});
         }
@@ -199,20 +200,12 @@ export function createUnsupportedThumbnailResult(animated = false, mimeType = "a
 
 /**
  * Extracts a canonical machine error code from an unknown thrown value.
+ * Alias for `extractThumbnailErrorCode` kept for caller compatibility.
  * @param {unknown} error Caught error value.
  * @returns {string}
  */
 export function extractErrorCode(error) {
-    if (error && typeof error === "object") {
-        const record = /** @type {{ code?: unknown, name?: unknown }} */ (error);
-        if (typeof record.code === "string" && record.code.trim().length > 0) {
-            return record.code.trim();
-        }
-        if (record.name === "AbortError") {
-            return "aborted";
-        }
-    }
-    return "thumbnail_load_failed";
+    return extractThumbnailErrorCode(error);
 }
 
 /**
@@ -229,6 +222,24 @@ export function extractErrorMessage(error) {
         return /** @type {{ message: string }} */ (error).message;
     }
     return typeof error === "string" ? error : "";
+}
+
+/**
+ * Extracts a canonical machine error code from an unknown thumbnail error value.
+ * @param {unknown} error Caught error value.
+ * @returns {string}
+ */
+export function extractThumbnailErrorCode(error) {
+    if (error && typeof error === "object") {
+        const record = /** @type {{ code?: unknown, name?: unknown }} */ (error);
+        if (typeof record.code === "string" && record.code.trim().length > 0) {
+            return record.code.trim();
+        }
+        if (record.name === "AbortError") {
+            return "aborted";
+        }
+    }
+    return "thumbnail_load_failed";
 }
 
 /**
@@ -300,28 +311,15 @@ export function isSafeThumbnailUrl(rawUrl) {
     ) {
         return false;
     }
-    if (rawUrl.startsWith("blob:")) {
-        return rawUrl.length > 5;
+    const lowerPrefix = rawUrl.slice(0, 5).toLowerCase();
+    if (lowerPrefix === "blob:") {
+        return isSafeBlobThumbnailUrl(rawUrl.slice(5));
     }
-    if (rawUrl.startsWith("data:")) {
-        const lowerPrefix = rawUrl.slice(0, 32).toLowerCase();
-        return SAFE_DATA_IMAGE_PREFIXES.some((prefix) => lowerPrefix.startsWith(prefix));
+    if (lowerPrefix === "data:") {
+        const lowerDataPrefix = rawUrl.slice(0, 32).toLowerCase();
+        return SAFE_DATA_IMAGE_PREFIXES.some((prefix) => lowerDataPrefix.startsWith(prefix));
     }
-    try {
-        const parsed = new URL(rawUrl);
-        if (parsed.username.length > 0 || parsed.password.length > 0) {
-            return false;
-        }
-        if (parsed.protocol === "stratomicon-plugin:") {
-            return true;
-        }
-        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-            return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-        }
-        return false;
-    } catch {
-        return false;
-    }
+    return isSafeOriginThumbnailUrl(rawUrl, false);
 }
 
 /**
@@ -422,7 +420,7 @@ export function normalizeSizeBucket(rawSize) {
  * @returns {Error & { code: string }}
  */
 export function normalizeThumbnailError(rawError) {
-    const code = extractErrorCode(rawError);
+    const code = extractThumbnailErrorCode(rawError);
     const message = formatThumbnailErrorSummary(code, extractErrorMessage(rawError));
     if (rawError instanceof Error && (/** @type {{ code?: unknown }} */ (rawError)).code === code) {
         return /** @type {Error & { code: string }} */ (rawError);
@@ -442,7 +440,7 @@ export function resolveThumbnailTarget(entry, mode) {
         return null;
     }
     if (mode === "system") {
-        return isSafeSystemPath(rawPath) ? { kind: "system", path: rawPath } : null;
+        return isStrictAbsoluteSystemPath(rawPath) ? { kind: "system", path: rawPath } : null;
     }
     if (mode === "vault") {
         return isSafeVaultRelativePath(rawPath) ? { kind: "vault", relativePath: rawPath } : null;
@@ -463,7 +461,7 @@ export function resolveValidatedTargetFromRequest(request) {
                 : null;
         }
         if (request.target.kind === "system") {
-            return isSafeSystemPath(request.target.path)
+            return isStrictAbsoluteSystemPath(request.target.path)
                 ? { kind: "system", path: request.target.path }
                 : null;
         }
@@ -473,6 +471,53 @@ export function resolveValidatedTargetFromRequest(request) {
         return resolveThumbnailTarget(request.entry, request.mode);
     }
     return null;
+}
+
+/**
+ * Validates the inner portion of a `blob:` URL after `"blob:"`, allowing only opaque sandbox
+ * `null/<id>`, Node WHATWG `nodedata:<uuid>`, `stratomicon-plugin:`, or loopback HTTP(S) origins.
+ * @param {string} inner Substring following `"blob:"`.
+ * @returns {boolean}
+ */
+function isSafeBlobThumbnailUrl(inner) {
+    if (inner.length === 0 || THUMBNAIL_WHITESPACE_PATTERN.test(inner)) {
+        return false;
+    }
+    if (inner.startsWith("null/")) {
+        return inner.length > 5;
+    }
+    if (NODE_BLOB_UUID_PATTERN.test(inner)) {
+        return true;
+    }
+    return isSafeOriginThumbnailUrl(inner, true);
+}
+
+/**
+ * Validates that `candidateUrl` parses cleanly with no embedded credentials and uses either
+ * `stratomicon-plugin:` or a loopback `http:`/`https:` host in `LOOPBACK_HOSTS`.
+ * @param {string} candidateUrl URL string to parse and check.
+ * @param {boolean} requireObjectPath When true, rejects bare origin URLs lacking a blob object path.
+ * @returns {boolean}
+ */
+function isSafeOriginThumbnailUrl(candidateUrl, requireObjectPath) {
+    try {
+        const parsed = new URL(candidateUrl);
+        if (parsed.username.length > 0 || parsed.password.length > 0) {
+            return false;
+        }
+        if (requireObjectPath && parsed.pathname.length <= 1) {
+            return false;
+        }
+        if (parsed.protocol === "stratomicon-plugin:") {
+            return true;
+        }
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+        }
+        return false;
+    } catch {
+        return false;
+    }
 }
 
 /** @typedef {import("../adapters/fs_adapter.js").ExplorerEntry} ExplorerEntry */

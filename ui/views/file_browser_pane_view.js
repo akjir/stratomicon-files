@@ -79,6 +79,16 @@ export function renderPane(documentObject, ui, refs, model) {
     const queryKey = typeof model.searchQuery === "string" ? model.searchQuery.trim() : "";
     const scrollResetKey = `${locationKey}\0${queryKey}`;
     const sameScrollScope = refs.root.getAttribute("data-sf-rendered-location") === scrollResetKey;
+    const overrideScrollTop = sameScrollScope ? undefined : 0;
+
+    // Render item content before toolbar/breadcrumb/scrollTop mutations so virtualized
+    // viewport measurements read clean layout without forcing a synchronous reflow.
+    const nowMs = Date.now();
+    if (model.viewMode === "grid") {
+        renderGridView(documentObject, ui, refs.contentHost, model, nowMs, refs.body, overrideScrollTop);
+    } else {
+        renderListView(documentObject, ui, refs.contentHost, model, nowMs, refs.body, overrideScrollTop);
+    }
 
     syncPaneToolbarState(refs, model);
     const breadcrumbsChanged = renderBreadcrumbs(documentObject, ui.dom, refs, model, locationPath);
@@ -89,15 +99,8 @@ export function renderPane(documentObject, ui, refs, model) {
         refs.body.scrollTop = 0;
     }
 
-    const nowMs = Date.now();
-    if (model.viewMode === "grid") {
-        renderGridView(documentObject, ui, refs.contentHost, model, nowMs, refs.body);
-    } else {
-        renderListView(documentObject, ui, refs.contentHost, model, nowMs, refs.body);
-    }
-
     if (breadcrumbsChanged && !model.editingAddress && !refs.breadcrumbs.hidden && model.location.kind === "directory") {
-        scrollBreadcrumbsToEnd(refs);
+        scrollBreadcrumbsToEnd(refs, model.globalObject);
     }
 }
 
@@ -151,23 +154,43 @@ function buildBreadcrumbButton(documentObject, uiDom, segment, isLast) {
 }
 
 /**
- * Computes a deterministic structural signature for memoizing the pane breadcrumb bar.
+ * Cancels any pending `requestAnimationFrame` scheduled to scroll `breadcrumbs` to its rightmost segment.
+ * @param {BreadcrumbCacheEntry | undefined} cached Cached breadcrumb state entry.
+ */
+function cancelPendingBreadcrumbScroll(cached) {
+    if (!cached || cached.pendingScrollFrameId === null) {
+        return;
+    }
+    const frameId = cached.pendingScrollFrameId;
+    const frameGlobal = cached.pendingScrollGlobal;
+    cached.pendingScrollFrameId = null;
+    cached.pendingScrollGlobal = null;
+    if (typeof frameGlobal?.cancelAnimationFrame === "function") {
+        frameGlobal.cancelAnimationFrame(frameId);
+    }
+}
+
+/**
+ * Compares cached primitive breadcrumb inputs against `model` and `locationPath` without `JSON.stringify`.
+ * @param {BreadcrumbCacheEntry} cached Previous breadcrumb cache entry.
  * @param {PaneRenderModel} model Pane state snapshot.
  * @param {string} locationPath Resolved directory path string.
- * @returns {string}
+ * @returns {boolean}
  */
-function buildBreadcrumbSignature(model, locationPath) {
-    if (model.location.kind === "recents" || model.location.kind === "trash") {
-        return model.location.kind;
+function matchesBreadcrumbCache(cached, model, locationPath) {
+    if (cached.locationKind !== model.location.kind) {
+        return false;
     }
-    return JSON.stringify([
-        model.location.kind,
-        locationPath,
-        model.capabilities.mode,
-        model.capabilities.homeLabel,
-        model.capabilities.homePath,
-        model.capabilities.pathSeparator,
-    ]);
+    if (model.location.kind === "recents" || model.location.kind === "trash") {
+        return true;
+    }
+    return (
+        cached.locationPath === locationPath &&
+        cached.mode === model.capabilities.mode &&
+        cached.homeLabel === model.capabilities.homeLabel &&
+        cached.homePath === model.capabilities.homePath &&
+        cached.pathSeparator === model.capabilities.pathSeparator
+    );
 }
 
 /**
@@ -379,20 +402,22 @@ function createToolbarIconButton(
 function renderBreadcrumbs(documentObject, uiDom, refs, model, locationPath) {
     refs.breadcrumbs.hidden = model.editingAddress;
     refs.addressInput.hidden = !model.editingAddress;
+    const cached = BREADCRUMB_CACHE.get(refs.breadcrumbs);
     if (model.editingAddress) {
+        cancelPendingBreadcrumbScroll(cached);
         return false;
     }
 
-    const signature = buildBreadcrumbSignature(model, locationPath);
-    const cached = BREADCRUMB_CACHE.get(refs.breadcrumbs);
     if (
         cached &&
-        cached.signature === signature &&
+        matchesBreadcrumbCache(cached, model, locationPath) &&
         refs.breadcrumbs.children.length === cached.childCount &&
         getFirstElementChild(refs.breadcrumbs) === cached.firstChild
     ) {
         return false;
     }
+
+    cancelPendingBreadcrumbScroll(cached);
 
     if (model.location.kind === "recents" || model.location.kind === "trash") {
         const label = model.location.kind === "trash" ? "Trash" : "Recents";
@@ -401,7 +426,18 @@ function renderBreadcrumbs(documentObject, uiDom, refs, model, locationPath) {
             textContent: label,
         });
         refs.breadcrumbs.replaceChildren(labelNode);
-        BREADCRUMB_CACHE.set(refs.breadcrumbs, { childCount: 1, firstChild: labelNode, signature });
+        BREADCRUMB_CACHE.set(refs.breadcrumbs, {
+            childCount: 1,
+            firstChild: labelNode,
+            homeLabel: "",
+            homePath: "",
+            locationKind: model.location.kind,
+            locationPath: "",
+            mode: model.capabilities.mode,
+            pathSeparator: "/",
+            pendingScrollFrameId: null,
+            pendingScrollGlobal: null,
+        });
         return true;
     }
 
@@ -433,7 +469,18 @@ function renderBreadcrumbs(documentObject, uiDom, refs, model, locationPath) {
         childCount += 1;
     }
     refs.breadcrumbs.replaceChildren(fragment);
-    BREADCRUMB_CACHE.set(refs.breadcrumbs, { childCount, firstChild, signature });
+    BREADCRUMB_CACHE.set(refs.breadcrumbs, {
+        childCount,
+        firstChild,
+        homeLabel: model.capabilities.homeLabel,
+        homePath: model.capabilities.homePath,
+        locationKind: model.location.kind,
+        locationPath,
+        mode: model.capabilities.mode,
+        pathSeparator: model.capabilities.pathSeparator,
+        pendingScrollFrameId: null,
+        pendingScrollGlobal: null,
+    });
     return true;
 }
 
@@ -456,13 +503,43 @@ function renderSearchStrip(refs, model) {
 }
 
 /**
- * Scrolls the breadcrumb bar to its rightmost segment after all pane DOM writes finish.
+ * Scrolls the breadcrumb bar to its rightmost segment, deferring layout measurement to
+ * `requestAnimationFrame` when available on `globalObject` and falling back synchronously otherwise.
  * @param {PaneDomRefs} refs Mounted pane DOM refs.
+ * @param {Record<string, any> | null | undefined} globalObject Optional host global object.
  */
-function scrollBreadcrumbsToEnd(refs) {
-    const scrollWidth = refs.breadcrumbs.scrollWidth;
-    if (Number.isFinite(scrollWidth)) {
-        refs.breadcrumbs.scrollLeft = scrollWidth;
+function scrollBreadcrumbsToEnd(refs, globalObject) {
+    const applyScroll = () => {
+        if (refs.breadcrumbs.hidden || refs.breadcrumbs.isConnected === false) {
+            return;
+        }
+        const scrollWidth = refs.breadcrumbs.scrollWidth;
+        if (Number.isFinite(scrollWidth)) {
+            refs.breadcrumbs.scrollLeft = scrollWidth;
+        }
+    };
+    const requestFrame =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? /** @type {(callback: FrameRequestCallback) => number} */ (globalObject.requestAnimationFrame)
+            : null;
+    if (!requestFrame) {
+        applyScroll();
+        return;
+    }
+    const cached = BREADCRUMB_CACHE.get(refs.breadcrumbs);
+    cancelPendingBreadcrumbScroll(cached);
+    let handledSynchronously = false;
+    const frameId = requestFrame.call(globalObject, () => {
+        handledSynchronously = true;
+        if (cached && cached.pendingScrollFrameId === frameId) {
+            cached.pendingScrollFrameId = null;
+            cached.pendingScrollGlobal = null;
+        }
+        applyScroll();
+    });
+    if (cached && !handledSynchronously) {
+        cached.pendingScrollFrameId = frameId;
+        cached.pendingScrollGlobal = globalObject ?? null;
     }
 }
 
@@ -487,7 +564,14 @@ function syncPaneToolbarState(refs, model) {
  * @typedef {{
  *   childCount: number,
  *   firstChild: Element | null,
- *   signature: string,
+ *   homeLabel: string,
+ *   homePath: string,
+ *   locationKind: string,
+ *   locationPath: string,
+ *   mode: "system" | "vault",
+ *   pathSeparator: string,
+ *   pendingScrollFrameId: number | null,
+ *   pendingScrollGlobal: Record<string, any> | null,
  * }} BreadcrumbCacheEntry
  */
 

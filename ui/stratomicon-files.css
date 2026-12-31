@@ -1,21 +1,6 @@
 /* Plugin-scoped styles for stratomicon-files using Stratomicon STRAT-UI Tier 2 tokens only.
- * Shared .skit-* component, overlay, modal, popover, and drag styles come from Stratomicon's stratomicon-ui.css.
+ * Shared .skit-* component, icon, overlay, modal, popover, and drag styles come from Stratomicon's stratomicon-ui.css.
  */
-
-.sf-ui-icon {
-    width: 16px;
-    height: 16px;
-    flex: 0 0 auto;
-    stroke: currentColor;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    fill: none;
-}
-
-.sf-ui-icon.skit-icon-sm {
-    width: 14px;
-    height: 14px;
-}
 
 /* Pane root, path breadcrumb bar, and inline search */
 .sf-pane {
@@ -39,6 +24,7 @@
     border-bottom: 1px solid var(--border-subtle, var(--border));
     background: var(--chrome-bg, var(--surface));
     flex: 0 0 auto;
+    contain: layout style;
 }
 
 .sf-pathbar-nav,
@@ -70,6 +56,7 @@
     scrollbar-width: none;
     cursor: text;
     border-radius: var(--radius-sm);
+    contain: layout style;
 }
 
 .sf-breadcrumbs::-webkit-scrollbar {
@@ -98,8 +85,6 @@
 }
 
 .sf-crumb:focus-visible,
-.sf-icon-btn:focus-visible,
-.sf-footer-btn:focus-visible,
 .sf-chevron-btn:focus-visible,
 .sf-sidebar-item:focus-visible,
 .sf-sort-item:focus-visible {
@@ -136,38 +121,6 @@
     box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
-.sf-icon-btn,
-.sf-footer-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 26px;
-    height: 26px;
-    padding: 0;
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-}
-
-.sf-icon-btn:hover:not(:disabled),
-.sf-footer-btn:hover:not(:disabled) {
-    background: var(--surface-hover);
-    color: var(--text);
-}
-
-.sf-icon-btn:disabled,
-.sf-footer-btn:disabled {
-    opacity: 0.35;
-    cursor: default;
-}
-
-.sf-icon-btn-active {
-    background: var(--accent-soft);
-    color: var(--accent);
-}
-
 .sf-search-bar {
     display: flex;
     align-items: center;
@@ -200,7 +153,6 @@
 
 .sf-search-count {
     font-size: 11px;
-    font-variant-numeric: tabular-nums;
     color: var(--text-muted);
     white-space: nowrap;
 }
@@ -339,6 +291,7 @@
     border-radius: var(--radius-sm);
     color: var(--text);
     cursor: default;
+    contain: layout style;
 }
 
 .sf-list-row:hover:not(.sf-item-selected) {
@@ -452,7 +405,6 @@
     text-align: right;
     color: var(--text-muted);
     font-size: 12px;
-    font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
 
@@ -529,6 +481,7 @@
     overflow: hidden;
     text-align: center;
     cursor: default;
+    contain: layout style paint;
 }
 
 .sf-grid-tile:hover {
@@ -624,7 +577,6 @@
     white-space: nowrap;
     font-size: 11px;
     line-height: 1.25;
-    font-variant-numeric: tabular-nums;
     color: var(--text-muted);
 }
 
@@ -731,6 +683,7 @@
     padding: 16px;
     background: var(--surface);
     overflow: hidden;
+    contain: layout style;
 }
 
 .sf-inspector-stage-quick-preview {
@@ -859,7 +812,6 @@
 
 .sf-inspector-subtitle {
     font-size: 12px;
-    font-variant-numeric: tabular-nums;
     color: var(--text-muted);
     margin-bottom: 6px;
 }
@@ -1221,6 +1173,7 @@
     background: var(--chrome-bg, var(--surface));
     flex: 0 0 auto;
     min-width: 0;
+    contain: layout style;
 }
 
 .sf-status-feedback {
@@ -1343,7 +1296,6 @@
 .sf-status-text {
     font-family: var(--font-mono);
     font-size: 11.5px;
-    font-variant-numeric: tabular-nums;
     color: var(--text-muted);
     white-space: nowrap;
 }
@@ -1515,39 +1467,23 @@
     font-family: var(--font-mono);
 }
 
-html[data-motion="reduce"] .sf-crumb,
 html[data-motion="reduce"] .sf-address-input,
-html[data-motion="reduce"] .sf-icon-btn,
-html[data-motion="reduce"] .sf-footer-btn,
-html[data-motion="reduce"] .sf-chevron-btn,
-html[data-motion="reduce"] .sf-list-header-btn,
-html[data-motion="reduce"] .sf-sidebar-item,
-html[data-motion="reduce"] .sf-sort-item,
 html[data-motion="reduce"] .sf-btn,
 html[data-motion="reduce"] .sf-inspector-cta,
 html[data-motion="reduce"] .sf-select,
 html[data-motion="reduce"] .sf-compress-format-select,
-html[data-motion="reduce"] .sf-opens-with-select,
-html[data-motion="reduce"] .sf-context-menu-item {
+html[data-motion="reduce"] .sf-opens-with-select {
     transition: none;
     animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .sf-crumb,
     .sf-address-input,
-    .sf-icon-btn,
-    .sf-footer-btn,
-    .sf-chevron-btn,
-    .sf-list-header-btn,
-    .sf-sidebar-item,
-    .sf-sort-item,
     .sf-btn,
     .sf-inspector-cta,
     .sf-select,
     .sf-compress-format-select,
-    .sf-opens-with-select,
-    .sf-context-menu-item {
+    .sf-opens-with-select {
         transition: none;
         animation: none;
     }

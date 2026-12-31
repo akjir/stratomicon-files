@@ -7,16 +7,14 @@
  * reorder drop-target geometry.
  */
 
-import { MAX_PINNED_PATHS, supportsFolderCopy } from "../domain/file_browser_constants.js";
-import {
-    getParentPath,
-    isSameOrDescendantPath,
-    normalizePathCompareKey,
-} from "../domain/file_browser_paths.js";
 import { findVisibleEntry, getVisibleRowIds } from "../domain/file_browser_state.js";
-import { isPointInPositiveRect, resolveEventElement } from "../domain/file_browser_ui_helpers.js";
+import { resolveEventElement } from "../domain/file_browser_ui_helpers.js";
 import { setFocusPath } from "../domain/file_browser_workspace.js";
 import { getPaneScrollContainer } from "../views/file_browser_pane_content.js";
+import {
+    canLocalSessionPinFolders,
+    resolveLocalPointerDropTarget,
+} from "./file_browser_transfer_hit_test.js";
 
 const MARQUEE_THRESHOLD_PX = 5;
 const PIN_DROP_AFTER_CLASS = "sf-sidebar-item-drop-after";
@@ -87,36 +85,21 @@ export function clearPinnedReorderIndicator(leftRefs) {
  * @returns {UiResolvedDropTarget | null}
  */
 export function resolveExplorerDropTarget(state, pointerX, pointerY, session) {
-    const { readBoundingRect } = state.ui.dom;
+    const resolvedTarget = resolveLocalPointerDropTarget(state, pointerX, pointerY, session);
     if (session.sourceZone === "sidebar-pins") {
-        const reorderTarget = resolvePinnedReorderTarget(
-            state.leftRefs, pointerX, pointerY, session, state.capabilities, readBoundingRect
-        );
-        if (reorderTarget?.element && reorderTarget.target?.kind === "reorder-pin") {
+        if (resolvedTarget?.element && resolvedTarget.target?.kind === "reorder-pin") {
             applyPinnedReorderIndicator(
                 state.leftRefs,
-                /** @type {HTMLElement} */ (reorderTarget.element),
-                reorderTarget.target.position
+                /** @type {HTMLElement} */ (resolvedTarget.element),
+                resolvedTarget.target.position
             );
         } else {
             clearPinnedReorderIndicator(state.leftRefs);
         }
-        return reorderTarget;
+        return resolvedTarget;
     }
     clearPinnedReorderIndicator(state.leftRefs);
-
-    const canDropDirectory = canDropSessionIntoDirectory(state, session);
-    const sidebarTarget = resolveSidebarDropTarget(state, pointerX, pointerY, session, canDropDirectory, readBoundingRect);
-    if (sidebarTarget) {
-        return sidebarTarget;
-    }
-    if (!canDropDirectory || !state.pane.refs) {
-        return null;
-    }
-    const scrollContainer = getPaneScrollContainer(state.pane.refs);
-    return findDropDirectoryInRoot(
-        state.pane.refs.root, pointerX, pointerY, session, state.capabilities, readBoundingRect, scrollContainer
-    );
+    return resolvedTarget;
 }
 
 function applyPinnedReorderIndicator(leftRefs, targetElement, position) {
@@ -297,55 +280,16 @@ function bindSearchBarListeners(refs, actions, signal) {
     refs.searchClearButton.addEventListener("click", () => actions.toggleSearch(false), { signal });
 }
 
-function canDropSessionIntoDirectory(state, session) {
-    const canDropBase = session.mode === "copy" ? state.capabilities.canCopy : state.capabilities.canWrite;
-    if (!canDropBase) {
+function areSelectionSetsEqual(left, right) {
+    if (left.size !== right.size) {
         return false;
     }
-    let includesFolder = false;
-    for (const itemPath of session.items) {
-        const entry = findVisibleEntry(state.pane, itemPath);
-        if (entry?.isDir) {
-            includesFolder = true;
-            break;
-        }
-    }
-    if (!includesFolder) {
-        return true;
-    }
-    if (session.mode === "copy") {
-        return state.capabilities.canCopy && supportsFolderCopy(state.capabilities);
-    }
-    return state.capabilities.canMoveFolder;
-}
-
-/**
- * Returns true when every dragged item is a live non-trashed folder, pins stay below 64, and at least one is unpinned.
- * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {UiPointerDragSnapshot} session Active drag session.
- * @returns {boolean}
- */
-function canSessionPinFolders(state, session) {
-    if (session.sourceZone !== "main" || session.items.length === 0) {
-        return false;
-    }
-    const pinnedPaths = state.config?.pinnedPaths ?? [];
-    if (pinnedPaths.length >= MAX_PINNED_PATHS) {
-        return false;
-    }
-    const mode = state.capabilities.mode;
-    const pinnedKeys = new Set(pinnedPaths.map((path) => normalizePathCompareKey(path, mode)));
-    let hasUnpinnedFolder = false;
-    for (const itemPath of session.items) {
-        const entry = findVisibleEntry(state.pane, itemPath);
-        if (!entry || entry.isDir !== true || entry.trashId !== null) {
+    for (const item of left) {
+        if (!right.has(item)) {
             return false;
         }
-        if (!pinnedKeys.has(normalizePathCompareKey(entry.path, mode))) {
-            hasUnpinnedFolder = true;
-        }
     }
-    return hasUnpinnedFolder;
+    return true;
 }
 
 function clampRectToViewport(rect, clipRect) {
@@ -370,171 +314,6 @@ function collectVisibleItemRects(container, clipRect, readBoundingRect) {
         }
     }
     return rects;
-}
-
-/**
- * Searches `[data-sf-drop-dir]` elements under `root` for a valid folder drop target at `(pointerX, pointerY)`.
- * @param {Element} root Container root to search.
- * @param {number} pointerX Pointer viewport X coordinate.
- * @param {number} pointerY Pointer viewport Y coordinate.
- * @param {UiPointerDragSnapshot} session Active drag session.
- * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
- * @param {HTMLElement | null} [scrollContainer] Optional scroll container for edge auto-scroll.
- * @returns {UiResolvedDropTarget | null}
- */
-function findDropDirectoryInRoot(root, pointerX, pointerY, session, capabilities, readBoundingRect, scrollContainer = null) {
-    const candidates = root.querySelectorAll("[data-sf-drop-dir]");
-    const scrollClips = Boolean(
-        scrollContainer &&
-            (scrollContainer.scrollHeight > scrollContainer.clientHeight ||
-                scrollContainer.scrollWidth > scrollContainer.clientWidth)
-    );
-    const bodyRect = scrollClips ? readBoundingRect(scrollContainer) : null;
-    for (const candidate of candidates) {
-        const insideScrollContainer = Boolean(scrollContainer && scrollContainer.contains(candidate));
-        if (insideScrollContainer && bodyRect && !isPointInPositiveRect(bodyRect, pointerX, pointerY)) {
-            continue;
-        }
-        if (!isPointInPositiveRect(readBoundingRect(candidate), pointerX, pointerY)) {
-            continue;
-        }
-        const targetPath = candidate.getAttribute("data-sf-drop-dir");
-        if (targetPath === null || !isValidDirectoryDropTarget(targetPath, session, capabilities)) {
-            continue;
-        }
-        return {
-            element: candidate,
-            label: session.mode === "copy" ? "Copy into folder" : "Move into folder",
-            scrollContainer: insideScrollContainer ? scrollContainer : null,
-            target: { kind: "directory", path: targetPath },
-        };
-    }
-    return null;
-}
-
-function isPointerOutsideOverflowingSidebar(leftRefs, pointerX, pointerY, readBoundingRect) {
-    const root = leftRefs?.root;
-    if (!root || !(root.scrollHeight > root.clientHeight)) {
-        return false;
-    }
-    return !isPointInPositiveRect(readBoundingRect(root), pointerX, pointerY);
-}
-
-function isPointOverPinnedItem(pinnedList, pointerX, pointerY, readBoundingRect) {
-    if (!pinnedList || pinnedList.hidden) {
-        return false;
-    }
-    for (const candidate of pinnedList.querySelectorAll("[data-sf-pinned-path]")) {
-        if (isPointInPositiveRect(readBoundingRect(candidate), pointerX, pointerY)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * Returns true when `targetPath` is a valid drop target for at least one dragged item in `session`.
- * @param {string} targetPath Candidate drop directory path.
- * @param {UiPointerDragSnapshot} session Active drag session.
- * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @returns {boolean}
- */
-function isValidDirectoryDropTarget(targetPath, session, capabilities) {
-    const normalizedTarget = normalizePathCompareKey(targetPath, capabilities.mode);
-    let hasActionableItem = false;
-    for (const sourcePath of session.items) {
-        if (isSameOrDescendantPath(sourcePath, targetPath, capabilities.mode, capabilities.pathSeparator)) {
-            return false;
-        }
-        if (session.mode === "copy") {
-            hasActionableItem = true;
-            continue;
-        }
-        const parentPath = getParentPath(sourcePath, capabilities.mode) ?? "";
-        if (normalizePathCompareKey(parentPath, capabilities.mode) !== normalizedTarget) {
-            hasActionableItem = true;
-        }
-    }
-    return hasActionableItem;
-}
-
-/**
- * Resolves a pinned-folder reorder target inside the sidebar `PINNED` list.
- * @param {import("../views/file_browser_chrome_view.js").LeftPanelRefs | null | undefined} leftRefs Sidebar DOM refs.
- * @param {number} pointerX Pointer viewport X coordinate.
- * @param {number} pointerY Pointer viewport Y coordinate.
- * @param {UiPointerDragSnapshot} session Active drag session.
- * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
- * @returns {UiResolvedDropTarget | null}
- */
-function resolvePinnedReorderTarget(leftRefs, pointerX, pointerY, session, capabilities, readBoundingRect) {
-    if (!leftRefs?.pinnedList || leftRefs.pinnedList.hidden || isPointerOutsideOverflowingSidebar(leftRefs, pointerX, pointerY, readBoundingRect)) {
-        return null;
-    }
-    const draggedPath = typeof session.items?.[0] === "string" ? session.items[0] : "";
-    if (draggedPath.length === 0) {
-        return null;
-    }
-    const normalizedDragged = normalizePathCompareKey(draggedPath, capabilities.mode);
-    for (const candidate of leftRefs.pinnedList.querySelectorAll("[data-sf-pinned-path]")) {
-        const candidatePath = candidate.getAttribute("data-sf-pinned-path");
-        if (!candidatePath || normalizePathCompareKey(candidatePath, capabilities.mode) === normalizedDragged) {
-            continue;
-        }
-        const rect = readBoundingRect(candidate);
-        if (isPointInPositiveRect(rect, pointerX, pointerY)) {
-            const position = pointerY < rect.top + rect.height / 2 ? "before" : "after";
-            return { element: candidate, label: "Reorder pin", target: { kind: "reorder-pin", path: candidatePath, position } };
-        }
-    }
-    return null;
-}
-
-/**
- * Resolves Trash, sidebar directory targets, and drag-to-pin zones inside the Left sidebar for fallback drag.
- * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {number} pointerX Viewport pointer X coordinate.
- * @param {number} pointerY Viewport pointer Y coordinate.
- * @param {UiPointerDragSnapshot} session Active drag session.
- * @param {boolean} canDropDirectory Whether `session` can legally drop into a directory.
- * @param {StratomiconUiDomApi["readBoundingRect"]} readBoundingRect Host bounding-rect helper.
- * @returns {UiResolvedDropTarget | null}
- */
-function resolveSidebarDropTarget(state, pointerX, pointerY, session, canDropDirectory, readBoundingRect) {
-    const leftRefs = state.leftRefs;
-    if (!leftRefs || isPointerOutsideOverflowingSidebar(leftRefs, pointerX, pointerY, readBoundingRect)) {
-        return null;
-    }
-    if (state.capabilities.canTrash) {
-        const trashNode = leftRefs.viewsList?.querySelector("[data-sf-drop-trash]");
-        if (trashNode && isPointInPositiveRect(readBoundingRect(trashNode), pointerX, pointerY)) {
-            return { element: trashNode, label: "Move to Trash", target: { kind: "trash" } };
-        }
-    }
-    if (canDropDirectory) {
-        for (const container of [leftRefs.placesList, leftRefs.pinnedList, leftRefs.devicesList]) {
-            if (!container || container.hidden) {
-                continue;
-            }
-            const directoryMatch = findDropDirectoryInRoot(container, pointerX, pointerY, session, state.capabilities, readBoundingRect);
-            if (directoryMatch) {
-                return directoryMatch;
-            }
-        }
-    }
-    if (isPointOverPinnedItem(leftRefs.pinnedList, pointerX, pointerY, readBoundingRect)) {
-        return null;
-    }
-    if (canSessionPinFolders(state, session)) {
-        for (const pinZoneElement of [leftRefs.pinnedHeading, leftRefs.pinnedList]) {
-            if (pinZoneElement && !pinZoneElement.hidden && isPointInPositiveRect(readBoundingRect(pinZoneElement), pointerX, pointerY)) {
-                return { element: pinZoneElement, label: "Pin folder", target: { kind: "pin" } };
-            }
-        }
-    }
-    return null;
 }
 
 /**
@@ -578,7 +357,7 @@ function startEntryPointerDrag(pointerEvent, itemElement, state, dragController,
     }
     const items = entries.map((item) => item.path);
     const canMutateEntries = state.capabilities.canWrite || state.capabilities.canCopy || state.capabilities.canTrash;
-    if (!canMutateEntries && !canSessionPinFolders(state, { items, mode: "move", sourceZone: "main" })) {
+    if (!canMutateEntries && !canLocalSessionPinFolders(state, { items, mode: "move", sourceZone: "main" })) {
         return;
     }
     const label = items.length === 1 ? entry.name : `${items.length} items`;
@@ -586,7 +365,9 @@ function startEntryPointerDrag(pointerEvent, itemElement, state, dragController,
 }
 
 /**
- * Runs an empty-space marquee rectangle drag selecting intersecting rows or tiles live.
+ * Runs an empty-space marquee rectangle drag selecting intersecting rows or tiles live,
+ * coalescing `pointermove` work via `requestAnimationFrame` when available and deferring full
+ * Details Inspector rendering until drag release.
  * Returns its idempotent cleanup callback or `null` when layout geometry is unavailable.
  * @param {PointerEvent} startEvent Starting pointerdown event.
  * @param {MarqueeSelectionOptions} options Marquee session dependencies.
@@ -619,57 +400,58 @@ function startMarqueeSelection(startEvent, options) {
     const scrollClipRect = readBoundingRect(scrollContainer) ?? bodyRect;
     const baseSelectedIds = additive ? new Set(state.pane.selection.selectedIds) : null;
     const marqueeAbort = new AbortController();
+    const requestFrame =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? /** @type {(callback: FrameRequestCallback) => number} */ (globalObject.requestAnimationFrame)
+            : null;
+    const cancelFrame =
+        typeof globalObject?.cancelAnimationFrame === "function"
+            ? /** @type {(id: number) => void} */ (globalObject.cancelAnimationFrame)
+            : null;
+    const syncFastSelection =
+        typeof controller.syncPaneSelectionOnly === "function"
+            ? () => controller.syncPaneSelectionOnly()
+            : () => controller.syncSelectionView();
+
     let active = false;
     let cleanedUp = false;
     let cachedScrollTop = NaN;
     let cachedScrollLeft = NaN;
     /** @type {Array<{ id: string, rect: { bottom: number, left: number, right: number, top: number } }>} */
     let cachedItemRects = [];
+    /** @type {Set<string>} */
+    let lastSyncedIds = new Set(state.pane.selection.selectedIds);
+    /** @type {string | null} */
+    let lastSyncedCursorId = state.pane.selection.cursorId;
+    /** @type {number | null} */
+    let pendingFrameId = null;
+    let hasPendingPointer = false;
+    let latestClientX = startX;
+    let latestClientY = startY;
 
-    const cleanup = () => {
-        if (cleanedUp) {
-            return;
-        }
-        cleanedUp = true;
-        const wasActive = active;
-        active = false;
-        marqueeAbort.abort();
-        if (pointerCaptured && activePointerId !== undefined) {
-            pointerCaptured = false;
-            try {
-                refs.contentHost.releasePointerCapture?.(activePointerId);
-            } catch {
-                // Ignore capture release failures after detachment.
+    const cancelScheduledFrame = () => {
+        if (pendingFrameId !== null) {
+            const frameId = pendingFrameId;
+            pendingFrameId = null;
+            if (cancelFrame !== null) {
+                try {
+                    cancelFrame.call(globalObject, frameId);
+                } catch {
+                    // Ignore cancellation errors on detached globals.
+                }
             }
         }
-        refs.marqueeBox.hidden = true;
-        onCleanup?.(cleanup);
-        if (wasActive && !signal.aborted && documentObject?.visibilityState !== "hidden") {
-            onMarqueeEnd?.();
-            void Promise.all([
-                controller.refreshInspectorApps(),
-                typeof controller.refreshInspectorPreview === "function"
-                    ? controller.refreshInspectorPreview()
-                    : Promise.resolve(false),
-            ]).then(([appsChanged, previewChanged]) => {
-                if ((appsChanged || previewChanged) && !signal.aborted) {
-                    controller.syncSelectionView();
-                }
-            });
-        }
+        hasPendingPointer = false;
     };
-    signal.addEventListener("abort", cleanup, { once: true, signal: marqueeAbort.signal });
 
-    documentObject.addEventListener("pointermove", (moveEvent) => {
-        if (activePointerId !== undefined && moveEvent.pointerId !== activePointerId) {
+    const applyMarqueeAt = (clientX, clientY) => {
+        if (cleanedUp || signal.aborted) {
             return;
         }
         if (controller.isInteractionBlocked()) {
-            cleanup();
+            cleanup(false);
             return;
         }
-        const clientX = Number.isFinite(moveEvent.clientX) ? moveEvent.clientX : startX;
-        const clientY = Number.isFinite(moveEvent.clientY) ? moveEvent.clientY : startY;
         if (!active && Math.hypot(clientX - startX, clientY - startY) < MARQUEE_THRESHOLD_PX) {
             return;
         }
@@ -699,30 +481,121 @@ function startMarqueeSelection(startEvent, options) {
         state.pane.pendingFocusPath = null;
         const hitBox = clippedBox ?? { bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 };
         selectByMarqueeRect(state.pane.selection, cachedItemRects, hitBox, { additive, baseSelectedIds });
-        setFocusPath(state.navigation, state.pane.selection.cursorId);
-        controller.syncSelectionView();
+        const nextSelection = state.pane.selection;
+        if (
+            nextSelection.cursorId !== lastSyncedCursorId ||
+            !areSelectionSetsEqual(lastSyncedIds, nextSelection.selectedIds)
+        ) {
+            lastSyncedIds = new Set(nextSelection.selectedIds);
+            lastSyncedCursorId = nextSelection.cursorId;
+            setFocusPath(state.navigation, nextSelection.cursorId);
+            syncFastSelection();
+        }
+    };
+
+    const cleanup = (flushPending = false) => {
+        if (cleanedUp) {
+            return;
+        }
+        if (flushPending && hasPendingPointer) {
+            const finalX = latestClientX;
+            const finalY = latestClientY;
+            cancelScheduledFrame();
+            applyMarqueeAt(finalX, finalY);
+            if (cleanedUp) {
+                return;
+            }
+        } else {
+            cancelScheduledFrame();
+        }
+        cleanedUp = true;
+        const wasActive = active;
+        active = false;
+        marqueeAbort.abort();
+        if (pointerCaptured && activePointerId !== undefined) {
+            pointerCaptured = false;
+            try {
+                refs.contentHost.releasePointerCapture?.(activePointerId);
+            } catch {
+                // Ignore capture release failures after detachment.
+            }
+        }
+        refs.marqueeBox.hidden = true;
+        onCleanup?.(cleanupRef);
+        if (wasActive && !signal.aborted && documentObject?.visibilityState !== "hidden") {
+            controller.renderChromeOnly?.();
+            onMarqueeEnd?.();
+            void Promise.all([
+                controller.refreshInspectorApps(),
+                typeof controller.refreshInspectorPreview === "function"
+                    ? controller.refreshInspectorPreview()
+                    : Promise.resolve(false),
+            ]).then(([appsChanged, previewChanged]) => {
+                if ((appsChanged || previewChanged) && !signal.aborted) {
+                    controller.syncSelectionView();
+                }
+            });
+        }
+    };
+    const cleanupRef = () => cleanup(false);
+    signal.addEventListener("abort", cleanupRef, { once: true, signal: marqueeAbort.signal });
+
+    documentObject.addEventListener("pointermove", (moveEvent) => {
+        if (activePointerId !== undefined && moveEvent.pointerId !== activePointerId) {
+            return;
+        }
+        if (controller.isInteractionBlocked()) {
+            cleanup(false);
+            return;
+        }
+        const clientX = Number.isFinite(moveEvent.clientX) ? moveEvent.clientX : startX;
+        const clientY = Number.isFinite(moveEvent.clientY) ? moveEvent.clientY : startY;
+        if (!active && Math.hypot(clientX - startX, clientY - startY) < MARQUEE_THRESHOLD_PX) {
+            return;
+        }
+        latestClientX = clientX;
+        latestClientY = clientY;
+        if (requestFrame === null) {
+            applyMarqueeAt(clientX, clientY);
+            return;
+        }
+        hasPendingPointer = true;
+        if (pendingFrameId === null) {
+            pendingFrameId = requestFrame.call(globalObject, () => {
+                pendingFrameId = null;
+                if (!hasPendingPointer || cleanedUp) {
+                    return;
+                }
+                hasPendingPointer = false;
+                applyMarqueeAt(latestClientX, latestClientY);
+            });
+        }
     }, { signal: marqueeAbort.signal });
 
-    const handleEndEvent = (endEvent) => {
+    documentObject.addEventListener("pointerup", (endEvent) => {
         if (activePointerId !== undefined && endEvent.pointerId !== activePointerId) {
             return;
         }
-        cleanup();
-    };
-    documentObject.addEventListener("pointerup", handleEndEvent, { signal: marqueeAbort.signal });
-    documentObject.addEventListener("pointercancel", handleEndEvent, { signal: marqueeAbort.signal });
+        cleanup(true);
+    }, { signal: marqueeAbort.signal });
+    documentObject.addEventListener("pointercancel", (endEvent) => {
+        if (activePointerId !== undefined && endEvent.pointerId !== activePointerId) {
+            return;
+        }
+        cleanup(false);
+    }, { signal: marqueeAbort.signal });
     documentObject.addEventListener("keydown", (keyEvent) => {
         if (keyEvent.key === "Escape") {
             keyEvent.preventDefault?.();
             keyEvent.stopPropagation?.();
-            cleanup();
+            cleanup(false);
         }
     }, { capture: true, signal: marqueeAbort.signal });
     const windowTarget = /** @type {{ addEventListener?: Function } | undefined} */ (globalObject);
     if (typeof windowTarget?.addEventListener === "function") {
-        windowTarget.addEventListener("blur", cleanup, { signal: marqueeAbort.signal });
+        windowTarget.addEventListener("blur", cleanupRef, { signal: marqueeAbort.signal });
     }
-    return cleanup;
+    return cleanupRef;
 }
 
 /**

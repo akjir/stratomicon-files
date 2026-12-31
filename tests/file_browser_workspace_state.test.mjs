@@ -939,11 +939,37 @@ test("workspace state resets launchLocationApplied, guards close-undo autoRestor
     );
     closeUndoHandle.dispose();
 
-    // 3. Nested restoringSession depth counter keeps restoringSession=true until ALL overlapping operations finish.
+    // 3. Nested restoringSession depth stays true during synchronous commit/header sync,
+    // then clears BEFORE awaiting refreshAllPanes so concurrent user navigations are not dropped.
     activeOwner = true;
     state.launchLocationApplied = false;
     state.sessionRestoreApplied = false;
-    const restorePromise = restoreExplorerWindowState(runtime, okAdapter, {
+    const restoringFlagsDuringHeaderSync = [];
+    const committedPaneTracker = {
+        entriesRef: /** @type {any} */ ([{ path: "stale" }]),
+        locationKey: "vault|directory|stale|",
+        snapshot: /** @type {any} */ ({ location: { kind: "directory", data: { path: "stale" } } }),
+    };
+    let disposeWatchesCalls = 0;
+    const commitRuntime = {
+        ...runtime,
+        committedPane: committedPaneTracker,
+        loader: /** @type {any} */ ({
+            cancelPaneSearchJob() {},
+            async disposeWatches() {
+                disposeWatchesCalls += 1;
+            },
+            async refreshAllPanes() {
+                await new Promise((resolve) => {
+                    refreshGates.push(resolve);
+                });
+            },
+        }),
+        syncShellHeader() {
+            restoringFlagsDuringHeaderSync.push(state.restoringSession);
+        },
+    };
+    const restorePromise = restoreExplorerWindowState(commitRuntime, okAdapter, {
         data: {
             mode: "vault",
             window: {
@@ -957,27 +983,52 @@ test("workspace state resets launchLocationApplied, guards close-undo autoRestor
         version: EXPLORER_WORKSPACE_STATE_VERSION,
     });
     await flushMicrotasks(4);
-    assert.equal(state.restoringSession, true);
-    assert.equal(refreshGates.length, 1);
-
-    const resetPromise = resetExplorerWindowState(runtime);
-    await flushMicrotasks(4);
-    assert.equal(state.restoringSession, true);
-    assert.equal(refreshGates.length, 2);
-
-    // Finish the first operation while the second is still awaiting refreshAllPanes.
-    refreshGates[0]();
-    await restorePromise;
+    assert.deepEqual(
+        restoringFlagsDuringHeaderSync,
+        [true],
+        "restoringSession must be true during synchronous commit/header sync"
+    );
     assert.equal(
         state.restoringSession,
-        true,
-        "first finally must not clear restoringSession while overlapping reset is still active"
+        false,
+        "restoringSession must clear BEFORE awaiting refreshAllPanes so user navigations during async listing persist"
     );
+    assert.equal(committedPaneTracker.locationKey, null, "commitSessionNavigation must clear committedPane tracker");
+    assert.equal(refreshGates.length, 1);
 
+    const resetPromise = resetExplorerWindowState(commitRuntime);
+    await flushMicrotasks(4);
+    assert.equal(state.restoringSession, false);
+    assert.equal(refreshGates.length, 2);
+
+    refreshGates[0]();
+    await restorePromise;
     refreshGates[1]();
     await resetPromise;
-    assert.equal(state.restoringSession, false, "restoringSession must clear once depth returns to 0");
+    assert.equal(state.restoringSession, false);
     assert.equal(state.launchLocationApplied, false);
+
+    // 3b. Inactive commit clears committedPane and disposes stale watches.
+    activeOwner = false;
+    committedPaneTracker.locationKey = "vault|directory|old|";
+    committedPaneTracker.entriesRef = /** @type {any} */ ([{ path: "old" }]);
+    committedPaneTracker.snapshot = /** @type {any} */ ({ location: { kind: "directory", data: { path: "old" } } });
+    const disposeWatchesBefore = disposeWatchesCalls;
+    await restoreExplorerWindowState(commitRuntime, okAdapter, {
+        data: {
+            mode: "vault",
+            window: {
+                history: [createExplorerLocation({ kind: "directory", path: "notes" }, "Vault")],
+                historyIndex: 0,
+                location: createExplorerLocation({ kind: "directory", path: "notes" }, "Vault"),
+                state: {},
+                version: 1,
+            },
+        },
+        version: EXPLORER_WORKSPACE_STATE_VERSION,
+    });
+    assert.equal(committedPaneTracker.locationKey, null, "inactive commit must clear committedPane");
+    assert.equal(disposeWatchesCalls, disposeWatchesBefore + 1, "inactive commit must dispose stale watches");
 
     // 4. Bounded history verification (<= 64 history entries) + legacy v1 tab location inference.
     const statCalls = [];
@@ -1531,4 +1582,191 @@ test("observeTileVisibility defers hidden stacked tile refreshes and watchVault 
     );
 
     handle.dispose();
+});
+
+test("restoreExplorerWindowState sanitizes untrusted snapshots before statPath, enforces <=56 KiB compaction fallback, and skips redundant Home listing on auto-restore", async () => {
+    // 1. Untrusted snapshot with version !== 1, unsafe path, or __proto__ is rejected BEFORE adapter.statPath is probed.
+    const secState = createInitialExplorerState(STRATOMICON_UI, "win-sec");
+    secState.capabilities.mode = "vault";
+    secState.navigation.defaultLocation = createExplorerLocation({ kind: "directory", path: "", title: "Vault" }, "Vault");
+    let statCalls = 0;
+    const secAdapter = /** @type {any} */ ({
+        async statPath() {
+            statCalls += 1;
+            return { isDir: true };
+        },
+    });
+    const secRuntime = {
+        clearSelection: STRATOMICON_UI.selection.clearSelection,
+        isActiveOwner: () => false,
+        lifecycleSignal: new AbortController().signal,
+        loader: /** @type {any} */ ({ cancelPaneSearchJob() {}, async disposeWatches() {}, async refreshAllPanes() {} }),
+        renderChromeOnly() {},
+        shell: /** @type {any} */ ({}),
+        state: secState,
+        syncShellHeader() {},
+    };
+    const badVersionResult = await restoreExplorerWindowState(secRuntime, secAdapter, {
+        data: {
+            mode: "vault",
+            window: {
+                history: [{ data: { path: "notes" }, kind: "directory", title: "notes" }],
+                historyIndex: 0,
+                location: { data: { path: "notes" }, kind: "directory", title: "notes" },
+                state: {},
+                version: 99,
+            },
+        },
+        version: EXPLORER_WORKSPACE_STATE_VERSION,
+    });
+    assert.equal(badVersionResult, false, "untrusted snapshot with version !== 1 must be rejected by sanitizer");
+    assert.equal(statCalls, 0, "sanitization must reject invalid snapshot BEFORE calling adapter.statPath");
+
+    const traversalResult = await restoreExplorerWindowState(secRuntime, secAdapter, {
+        data: {
+            mode: "vault",
+            window: {
+                history: [{ data: { path: "../escape" }, kind: "directory", title: "escape" }],
+                historyIndex: 0,
+                location: { data: { path: "../escape" }, kind: "directory", title: "escape" },
+                state: {},
+                version: 1,
+            },
+        },
+        version: EXPLORER_WORKSPACE_STATE_VERSION,
+    });
+    assert.equal(traversalResult, false, "traversal snapshot must fail closed via sanitizeSerializedWindowSnapshot");
+    assert.equal(statCalls, 0);
+
+    // 2. serializeSingleWindow omits redundant tooltip and compactWindowPayloadToByteBudget guarantees <= 56_000 bytes even on >30 KiB single-location paths.
+    const normalState = createInitialExplorerState(STRATOMICON_UI, "win-compact");
+    normalState.capabilities.mode = "system";
+    normalState.capabilities.homeLabel = "Home";
+    normalState.capabilities.homePath = "/home/stefan";
+    normalState.navigation.defaultLocation = createExplorerLocation(
+        { kind: "directory", path: "/home/stefan", title: "Home", tooltip: "/home/stefan" },
+        "Home"
+    );
+    navigateLocation(
+        normalState.navigation,
+        createExplorerLocation({ kind: "directory", path: "/home/stefan/docs", title: "docs", tooltip: "/home/stefan/docs" }, "Home")
+    );
+    const compactPayload = captureExplorerWindowState(normalState);
+    assert.equal(
+        Object.hasOwn(compactPayload.window.location, "tooltip"),
+        false,
+        "serializeSingleWindow must omit redundant tooltip reconstructed on hydrate"
+    );
+
+    // Pathological single location whose path + title exceed MAX_SERIALIZED_STATE_BYTES falls back to minimal home snapshot.
+    const extremePath = `/home/stefan/${"x".repeat(35_000)}`;
+    normalState.navigation.location = {
+        data: { path: extremePath },
+        icon: "folder",
+        key: extremePath,
+        kind: "directory",
+        title: "t".repeat(10_000),
+        tooltip: extremePath,
+    };
+    normalState.navigation.history = [normalState.navigation.location];
+    normalState.navigation.historyIndex = 0;
+    const boundedFallback = captureExplorerWindowState(normalState);
+    const fallbackBytes = Buffer.byteLength(JSON.stringify(boundedFallback), "utf8");
+    assert.equal(
+        fallbackBytes <= MAX_SERIALIZED_STATE_BYTES,
+        true,
+        `final compaction fallback must fit <= ${MAX_SERIALIZED_STATE_BYTES} bytes, got ${fallbackBytes}`
+    );
+    assert.equal(
+        boundedFallback.window.location.data.path,
+        "/home/stefan",
+        "over-budget single location must fall back to minimal home snapshot"
+    );
+
+    // 3. Cold-boot window with saved host window state must NOT list/watch Home before restoring its saved directory.
+    const listedDirs = [];
+    const watchedDirs = [];
+    const sysRestoreHarness = createMockPluginContext({
+        enableHostState: true,
+        initialWindowStates: {
+            "win-fast-restore": {
+                data: {
+                    mode: "system",
+                    window: {
+                        history: [createExplorerLocation({ kind: "directory", path: "/home/stefan/projects" }, "~")],
+                        historyIndex: 0,
+                        location: createExplorerLocation({ kind: "directory", path: "/home/stefan/projects" }, "~"),
+                        state: { viewMode: "grid" },
+                        version: 1,
+                    },
+                },
+                version: EXPLORER_WORKSPACE_STATE_VERSION,
+            },
+        },
+        systemFs: {
+            async getCapabilities() {
+                return {
+                    canChmod: false,
+                    canCompress: false,
+                    canCopy: true,
+                    canMoveFolder: true,
+                    canOpenTerminal: false,
+                    canOpenWith: false,
+                    canRead: true,
+                    canRecents: false,
+                    canReveal: false,
+                    canTrash: false,
+                    canWatch: true,
+                    canWrite: true,
+                    homePath: "/home/stefan",
+                    pathSeparator: "/",
+                    platform: "linux",
+                };
+            },
+            async listDirectory(dirPath) {
+                listedDirs.push(dirPath);
+                return {
+                    entries:
+                        dirPath === "/home/stefan/projects"
+                            ? [{ isDir: false, name: "plan.txt", path: "/home/stefan/projects/plan.txt", sizeBytes: 10 }]
+                            : [{ isDir: true, name: "projects", path: "/home/stefan/projects", sizeBytes: 0 }],
+                    parentPath: "/home/stefan",
+                    path: dirPath,
+                    truncated: false,
+                };
+            },
+            async listPlaces() {
+                return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" }];
+            },
+            async statPath(targetPath) {
+                return targetPath === "/home/stefan/projects" ? { isDir: true, name: "projects", path: targetPath } : null;
+            },
+            async unwatchDirectory() {
+                return true;
+            },
+            async watchDirectory(dirPath) {
+                watchedDirs.push(dirPath);
+                return `w-${watchedDirs.length}`;
+            },
+        },
+    });
+    const sysRestoreHandle = await activate(sysRestoreHarness.context);
+    const restoredWin = sysRestoreHarness.mountWindow({ windowId: "win-fast-restore" });
+    await flushMicrotasks(12);
+    assert.equal(
+        restoredWin.getPaneRoot().querySelector('[data-sf-entry-path="/home/stefan/projects/plan.txt"]') !== null,
+        true,
+        "restored window must render saved projects directory"
+    );
+    assert.deepEqual(
+        listedDirs,
+        ["/home/stefan/projects"],
+        "auto-restored window must list saved directory directly without listing Home (~) first"
+    );
+    assert.deepEqual(
+        watchedDirs,
+        ["/home/stefan/projects"],
+        "auto-restored window must watch saved directory directly without watching Home (~) first"
+    );
+    sysRestoreHandle.dispose();
 });

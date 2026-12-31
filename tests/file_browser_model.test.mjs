@@ -58,15 +58,18 @@ import {
     getParentPath,
     isSameOrDescendantPath,
     joinDirectoryPath,
+    NATURAL_NAME_COLLATOR,
     normalizePathCompareKey,
     normalizePathForCompare,
     resolveImmediateChildPath,
+    resolvePathMode,
     resolveSystemPathFromVaultRelativePath,
     resolveVaultDirRelativePathFromSystemPath,
     resolveVaultRelativePathFromSystemPath,
 } from "../ui/domain/file_browser_paths.js";
 import * as pathsModule from "../ui/domain/file_browser_paths.js";
 import {
+    classifyExtensionCategory,
     classifyFileCategory,
     computeEntryDisplaySubpath,
     computeSearchRelativePath,
@@ -88,7 +91,16 @@ import {
     getSelectedEntries,
     getVisibleRowIds,
     indexVisibleRows,
+    usesStratomiconFileHandling,
 } from "../ui/domain/file_browser_state.js";
+import {
+    extractErrorCode as extractThumbnailPolicyErrorCode,
+    extractThumbnailErrorCode,
+    isSafeThumbnailUrl,
+    resolveThumbnailTarget,
+    resolveValidatedTargetFromRequest,
+} from "../ui/domain/file_browser_thumbnail_policy.js";
+import { hydrateTransferCandidates } from "../ui/domain/file_browser_transfer_codec.js";
 import { EMPTY_STRING_SET } from "../ui/domain/file_browser_ui_helpers.js";
 import { createWindowNavigation, getFocusPath, setFocusPath } from "../ui/domain/file_browser_workspace.js";
 import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "../ui/views/file_icons.js";
@@ -1640,8 +1652,14 @@ test("normalizeFileUriToLocalPath and normalizeLocalPathLinkTarget decode safe l
         "path security module must export normalizeLocalPathLinkTarget"
     );
 
-    // Valid file:/// URIs (POSIX, Windows drive, percent-encoded spaces and UTF-8).
+    // Valid file:/// URIs (POSIX, Windows drive, case-insensitive scheme, percent-encoded spaces, ?/#, and UTF-8).
     assert.equal(normalizeFileUriToLocalPath("file:///home/stefan/My%20Docs"), "/home/stefan/My Docs");
+    assert.equal(normalizeFileUriToLocalPath("FILE:///home/stefan"), "/home/stefan");
+    assert.equal(normalizeFileUriToLocalPath("File:///C:/Users/Stefan"), "C:/Users/Stefan");
+    assert.equal(
+        normalizeFileUriToLocalPath("file:///home/stefan/notes%3Fv1%23top.txt"),
+        "/home/stefan/notes?v1#top.txt"
+    );
     assert.equal(
         normalizeFileUriToLocalPath("file:///home/stefan/caf%C3%A9/notes.txt"),
         "/home/stefan/caf\u00E9/notes.txt"
@@ -1653,7 +1671,7 @@ test("normalizeFileUriToLocalPath and normalizeLocalPathLinkTarget decode safe l
     assert.equal(normalizeFileUriToLocalPath("file:///C:/"), "C:/");
     assert.equal(normalizeFileUriToLocalPath("file:///"), "/");
 
-    // Invalid file:// URIs must fail closed.
+    // Invalid file:// URIs must fail closed (including unencoded RFC 8089 ? and #).
     const invalidFileUris = [
         "",
         "file://evil.example/share/doc",
@@ -1673,7 +1691,9 @@ test("normalizeFileUriToLocalPath and normalizeLocalPathLinkTarget decode safe l
         "file:///home/bad%FF",
         "file:///home/bidi%E2%80%AEevil",
         "file:///C:/ads:stream",
-        "FILE:///home/stefan",
+        "file:///home/stefan/notes.txt?query=1",
+        "file:///home/stefan/notes.txt#frag",
+        "FILE:///home/stefan/notes.txt?a=1#b",
         "/home/stefan",
     ];
     for (const candidate of invalidFileUris) {
@@ -1754,9 +1774,32 @@ test("measureUtf8ByteLength, boundOpenSiblingPaths, and buildOpenFileOptions enf
     assert.deepEqual(boundOpenSiblingPaths(["a.png", "b.png", "c.png", "d.png"], 2, { maxCount: 2 }), ["b.png", "c.png"]);
     assert.equal(boundOpenSiblingPaths(["long-path.png"], 0, { maxUtf8Bytes: 4 }), null);
     assert.deepEqual(
-        boundOpenSiblingPaths(["a.png", "b.png", "c.png", "d.png"], 1, { maxUtf8Bytes: 15 }),
+        boundOpenSiblingPaths(["a.png", "b.png", "c.png", "d.png"], 1, { maxUtf8Bytes: 17 }),
         ["a.png", "b.png"]
     );
+    assert.deepEqual(
+        boundOpenSiblingPaths(["a.png", "b.png", "c.png", "d.png"], 1, { maxUtf8Bytes: 16 }),
+        ["b.png"]
+    );
+
+    // Windows backslash-heavy and quote-bearing paths never exceed maxUtf8Bytes when JSON-serialized.
+    const windowsPaths = [
+        'C:\\Users\\Stefan\\Pics\\a"1.png',
+        "C:\\Users\\Stefan\\Pics\\b\\c\\d.png",
+        "C:\\Users\\Stefan\\Pics\\e\\f\\g.png",
+        "C:\\Users\\Stefan\\Pics\\h\\i\\j.png",
+    ];
+    for (const budget of [40, 80, 120, 160]) {
+        const bounded = boundOpenSiblingPaths(windowsPaths, 1, { maxUtf8Bytes: budget });
+        if (bounded !== null) {
+            const actualBytes = encoder.encode(JSON.stringify(bounded)).length;
+            assert.equal(
+                actualBytes <= budget,
+                true,
+                `serialized sibling bytes (${actualBytes}) must not exceed budget (${budget})`
+            );
+        }
+    }
 
     // 3. buildOpenFileOptions strips control/BiDi characters from mimeType, bounds MIME length, and omits empty options.
     assert.equal(buildOpenFileOptions("", null), undefined);
@@ -1855,4 +1898,317 @@ test("loadNormalizedConfigOptions and persistConfigOption use context.settings d
         { error: "read boom", eventName: "files.settings_read_failed" },
         { error: "write boom", eventName: "files.settings_write_failed" },
     ]);
+});
+
+test("POSIX vault resolution rejects backslashes and domain helpers enforce strict thumbnail, transfer, and file-handling security", async () => {
+    // 1. POSIX vault mapping rejects backslashes so literal POSIX filenames cannot alias subfolders.
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("/home/stefan/Vault/docs\\secret.nom", "/home/stefan/Vault"),
+        null
+    );
+    assert.equal(
+        resolveVaultDirRelativePathFromSystemPath("/home/stefan/Vault/docs\\sub", "/home/stefan/Vault"),
+        null
+    );
+    assert.equal(
+        resolveVaultRelativePathFromSystemPath("C:\\Users\\Stefan\\Vault\\docs\\ok.nom", "C:\\Users\\Stefan\\Vault"),
+        "docs/ok.nom"
+    );
+
+    // 2. Thumbnail target validation rejects unexpanded tilde shorthands; blob URL validation enforces safe inner origins.
+    assert.equal(resolveThumbnailTarget({ path: "~" }, "system"), null);
+    assert.equal(resolveThumbnailTarget({ path: "~/photo.png" }, "system"), null);
+    assert.equal(resolveThumbnailTarget({ path: "~\\photo.png" }, "system"), null);
+    assert.equal(
+        resolveValidatedTargetFromRequest({ target: { kind: "system", path: "~/photo.png" } }),
+        null
+    );
+    assert.deepEqual(
+        resolveValidatedTargetFromRequest({ target: { kind: "system", path: "/home/stefan/photo.png" } }),
+        { kind: "system", path: "/home/stefan/photo.png" }
+    );
+    assert.equal(extractThumbnailErrorCode({ code: "thumbnail_timeout" }), "thumbnail_timeout");
+    assert.equal(extractThumbnailPolicyErrorCode({ code: "thumbnail_timeout" }), "thumbnail_timeout");
+
+    const allowedBlobUrls = [
+        "blob:null/1234-5678",
+        "blob:nodedata:0fdb7bd4-ca89-4c3b-a5bf-88961b3c2ff9",
+        "blob:stratomicon-plugin://localhost/thumb-1",
+        "blob:http://127.0.0.1:3847/thumb-1",
+        "blob:http://localhost:5173/thumb-1",
+        "blob:https://localhost/thumb-1",
+        "blob:http://[::1]:8080/thumb-1",
+        "blob:https://stratomicon-plugin.localhost/thumb-1",
+    ];
+    for (const candidate of allowedBlobUrls) {
+        assert.equal(isSafeThumbnailUrl(candidate), true, `expected blob URL allowed: ${candidate}`);
+    }
+    const rejectedBlobUrls = [
+        "blob:",
+        "blob:null/",
+        "blob:null/has space",
+        "blob:null/has\ttab",
+        "blob:https://evil.com/x",
+        "blob:javascript:alert(1)",
+        "blob:file:///etc/passwd",
+        "blob:data:image/png;base64,iVBOR",
+        "blob:http://user:pass@127.0.0.1/thumb-1",
+        "blob:http://127.0.0.1/has space",
+        "blob:http://127.0.0.1/",
+        "blob:thumb-1",
+    ];
+    for (const candidate of rejectedBlobUrls) {
+        assert.equal(isSafeThumbnailUrl(candidate), false, `expected blob URL rejected: ${candidate}`);
+    }
+
+    // 3. hydrateTransferCandidates drops trashed stat hits when rejectTrashed is true instead of falling back to stub.
+    const abortController = new AbortController();
+    const trashedAdapter = {
+        async statPath(candidatePath) {
+            if (candidatePath === "/home/stefan/trashed.txt") {
+                return {
+                    isDir: false,
+                    name: "trashed.txt",
+                    path: candidatePath,
+                    trashId: "trash-42",
+                };
+            }
+            if (candidatePath === "/home/stefan/missing.txt") {
+                return null;
+            }
+            return {
+                isDir: false,
+                name: "ok.txt",
+                path: candidatePath,
+                trashId: null,
+            };
+        },
+    };
+    const candidates = [
+        { entityId: null, isDir: false, name: "trashed.txt", path: "/home/stefan/trashed.txt" },
+        { entityId: null, isDir: false, name: "missing.txt", path: "/home/stefan/missing.txt" },
+        { entityId: null, isDir: false, name: "ok.txt", path: "/home/stefan/ok.txt" },
+    ];
+    const hydratedRejectTrashed = await hydrateTransferCandidates(
+        trashedAdapter,
+        candidates,
+        abortController.signal
+    );
+    assert.deepEqual(
+        hydratedRejectTrashed.map((entry) => entry.path),
+        ["/home/stefan/missing.txt", "/home/stefan/ok.txt"],
+        "trashed stat hit must be dropped rather than stubbed, while null stat falls back to stub"
+    );
+    const hydratedAllowTrashed = await hydrateTransferCandidates(
+        trashedAdapter,
+        candidates,
+        abortController.signal,
+        { rejectTrashed: false }
+    );
+    assert.deepEqual(
+        hydratedAllowTrashed.map((entry) => entry.path),
+        ["/home/stefan/trashed.txt", "/home/stefan/missing.txt", "/home/stefan/ok.txt"]
+    );
+
+    // 4. usesStratomiconFileHandling respects explicit canOpenSystemFile === false even when shell.openSystemFile exists.
+    const state = createInitialExplorerState(STRATOMICON_UI);
+    state.activeVaultPath = "/home/stefan/Vault";
+    state.capabilities = {
+        ...state.capabilities,
+        canOpenSystemFile: false,
+        canOpenVaultFile: true,
+        mode: "system",
+    };
+    const shellWithOpenSystemFile = {
+        openSystemFile: async () => true,
+        openVaultFile: async () => true,
+    };
+    const outsideEntry = { isDir: false, isSymlink: false, name: "pic.png", path: "/home/stefan/Pictures/pic.png", trashId: null };
+    const insideEntry = { isDir: false, isSymlink: false, name: "doc.md", path: "/home/stefan/Vault/doc.md", trashId: null };
+    assert.equal(usesStratomiconFileHandling(outsideEntry, state, shellWithOpenSystemFile), false);
+    assert.equal(usesStratomiconFileHandling(insideEntry, state, shellWithOpenSystemFile), true);
+    state.capabilities.canOpenSystemFile = true;
+    assert.equal(usesStratomiconFileHandling(outsideEntry, state, shellWithOpenSystemFile), true);
+    delete state.capabilities.canOpenSystemFile;
+    assert.equal(usesStratomiconFileHandling(outsideEntry, state, shellWithOpenSystemFile), true);
+});
+
+test("deduplicated helpers, parsed highlight queries, ASCII natural sort parity, and zero-alloc fast paths work accurately", () => {
+    // 1. resolvePathMode and classifyExtensionCategory direct exports.
+    assert.equal(resolvePathMode("/home/stefan"), "system");
+    assert.equal(resolvePathMode("/"), "system");
+    assert.equal(resolvePathMode("C:\\Users\\Stefan"), "system");
+    assert.equal(resolvePathMode("D:/Work"), "system");
+    assert.equal(resolvePathMode("~"), "system");
+    assert.equal(resolvePathMode("~/Docs"), "system");
+    assert.equal(resolvePathMode("~\\Docs"), "system");
+    assert.equal(resolvePathMode("docs/specs"), "vault");
+    assert.equal(resolvePathMode(""), "vault");
+    assert.equal(resolvePathMode(null), "vault");
+
+    assert.equal(classifyExtensionCategory("nom"), "nom");
+    assert.equal(classifyExtensionCategory("pdf"), "pdf");
+    assert.equal(classifyExtensionCategory("png"), "image");
+    assert.equal(classifyExtensionCategory("zip"), "archive");
+    assert.equal(classifyExtensionCategory("mp3"), "audio");
+    assert.equal(classifyExtensionCategory("mp4"), "video");
+    assert.equal(classifyExtensionCategory("js"), "code");
+    assert.equal(classifyExtensionCategory("md"), "document");
+    assert.equal(classifyExtensionCategory("bin"), "generic");
+
+    // 2. stripControlCharacters clean fast path returns identical reference without copying.
+    const cleanText = "clean-filename_2026.nom";
+    assert.equal(stripControlCharacters(cleanText) === cleanText, true);
+    assert.equal(stripControlCharacters(cleanText, cleanText.length) === cleanText, true);
+
+    // 3. splitHighlightSegments accepts pre-parsed ParsedSearchQuery objects and caches raw string queries.
+    const parsedQuery = parseSearchQuery("report ext:pdf,md");
+    assert.equal(parsedQuery.extensionSet instanceof Set, true);
+    assert.equal(parsedQuery.extensionSet.has("pdf"), true);
+    assert.equal(parsedQuery.extensionSet.has("md"), true);
+    assert.equal(parsedQuery.extensionSet.has("txt"), false);
+    assert.deepEqual(splitHighlightSegments("Annual_Report.pdf", parsedQuery), [
+        { match: false, text: "Annual_" },
+        { match: true, text: "Report" },
+        { match: false, text: ".pdf" },
+    ]);
+    assert.deepEqual(splitHighlightSegments("Report_Final.pdf", "report ext:pdf"), [
+        { match: true, text: "Report" },
+        { match: false, text: "_Final.pdf" },
+    ]);
+    assert.deepEqual(splitHighlightSegments("Second_Report.pdf", "report ext:pdf"), [
+        { match: false, text: "Second_" },
+        { match: true, text: "Report" },
+        { match: false, text: ".pdf" },
+    ]);
+    // Synthetic ParsedSearchQuery without extensionSet still works in matchesSearchFilter.
+    assert.equal(
+        matchesSearchFilter(
+            { extension: "png", isDir: false, name: "a.png", path: "a.png" },
+            { extensions: ["png"], nameQuery: "", raw: "ext:png" }
+        ),
+        true
+    );
+
+    // 4. Exhaustive ASCII + edge-case equivalence check between sortEntries and NATURAL_NAME_COLLATOR.
+    const printableAscii = [];
+    for (let code = 0x20; code <= 0x7e; code += 1) {
+        printableAscii.push(String.fromCharCode(code));
+    }
+    let seed = 987654321;
+    const nextRand = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed;
+    };
+    const generatedEntries = [];
+    for (let index = 0; index < 300; index += 1) {
+        const length = 1 + (nextRand() % 10);
+        let name = "";
+        for (let pos = 0; pos < length; pos += 1) {
+            const bucket = nextRand() % 10;
+            if (bucket < 4) {
+                name += String.fromCharCode(0x30 + (nextRand() % 10));
+            } else if (bucket < 7) {
+                name += String.fromCharCode((nextRand() % 2 === 0 ? 0x41 : 0x61) + (nextRand() % 26));
+            } else {
+                name += printableAscii[nextRand() % printableAscii.length];
+            }
+        }
+        generatedEntries.push({ isDir: false, name, path: `p/${index}/${name}` });
+    }
+    // Add tricky boundary names: leading zeros, 260-digit numbers, Arabic-Indic digits, combining accents.
+    const boundaryNames = [
+        "0",
+        "00",
+        "01",
+        "1",
+        "002",
+        "2",
+        "10",
+        "1\u0660",
+        "a",
+        "A",
+        "a\u0301",
+        "a_1",
+        "a-1",
+        "a 1",
+        "IMG_02.png",
+        "img_2.png",
+        `n_${"1"}${"0".repeat(255)}`,
+        `n_${"9"}${"0".repeat(254)}`,
+    ];
+    for (let index = 0; index < boundaryNames.length; index += 1) {
+        generatedEntries.push({ isDir: false, name: boundaryNames[index], path: `b/${index}` });
+    }
+    const actualSorted = sortEntries(generatedEntries, { foldersFirst: false, sortBy: "name" });
+    const referenceSorted = [...generatedEntries].sort((left, right) => {
+        const leftLower = left.name.toLowerCase();
+        const rightLower = right.name.toLowerCase();
+        const collated = NATURAL_NAME_COLLATOR.compare(leftLower, rightLower);
+        if (collated !== 0) {
+            return collated;
+        }
+        if (leftLower !== rightLower) {
+            return leftLower < rightLower ? -1 : 1;
+        }
+        return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
+    });
+    assert.deepEqual(
+        actualSorted.map((item) => item.path),
+        referenceSorted.map((item) => item.path),
+        "sortEntries ASCII fast path and non-ASCII fallback must match NATURAL_NAME_COLLATOR exactly"
+    );
+
+    // 5. Same-day timestamp cache across midnight boundary.
+    const dayStart = new Date(2026, 5, 15, 0, 0, 0, 0).getTime();
+    const sameDayMorning = new Date(2026, 5, 15, 9, 5, 0, 0).getTime();
+    const sameDayEvening = new Date(2026, 5, 15, 21, 30, 0, 0).getTime();
+    const prevDayLate = new Date(2026, 5, 14, 23, 59, 59, 0).getTime();
+    const nextDayEarly = new Date(2026, 5, 16, 0, 0, 1, 0).getTime();
+    assert.equal(formatEntryTimestamp(sameDayMorning, sameDayEvening), "9:05 AM");
+    assert.equal(formatEntryTimestamp(dayStart, sameDayEvening), "12:00 AM");
+    assert.equal(formatEntryTimestamp(prevDayLate, sameDayEvening), "6/14/26");
+    assert.equal(formatEntryTimestamp(nextDayEarly, sameDayEvening), "6/16/26");
+    assert.equal(formatEntryTimestamp(nextDayEarly, nextDayEarly + 1000), "12:00 AM");
+
+    // 6. Zero-alloc path validators preserve exhaustive boundary rejections (32/33 segments, Unicode whitespace, %2F/%5C, devices).
+    const maxSegmentsPath = Array.from({ length: 32 }, (_, index) => `s${index}`).join("/");
+    const tooManySegmentsPath = Array.from({ length: 33 }, (_, index) => `s${index}`).join("/");
+    assert.equal(isSafeVaultRelativePath(maxSegmentsPath), true);
+    assert.equal(isSafeVaultRelativePath(tooManySegmentsPath), false);
+    assert.equal(isSafeVaultRelativePath("docs/file /sub"), false);
+    assert.equal(isSafeVaultRelativePath("docs/\u00A0name"), true);
+    assert.equal(isSafeVaultRelativePath("docs/name\u00A0"), false);
+    assert.equal(isSafeVaultRelativePath("\u3000docs"), false);
+    assert.equal(isSafeVaultRelativePath("docs%5Cescape"), false);
+    assert.equal(isSafeVaultRelativePath("docs%5cescape"), false);
+    assert.equal(isSafeVaultRelativePath("docs/ .stratomicon/x"), false);
+    assert.equal(isSafeVaultRelativePath("docs/ CON.txt"), false);
+    assert.equal(isSafeSingleSegment("good%20name.txt"), true);
+    assert.equal(isSafeSingleSegment("bad%2Fname.txt"), false);
+    assert.equal(isSafeSingleSegment("bad%5cname.txt"), false);
+    assert.equal(isSafeSingleSegment("bad:name.txt"), false);
+    assert.equal(isSafeSingleSegment("bad\\name.txt"), false);
+    assert.equal(isSafeSingleSegment("PRN.log"), false);
+    assert.equal(isSafeSingleSegment("AUX"), false);
+    assert.equal(isSafeSingleSegment("COM9.txt"), false);
+    assert.equal(isSafeSingleSegment("LPT9.txt"), false);
+    assert.equal(isSafeSingleSegment("COM0.txt"), true);
+    assert.equal(isSafeSystemPath("/home/stefan/\u3000/etc"), false);
+    assert.equal(isSafeSystemPath("/home/stefan/..a"), true);
+    assert.equal(isSafeSystemPath("/home/stefan/.a"), true);
+    assert.equal(isSafeSystemPath("/home/stefan/a.."), true);
+
+    // 7. Single-pass isSameOrDescendantPath handles roots, siblings, case folding, and empty paths accurately.
+    assert.equal(isSameOrDescendantPath("/", "/home/stefan", "system"), true);
+    assert.equal(isSameOrDescendantPath("/", "/", "system"), true);
+    assert.equal(isSameOrDescendantPath("/", "C:\\Users", "system"), false);
+    assert.equal(isSameOrDescendantPath("C:\\", "c:/users/stefan", "system"), true);
+    assert.equal(isSameOrDescendantPath("C:\\", "D:\\Users", "system"), false);
+    assert.equal(isSameOrDescendantPath("C:\\Users\\Stefan", "c:/users/stefan/Docs", "system"), true);
+    assert.equal(isSameOrDescendantPath("C:\\Users\\Stefan", "c:/users/stefan2", "system"), false);
+    assert.equal(isSameOrDescendantPath("", "", "vault"), true);
+    assert.equal(isSameOrDescendantPath("docs", "", "vault"), false);
+    assert.equal(isSameOrDescendantPath("", "/home", "system"), false);
+    assert.equal(isSameOrDescendantPath("/home", "", "system"), false);
 });

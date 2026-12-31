@@ -7,16 +7,32 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
-import re
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
 
-DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[1]
-SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-PLUGIN_NOM_FIELD_RE = re.compile(r"^(\s*)(id|version)\s+(\S+)(\s*)$")
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _common import (  # noqa: E402
+    DEFAULT_ROOT,
+    PLUGIN_NOM_FIELD_RE,
+    SEMVER_RE,
+    VERSION_MIRRORS,
+    VersionMirrorRule,
+    atomic_write_text,
+    count_nom_braces,
+    normalize_rel_path,
+    parse_git_status_z,
+    parse_plugin_manifest_header,
+    run_git,
+    strip_nom_comment_parts,
+    validate_semver,
+    verify_git_commit_ref,
+)
 
 PRODUCTION_PREFIXES = ("rulesets/", "ui/", "assets/")
 IGNORED_TOP_PREFIXES = (
@@ -38,81 +54,6 @@ IGNORED_ROOT_FILES = frozenset(
     }
 )
 
-NOMP_ARCHIVE_RE = re.compile(r"(stratomicon-files-)(\d+\.\d+\.\d+)(\.nomp)")
-README_TITLE_VER_RE = re.compile(r"(Stratomicon Files \(`)(\d+\.\d+\.\d+)(`\))")
-BACKTICK_PLUGIN_VER_RE = re.compile(r"(`stratomicon-files`\s*\(`)(\d+\.\d+\.\d+)(`\))")
-BACKTICK_VERSION_FIELD_RE = re.compile(r"(`version\s+)(\d+\.\d+\.\d+)(`)")
-CODEBASE_MAP_CONTRACT_RE = re.compile(
-    r"(`docs/specs/plugin-contract\.md`:\s+Normative\s+`)(\d+\.\d+\.\d+)(`\s+contract)"
-)
-CONTRACT_HEADING_RE = re.compile(
-    r"(^#\s+Stratomicon Files Plugin Contract\s+\(v)(\d+\.\d+\.\d+)(\))",
-    re.MULTILINE,
-)
-CONTRACT_LEAD_RE = re.compile(r"(This specification defines the\s+`)(\d+\.\d+\.\d+)(`\s+)")
-PARITY_CONST_RE = re.compile(r'(EXPECTED_PLUGIN_VERSION\s*=\s*")(\d+\.\d+\.\d+)(")')
-PARITY_ESCAPED_REGEX_RE = re.compile(r"(/\\bversion\\s\+)(\d+\\\.\d+\\\.\d+)(\\b/)")
-PARITY_PLAIN_VERSION_RE = re.compile(r"(\bversion\s+)(\d+\.\d+\.\d+)(\b)")
-
-MIRROR_PATTERNS: tuple[tuple[str, tuple[tuple[re.Pattern[str], bool], ...]], ...] = (
-    (
-        "README.md",
-        (
-            (README_TITLE_VER_RE, False),
-            (NOMP_ARCHIVE_RE, False),
-        ),
-    ),
-    (
-        "docs/architecture.md",
-        (
-            (BACKTICK_PLUGIN_VER_RE, False),
-            (NOMP_ARCHIVE_RE, False),
-        ),
-    ),
-    (
-        "docs/codebase-map.md",
-        (
-            (BACKTICK_VERSION_FIELD_RE, False),
-            (CODEBASE_MAP_CONTRACT_RE, False),
-        ),
-    ),
-    (
-        "docs/guides/development.md",
-        (
-            (BACKTICK_PLUGIN_VER_RE, False),
-            (NOMP_ARCHIVE_RE, False),
-        ),
-    ),
-    (
-        "docs/specs/plugin-contract.md",
-        (
-            (CONTRACT_HEADING_RE, False),
-            (CONTRACT_LEAD_RE, False),
-            (BACKTICK_VERSION_FIELD_RE, False),
-        ),
-    ),
-    (
-        "docs/specs/stratomicon-host-api-extensions.md",
-        ((BACKTICK_PLUGIN_VER_RE, False),),
-    ),
-    (
-        "tests/package_parity.test.mjs",
-        (
-            (PARITY_CONST_RE, False),
-            (NOMP_ARCHIVE_RE, False),
-            (PARITY_ESCAPED_REGEX_RE, True),
-            (PARITY_PLAIN_VERSION_RE, False),
-        ),
-    ),
-)
-
-
-def validate_semver(version: str) -> str:
-    """Validates strict SemVer `X.Y.Z` (without leading zeros or suffixes)."""
-    if SEMVER_RE.match(version) is None:
-        raise ValueError(f"Invalid SemVer value: {version!r} (expected X.Y.Z)")
-    return version
-
 
 def bump_minor_semver(version: str) -> str:
     """Increments the minor version component (`X.Y.Z` -> `X.(Y+1).0`)."""
@@ -121,91 +62,6 @@ def bump_minor_semver(version: str) -> str:
         raise ValueError(f"Invalid SemVer value: {version!r} (expected X.Y.Z)")
     major, minor, _patch = match.groups()
     return f"{major}.{int(minor) + 1}.0"
-
-
-def strip_nom_comment(line: str) -> tuple[str, str]:
-    """Splits a NOM line into `(code, comment)` at the first unquoted `#` character."""
-    in_string = False
-    escaped = False
-    for index, character in enumerate(line):
-        if in_string:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                in_string = False
-        elif character == '"':
-            in_string = True
-        elif character == "#":
-            return line[:index], line[index:]
-    return line, ""
-
-
-def count_nom_braces(code: str) -> tuple[int, int]:
-    """Counts unquoted `{` and `}` characters in a comment-stripped NOM line."""
-    open_count = 0
-    close_count = 0
-    in_string = False
-    escaped = False
-    for character in code:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                in_string = False
-        elif character == '"':
-            in_string = True
-        elif character == "{":
-            open_count += 1
-        elif character == "}":
-            close_count += 1
-    return open_count, close_count
-
-
-def parse_plugin_manifest_header(manifest_path: pathlib.Path) -> tuple[str, str]:
-    """Extracts depth-1 `id` and `version` inside the top-level `plugin ... { ... }` block."""
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise FileNotFoundError(f"Missing or symlinked plugin manifest: {manifest_path}")
-    lines = manifest_path.read_text(encoding="utf-8").splitlines()
-    depth = 0
-    in_plugin = False
-    plugin_id: str | None = None
-    version: str | None = None
-
-    for line in lines:
-        code, _comment = strip_nom_comment(line)
-        stripped = code.strip()
-        if not stripped:
-            continue
-        open_count, close_count = count_nom_braces(code)
-        if not in_plugin:
-            if stripped.startswith("plugin ") and open_count > 0:
-                in_plugin = True
-                depth = open_count - close_count
-            continue
-        if depth == 1:
-            field_match = PLUGIN_NOM_FIELD_RE.match(code)
-            if field_match is not None:
-                key, value = field_match.group(2), field_match.group(3)
-                if key == "id":
-                    if plugin_id is not None:
-                        raise ValueError(f"{manifest_path}: duplicate depth-1 plugin id")
-                    plugin_id = value
-                elif key == "version":
-                    if version is not None:
-                        raise ValueError(f"{manifest_path}: duplicate depth-1 plugin version")
-                    version = value
-        depth += open_count - close_count
-        if depth <= 0:
-            break
-
-    if not plugin_id or not version:
-        raise ValueError(f"{manifest_path}: unable to parse depth-1 plugin id and version")
-    validate_semver(version)
-    return plugin_id, version
 
 
 def update_plugin_nom_version(content: str, new_version: str) -> str:
@@ -220,7 +76,7 @@ def update_plugin_nom_version(content: str, new_version: str) -> str:
     for line in lines:
         raw_no_nl = line.rstrip("\r\n")
         line_ending = "\n" if line.endswith("\n") else ""
-        code, comment = strip_nom_comment(raw_no_nl)
+        code, comment = strip_nom_comment_parts(raw_no_nl)
         stripped = code.strip()
         open_count, close_count = count_nom_braces(code)
 
@@ -252,37 +108,6 @@ def update_plugin_nom_version(content: str, new_version: str) -> str:
     return "".join(updated_lines)
 
 
-def run_git(root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Runs a git subprocess inside `root` with config-immune flags and UTF-8 output capture."""
-    return subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.noprefix=false",
-            *args,
-        ],
-        cwd=str(root),
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-
-
-def normalize_rel_path(raw_path: str) -> str:
-    """Normalizes a relative repository path without stripping leading dots from dotfiles."""
-    cleaned = raw_path.strip().strip('"').replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned.lstrip("/").rstrip("/")
-
-
 def is_production_path(rel_path: str) -> bool:
     """Returns True for runtime package files that trigger a plugin minor version bump."""
     normalized = normalize_rel_path(rel_path)
@@ -312,10 +137,10 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
 
     if args.since:
         used_explicit_git_source = True
-        verify_ref = run_git(root, "rev-parse", "--verify", f"{args.since}^{{commit}}")
-        if verify_ref.returncode != 0:
-            raise ValueError(f"Invalid --since ref: {args.since}")
-        diff_res = run_git(root, "diff", "--name-only", f"{args.since}...HEAD")
+        verify_git_commit_ref(root, args.since, "--since")
+        diff_res = run_git(
+            root, "diff", "--name-only", "--end-of-options", f"{args.since}...HEAD"
+        )
         if diff_res.returncode != 0:
             raise RuntimeError(f"git diff --name-only failed: {diff_res.stderr.strip()}")
         for line in diff_res.stdout.splitlines():
@@ -336,37 +161,23 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
     if used_explicit_git_source:
         return sorted(paths)
 
-    status_res = run_git(root, "status", "--porcelain=v1", "-uall")
+    status_res = run_git(root, "status", "--porcelain=v1", "-z", "-uall")
     if status_res.returncode != 0:
         raise RuntimeError(f"git status failed: {status_res.stderr.strip()}")
-    for line in status_res.stdout.splitlines():
-        if len(line) < 4:
-            continue
-        rel = line[3:].strip()
-        if " -> " in rel:
-            old_rel, new_rel = rel.split(" -> ", 1)
-            for endpoint in (old_rel, new_rel):
-                cleaned = normalize_rel_path(endpoint)
-                if cleaned:
-                    paths.add(cleaned)
-            continue
-        cleaned = normalize_rel_path(rel)
-        if cleaned:
-            paths.add(cleaned)
-    return sorted(paths)
+    return parse_git_status_z(status_res.stdout)
 
 
 def update_mirror_content(
     content: str,
-    patterns: tuple[tuple[re.Pattern[str], bool], ...],
+    rules: tuple[VersionMirrorRule, ...],
     target_version: str,
 ) -> str:
-    """Replaces all version occurrences for a mirror file's configured regex patterns."""
+    """Replaces all version occurrences for a mirror file's canonical regex rules."""
     escaped_version = target_version.replace(".", r"\.")
     updated = content
-    for pattern, use_escaped_dots in patterns:
-        replacement_version = escaped_version if use_escaped_dots else target_version
-        updated = pattern.sub(
+    for rule in rules:
+        replacement_version = escaped_version if rule.escaped_dots else target_version
+        updated = rule.pattern.sub(
             lambda match, ver=replacement_version: f"{match.group(1)}{ver}{match.group(3)}",
             updated,
         )
@@ -384,30 +195,66 @@ def compute_planned_edits(root: pathlib.Path, target_version: str) -> dict[str, 
     if manifest_updated != manifest_original:
         changed_files[manifest_rel] = manifest_updated
 
-    for rel_path, patterns in MIRROR_PATTERNS:
+    for rel_path, rules in VERSION_MIRRORS:
         target_path = root / rel_path
         if target_path.is_symlink() or not target_path.is_file():
             continue
         original = target_path.read_text(encoding="utf-8")
-        updated = update_mirror_content(original, patterns, target_version)
+        updated = update_mirror_content(original, rules, target_version)
         if updated != original:
             changed_files[rel_path] = updated
 
     return changed_files
 
 
+def check_mirror_alignment(root: pathlib.Path, expected_version: str) -> tuple[list[str], list[str]]:
+    """Checks all present mirror files against `expected_version` without modifying files."""
+    checked_files: list[str] = []
+    drifts: list[str] = []
+    for rel_path, rules in VERSION_MIRRORS:
+        target_path = root / rel_path
+        if target_path.is_symlink() or not target_path.is_file():
+            continue
+        checked_files.append(rel_path)
+        text = target_path.read_text(encoding="utf-8")
+        for rule in rules:
+            matches = list(rule.pattern.finditer(text))
+            if rule.required and not matches:
+                drifts.append(f"{rel_path}: missing {rule.label} (expected {expected_version})")
+                continue
+            for match in matches:
+                found = match.group(2).replace(r"\.", ".") if rule.escaped_dots else match.group(2)
+                if found != expected_version:
+                    line_no = text.count("\n", 0, match.start()) + 1
+                    drifts.append(
+                        f"{rel_path}:{line_no}: {rule.label} drift: found {found}, expected {expected_version}"
+                    )
+    return checked_files, drifts
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Builds the CLI parser for scripts/bump-versions.py."""
     parser = argparse.ArgumentParser(
         description=(
-            "Compute or apply commit-time minor version bumps and mirror syncs for "
+            "Compute, check, or apply commit-time minor version bumps and mirror syncs for "
             "stratomicon-files (keeps rulesets/config.nom schema version untouched)."
         )
     )
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="Write updated plugin manifest and mirrors (default is dry-run).",
+        help="Atomically write updated plugin manifest and mirrors (default is dry-run).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify all present version mirrors match plugin.nom without modifying files (exit 1 on drift).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON output.",
     )
     parser.add_argument(
         "--staged",
@@ -446,8 +293,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for scripts/bump-versions.py."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.check and args.apply:
+        print("Error: Cannot combine --check with --apply.", file=sys.stderr)
+        return 2
+
     root = pathlib.Path(args.root).resolve()
 
     try:
@@ -456,7 +312,53 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    if args.check:
+        expected_version = current_version
+        if args.set_version is not None:
+            try:
+                expected_version = validate_semver(args.set_version)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+        checked_files, drifts = check_mirror_alignment(root, expected_version)
+        if expected_version != current_version:
+            drifts.insert(
+                0,
+                f"plugin.nom: version drift: found {current_version}, expected {expected_version}",
+            )
+        ok = len(drifts) == 0
+        if args.json_output:
+            print(
+                json.dumps(
+                    {
+                        "checked_files": checked_files,
+                        "current_version": current_version,
+                        "drifts": drifts,
+                        "expected_version": expected_version,
+                        "ok": ok,
+                        "plugin_id": plugin_id,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        elif ok:
+            print(
+                f"Version mirrors aligned: {plugin_id} {expected_version} "
+                f"({len(checked_files)} mirror file(s) checked)."
+            )
+        else:
+            print(
+                f"Version mirror drift detected for {plugin_id} (expected {expected_version}):",
+                file=sys.stderr,
+            )
+            for item in drifts:
+                print(f"  {item}", file=sys.stderr)
+        return 0 if ok else 1
+
+    trigger = "production_changes"
     if args.set_version is not None:
+        trigger = "set"
         try:
             target_version = validate_semver(args.set_version)
         except ValueError as exc:
@@ -481,9 +383,29 @@ def main(argv: list[str] | None = None) -> int:
             production_paths = [path for path in changed_paths if is_production_path(path)]
 
         if not production_paths and not args.force:
-            print(f"Current version: {plugin_id} {current_version}")
-            print(f"No {plugin_id} version bump required.")
+            if args.json_output:
+                print(
+                    json.dumps(
+                        {
+                            "applied": False,
+                            "bump_required": False,
+                            "current_version": current_version,
+                            "modified_files": [],
+                            "plugin_id": plugin_id,
+                            "production_changes": [],
+                            "target_version": current_version,
+                            "trigger": "none",
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+            else:
+                print(f"Current version: {plugin_id} {current_version}")
+                print(f"No {plugin_id} version bump required.")
             return 0
+        if not production_paths and args.force:
+            trigger = "force"
         target_version = bump_minor_semver(current_version)
 
     try:
@@ -492,9 +414,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    sorted_modified = sorted(changed_files)
     if args.apply:
-        for rel_path, content in sorted(changed_files.items()):
-            (root / rel_path).write_text(content, encoding="utf-8", newline="\n")
+        try:
+            for rel_path in sorted_modified:
+                atomic_write_text(root / rel_path, changed_files[rel_path])
+        except OSError as exc:
+            print(f"Error: failed writing {rel_path}: {exc}", file=sys.stderr)
+            return 2
+
+    if args.json_output:
+        print(
+            json.dumps(
+                {
+                    "applied": bool(args.apply),
+                    "bump_required": True,
+                    "current_version": current_version,
+                    "modified_files": sorted_modified,
+                    "plugin_id": plugin_id,
+                    "production_changes": production_paths,
+                    "target_version": target_version,
+                    "trigger": trigger,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
 
     mode = "Applied" if args.apply else "Dry-run"
     if production_paths:
@@ -508,8 +454,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{mode} version: {plugin_id} ({current_version} -> {target_version})")
 
     label = "Modified files" if args.apply else "Would modify"
-    file_list = ", ".join(sorted(changed_files)) if changed_files else "(none)"
-    print(f"{label} ({len(changed_files)}): {file_list}")
+    file_list = ", ".join(sorted_modified) if sorted_modified else "(none)"
+    print(f"{label} ({len(sorted_modified)}): {file_list}")
     print(f"Versions: {plugin_id} {target_version}")
     return 0
 

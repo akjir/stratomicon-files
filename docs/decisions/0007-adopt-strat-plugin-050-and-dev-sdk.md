@@ -1,6 +1,7 @@
 # ADR 0007: Adopt `STRAT-PLUGIN 0.5.0`, Per-Slot Entrypoints, Host Primitives, and Dev SDK
 
 - **Status:** Accepted
+- **Note:** `context.config` (`context.config.watch`) was finalized as `context.settings` (`context.settings.watch`) in `0.5.0`.
 - **Date:** 2026-12-30
 - **Scope:** `stratomicon-files` (`0.19.0`) migrating cleanly from `STRAT-PLUGIN 0.4.0` to `STRAT-PLUGIN 0.5.0` and adopting Stratomicon's Plugin Dev SDK and `strat-plugin` CLI
 

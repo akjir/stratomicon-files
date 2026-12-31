@@ -32,6 +32,7 @@ import { verifyDirectoryExists } from "../ops/file_browser_session.js";
 
 const COMPACT_HISTORY_LIMIT = 4;
 const DEFAULT_HISTORY_LIMIT = 16;
+const MAX_COMPACT_TITLE_CHARS = 128;
 const MAX_LOCATION_ICON_CHARS = 64;
 const MAX_LOCATION_TEXT_CHARS = 512;
 const MAX_VERIFY_CONCURRENCY = 6;
@@ -50,7 +51,7 @@ export const MAX_SERIALIZED_STATE_BYTES = 56_000;
 export function captureExplorerWindowState(state) {
     const mode = state.capabilities.mode;
     const ownSnapshot = serializeSingleWindow(state);
-    return compactWindowPayloadToByteBudget({ mode, window: ownSnapshot });
+    return compactWindowPayloadToByteBudget({ mode, window: ownSnapshot }, state);
 }
 
 /**
@@ -69,7 +70,11 @@ export function captureSingleWindowCloseState(state) {
  * @param {Readonly<WindowShellApi> | null | undefined} windowShell Mounted window mini-shell API.
  * @param {WorkspaceStateRuntime} runtime Controller workspace-state runtime bindings.
  * @param {import("../adapters/fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
- * @param {{ autoRestore?: boolean } | null} [options] Optional provider overrides.
+ * @param {{
+ *   autoRestore?: boolean,
+ *   resetToDefault?: () => Promise<void> | void,
+ *   restore?: (saved: { data: unknown, version: number } | null | undefined) => Promise<boolean | undefined> | boolean | undefined,
+ * } | null} [options] Optional provider overrides.
  * @returns {WindowStateProviderHandle}
  */
 export function registerExplorerWindowStateProvider(windowShell, runtime, adapter, options = null) {
@@ -81,11 +86,19 @@ export function registerExplorerWindowStateProvider(windowShell, runtime, adapte
         typeof options?.autoRestore === "boolean"
             ? options.autoRestore
             : !state.launchLocationApplied && !state.sessionRestoreApplied;
+    const resetToDefault =
+        typeof options?.resetToDefault === "function"
+            ? options.resetToDefault
+            : () => resetExplorerWindowState(runtime);
+    const restore =
+        typeof options?.restore === "function"
+            ? options.restore
+            : (saved) => restoreExplorerWindowState(runtime, adapter, saved);
     const rawHandle = windowShell.registerStateProvider({
         autoRestore,
         capture: () => captureExplorerWindowState(state),
-        resetToDefault: () => resetExplorerWindowState(runtime),
-        restore: (saved) => restoreExplorerWindowState(runtime, adapter, saved),
+        resetToDefault,
+        restore,
         version: EXPLORER_WORKSPACE_STATE_VERSION,
     });
     return normalizeWindowStateHandle(rawHandle);
@@ -102,6 +115,7 @@ export async function resetExplorerWindowState(runtime) {
         return;
     }
     state.sessionRestoreEpoch += 1;
+    const expectedEpoch = state.sessionRestoreEpoch;
     state.launchLocationApplied = false;
     if (!isActiveOwner() && isNavigationAlreadyDefault(state)) {
         state.sessionRestoreApplied = false;
@@ -111,7 +125,7 @@ export async function resetExplorerWindowState(runtime) {
         state.navigation.defaultLocation,
         createExplorerNavigationOptions()
     );
-    await commitSessionNavigation(runtime, nextNavigation, false, null);
+    await commitSessionNavigation(runtime, nextNavigation, false, expectedEpoch);
 }
 
 /**
@@ -129,7 +143,11 @@ export async function restoreExplorerWindowState(runtime, adapter, saved) {
     if (lifecycleSignal.aborted) {
         return undefined;
     }
-    const targetWindow = parseSavedStatePayload(saved, state.capabilities.mode, state.windowId);
+    const rawTargetWindow = parseSavedStatePayload(saved, state.capabilities.mode, state.windowId);
+    if (rawTargetWindow === null) {
+        return false;
+    }
+    const targetWindow = sanitizeSerializedWindowSnapshot(rawTargetWindow, state.capabilities.mode);
     if (targetWindow === null) {
         return false;
     }
@@ -225,30 +243,64 @@ function collectWindowDirectoryPaths(rawWindow, mode) {
 }
 
 async function commitSessionNavigation(runtime, nextNavigation, sessionRestoreApplied, expectedEpoch) {
-    const { clearSelection, isActiveOwner, lifecycleSignal, loader, renderChromeOnly, state, syncShellHeader } = runtime;
+    const {
+        clearSelection, committedPane = null, isActiveOwner, lifecycleSignal, loader,
+        renderChromeOnly, state, syncShellHeader,
+    } = runtime;
+    if (lifecycleSignal.aborted || (expectedEpoch !== null && state.sessionRestoreEpoch !== expectedEpoch)) {
+        return undefined;
+    }
     enterRestoringSession(state);
     try {
         loader.cancelPaneSearchJob();
         resetPaneRuntimeState(state.pane, clearSelection);
+        if (committedPane) {
+            committedPane.entriesRef = null;
+            committedPane.locationKey = null;
+            committedPane.snapshot = null;
+        }
         state.navigation = nextNavigation;
         state.sessionRestoreApplied = sessionRestoreApplied;
-        if (lifecycleSignal.aborted || (expectedEpoch !== null && state.sessionRestoreEpoch !== expectedEpoch)) {
-            return undefined;
-        }
         syncShellHeader?.();
-        if (isActiveOwner()) {
-            await loader.refreshAllPanes();
-        } else {
-            state.dirtyWhileInactive = true;
-            renderChromeOnly();
-        }
-        return true;
     } finally {
         leaveRestoringSession(state);
     }
+    if (isActiveOwner()) {
+        await loader.refreshAllPanes();
+    } else {
+        state.dirtyWhileInactive = true;
+        void loader.disposeWatches?.();
+        renderChromeOnly();
+    }
+    return true;
 }
 
-function compactWindowPayloadToByteBudget(payload) {
+function buildMinimalHomeLocation(state) {
+    const mode = state.capabilities.mode;
+    const defaultPath = getLocationPath(state.navigation.defaultLocation);
+    const candidatePath =
+        defaultPath.length > 0
+            ? defaultPath
+            : typeof state.capabilities.homePath === "string"
+              ? state.capabilities.homePath
+              : "";
+    const fallbackRoot = mode === "vault" ? "" : (state.capabilities.pathSeparator === "\\" ? "C:\\" : "/");
+    const safePath =
+        candidatePath.length <= MAX_LOCATION_TEXT_CHARS && isValidSnapshotDirectoryPath(candidatePath, mode)
+            ? candidatePath
+            : fallbackRoot;
+    const rawLabel = state.capabilities.homeLabel || (mode === "vault" ? "Vault" : "Home");
+    const title = stripControlCharacters(rawLabel, MAX_COMPACT_TITLE_CHARS).trim() || "Files";
+    return {
+        data: { path: safePath },
+        icon: null,
+        key: safePath,
+        kind: "directory",
+        title,
+    };
+}
+
+function compactWindowPayloadToByteBudget(payload, state) {
     if (measureJsonUtf8Bytes(payload) <= MAX_SERIALIZED_STATE_BYTES) {
         return payload;
     }
@@ -266,13 +318,33 @@ function compactWindowPayloadToByteBudget(payload) {
     if (measureJsonUtf8Bytes(singleHistory) <= MAX_SERIALIZED_STATE_BYTES) {
         return singleHistory;
     }
-    const stripLoc = (loc) => ({ ...loc, tooltip: "" });
-    return {
+    const clampLoc = (loc) => ({
+        data: loc.data,
+        icon: null,
+        key: loc.key,
+        kind: loc.kind,
+        title: stripControlCharacters(String(loc.title ?? ""), MAX_COMPACT_TITLE_CHARS).trim() || "Files",
+    });
+    const clampedSingle = {
         mode: payload.mode,
         window: {
             ...singleHistory.window,
-            history: singleHistory.window.history.map(stripLoc),
-            location: stripLoc(singleHistory.window.location),
+            history: singleHistory.window.history.map(clampLoc),
+            location: clampLoc(singleHistory.window.location),
+        },
+    };
+    if (measureJsonUtf8Bytes(clampedSingle) <= MAX_SERIALIZED_STATE_BYTES) {
+        return clampedSingle;
+    }
+    const minimalHome = buildMinimalHomeLocation(state);
+    return {
+        mode: payload.mode,
+        window: {
+            history: [minimalHome],
+            historyIndex: 0,
+            location: minimalHome,
+            state: serializeViewState(payload.window.state),
+            version: /** @type {const} */ (1),
         },
     };
 }
@@ -566,15 +638,32 @@ function sanitizeSerializedLocation(rawLocation, mode) {
     };
 }
 
+function omitLocationTooltip(loc) {
+    return {
+        data: loc.data,
+        icon: loc.icon,
+        key: loc.key,
+        kind: loc.kind,
+        title: loc.title,
+    };
+}
+
 function serializeLocationData(data, location) {
     return { path: location.kind === "directory" && typeof data?.path === "string" ? data.path : "" };
 }
 
 function serializeSingleWindow(state) {
-    return sliceSerializedHistory(
+    const sliced = sliceSerializedHistory(
         serializeWindowNavigation(state.navigation, { serializeLocationData, serializeViewState }),
         DEFAULT_HISTORY_LIMIT
     );
+    return {
+        history: sliced.history.map(omitLocationTooltip),
+        historyIndex: sliced.historyIndex,
+        location: omitLocationTooltip(sliced.location),
+        state: sliced.state,
+        version: /** @type {const} */ (1),
+    };
 }
 
 function serializeViewState(viewState) {
@@ -638,14 +727,36 @@ async function verifyWindowDirectoryPaths(adapter, rawWindow, mode, lifecycleSig
 
 /**
  * @typedef {{
+ *   data: Record<string, unknown> | null,
+ *   icon: string | null,
+ *   key: string,
+ *   kind: string,
+ *   title: string,
+ *   tooltip?: string,
+ * }} SerializedWorkspaceLocation
+ */
+
+/**
+ * @typedef {{
+ *   history: Array<SerializedWorkspaceLocation>,
+ *   historyIndex: number,
+ *   location: SerializedWorkspaceLocation,
+ *   state: Record<string, unknown>,
+ *   version: 1,
+ * }} SerializedWindowPayload
+ */
+
+/**
+ * @typedef {{
  *   mode: "system" | "vault",
- *   window: UiSerializedWindowNavigation,
+ *   window: SerializedWindowPayload,
  * }} SingleWindowCloseStateData
  */
 
 /**
  * @typedef {{
  *   clearSelection: StratomiconUiSelectionApi["clearSelection"],
+ *   committedPane?: { entriesRef: unknown, locationKey: string | null, snapshot: unknown } | null,
  *   isActiveOwner: () => boolean,
  *   lifecycleSignal: AbortSignal,
  *   loader: import("../ops/file_browser_loader.js").PaneLoaderApi,

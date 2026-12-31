@@ -1,6 +1,7 @@
 # ADR 0002: Adopt STRAT-PLUGIN 0.3.0 and Desktop System-FS Host Permissions
 
 - **Status:** Accepted
+- **Superseded in part by:** [ADR 0004](0004-adopt-tile-shell-040-and-iframe-sandbox.md), [ADR 0007](0007-adopt-strat-plugin-050-and-dev-sdk.md)
 - **Date:** 2026-12-06
 - **Scope:** `stratomicon-files` (`0.1.0`) and Stratomicon desktop host (`STRAT-PLUGIN 0.3.0`)
 

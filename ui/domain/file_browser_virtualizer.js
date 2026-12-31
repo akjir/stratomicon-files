@@ -6,6 +6,8 @@
  * page stepping, and lifecycle-managed pane virtualizer controller for `stratomicon-files`.
  */
 
+import { normalizeViewMode } from "./file_browser_config.js";
+
 /**
  * @typedef {"grid" | "list"} VirtualizerViewMode
  */
@@ -628,15 +630,6 @@ function normalizeNonNegativeInteger(value, fallback) {
         return fallback;
     }
     return Math.floor(value);
-}
-
-/**
- * Normalizes any raw view mode value into `"grid"` or `"list"`.
- * @param {unknown} viewMode Raw view mode string.
- * @returns {VirtualizerViewMode}
- */
-function normalizeViewMode(viewMode) {
-    return viewMode === "grid" ? "grid" : "list";
 }
 
 /**

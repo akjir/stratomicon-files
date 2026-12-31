@@ -547,12 +547,14 @@ test("legacy start_split config stays ignored and background core events defer w
     await flushMicrotasks();
 
     const listCallsWhileHiddenBefore = sys.listDirCalls.length;
-    sys.harness.emitEvent("core:document:updated", {});
+    sys.harness.emitEvent("core:fs:changed", {
+        event: { watchId: sys.watchCalls[0]?.watchId ?? "watch-1" },
+    });
     await new Promise((resolve) => setTimeout(resolve, 90));
     assert.equal(
         sys.listDirCalls.length,
         listCallsWhileHiddenBefore,
-        "background core:* events must not run directory RPCs while window document is hidden"
+        "background core:fs:changed events must not run directory RPCs while window document is hidden"
     );
 
     // Returning to visible refreshes deferred dirty state cleanly without split chrome.

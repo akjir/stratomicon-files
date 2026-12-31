@@ -2005,3 +2005,739 @@ test("vault switch cancels active in-flight Vault transfer jobs and hides the op
 
     handle.dispose();
 });
+
+test("cold-spawn open-in-files queues pre-init target, cold-spawn new-window avoids duplicate spawn, and vault/plugin/event filtering stays isolated", async () => {
+    // 1. Cold-spawn open-in-files before initialize() finishes queues payload and drains it once capabilities + activeVaultPath resolve.
+    const capsGate = makeDeferred();
+    const entriesByDir = new Map([
+        ["/home/stefan", [makeSystemEntry("/home/stefan", "alpha.txt")]],
+        ["/home/stefan/Vault", [makeSystemEntry("/home/stefan/Vault", "notes", { isDir: true })]],
+        ["/home/stefan/Vault/notes", [makeSystemEntry("/home/stefan/Vault/notes", "guide.md")]],
+    ]);
+    const sys = createSystemHarness({ entriesByDir });
+    const origGetCaps = sys.harness.context.systemFs.getCapabilities;
+    sys.harness.context.systemFs.getCapabilities = async () => {
+        await capsGate.promise;
+        return origGetCaps();
+    };
+    const handle = await activate(sys.harness.context);
+    const coldWin = sys.harness.mountWindow({ windowId: "win-cold-act" });
+
+    // Cold-spawn new-window while !state.initialized must NOT spawn a duplicate second window.
+    const newWindowCmd = sys.harness.registered.commands.find((cmd) => cmd.id === "new-window");
+    assert.ok(newWindowCmd);
+    newWindowCmd.run();
+    await flushImmediate();
+    assert.equal(
+        sys.harness.getMountedWindows().length,
+        1,
+        "cold-spawn new-window while !initialized must not spawn a duplicate 2nd window"
+    );
+
+    // Cold-spawn open-in-files while !state.initialized queues target and drains once initialize resolves.
+    const openInFilesAction = sys.harness.registered.actions.find((act) => act.id === "open-in-files");
+    assert.ok(openInFilesAction);
+    const coldActionPromise = openInFilesAction.run({
+        data: { extension: "md", relativePath: "notes/guide.md" },
+        kind: "vault-file",
+    });
+    capsGate.resolve();
+    await coldActionPromise;
+    await flushMicrotasks();
+    assert.equal(getCurrentTitle(sys.harness, coldWin.windowId), "notes", "queued pre-init open-in-files must drain to target folder");
+    assert.equal(
+        getPane(sys.harness, coldWin.windowId)
+            .querySelector('[data-sf-entry-path="/home/stefan/Vault/notes/guide.md"]')
+            ?.getAttribute("aria-selected"),
+        "true",
+        "queued pre-init open-in-files must focus and select target file"
+    );
+
+    // 2. Desktop System-FS mode: core:vault:closed clears cut dimming and bumps entryMenuEpoch; out-of-vault windows ignore vault deltas.
+    coldWin.close();
+    await flushMicrotasks();
+    const winOutOfVault = sys.harness.mountWindow({ launchParams: { path: "/home/stefan" }, windowId: "win-out" });
+    await flushMicrotasks();
+    const alphaRow = getPane(sys.harness, winOutOfVault.windowId).querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]');
+    alphaRow.click();
+    await flushMicrotasks();
+    sys.harness.context.documentObject.dispatchEvent({ ctrlKey: true, key: "x", type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(
+        getPane(sys.harness, winOutOfVault.windowId)
+            .querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]')
+            ?.classList.contains("sf-item-cut"),
+        true,
+        "alpha.txt should start dimmed after Ctrl+X"
+    );
+
+    // Out-of-vault Desktop window (/home/stefan) must ignore vault file deltas inside /home/stefan/Vault.
+    const listCallsBeforeDelta = sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan").length;
+    sys.harness.emitEvent("core:file:changed", { path: "notes/guide.md" });
+    sys.harness.emitEvent("core:document:updated", { relativePath: "notes/guide.md" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(
+        sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan").length,
+        listCallsBeforeDelta,
+        "Desktop System-FS window browsing outside vault must ignore vault deltas"
+    );
+
+    // Sibling fs-mutated for unrelated directory must be ignored too.
+    sys.harness.emitEvent("stratomicon-files:fs-mutated", {
+        sourceWindowId: "win-other-sibling",
+        targetDir: "/home/stefan/unrelated",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(
+        sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan").length,
+        listCallsBeforeDelta,
+        "sibling fs-mutated for unrelated targetDir must not trigger directory reload"
+    );
+
+    // Vault close in Desktop System-FS mode clears cut clipboard dimming cleanly.
+    sys.harness.emitEvent("core:vault:closed", {});
+    await flushMicrotasks();
+    assert.equal(
+        getPane(sys.harness, winOutOfVault.windowId)
+            .querySelector('[data-sf-entry-path="/home/stefan/alpha.txt"]')
+            ?.classList.contains("sf-item-cut"),
+        false,
+        "core:vault:closed in Desktop System-FS mode must clear stale .sf-item-cut dimming"
+    );
+
+    // 3. core:plugins:changed re-probes adapter.getCapabilities() and updates UI when capabilities change.
+    let canWriteNow = true;
+    sys.harness.context.systemFs.getCapabilities = async () => ({
+        ...(await origGetCaps()),
+        canWrite: canWriteNow,
+    });
+    canWriteNow = false;
+    sys.harness.emitEvent("core:plugins:changed", {});
+    await flushMicrotasks();
+    const newFolderBtn = getPane(sys.harness, winOutOfVault.windowId).querySelector('[data-sf-new-folder="main"]');
+    assert.equal(
+        newFolderBtn?.disabled,
+        true,
+        "core:plugins:changed revoking canWrite must re-probe capabilities and disable New folder button"
+    );
+
+    // 4. Settings sort change uses in-memory rebuildAllRows()+syncAllViews() with 0 listDirectory RPCs,
+    // and deferred settings.watch retains rawEntries with 0 extra settings.getAll RPCs!
+    const listDirCountBeforeSort = sys.listDirCalls.length;
+    await sys.harness.context.settings.set("sort_by", "size", { bucket: "device" });
+    await flushMicrotasks();
+    assert.equal(
+        sys.listDirCalls.length,
+        listDirCountBeforeSort,
+        "settings.watch sort_by change must re-sort in memory without disk listDirectory RPCs"
+    );
+
+    handle.dispose();
+});
+
+test("unified visibility trim timer never trims a visible window and spawn-echo dedups during pendingFocusPath and hidden reveals", async () => {
+    // 1. Unified visibility timer: hiding via tile visibility then returning visible cancels trim;
+    // hiding via document while tile stays hidden does not double-schedule or trim once visible.
+    const entriesByDir = new Map([
+        [
+            "/home/stefan",
+            [
+                makeSystemEntry("/home/stefan", "docs", { isDir: true }),
+                makeSystemEntry("/home/stefan", "alpha.txt"),
+            ],
+        ],
+        [
+            "/home/stefan/docs",
+            [
+                makeSystemEntry("/home/stefan/docs", "first.txt"),
+                makeSystemEntry("/home/stefan/docs", ".secret.env", { isHidden: true }),
+            ],
+        ],
+    ]);
+    const listDirGate = makeDeferred();
+    let holdDocsList = true;
+    const statCalls = [];
+    const sys = createSystemHarness({
+        entriesByDir,
+        async listDirectoryHook(dirPath, listOptions) {
+            if (holdDocsList && dirPath === "/home/stefan/docs") {
+                await listDirGate.promise;
+            }
+            const raw = entriesByDir.get(dirPath) ?? [];
+            const entries = listOptions?.includeHidden ? raw : raw.filter((item) => !item.isHidden);
+            return {
+                entries: [...entries],
+                parentPath: dirPath === "/" ? null : dirPath.slice(0, dirPath.lastIndexOf("/")) || "/",
+                path: dirPath,
+                truncated: false,
+            };
+        },
+    });
+    const origStat = sys.harness.context.systemFs.statPath;
+    sys.harness.context.systemFs.statPath = async (targetPath) => {
+        statCalls.push(targetPath);
+        return origStat(targetPath);
+    };
+
+    const handle = await activate(sys.harness.context);
+
+    // 1a. Wave 2A spawn-echo dedup while initial listing is still in flight (pendingFocusPath pending).
+    const pendingWin = sys.harness.mountWindow({
+        launchParams: { kind: "local_path", target: "/home/stefan/docs/first.txt" },
+        windowId: "win-echo-pending",
+    });
+    await flushImmediate();
+    const statsBeforePendingEcho = statCalls.length;
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/docs/first.txt",
+        windowId: pendingWin.windowId,
+    });
+    await flushImmediate();
+    assert.equal(
+        statCalls.length,
+        statsBeforePendingEcho,
+        "spawn echo arriving while initial listing (pendingFocusPath) is in flight must deduplicate cleanly"
+    );
+    holdDocsList = false;
+    listDirGate.resolve();
+    await flushMicrotasks();
+    assert.equal(
+        getPane(sys.harness, pendingWin.windowId)
+            .querySelector('[data-sf-entry-path="/home/stefan/docs/first.txt"]')
+            ?.getAttribute("aria-selected"),
+        "true",
+        "initial listing must still select pendingFocusPath after deduplicated spawn echo"
+    );
+
+    // 1b. Wave 2A spawn-echo dedup on hidden file reveal while showHidden === false (cursorId === null).
+    const hiddenWin = sys.harness.mountWindow({
+        launchParams: { kind: "local_path", target: "/home/stefan/docs/.secret.env" },
+        windowId: "win-echo-hidden",
+    });
+    await flushMicrotasks();
+    const statsBeforeHiddenEcho = statCalls.length;
+    const statusCountBeforeHiddenEcho = sys.harness.statusHistory.length;
+    sys.harness.emitEvent("shell:open-link", {
+        kind: "local_path",
+        target: "/home/stefan/docs/.secret.env",
+        windowId: hiddenWin.windowId,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        statCalls.length,
+        statsBeforeHiddenEcho,
+        "spawn echo for hidden file revealed with showHidden=false must deduplicate without re-statting"
+    );
+    assert.equal(
+        sys.harness.statusHistory.length,
+        statusCountBeforeHiddenEcho,
+        "deduplicated hidden-file spawn echo must not emit a duplicate status toast"
+    );
+
+    // 2. Settings surface retains rawEntries on deferred settings.watch with 0 extra settings.getAll RPCs.
+    const { mountStandaloneSettingsSurface } = await import("../ui/shell/file_browser_settings_surface.js");
+    let settingsGetAllCalls = 0;
+    let releaseSettingsWrite = null;
+    let watchHandler = null;
+    const settingsContainer = sys.harness.context.documentObject.createElement("div");
+    const settingsAbort = new AbortController();
+    const unmountSettings = mountStandaloneSettingsSurface(
+        settingsContainer,
+        /** @type {any} */ ({
+            documentObject: sys.harness.context.documentObject,
+            globalObject: sys.harness.context.globalObject,
+            settings: {
+                async getAll() {
+                    settingsGetAllCalls += 1;
+                    return { show_hidden: false, sort_by: "name" };
+                },
+                async set(key) {
+                    if (key === "sort_by") {
+                        await new Promise((resolve) => {
+                            releaseSettingsWrite = resolve;
+                        });
+                    }
+                    return {};
+                },
+                watch(cb) {
+                    watchHandler = cb;
+                    return () => {
+                        watchHandler = null;
+                    };
+                },
+            },
+            shell: {
+                getPlatformCapabilities: async () => ({ os: "linux" }),
+                on: () => () => {},
+            },
+            signal: settingsAbort.signal,
+            ui: STRATOMICON_UI,
+        }),
+        STRATOMICON_UI
+    );
+    await flushMicrotasks();
+    assert.equal(settingsGetAllCalls, 1, "initial Settings refresh calls getAll once");
+
+    const sortSelect = settingsContainer.querySelector("[data-sf-settings-sort]");
+    sortSelect.value = "size";
+    sortSelect.dispatchEvent({ type: "change" });
+    await flushImmediate();
+    // External settings.watch pushes full rawEntries while local sort_by write is in flight.
+    watchHandler?.({ show_hidden: true, sort_by: "size" });
+    await flushImmediate();
+    releaseSettingsWrite?.();
+    await flushMicrotasks();
+    assert.equal(
+        settingsGetAllCalls,
+        1,
+        "Settings surface deferred settings.watch must normalize retained rawEntries without extra settings.getAll RPC"
+    );
+    const hiddenBtn = settingsContainer.querySelector("[data-sf-settings-hidden]");
+    assert.equal(
+        hiddenBtn?.getAttribute("aria-checked"),
+        "true",
+        "deferred rawEntries must apply show_hidden: true once write settles"
+    );
+    unmountSettings();
+
+    // 3. Unified visibility trim timer: tile hide + document visible keeps trim active;
+    // returning both visible cancels shared timer and never trims a visible window.
+    pendingWin.close();
+    hiddenWin.close();
+    await flushMicrotasks();
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    const capturedTrimTimers = [];
+    let clearedTrimTimerIds = 0;
+    globalThis.setTimeout = (fn, delay, ...args) => {
+        const id = originalSetTimeout(fn, delay, ...args);
+        if (delay === 30_000) {
+            capturedTrimTimers.push({ cleared: false, fn, id });
+        }
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        for (const record of capturedTrimTimers) {
+            if (record.id === id) {
+                record.cleared = true;
+                clearedTrimTimerIds += 1;
+            }
+        }
+        return originalClearTimeout(id);
+    };
+    try {
+        const trimWin = sys.harness.mountWindow({ windowId: "win-unified-trim" });
+        await flushMicrotasks();
+        // Hide via tile visibility -> schedules ONE 30s trim timer.
+        trimWin.windowContainer.dispatchEvent({ detail: { hidden: true, visible: false }, type: "stratomicon:tile-visibility" });
+        assert.equal(capturedTrimTimers.length, 1, "hiding tile must schedule exactly one unified trim timer");
+        // Also hide document -> must NOT schedule a second duplicate timer!
+        sys.harness.context.documentObject.visibilityState = "hidden";
+        sys.harness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
+        assert.equal(capturedTrimTimers.length, 1, "hiding document while tile is already hidden must reuse single timer");
+        // Return document visible while tile stays hidden -> timer must NOT be cleared yet.
+        sys.harness.context.documentObject.visibilityState = "visible";
+        sys.harness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
+        assert.equal(capturedTrimTimers[0].cleared, false, "still-hidden tile must keep unified trim timer armed");
+        // Return tile visible -> cancels shared trim timer; even if callback were forced while visible, it must not trim!
+        trimWin.windowContainer.dispatchEvent({ detail: { hidden: false, visible: true }, type: "stratomicon:tile-visibility" });
+        assert.equal(capturedTrimTimers[0].cleared, true, "returning fully visible must cancel unified trim timer");
+        assert.equal(clearedTrimTimerIds >= 1, true);
+        const listCallsBeforeForcedCallback = sys.listDirCalls.length;
+        capturedTrimTimers[0].fn();
+        assert.equal(
+            sys.listDirCalls.length,
+            listCallsBeforeForcedCallback,
+            "forced trim timer callback while window is visible must no-op via isWindowHidden() re-check"
+        );
+        trimWin.close();
+    } finally {
+        globalThis.setTimeout = originalSetTimeout;
+        globalThis.clearTimeout = originalClearTimeout;
+    }
+
+    handle.dispose();
+});
+
+test("Pass 2 hardening: external vault events invalidate 35ms cache and cross-window move/rename/Vault Places deltas stay synchronized", async (t) => {
+    // 1. Cross-window move reloads sibling window viewing moved source dir; folder rename reloads sibling window inside renamed folder.
+    const entriesByDir = new Map([
+        [
+            "/home/stefan",
+            [
+                makeSystemEntry("/home/stefan", "projects", { isDir: true }),
+                makeSystemEntry("/home/stefan", "dest", { isDir: true }),
+                makeSystemEntry("/home/stefan", "unrelated", { isDir: true }),
+            ],
+        ],
+        [
+            "/home/stefan/projects",
+            [
+                makeSystemEntry("/home/stefan/projects", "sub", { isDir: true }),
+                makeSystemEntry("/home/stefan/projects", "zebra.txt"),
+            ],
+        ],
+        [
+            "/home/stefan/projects/sub",
+            [makeSystemEntry("/home/stefan/projects/sub", "deep.txt")],
+        ],
+        ["/home/stefan/dest", []],
+        ["/home/stefan/unrelated", [makeSystemEntry("/home/stefan/unrelated", "other.txt")]],
+        ["/home/stefan/Vault", [makeSystemEntry("/home/stefan/Vault", "docs", { isDir: true })]],
+        ["/home/stefan/Vault/docs", [makeSystemEntry("/home/stefan/Vault/docs", "guide.md")]],
+    ]);
+    const sys = createSystemHarness({ entriesByDir });
+    const origMove = sys.systemFs.moveEntries;
+    sys.systemFs.moveEntries = async (sources, targetDir) => {
+        await origMove(sources, targetDir);
+        const outcomes = [];
+        for (const sourcePath of sources) {
+            const slash = sourcePath.lastIndexOf("/");
+            const sourceParent = sourcePath.slice(0, slash);
+            const sourceEntries = entriesByDir.get(sourceParent) ?? [];
+            const movedEntry = sourceEntries.find((item) => item.path === sourcePath);
+            entriesByDir.set(
+                sourceParent,
+                sourceEntries.filter((item) => item.path !== sourcePath)
+            );
+            const fileName = sourcePath.slice(slash + 1);
+            const destinationPath = `${targetDir}/${fileName}`;
+            if (movedEntry) {
+                const destEntries = entriesByDir.get(targetDir) ?? [];
+                destEntries.push({ ...movedEntry, path: destinationPath });
+                entriesByDir.set(targetDir, destEntries);
+            }
+            outcomes.push({ destinationPath, errorCode: null, sourcePath, status: "ok" });
+        }
+        return outcomes;
+    };
+    const origRename = sys.systemFs.renameEntry;
+    sys.systemFs.renameEntry = async (oldPath, newName) => {
+        await origRename(oldPath, newName);
+        const slash = oldPath.lastIndexOf("/");
+        const parent = oldPath.slice(0, slash);
+        const newPath = `${parent}/${newName}`;
+        const parentEntries = entriesByDir.get(parent) ?? [];
+        entriesByDir.set(
+            parent,
+            parentEntries.map((item) => (item.path === oldPath ? { ...item, name: newName, path: newPath } : item))
+        );
+        return { isDir: true, name: newName, path: newPath };
+    };
+
+    const sysHandle = await activate(sys.harness.context);
+    t.after(() => sysHandle.dispose());
+
+    const winSource = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan/projects" },
+        windowId: "win-src-move",
+    });
+    const winSourceSibling = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan/projects" },
+        windowId: "win-src-sibling-move",
+    });
+    const winDest = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan/dest" },
+        windowId: "win-dst-move",
+    });
+    const winUnrelated = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan/unrelated" },
+        windowId: "win-unrel-move",
+    });
+    await flushMicrotasks();
+
+    assert.equal(getPane(sys.harness, winSource.windowId).textContent.includes("zebra.txt"), true);
+    assert.equal(getPane(sys.harness, winSourceSibling.windowId).textContent.includes("zebra.txt"), true);
+
+    // Move zebra.txt from winSource (/home/stefan/projects) to winDest (/home/stefan/dest) via drag-and-drop.
+    const unrelatedCallsBeforeMove = sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan/unrelated").length;
+    const zebraRow = getPane(sys.harness, winSource.windowId).querySelector(
+        '[data-sf-entry-path="/home/stefan/projects/zebra.txt"]'
+    );
+    assert.equal(zebraRow !== null, true);
+    zebraRow.dispatchEvent({ button: 0, clientX: 200, clientY: 120, pointerId: 91, type: "pointerdown" });
+    const destBody = getPane(sys.harness, winDest.windowId).querySelector(".sf-pane-body");
+    destBody?.setBoundingRect({ bottom: 400, height: 400, left: 0, right: 400, top: 0, width: 400 });
+    const moveDrop = await sys.harness.dropTransfer(winDest.windowId, { localX: 120, localY: 120 });
+    assert.equal(moveDrop.accepted, true);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    assert.equal(
+        getPane(sys.harness, winDest.windowId).textContent.includes("zebra.txt"),
+        true,
+        "destination window must display moved zebra.txt"
+    );
+    assert.equal(
+        getPane(sys.harness, winSourceSibling.windowId).textContent.includes("zebra.txt"),
+        false,
+        "sibling window viewing moved source dir must reload and remove moved zebra.txt"
+    );
+    assert.equal(
+        sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan/unrelated").length,
+        unrelatedCallsBeforeMove,
+        "unrelated sibling window must stay quiet on targeted cross-window move"
+    );
+
+    // 1b. Folder rename reloads sibling window viewing a descendant inside the renamed folder.
+    winSource.close();
+    winSourceSibling.close();
+    winDest.close();
+    winUnrelated.close();
+    await flushMicrotasks();
+
+    const winParent = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan" },
+        windowId: "win-rename-parent",
+    });
+    const winDescendant = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan/projects/sub" },
+        windowId: "win-rename-desc",
+    });
+    await flushMicrotasks();
+
+    const descReloadsBeforeRename = sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan/projects/sub").length;
+    const projectsRow = getPane(sys.harness, winParent.windowId).querySelector(
+        '[data-sf-entry-path="/home/stefan/projects"]'
+    );
+    assert.equal(projectsRow !== null, true);
+    projectsRow.dispatchEvent({ clientX: 80, clientY: 80, type: "contextmenu" });
+    await flushMicrotasks();
+    const renameBtn = findContextMenuButton(sys.harness, "Rename...");
+    assert.equal(renameBtn !== null, true);
+    renameBtn.click();
+    await flushMicrotasks();
+    const promptInput = sys.harness.context.documentObject.body.querySelector("[data-skit-prompt-input]");
+    const confirmBtn = sys.harness.context.documentObject.body.querySelector("[data-skit-dialog-confirm]");
+    assert.equal(promptInput !== null && confirmBtn !== null, true);
+    promptInput.value = "work";
+    confirmBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    assert.equal(
+        sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan/projects/sub").length > descReloadsBeforeRename,
+        true,
+        "sibling window inside renamed folder must reload when ancestor folder is renamed"
+    );
+
+    // 1c. Desktop window inside vault: unmappable watchVault delta paths (rawPaths > 0, resolved === 0) fall back to pane refresh.
+    winParent.close();
+    winDescendant.close();
+    await flushMicrotasks();
+    let capturedDesktopWatchCb = null;
+    const origDesktopWatchVault = sys.harness.context.shell.watchVault;
+    sys.harness.context.shell.watchVault = (_opts, cb) => {
+        capturedDesktopWatchCb = cb;
+        return () => {
+            capturedDesktopWatchCb = null;
+        };
+    };
+    const winInVault = sys.harness.mountWindow({
+        launchParams: { path: "/home/stefan/Vault/docs" },
+        windowId: "win-desktop-in-vault",
+    });
+    await flushMicrotasks();
+    const inVaultCallsBeforeUnmappable = sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan/Vault/docs").length;
+    capturedDesktopWatchCb?.({
+        bustCache: false,
+        changedPaths: [".hidden/meta.json"],
+        events: [],
+        kind: "delta",
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        sys.listDirCalls.filter((c) => c.dirPath === "/home/stefan/Vault/docs").length > inVaultCallsBeforeUnmappable,
+        true,
+        "unmappable watchVault delta paths in Desktop mode must fall back safely to refreshing the pane"
+    );
+    sys.harness.context.shell.watchVault = origDesktopWatchVault;
+    winInVault.close();
+    sysHandle.dispose();
+
+    // 2. Vault window in "docs/sub": watchVault delta < 35ms invalidates 35ms cache AND refreshes Places for top-level "Projects"
+    // (including dirtyWhileInactive deferral when hidden).
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const vaultFiles = [
+        { documentId: "d1", fileName: "note.md", isNom: false, relativePath: "docs/sub/note.md", sizeBytes: 12 },
+    ];
+    const vaultFolders = ["docs", "docs/sub"];
+    const vaultHarness = createMockPluginContext({
+        files: vaultFiles,
+        folders: vaultFolders,
+        vaultPath: "/vault/places",
+    });
+    vaultHarness.context.transport.listVaultFiles = async () => [...vaultFiles];
+    vaultHarness.context.transport.listFolders = async () => [...vaultFolders];
+    /** @type {Array<(batch: any) => void>} */
+    const vaultWatchCallbacks = [];
+    vaultHarness.context.shell.watchVault = (_opts, cb) => {
+        vaultWatchCallbacks.push(cb);
+        return () => {
+            const idx = vaultWatchCallbacks.indexOf(cb);
+            if (idx >= 0) {
+                vaultWatchCallbacks.splice(idx, 1);
+            }
+        };
+    };
+
+    const vaultHandle = await activate(vaultHarness.context);
+    t.after(() => vaultHandle.dispose());
+    const vaultWin = vaultHarness.mountWindow({
+        launchParams: { path: "docs/sub" },
+        windowId: "win-vault-sub",
+    });
+    await flushImmediate();
+
+    const leftDrawer = vaultHarness.getDrawerHost("left", vaultWin.windowId);
+    assert.equal(getPane(vaultHarness, vaultWin.windowId).textContent.includes("note.md"), true);
+    assert.equal(
+        leftDrawer.querySelector('[data-sf-place-path="Projects"]') === null,
+        true,
+        "Projects place should not exist initially"
+    );
+
+    // 2a. Within 10ms (< 35ms TTL!), externally add docs/sub/fresh.md and deliver watchVault delta -> must invalidate 35ms cache!
+    t.mock.timers.tick(10);
+    vaultFiles.push({
+        documentId: "d2",
+        fileName: "fresh.md",
+        isNom: false,
+        relativePath: "docs/sub/fresh.md",
+        sizeBytes: 24,
+    });
+    for (const cb of vaultWatchCallbacks) {
+        cb({
+            bustCache: false,
+            changedPaths: ["docs/sub/fresh.md"],
+            events: [],
+            kind: "delta",
+            vaultEpoch: 1,
+        });
+    }
+    await flushImmediate();
+    assert.equal(
+        getPane(vaultHarness, vaultWin.windowId).textContent.includes("fresh.md"),
+        true,
+        "watchVault delta < 35ms after prior load must invalidate 35ms Vault projection cache and show fresh.md"
+    );
+
+    // 2b. Within 10ms (< 35ms TTL!), externally create top-level "Projects" and emit watchVault delta ->
+    // Vault window in "docs/sub" must refresh Places even though "Projects" does not affect "docs/sub" pane!
+    t.mock.timers.tick(10);
+    vaultFolders.push("Projects");
+    for (const cb of vaultWatchCallbacks) {
+        cb({
+            bustCache: false,
+            changedPaths: ["Projects"],
+            events: [],
+            kind: "delta",
+            vaultEpoch: 1,
+        });
+    }
+    await flushImmediate();
+    assert.equal(
+        leftDrawer.querySelector('[data-sf-place-path="Projects"]') !== null,
+        true,
+        "Vault window in docs/sub must refresh Places when top-level Projects is created via watchVault delta"
+    );
+
+    // 2c. When window is inactive/hidden, top-level "Archive" delta defers via dirtyWhileInactive and refreshes Places on return.
+    vaultHarness.context.documentObject.visibilityState = "hidden";
+    vaultHarness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
+    t.mock.timers.tick(10);
+    vaultFolders.push("Archive");
+    for (const cb of vaultWatchCallbacks) {
+        cb({
+            bustCache: false,
+            changedPaths: ["Archive"],
+            events: [],
+            kind: "delta",
+            vaultEpoch: 1,
+        });
+    }
+    await flushImmediate();
+    assert.equal(
+        leftDrawer.querySelector('[data-sf-place-path="Archive"]') === null,
+        true,
+        "hidden Vault window must defer Places refresh via dirtyWhileInactive"
+    );
+    vaultHarness.context.documentObject.visibilityState = "visible";
+    vaultHarness.context.documentObject.dispatchEvent({ type: "visibilitychange" });
+    await flushImmediate();
+    assert.equal(
+        leftDrawer.querySelector('[data-sf-place-path="Archive"]') !== null,
+        true,
+        "returning hidden Vault window to visible must refresh deferred Places and show Archive"
+    );
+
+    // 2d. Supplemental core:folder:created and sibling fs-mutated (affectsPlaces: true) refresh Places while in docs/sub,
+    // and an intervening watchVault pane-only delta preserves a pending scheduled Places refresh!
+    t.mock.timers.tick(10);
+    vaultFolders.push("Coalesced");
+    vaultHarness.emitEvent("core:folder:created", { folderPath: "Coalesced" });
+    t.mock.timers.tick(10);
+    vaultFiles.push({
+        documentId: "d3",
+        fileName: "during-pending.md",
+        isNom: false,
+        relativePath: "docs/sub/during-pending.md",
+        sizeBytes: 16,
+    });
+    for (const cb of vaultWatchCallbacks) {
+        cb({
+            bustCache: false,
+            changedPaths: ["docs/sub/during-pending.md"],
+            events: [],
+            kind: "delta",
+            vaultEpoch: 1,
+        });
+    }
+    await flushImmediate();
+    assert.equal(
+        getPane(vaultHarness, vaultWin.windowId).textContent.includes("during-pending.md"),
+        true,
+        "intervening watchVault delta must refresh pane"
+    );
+    assert.equal(
+        leftDrawer.querySelector('[data-sf-place-path="Coalesced"]') !== null,
+        true,
+        "intervening pane-only watchVault delta must preserve pending Places refresh from core:folder:created"
+    );
+
+    t.mock.timers.tick(10);
+    vaultFolders.push("SiblingTop");
+    vaultHarness.emitEvent("stratomicon-files:fs-mutated", {
+        affectedDirs: ["SiblingTop"],
+        affectsPlaces: true,
+        sourceWindowId: "win-vault-other",
+        targetDir: "SiblingTop",
+    });
+    t.mock.timers.tick(70);
+    await flushImmediate();
+    assert.equal(
+        leftDrawer.querySelector('[data-sf-place-path="SiblingTop"]') !== null,
+        true,
+        "sibling fs-mutated with affectsPlaces: true must refresh Places even when window is inside docs/sub"
+    );
+
+    // 2e. core:fs:changed invalidates the 35ms Vault cache immediately before scheduled refresh runs.
+    t.mock.timers.tick(10);
+    vaultFiles.push({
+        documentId: "d4",
+        fileName: "fs-changed.md",
+        isNom: false,
+        relativePath: "docs/sub/fs-changed.md",
+        sizeBytes: 18,
+    });
+    vaultHarness.emitEvent("core:fs:changed", {});
+    t.mock.timers.tick(70);
+    await flushImmediate();
+    assert.equal(
+        getPane(vaultHarness, vaultWin.windowId).textContent.includes("fs-changed.md"),
+        true,
+        "core:fs:changed must invalidate 35ms Vault cache and surface fs-changed.md"
+    );
+
+    vaultHandle.dispose();
+});

@@ -7,27 +7,155 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import math
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 
 sys.dont_write_bytecode = True
 
 WT_PREFIX_RE = re.compile(r"^\s*(WTC?)\s*:\s*(?:(MERGE)\s*:\s*(?:(RUN)\s*:\s*)?)?")
-VALID_ADDRESS_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
+LOOPBACK_HOST_PORT_RE = re.compile(r"^(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})$")
+LOOPBACK_IPV6_PORT_RE = re.compile(r"^\[(::1)\]:([1-9][0-9]{0,4})$")
 TRUTHY_VALUES = {"1", "true", "yes", "on"}
 VALID_PREFIXES = ("WT", "WTC")
 DEFAULT_PREFIX = "WT"
 MAX_RESPONSE_BYTES = 1_048_576
+MAX_TIMEOUT_SECONDS = 60.0
 ACTIVE_RUN_STATES = {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}
 MODE_SUFFIXES = {
     "active": "",
     "ready": "MERGE: ",
     "merging": "MERGE: RUN: ",
 }
+
+
+class ConversationHttpError(Exception):
+    """Represents a non-2xx HTTP response from the local ConversationService."""
+
+    def __init__(self, status_code: int, reason: str = "") -> None:
+        super().__init__(f"HTTP {status_code}: {reason}".strip())
+        self.code = status_code
+
+
+class ConversationRpcClient:
+    """Persistent HTTP/1.1 keep-alive RPC client pinned to a validated loopback endpoint."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        csrf_token: str,
+        timeout_seconds: float,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._csrf_token = csrf_token
+        self._timeout = timeout_seconds
+        self._conn: http.client.HTTPConnection | None = None
+
+    def __enter__(self) -> ConversationRpcClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+
+    def _ensure_connection(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            self._conn = http.client.HTTPConnection(
+                self._host,
+                self._port,
+                timeout=self._timeout,
+            )
+        return self._conn
+
+    def post(self, method: str, payload: dict[str, object]) -> dict[str, object]:
+        """Calls a Connect HTTP+JSON ConversationService method reusing the keep-alive socket."""
+        request_path = f"/product.v1.ConversationService/{method}"
+        encoded_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "Connection": "keep-alive",
+            "x-antigravity-csrf-token": self._csrf_token,
+        }
+        for attempt in range(2):
+            reused = self._conn is not None
+            conn = self._ensure_connection()
+            try:
+                conn.request("POST", request_path, body=encoded_body, headers=headers)
+                response = conn.getresponse()
+                status = response.status
+                raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                    self.close()
+                    raise ValueError(
+                        f"ConversationService response exceeded {MAX_RESPONSE_BYTES} bytes"
+                    )
+                if response.will_close:
+                    self.close()
+                if status >= 400:
+                    raise ConversationHttpError(status, response.reason)
+                raw_response = raw_bytes.decode("utf-8", errors="replace")
+                parsed = json.loads(raw_response)
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"Unexpected ConversationService response type: {type(parsed).__name__}"
+                    )
+                return parsed
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+            ):
+                self.close()
+                if reused and attempt == 0:
+                    continue
+                raise
+            except (http.client.HTTPException, OSError, TimeoutError):
+                self.close()
+                raise
+        raise RuntimeError("Unreachable RPC retry state")
+
+
+def parse_loopback_address(raw_address: str) -> tuple[str, int] | None:
+    """Validates and parses a strict loopback address (`127.0.0.1:<p>`, `localhost:<p>`, `[::1]:<p>`)."""
+    cleaned = raw_address.strip()
+    if not cleaned:
+        return None
+    match = LOOPBACK_HOST_PORT_RE.match(cleaned) or LOOPBACK_IPV6_PORT_RE.match(cleaned)
+    if match is None:
+        return None
+    host = match.group(1)
+    port = int(match.group(2))
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def validate_timeout_arg(raw_value: str) -> float:
+    """Validates `--timeout` as a finite float strictly in `(0, 60]`."""
+    try:
+        value = float(raw_value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"Invalid --timeout value: {raw_value!r}") from error
+    if not math.isfinite(value) or value <= 0.0 or value > MAX_TIMEOUT_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"--timeout must be a finite number in (0, {int(MAX_TIMEOUT_SECONDS)}], got: {raw_value!r}"
+        )
+    return value
 
 
 def normalize_whitespace(raw_text: str) -> str:
@@ -108,38 +236,6 @@ def compute_target_title(
     return desired if desired != normalized_current else None
 
 
-def post_conversation_rpc(
-    opener: urllib.request.OpenerDirector,
-    address: str,
-    csrf_token: str,
-    method: str,
-    payload: dict[str, object],
-    timeout_seconds: float,
-) -> dict[str, object]:
-    """Calls a Connect HTTP+JSON ConversationService method on the local language server."""
-    url = f"http://{address}/product.v1.ConversationService/{method}"
-    encoded_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=encoded_body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf_token,
-        },
-    )
-    with opener.open(request, timeout=timeout_seconds) as response:
-        raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
-    if len(raw_bytes) > MAX_RESPONSE_BYTES:
-        raise ValueError(f"ConversationService response exceeded {MAX_RESPONSE_BYTES} bytes")
-    raw_response = raw_bytes.decode("utf-8", errors="replace")
-    parsed = json.loads(raw_response)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"Unexpected ConversationService response type: {type(parsed).__name__}")
-    return parsed
-
-
 def extract_current_title(conversation: dict[str, object]) -> str:
     """Extracts annotations.title from a Conversation payload."""
     annotations = conversation.get("annotations")
@@ -159,11 +255,8 @@ def extract_run_state(conversation: dict[str, object]) -> str:
 
 
 def inspect_conversations(
-    opener: urllib.request.OpenerDirector,
-    address: str,
-    csrf_token: str,
+    client: ConversationRpcClient,
     conversation_ids: list[str],
-    timeout_seconds: float,
 ) -> dict[str, dict[str, object]]:
     """Fetches title, lifecycle state, and runState for each unique conversation ID."""
     inspected: dict[str, dict[str, object]] = {}
@@ -176,14 +269,7 @@ def inspect_conversations(
             inspected[conversation_id] = {"found": False, "error": "request_failed"}
             continue
         try:
-            conversation = post_conversation_rpc(
-                opener,
-                address,
-                csrf_token,
-                "GetConversation",
-                {"conversationId": conversation_id},
-                timeout_seconds,
-            )
+            conversation = client.post("GetConversation", {"conversationId": conversation_id})
             title = extract_current_title(conversation)
             prefix, title_state, base_title = parse_wt_title_state(title)
             inspected[conversation_id] = {
@@ -194,10 +280,10 @@ def inspect_conversations(
                 "state": title_state,
                 "run_state": extract_run_state(conversation),
             }
-        except urllib.error.HTTPError as error:
+        except ConversationHttpError as error:
             error_kind = "not_found" if error.code == 404 else "request_failed"
             inspected[conversation_id] = {"found": False, "error": error_kind}
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (http.client.HTTPException, TimeoutError, OSError):
             inspected[conversation_id] = {"found": False, "error": "request_failed"}
             transport_failed = True
         except (ValueError, json.JSONDecodeError):
@@ -248,7 +334,7 @@ def classify_queue_entry(
     elif not api_available:
         default_conv_state = "unavailable"
 
-    if wt_state in ("rebasing", "dirty", "missing", "primary_root"):
+    if wt_state in ("rebasing", "dirty", "missing", "primary_root", "detached"):
         return "skip", wt_state, default_conv_state, default_conv_title
     if has_upstream == "yes":
         return "skip", "has_upstream", default_conv_state, default_conv_title
@@ -317,11 +403,11 @@ def run_inspect_mode(
     args: argparse.Namespace,
     api_available: bool,
     unavailable_reason: str,
-    address: str,
+    endpoint: tuple[str, int] | None,
     csrf_token: str,
 ) -> int:
     """Handles `wt-title.py inspect` returning structured JSON for requested conversation IDs."""
-    if not api_available:
+    if not api_available or endpoint is None:
         payload = {
             "available": False,
             "reason": unavailable_reason,
@@ -330,14 +416,9 @@ def run_inspect_mode(
         print(json.dumps(payload, ensure_ascii=False))
         return 0
 
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    inspected = inspect_conversations(
-        opener=opener,
-        address=address,
-        csrf_token=csrf_token,
-        conversation_ids=args.conversation_id,
-        timeout_seconds=args.timeout,
-    )
+    host, port = endpoint
+    with ConversationRpcClient(host, port, csrf_token, args.timeout) as client:
+        inspected = inspect_conversations(client=client, conversation_ids=args.conversation_id)
     payload = {
         "available": True,
         "reason": "ok",
@@ -350,12 +431,12 @@ def run_inspect_mode(
 def run_ready_queue_mode(
     args: argparse.Namespace,
     api_available: bool,
-    address: str,
+    endpoint: tuple[str, int] | None,
     csrf_token: str,
     current_conversation_id: str,
 ) -> int:
     """Classifies TSV worktree rows from stdin into deterministic ready/skip merge queue output."""
-    raw_rows: list[tuple[str, str, str, int, int, str, str, int, list[str]]] = []
+    raw_rows: list[tuple[str, str, str, int, int, str, str, int, list[str], bool]] = []
     all_conversation_ids: list[str] = []
 
     for raw_line in sys.stdin:
@@ -364,37 +445,51 @@ def run_ready_queue_mode(
             continue
         parts = stripped_line.split("\t")
         if len(parts) < 9:
+            slug = parts[0] if len(parts) > 0 else ""
+            branch = parts[1] if len(parts) > 1 else ""
+            wt_path = parts[2] if len(parts) > 2 else ""
+            wt_state = parts[5] if len(parts) > 5 else "invalid"
+            raw_rows.append((slug, branch, wt_path, 0, 0, wt_state, "no", 0, [], True))
             continue
         slug = parts[0]
         branch = parts[1]
         wt_path = parts[2]
-        ahead = int(parts[3])
-        behind = int(parts[4])
         wt_state = parts[5]
         has_upstream = parts[6]
-        tip_epoch = int(parts[7])
         conv_ids = [item.strip() for item in parts[8].split(",") if item.strip()]
-        raw_rows.append((slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids))
+        try:
+            ahead = int(parts[3])
+            behind = int(parts[4])
+            tip_epoch = int(parts[7])
+        except ValueError:
+            raw_rows.append((slug, branch, wt_path, 0, 0, wt_state, has_upstream, 0, [], True))
+            continue
+        raw_rows.append((slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids, False))
         all_conversation_ids.extend(conv_ids)
 
     if not raw_rows:
-        if not args.porcelain:
+        if args.json_output:
+            print("[]")
+        elif not args.porcelain:
             print("No active wt/* worktrees.")
         return 0
 
     inspected_by_id: dict[str, dict[str, object]] = {}
-    if api_available and all_conversation_ids:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        inspected_by_id = inspect_conversations(
-            opener=opener,
-            address=address,
-            csrf_token=csrf_token,
-            conversation_ids=all_conversation_ids,
-            timeout_seconds=args.timeout,
-        )
+    if api_available and endpoint is not None and all_conversation_ids:
+        host, port = endpoint
+        with ConversationRpcClient(host, port, csrf_token, args.timeout) as client:
+            inspected_by_id = inspect_conversations(
+                client=client,
+                conversation_ids=all_conversation_ids,
+            )
 
     classified: list[tuple[str, str, str, str, str, int, int, str, int, str, str]] = []
-    for slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids in raw_rows:
+    for slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids, malformed in raw_rows:
+        if malformed:
+            classified.append(
+                ("skip", "invalid_row", slug, branch, wt_path, 0, 0, wt_state, 0, "unavailable", "")
+            )
+            continue
         status, reason, conv_state, conv_title = classify_queue_entry(
             wt_state=wt_state,
             has_upstream=has_upstream,
@@ -413,6 +508,26 @@ def run_ready_queue_mode(
     skip_rows = sorted((row for row in classified if row[0] != "ready"), key=lambda row: row[2])
     ordered_rows = ready_rows + skip_rows
 
+    if args.json_output:
+        json_rows = [
+            {
+                "ahead": ahead,
+                "behind": behind,
+                "branch": branch,
+                "conversation_state": conv_state,
+                "conversation_title": conv_title,
+                "reason": reason,
+                "slug": slug,
+                "state": wt_state,
+                "status": status,
+                "tip_epoch": tip_epoch,
+                "worktree": wt_path,
+            }
+            for status, reason, slug, branch, wt_path, ahead, behind, wt_state, tip_epoch, conv_state, conv_title in ordered_rows
+        ]
+        print(json.dumps(json_rows, indent=2, ensure_ascii=False))
+        return 0
+
     if args.porcelain:
         for row in ordered_rows:
             print("\t".join(str(field) for field in row))
@@ -426,25 +541,15 @@ def run_ready_queue_mode(
 
 
 def sync_single_conversation(
-    opener: urllib.request.OpenerDirector,
-    address: str,
-    csrf_token: str,
+    client: ConversationRpcClient,
     conversation_id: str,
     mode: str,
     fallback: str,
     require_existing_prefix: bool,
-    timeout_seconds: float,
     prefix: str | None = None,
 ) -> tuple[str, str]:
     """Reads and updates one conversation title if a state transition is needed."""
-    conversation = post_conversation_rpc(
-        opener,
-        address,
-        csrf_token,
-        "GetConversation",
-        {"conversationId": conversation_id},
-        timeout_seconds,
-    )
+    conversation = client.post("GetConversation", {"conversationId": conversation_id})
     current_title = extract_current_title(conversation)
     desired_title = compute_target_title(
         mode=mode,
@@ -456,16 +561,12 @@ def sync_single_conversation(
     if desired_title is None:
         return "unchanged", current_title
 
-    post_conversation_rpc(
-        opener,
-        address,
-        csrf_token,
+    client.post(
         "UpdateConversation",
         {
             "conversationId": conversation_id,
             "annotations": {"title": desired_title},
         },
-        timeout_seconds,
     )
     return "updated", desired_title
 
@@ -481,8 +582,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--conversation-id", action="append", default=[])
     parser.add_argument("--skip-current", action="store_true")
     parser.add_argument("--porcelain", action="store_true")
+    parser.add_argument("--json", action="store_true", dest="json_output")
     parser.add_argument("--allow-current-merging", action="store_true")
-    parser.add_argument("--timeout", type=float, default=3.0)
+    parser.add_argument("--timeout", type=validate_timeout_arg, default=3.0)
     parser.add_argument("--quiet", action="store_true")
     return parser.parse_args(argv)
 
@@ -499,10 +601,11 @@ def main(argv: list[str]) -> int:
     csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
     current_conversation_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
 
+    endpoint = parse_loopback_address(address) if address else None
     if disabled in TRUTHY_VALUES:
         api_available = False
         unavailable_reason = "disabled"
-    elif not address or not VALID_ADDRESS_RE.match(address):
+    elif endpoint is None:
         api_available = False
         unavailable_reason = "unavailable"
     else:
@@ -510,11 +613,11 @@ def main(argv: list[str]) -> int:
         unavailable_reason = "ok"
 
     if args.mode == "inspect":
-        return run_inspect_mode(args, api_available, unavailable_reason, address, csrf_token)
+        return run_inspect_mode(args, api_available, unavailable_reason, endpoint, csrf_token)
     if args.mode == "ready-queue":
-        return run_ready_queue_mode(args, api_available, address, csrf_token, current_conversation_id)
+        return run_ready_queue_mode(args, api_available, endpoint, csrf_token, current_conversation_id)
 
-    if not api_available:
+    if not api_available or endpoint is None:
         return 0
 
     targets: list[tuple[str, bool]] = []
@@ -535,30 +638,35 @@ def main(argv: list[str]) -> int:
     if not targets:
         return 0
 
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for conversation_id, require_prefix in targets:
-        try:
-            status, title = sync_single_conversation(
-                opener=opener,
-                address=address,
-                csrf_token=csrf_token,
-                conversation_id=conversation_id,
-                mode=args.mode,
-                fallback=args.fallback if not require_prefix else "",
-                require_existing_prefix=require_prefix,
-                timeout_seconds=args.timeout,
-                prefix=args.prefix,
-            )
-            if not args.quiet:
-                print(f"conversation_id={conversation_id}")
-                print(f"status={status}")
-                print(f"title={title}")
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as error:
-            if not args.quiet:
-                print(
-                    f"Warning: failed to sync conversation title for {conversation_id}: {error}",
-                    file=sys.stderr,
+    host, port = endpoint
+    with ConversationRpcClient(host, port, csrf_token, args.timeout) as client:
+        for conversation_id, require_prefix in targets:
+            try:
+                status, title = sync_single_conversation(
+                    client=client,
+                    conversation_id=conversation_id,
+                    mode=args.mode,
+                    fallback=args.fallback if not require_prefix else "",
+                    require_existing_prefix=require_prefix,
+                    prefix=args.prefix,
                 )
+                if not args.quiet:
+                    print(f"conversation_id={conversation_id}")
+                    print(f"status={status}")
+                    print(f"title={title}")
+            except (
+                ConversationHttpError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+                ValueError,
+                json.JSONDecodeError,
+            ) as error:
+                if not args.quiet:
+                    print(
+                        f"Warning: failed to sync conversation title for {conversation_id}: {error}",
+                        file=sys.stderr,
+                    )
     return 0
 
 

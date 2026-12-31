@@ -1,48 +1,67 @@
 ---
 name: release
-description: Runs the Stratomicon Files release workflow: Git and gh pre-flight, full verification, version alignment, .nomp packaging, optional CHANGELOG.md finalization, commit, X.Y.Z tag, push, and GitHub Release handling. Triggered by /release <version> or /release v<version>.
+description: >-
+  Release workflow: Git/gh pre-flight, full verify, version sync, .nomp pack, optional changelog,
+  tag, push, and GitHub Release. Trigger: /release [v]<X.Y.Z>.
 ---
 
 # Stratomicon Files Release Workflow (`/release`)
 
-Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the explicit instruction to execute the release commit, annotated tag, push, and GitHub Release workflow once all gates pass. Never bypass verification gates.
+Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Authorizes release commit, annotated tag, push,
+and GitHub Release once all gates pass. Never bypass verification gates.
 
 ## 1. Pre-Flight
-1. **Normalize Version & Tag:** Strip any leading `v` -> `<VERSION>` (`^\d+\.\d+\.\d+$`; tags omit `v`, e.g. `0.10.0`). Abort and ask for `X.Y.Z` if invalid.
-2. **Git Branch & Tree:** Confirm `git rev-parse --is-inside-work-tree`, confirm `git branch --show-current` is `main` (or the target release branch), and verify `git status --porcelain` is empty; abort if dirty.
-3. **Verify `gh` CLI & Remote:** Verify `git remote get-url origin`, run `gh auth status`, and resolve `REPO` via `gh repo view --json nameWithOwner --jq .nameWithOwner`. Abort if `origin` or `gh` auth is missing.
-4. **Check Conflicting Tags & Releases:** Abort if any of these return a match:
-   - Local tags: `git tag -l "<VERSION>" "v<VERSION>"`
-   - Remote tags: `git ls-remote --tags origin "refs/tags/<VERSION>" "refs/tags/v<VERSION>"`
-   - GitHub Releases: `gh release view "<VERSION>"` or `gh release view "v<VERSION>"`
-5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the repository (`update-documentation`). Run `./scripts/verify.sh --full`; abort on failure.
+1. **Normalize Version:** Strip leading `v` -> `<VERSION>` (`^\d+\.\d+\.\d+$`; tags omit `v`, e.g.
+   `0.10.0`). Abort and ask for `X.Y.Z` if invalid.
+2. **Git State:** Verify inside Git repo, on `main` (or target release branch), and
+   `git status --porcelain` is empty.
+3. **Remote & `gh`:** Verify `git remote get-url origin`, `gh auth status`, and resolve
+   `REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)`.
+4. **Collision Check:** Abort if any exist:
+   - `git tag -l "<VERSION>" "v<VERSION>"`
+   - `git ls-remote --tags origin "refs/tags/<VERSION>" "refs/tags/v<VERSION>"`
+   - `gh release view "<VERSION>"` or `gh release view "v<VERSION>"`
+5. **Baseline Gate:** Verify docs match repo (`update-documentation`) and run `./scripts/verify.sh --full`.
 
 ## 2. Version Alignment
-1. Preview via `python3 -B scripts/bump-versions.py --set <VERSION>` (or `python -B` on Windows), then run `python3 -B scripts/bump-versions.py --set <VERSION> --apply` to update `plugin.nom` (`version <VERSION>`) and all tracked version mirrors (`README.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/development.md`, `docs/specs/plugin-contract.md`, `docs/specs/stratomicon-host-api-extensions.md`, `tests/package_parity.test.mjs`) deterministically.
-2. Keep `rulesets/config.nom` at its independent `STRAT-RULESET 0.5.0` schema version (`0.1.0`) unless the configuration schema itself changed.
-3. Run `python3 -B scripts/check-rules.py` to confirm zero version-mirror drift before proceeding.
+1. Preview `python3 -B scripts/bump-versions.py --set <VERSION>` (`python -B` on Windows), then apply
+   `python3 -B scripts/bump-versions.py --set <VERSION> --apply` (updates `plugin.nom` and all
+   `VERSION_MIRRORS` in `scripts/_common.py`).
+2. Keep `rulesets/config.nom` at `0.1.0` unless the schema itself changed.
+3. Confirm zero drift: `python3 -B scripts/bump-versions.py --check --json` and
+   `python3 -B scripts/check-rules.py`.
 
 ## 3. Changelog (`CHANGELOG.md`, Optional)
-Never create `CHANGELOG.md` unless explicitly requested by the user.
-- If `CHANGELOG.md` is absent: skip this section cleanly.
-- If `CHANGELOG.md` exists: confirm `## [Unreleased]` is non-empty (else ask the user), audit per `changelog-updater` (user-visible outcomes only, zero code internals), and replace `## [Unreleased]` with `## [<VERSION>] - <YYYY-MM-DD>` (current local date; never insert or leave an empty `## [Unreleased]` heading).
+Never create `CHANGELOG.md` unless requested. If absent, skip. If present: confirm `## [Unreleased]`
+is non-empty (else ask), audit via [changelog-updater](../changelog-updater/SKILL.md), and replace
+`## [Unreleased]` with `## [<VERSION>] - <YYYY-MM-DD>` (local date; no empty `[Unreleased]`).
 
-## 4. Post-Bump Verification, Commit, Tag & Push
-1. Re-run `./scripts/verify.sh --full` (which builds the deterministic `dist/plugins/stratomicon-files-<VERSION>.nomp` archive and verifies rules, tests, and CI-pinned `tsc`; abort and fix or roll back on failure).
-2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `settings.json`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
-3. Commit, create an annotated tag (no `v`), verify clean `git status --porcelain`, and push:
+## 4. Post-Bump Verify, Commit, Tag & Push
+1. Re-run `./scripts/verify.sh --full` (builds `dist/plugins/stratomicon-files-<VERSION>.nomp` and
+   verifies rules, tests, and CI-pinned `tsc`; abort and fix/roll back on failure).
+2. Run `git add -A`, check `git status --short` + `git diff --cached --stat`, and enforce the
+   canonical staging guard in [commit/SKILL.md](../commit/SKILL.md) Section 4.
+3. Commit, tag (no `v`), confirm clean `git status --porcelain`, and push:
    ```bash
    git commit -m "Release <VERSION>"
    git tag -a "<VERSION>" -m "Release <VERSION>"
-   git push origin HEAD
-   git push origin "<VERSION>"
+   git push origin HEAD && git push origin "<VERSION>"
    ```
 
 ## 5. GitHub Release & Verification (`gh`)
-- **If `.github/workflows/release.yml` exists:** Never bypass it with manual `gh release create`.
-  1. Resolve `COMMIT_SHA=$(git rev-parse "<VERSION>^{commit}")` and find the triggered run via `gh run list --workflow release.yml --commit "$COMMIT_SHA" --event push --limit 1 --json databaseId,status,conclusion,url`.
-  2. Monitor completion via `gh run watch <run-id> --exit-status`; on failure, inspect `gh run view <run-id> --log-failed` and abort.
-  3. Verify the published GitHub Release via `gh release view "<VERSION>" --json tagName,isDraft,isPrerelease,url,assets` (`tagName` equals `"<VERSION>"`, `isDraft` is `false`, expected `.nomp` assets have `size > 0`).
-  4. Download published assets into a temporary directory, verify `SHA256SUMS` (when present), verify provenance attestations via `gh attestation verify "<asset>" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml"` (when the workflow attests artifacts), and remove the temporary directory on exit.
-- **If `.github/workflows/release.yml` does not exist:** Do not upload unverified local binaries silently. Confirm with the user whether to stop at the pushed annotated tag `<VERSION>` or create a tag-only GitHub Release via `gh release create "<VERSION>" --title "Stratomicon Files <VERSION>" --generate-notes` (or extracted `CHANGELOG.md` notes when present).
-- **Final Report:** Report `git log -1 --stat`, `git tag -n -l "<VERSION>"`, `git status -sb`, and GitHub workflow/release URLs and verification status when applicable.
+- **If `.github/workflows/release.yml` exists:** Never bypass with manual `gh release create`:
+  1. Resolve `COMMIT_SHA=$(git rev-parse "<VERSION>^{commit}")` and find the run via `gh run list`:
+     ```bash
+     gh run list --workflow release.yml --commit "$COMMIT_SHA" --event push \
+       --limit 1 --json databaseId,status,conclusion,url
+     ```
+  2. Watch via `gh run watch <run-id> --exit-status` (on failure, `gh run view <run-id> --log-failed`).
+  3. Verify `gh release view "<VERSION>" --json tagName,isDraft,isPrerelease,url,assets`
+     (`tagName == "<VERSION>"`, `isDraft == false`, `.nomp` assets `size > 0`).
+  4. Download assets to temp dir, verify `SHA256SUMS` (if present) and
+     `gh attestation verify "<asset>" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml"`
+     (if workflow attests), then delete temp dir.
+- **If `.github/workflows/release.yml` is absent:** Never upload local binaries silently. Ask whether
+  to stop at tag `<VERSION>` or create a tag-only release via `gh release create "<VERSION>"` with
+  `--title "Stratomicon Files <VERSION>" --generate-notes`.
+- **Report:** `git log -1 --stat`, `git tag -n -l "<VERSION>"`, `git status -sb`, and release URLs.

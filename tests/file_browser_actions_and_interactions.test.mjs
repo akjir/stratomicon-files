@@ -337,9 +337,11 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
     actions.commitAddressBar("C:\\Users\\Stefan\\");
     assert.equal(navigated.at(-1)?.loc.data.path, "C:\\Users\\Stefan");
 
-    // 3. Concurrent sort persistence race drops stale epoch before second persistOption and rebuild.
+    // 3. Concurrent sort persistence updates rows immediately before persistence and drops stale epoch before second persistOption.
     const firstSort = actions.setSortBy("size");
+    assert.equal(rebuildCount, 1, "setSortBy must rebuild rows immediately before awaiting persistence");
     const secondSort = actions.setSortBy("name");
+    assert.equal(rebuildCount, 2, "second setSortBy must rebuild rows immediately");
     assert.equal(persisted.length, 2);
     // Resolve secondSort's sort_by, then its sort_direction, then stale firstSort's sort_by.
     persistResolvers[1]();
@@ -349,11 +351,11 @@ test("explorer actions normalize trailing slashes, serialize sort races, handle 
     assert.equal(persisted[2].value, "asc");
     persistResolvers[2]();
     await secondSort;
-    assert.equal(rebuildCount, 1);
+    assert.equal(rebuildCount, 2, "resolving current sort persistence without drift must not trigger redundant rebuild");
     persistResolvers[0]();
     await firstSort;
     assert.equal(persisted.length, 3, "stale sort persistence must bail before writing stale sort_direction");
-    assert.equal(rebuildCount, 1, "stale sort persistence must not trigger extra rebuildAllRows");
+    assert.equal(rebuildCount, 2, "stale sort persistence must not trigger extra rebuildAllRows");
 
     // 4. Rapid Shift+ArrowLeft collapses parent on second call using live viewState.expandedDirs.
     const viewState = getExplorerViewState(state.navigation);
@@ -995,7 +997,7 @@ test("virtualized window slice diffing reuses surviving DOM nodes, preserves foc
                         sourceHeight: 128,
                         sourceWidth: 128,
                         status: "ready",
-                        url: `blob:virt-${requests.length}`,
+                        url: `blob:null/virt-${requests.length}`,
                         width: 64,
                     };
                 },
@@ -1188,4 +1190,260 @@ test("virtualized window slice diffing reuses surviving DOM nodes, preserves foc
     stubRefs.body.dispatchEvent({ type: "scroll" });
     assert.ok(unregisteredTargets.length > 0, "exited virtualized tiles must invoke thumbnailScope.unregisterSlot");
     disposePaneVirtualizer(stubRefs.contentHost);
+});
+
+test("menu entry guards bail before selection/epoch/preventDefault, Recents disables Compress, and subtree/places/marquee fast paths avoid redundant work", async () => {
+    const documentObject = new MockDocument();
+    const state = createInitialExplorerState(UI_KIT);
+    state.capabilities = createCapabilities({ canCompress: true, mode: "system" });
+    const fileEntry = createEntry({ name: "report.txt", path: "/home/stefan/report.txt" });
+    const folderEntry = createEntry({ isDir: true, name: "docs", path: "/home/stefan/docs" });
+    indexVisibleRows(state.pane, [
+        { depth: 0, entry: folderEntry, expanded: false },
+        { depth: 0, entry: fileEntry, expanded: false },
+    ]);
+    state.places = [{ icon: "folder", id: "p-docs", kind: "user_dir", label: "Docs", path: "/home/stefan/docs" }];
+
+    // 1. Entry & Place context menus check isPopoverOpen / editingAddress BEFORE selection mutation, epoch bump, or preventDefault().
+    let popoverOpen = true;
+    const shownMenus = [];
+    const menuActions = buildMenuActionHandlers({
+        adapter: /** @type {any} */ ({}),
+        fileOps: /** @type {any} */ ({}),
+        handleHidePlace: async () => {},
+        handleOpenNewWindow: async () => null,
+        handleTogglePin: async () => {},
+        lifecycleSignal: new AbortController().signal,
+        navigatePane: async () => {},
+        notifyStatus() {},
+        persistOption: async () => {},
+        refreshAllPanes: async () => {},
+        refreshPane: async () => "ok",
+        refreshPlaces: async () => {},
+        setShowHidden: async () => {},
+        state,
+        syncSelectionView() {},
+    });
+    const menuDeps = /** @type {any} */ ({
+        getSelected: () => (state.pane.selection.selectedIds.has(fileEntry.path) ? [fileEntry] : []),
+        isActiveOwner: () => true,
+        lifecycleSignal: new AbortController().signal,
+        overlays: { isModalOpen: () => false, isPopoverOpen: () => popoverOpen },
+        refreshInspectorApps: async () => false,
+        shell: { isModalOpen: () => false, openContextMenu: (spec) => shownMenus.push(spec.items) },
+        state,
+        syncSelectionView() {},
+    });
+
+    const epochBefore = state.entryMenuEpoch;
+    let prevented = false;
+    openEntryContextMenuAction(menuDeps, menuActions, fileEntry.path, /** @type {any} */ ({
+        clientX: 20,
+        clientY: 20,
+        preventDefault() {
+            prevented = true;
+        },
+    }));
+    assert.equal(prevented, false, "popover open must bail BEFORE preventDefault()");
+    assert.equal(state.entryMenuEpoch, epochBefore, "popover open must bail BEFORE bumping entryMenuEpoch");
+    assert.equal(state.pane.selection.selectedIds.size, 0, "popover open must bail BEFORE mutating selection");
+
+    openPlaceContextMenuAction(menuDeps, menuActions, "/home/stefan/docs", /** @type {any} */ ({
+        clientX: 10,
+        clientY: 10,
+        preventDefault() {
+            prevented = true;
+        },
+    }));
+    assert.equal(prevented, false, "place menu must bail BEFORE preventDefault() when popover is open");
+    assert.equal(state.entryMenuEpoch, epochBefore);
+
+    popoverOpen = false;
+    state.pane.editingAddress = true;
+    openEntryContextMenuAction(menuDeps, menuActions, fileEntry.path, /** @type {any} */ ({
+        clientX: 20,
+        clientY: 20,
+        preventDefault() {
+            prevented = true;
+        },
+    }));
+    openPlaceContextMenuAction(menuDeps, menuActions, "/home/stefan/docs", /** @type {any} */ ({
+        clientX: 10,
+        clientY: 10,
+        preventDefault() {
+            prevented = true;
+        },
+    }));
+    assert.equal(prevented, false, "editingAddress must bail BEFORE preventDefault()");
+    assert.equal(state.entryMenuEpoch, epochBefore);
+    assert.equal(state.pane.selection.selectedIds.size, 0);
+    state.pane.editingAddress = false;
+
+    // 2. Recents view passes canCompressInLocation: false so Compress menu item is disabled.
+    state.navigation.location = createExplorerLocation({ kind: "recents", title: "Recents" }, "~");
+    state.pane.openWithAppsPath = fileEntry.path;
+    openEntryContextMenuAction(menuDeps, menuActions, fileEntry.path, /** @type {any} */ ({
+        clientX: 20,
+        clientY: 20,
+        preventDefault() {},
+    }));
+    assert.equal(shownMenus.length, 1);
+    const compressInRecents = shownMenus[0].find((item) => item.label === "Compress");
+    assert.equal(compressInRecents?.disabled, true, "Compress must be disabled in Recents view");
+
+    // 3. toggleExpandFolder delegates to collapseSubtree (0 RPCs) and expandSubtree (1 RPC), and resetHiddenPlaces calls reprojectPlaces.
+    state.navigation.location = createExplorerLocation({ kind: "directory", path: "/home/stefan" }, "~");
+    const expandedCalls = [];
+    const collapsedCalls = [];
+    let fullRefreshCalls = 0;
+    let reprojectCalls = 0;
+    let refreshPlacesCalls = 0;
+    const batchWrites = [];
+    const { actions } = buildExplorerActions(/** @type {any} */ ({
+        adapter: { listDirectory: async () => ({ entries: [] }) },
+        cancelPaneSearchJob() {},
+        collapseSubtree(dirPath) {
+            collapsedCalls.push(dirPath);
+            getExplorerViewState(state.navigation).expandedDirs.delete(dirPath);
+            return true;
+        },
+        documentObject,
+        expandSubtree: async (dirPath) => {
+            expandedCalls.push(dirPath);
+            getExplorerViewState(state.navigation).expandedDirs.add(dirPath);
+            return "ok";
+        },
+        fileOps: {},
+        getSelected: () => [],
+        handleHidePlace: async () => {},
+        handleOpenNewWindow: async () => null,
+        handlePinFolders: async () => {},
+        handleReorderPinnedPath: async () => {},
+        handleSetRestoreSession: async () => {},
+        handleTogglePin: async () => {},
+        isActiveOwner: () => true,
+        lifecycleSignal: new AbortController().signal,
+        navigateHistory: async () => {},
+        navigatePane: async () => {},
+        notifyStatus() {},
+        overlays: { closePopover() {}, isModalOpen: () => false, isPopoverOpen: () => false, showPopover() {}, showShortcutsModal() {} },
+        persistOption: async () => {},
+        persistOptionsBatch: async (entries) => {
+            batchWrites.push(entries);
+        },
+        rebuildAllRows() {},
+        refreshAllPanes: async () => {},
+        refreshInspectorApps: async () => false,
+        refreshPane: async () => {
+            fullRefreshCalls += 1;
+            return "ok";
+        },
+        refreshPlaces: async () => {
+            refreshPlacesCalls += 1;
+        },
+        renderPaneOnly() {},
+        reprojectPlaces() {
+            reprojectCalls += 1;
+            return true;
+        },
+        resolveViewMode: () => "list",
+        schedulePaneSearch() {},
+        shell: { isModalOpen: () => false },
+        state,
+        syncAllViews() {},
+        syncSelectionView() {},
+    }));
+
+    actions.toggleExpandFolder("/home/stefan/docs");
+    assert.deepEqual(expandedCalls, ["/home/stefan/docs"]);
+    assert.equal(fullRefreshCalls, 0, "expand must delegate to expandSubtree instead of full refreshPane");
+    actions.toggleExpandFolder("/home/stefan/docs");
+    assert.deepEqual(collapsedCalls, ["/home/stefan/docs"]);
+    assert.equal(fullRefreshCalls, 0, "collapse must delegate to collapseSubtree instead of full refreshPane");
+
+    await actions.resetHiddenPlaces();
+    assert.equal(reprojectCalls, 1, "resetHiddenPlaces must use reprojectPlaces when available");
+    assert.equal(refreshPlacesCalls, 0, "resetHiddenPlaces must skip redundant listPlaces RPC when reprojectPlaces succeeds");
+
+    await actions.setSortBy("size");
+    assert.deepEqual(batchWrites, [[["sort_by", "size"], ["sort_direction", "desc"]]], "setSortBy must use atomic persistOptionsBatch");
+
+    // 4. Marquee drag coalesces pointermove via requestAnimationFrame, skips unchanged selection updates, avoids full inspector churn mid-drag, and calls renderChromeOnly once on release.
+    const paneRefs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(paneRefs.root);
+    paneRefs.body.setBoundingRect({ bottom: 300, height: 300, left: 0, right: 400, top: 0, width: 400 });
+    const listRoot = documentObject.createElement("div");
+    listRoot.className = "sf-list-view";
+    listRoot.setBoundingRect({ bottom: 300, height: 300, left: 0, right: 400, top: 0, width: 400 });
+    const rowNode = documentObject.createElement("div");
+    rowNode.setAttribute("data-sf-entry-path", fileEntry.path);
+    rowNode.setBoundingRect({ bottom: 100, height: 30, left: 10, right: 190, top: 70, width: 180 });
+    listRoot.appendChild(rowNode);
+    paneRefs.contentHost.replaceChildren(listRoot);
+
+    const rafQueue = [];
+    const cancelledFrames = [];
+    let nextRafId = 1;
+    const rafGlobal = {
+        cancelAnimationFrame(id) {
+            cancelledFrames.push(id);
+        },
+        requestAnimationFrame(cb) {
+            const id = nextRafId++;
+            rafQueue.push({ cb, id });
+            return id;
+        },
+    };
+    let fastSelectionSyncs = 0;
+    let fullSelectionSyncs = 0;
+    let chromeOnlyCalls = 0;
+    const marqueeAbort = new AbortController();
+    bindPaneInteractions({
+        controller: /** @type {any} */ ({
+            actions,
+            isInteractionBlocked: () => false,
+            refreshInspectorApps: async () => false,
+            refreshInspectorPreview: async () => false,
+            renderChromeOnly() {
+                chromeOnlyCalls += 1;
+            },
+            syncPaneSelectionOnly() {
+                fastSelectionSyncs += 1;
+            },
+            syncSelectionView() {
+                fullSelectionSyncs += 1;
+            },
+        }),
+        documentObject,
+        dragController: /** @type {any} */ ({ beginDrag() {}, shouldSuppressClick: () => false }),
+        globalObject: rafGlobal,
+        refs: paneRefs,
+        signal: marqueeAbort.signal,
+        state,
+    });
+    UI_KIT.selection.clearSelection(state.pane.selection);
+
+    paneRefs.contentHost.dispatchEvent({ button: 0, clientX: 5, clientY: 10, pointerId: 21, target: listRoot, type: "pointerdown" });
+    documentObject.dispatchEvent({ clientX: 40, clientY: 75, pointerId: 21, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 60, clientY: 85, pointerId: 21, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 80, clientY: 95, pointerId: 21, type: "pointermove" });
+    assert.equal(rafQueue.length, 1, "multiple pointermove events in one frame must coalesce into a single rAF");
+    assert.equal(fastSelectionSyncs, 0, "selection updates must wait for rAF flush");
+
+    // Flush frame 1 -> selects fileEntry once via fast pane-only path (zero full inspector churn).
+    rafQueue.shift().cb(16);
+    assert.equal(fastSelectionSyncs, 1, "rAF flush must update pane selection via fast path");
+    assert.equal(fullSelectionSyncs, 0, "mid-drag marquee must not trigger full inspector render");
+    assert.equal(chromeOnlyCalls, 0, "mid-drag marquee must not trigger renderChromeOnly");
+
+    // Move again inside same selection bounds -> unchanged selection must skip syncPaneSelectionOnly!
+    documentObject.dispatchEvent({ clientX: 85, clientY: 96, pointerId: 21, type: "pointermove" });
+    assert.equal(rafQueue.length, 1);
+    rafQueue.shift().cb(32);
+    assert.equal(fastSelectionSyncs, 1, "unchanged marquee selection must skip redundant DOM selection sync");
+
+    // Release pointer -> runs renderChromeOnly ONCE to update inspector cleanly.
+    documentObject.dispatchEvent({ clientX: 85, clientY: 96, pointerId: 21, type: "pointerup" });
+    assert.equal(chromeOnlyCalls, 1, "marquee cleanup must run renderChromeOnly once on release");
+    marqueeAbort.abort();
 });

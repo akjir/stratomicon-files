@@ -9,9 +9,19 @@ set -euo pipefail
 
 DEFAULT_BASE_REF="main"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/_common.sh
+source "${SCRIPT_DIR}/_common.sh"
+
 WT_TITLE_SCRIPT="${SCRIPT_DIR}/wt-title.py"
-PYTHON_CMD=()
 MANAGED_PRE_PUSH_MARKER="# STRATOMICON-MANAGED-PRE-PUSH-HOOK v1"
+
+declare -A _WT_REF_EXISTS=()
+declare -A _WT_REF_UPSTREAM=()
+declare -A _WT_REF_EPOCH=()
+declare -A _WT_REF_HEAD_INFO=()
+declare -A _WT_CFG_HAS_UPSTREAM=()
+declare -A _WT_CFG_CONV_IDS=()
+_WT_ROWS=()
 
 print_usage() {
     cat <<'EOF'
@@ -20,10 +30,11 @@ Usage: scripts/wt.sh <command> [options]
 Commands:
   create <slug> [--base <ref>] [--prefix <WT|WTC>]
                                         Create local wt/<slug> branch and sibling worktree from <ref> (default: main).
-  list [--base <ref>] [--porcelain]     List active wt/* worktrees with ahead/behind and dirty status.
-  ready-list [--base <ref>] [--slug <slug>] [--allow-current-merging] [--porcelain]
+  list [--base <ref>] [--porcelain|--json]
+                                        List active wt/* worktrees with ahead/behind and dirty status.
+  ready-list [--base <ref>] [--slug <slug>] [--allow-current-merging] [--porcelain|--json]
                                         Classify wt/* worktrees as ready or skip for autonomous /wt-merge all.
-  status <slug> [--base <ref>]          Show metadata, commits, and diff stat for wt/<slug>.
+  status <slug> [--base <ref>] [--json] Show metadata, commits, and diff stat for wt/<slug>.
   preflight-merge <slug> [--base <ref>] Verify main and wt/<slug> satisfy all merge safety preconditions.
   merge-squash <slug> [--base <ref>]    Run preflight and squash-merge wt/<slug> into main (clean rollback on conflict).
   rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/dist).
@@ -39,39 +50,6 @@ Environment:
   STRATOMICON_WT_DISABLE_TITLE          Set to 1 to disable Antigravity conversation title updates.
   STRATOMICON_WT_DISABLE_HOOKS          Set to 1 to skip automatic pre-push hook installation on create.
 EOF
-}
-
-to_native_path() {
-    local target="$1"
-    if command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "$target" | tr -d '\r'
-    else
-        printf '%s\n' "$target"
-    fi
-}
-
-resolve_python_cmd() {
-    if ((${#PYTHON_CMD[@]} > 0)); then
-        return 0
-    fi
-    local probe='import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)'
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            if command -v python >/dev/null 2>&1 && python -c "$probe" >/dev/null 2>&1; then
-                PYTHON_CMD=(python)
-                return 0
-            fi
-            ;;
-    esac
-    if command -v python3 >/dev/null 2>&1 && python3 -c "$probe" >/dev/null 2>&1; then
-        PYTHON_CMD=(python3)
-    elif command -v python >/dev/null 2>&1 && python -c "$probe" >/dev/null 2>&1; then
-        PYTHON_CMD=(python)
-    elif command -v py >/dev/null 2>&1 && py -3 -c "$probe" >/dev/null 2>&1; then
-        PYTHON_CMD=(py -3)
-    else
-        return 1
-    fi
 }
 
 humanize_slug() {
@@ -144,7 +122,7 @@ sync_conversation_title() {
     resolve_python_cmd || return 0
     local script_path
     script_path="$(to_native_path "$WT_TITLE_SCRIPT")"
-    local args=(-B "$script_path" "$mode")
+    local args=("$script_path" "$mode")
     if [[ -n "$prefix" ]]; then
         args+=(--prefix "$prefix")
     fi
@@ -239,20 +217,48 @@ branch_has_upstream() {
     [[ -n "$remote_cfg" || -n "$merge_cfg" ]]
 }
 
-worktree_rebase_branch_ref() {
+resolve_worktree_git_dir() {
     local wt_path="$1"
     if [[ ! -d "$wt_path" ]]; then
         return 1
     fi
-    local git_dir
-    git_dir="$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)"
-    git_dir="${git_dir%$'\r'}"
-    if [[ -z "$git_dir" ]]; then
+    local dot_git="${wt_path}/.git"
+    if [[ -f "$dot_git" && ! -L "$dot_git" ]]; then
+        local line="" git_dir=""
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            if [[ "$line" =~ ^[Gg][Ii][Tt][Dd][Ii][Rr]:[[:space:]]*(.+)$ ]]; then
+                git_dir="${BASH_REMATCH[1]}"
+                break
+            fi
+        done < "$dot_git"
+        if [[ -n "$git_dir" ]]; then
+            if [[ "$git_dir" != /* && ! "$git_dir" =~ ^[A-Za-z]:[/\\] ]]; then
+                git_dir="${wt_path}/${git_dir}"
+            fi
+            printf '%s\n' "$git_dir"
+            return 0
+        fi
+    elif [[ -d "$dot_git" ]]; then
+        printf '%s\n' "$dot_git"
+        return 0
+    fi
+
+    local fallback_dir=""
+    fallback_dir="$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)"
+    fallback_dir="${fallback_dir%$'\r'}"
+    if [[ -z "$fallback_dir" ]]; then
         return 1
     fi
-    if [[ "$git_dir" != /* && ! "$git_dir" =~ ^[A-Za-z]:[/\\] ]]; then
-        git_dir="${wt_path}/${git_dir}"
+    if [[ "$fallback_dir" != /* && ! "$fallback_dir" =~ ^[A-Za-z]:[/\\] ]]; then
+        fallback_dir="${wt_path}/${fallback_dir}"
     fi
+    printf '%s\n' "$fallback_dir"
+    return 0
+}
+
+worktree_rebase_branch_ref_from_gitdir() {
+    local git_dir="$1"
     local head_name_file=""
     if [[ -f "${git_dir}/rebase-merge/head-name" ]]; then
         head_name_file="${git_dir}/rebase-merge/head-name"
@@ -260,31 +266,183 @@ worktree_rebase_branch_ref() {
         head_name_file="${git_dir}/rebase-apply/head-name"
     fi
     if [[ -n "$head_name_file" ]]; then
-        tr -d '\r\n' < "$head_name_file"
-        printf '\n'
-        return 0
+        local head_ref=""
+        IFS= read -r head_ref < "$head_name_file" || true
+        head_ref="${head_ref%$'\r'}"
+        if [[ -n "$head_ref" ]]; then
+            printf '%s\n' "$head_ref"
+            return 0
+        fi
     fi
     return 1
 }
 
-worktree_is_rebasing() {
+worktree_rebase_branch_ref() {
     local wt_path="$1"
-    if [[ ! -d "$wt_path" ]]; then
-        return 1
-    fi
-    if worktree_rebase_branch_ref "$wt_path" >/dev/null 2>&1; then
-        return 0
-    fi
-    local git_dir
-    git_dir="$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)"
-    git_dir="${git_dir%$'\r'}"
+    local git_dir=""
+    git_dir="$(resolve_worktree_git_dir "$wt_path" || true)"
     if [[ -z "$git_dir" ]]; then
         return 1
     fi
-    if [[ "$git_dir" != /* && ! "$git_dir" =~ ^[A-Za-z]:[/\\] ]]; then
-        git_dir="${wt_path}/${git_dir}"
+    worktree_rebase_branch_ref_from_gitdir "$git_dir"
+}
+
+worktree_is_rebasing() {
+    local wt_path="$1"
+    local git_dir=""
+    git_dir="$(resolve_worktree_git_dir "$wt_path" || true)"
+    if [[ -z "$git_dir" ]]; then
+        return 1
     fi
     [[ -d "${git_dir}/rebase-merge" || -d "${git_dir}/rebase-apply" ]]
+}
+
+read_ahead_behind() {
+    local base_ref="$1"
+    local branch="$2"
+    local branch_ref="$branch"
+    if [[ "$branch_ref" != refs/* ]]; then
+        branch_ref="refs/heads/${branch_ref}"
+    fi
+    local counts=""
+    counts="$(git -C "$PRIMARY_ROOT" rev-list --left-right --count "${base_ref}...${branch_ref}" | tr -d '\r')"
+    IFS=$'\t ' read -r _AB_BEHIND _AB_AHEAD <<<"$counts"
+    _AB_BEHIND="${_AB_BEHIND:-0}"
+    _AB_AHEAD="${_AB_AHEAD:-0}"
+}
+
+preload_wt_branch_metadata() {
+    _WT_REF_EXISTS=()
+    _WT_REF_UPSTREAM=()
+    _WT_REF_EPOCH=()
+    _WT_REF_HEAD_INFO=()
+    _WT_CFG_HAS_UPSTREAM=()
+    _WT_CFG_CONV_IDS=()
+
+    local line ref_short ref_upstream ref_epoch ref_head_info
+    while IFS=$'\x1f' read -r ref_short ref_upstream ref_epoch ref_head_info; do
+        ref_head_info="${ref_head_info%$'\r'}"
+        [[ -z "$ref_short" ]] && continue
+        _WT_REF_EXISTS["$ref_short"]=1
+        _WT_REF_UPSTREAM["$ref_short"]="$ref_upstream"
+        _WT_REF_EPOCH["$ref_short"]="${ref_epoch:-0}"
+        _WT_REF_HEAD_INFO["$ref_short"]="$ref_head_info"
+    done < <(
+        git -C "$PRIMARY_ROOT" for-each-ref \
+            --format=$'%(refname:lstrip=2)\x1f%(upstream)\x1f%(committerdate:unix)\x1f%(objectname:short) %(subject)' \
+            refs/heads/wt/ 2>/dev/null || true
+    )
+
+    local cfg_key cfg_val branch_name leaf_key
+    while IFS=' ' read -r cfg_key cfg_val; do
+        cfg_val="${cfg_val%$'\r'}"
+        [[ -z "$cfg_key" ]] && continue
+        local without_prefix="${cfg_key#branch.}"
+        leaf_key="${without_prefix##*.}"
+        branch_name="${without_prefix%.*}"
+        case "$leaf_key" in
+            remote|merge)
+                if [[ -n "$cfg_val" ]]; then
+                    _WT_CFG_HAS_UPSTREAM["$branch_name"]=1
+                fi
+                ;;
+            antigravityconversationid)
+                if [[ -n "$cfg_val" ]]; then
+                    if [[ -n "${_WT_CFG_CONV_IDS[$branch_name]:-}" ]]; then
+                        _WT_CFG_CONV_IDS["$branch_name"]="${_WT_CFG_CONV_IDS[$branch_name]},${cfg_val}"
+                    else
+                        _WT_CFG_CONV_IDS["$branch_name"]="$cfg_val"
+                    fi
+                fi
+                ;;
+        esac
+    done < <(
+        git -C "$PRIMARY_ROOT" config --get-regexp '^branch\.wt/.*\.(remote|merge|antigravityconversationid)$' 2>/dev/null || true
+    )
+}
+
+collect_wt_worktrees() {
+    local base_ref="$1"
+    local filter_slug="${2:-}"
+
+    preload_wt_branch_metadata
+    _WT_ROWS=()
+
+    local current_path="" current_branch="" line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ -z "$line" ]]; then
+            local is_rebasing=false
+            local is_detached=false
+            if [[ -n "$current_path" && "$current_path" != "$PRIMARY_ROOT" ]]; then
+                local wt_git_dir=""
+                wt_git_dir="$(resolve_worktree_git_dir "$current_path" || true)"
+                if [[ -z "$current_branch" ]]; then
+                    if [[ -n "$wt_git_dir" ]]; then
+                        local rebase_ref=""
+                        rebase_ref="$(worktree_rebase_branch_ref_from_gitdir "$wt_git_dir" || true)"
+                        if [[ "$rebase_ref" == refs/heads/wt/* ]]; then
+                            current_branch="$rebase_ref"
+                            is_rebasing=true
+                        fi
+                    fi
+                    if [[ -z "$current_branch" && "$current_path" == "${WT_BASE_DIR}/"* ]]; then
+                        local candidate_slug="${current_path#"${WT_BASE_DIR}/"}"
+                        if [[ -n "$candidate_slug" && "$candidate_slug" != */* && -n "${_WT_REF_EXISTS["wt/${candidate_slug}"]:-}" ]]; then
+                            current_branch="refs/heads/wt/${candidate_slug}"
+                            is_detached=true
+                        fi
+                    fi
+                elif [[ -n "$wt_git_dir" && ( -d "${wt_git_dir}/rebase-merge" || -d "${wt_git_dir}/rebase-apply" ) ]]; then
+                    is_rebasing=true
+                fi
+            fi
+
+            if [[ "$current_branch" == refs/heads/wt/* && -n "$current_path" ]]; then
+                local branch="${current_branch#refs/heads/}"
+                local slug="${branch#wt/}"
+                if [[ -z "$filter_slug" || "$slug" == "$filter_slug" ]]; then
+                    read_ahead_behind "$base_ref" "$branch"
+                    local ahead="$_AB_AHEAD"
+                    local behind="$_AB_BEHIND"
+                    local state=""
+                    if [[ "$current_path" == "$PRIMARY_ROOT" ]]; then
+                        state="primary_root"
+                    elif [[ "$is_rebasing" == "true" ]]; then
+                        state="rebasing"
+                    elif [[ "$is_detached" == "true" ]]; then
+                        state="detached"
+                    elif [[ ! -d "$current_path" ]]; then
+                        state="missing"
+                    elif is_dir_dirty "$current_path"; then
+                        state="dirty"
+                    else
+                        state="clean"
+                    fi
+
+                    local upstream_state="no"
+                    if [[ -n "${_WT_REF_UPSTREAM[$branch]:-}" || -n "${_WT_CFG_HAS_UPSTREAM[$branch]:-}" ]]; then
+                        upstream_state="yes"
+                    fi
+                    local tip_epoch="${_WT_REF_EPOCH[$branch]:-0}"
+                    local conv_csv="${_WT_CFG_CONV_IDS[$branch]:-}"
+                    local head_info="${_WT_REF_HEAD_INFO[$branch]:-}"
+                    _WT_ROWS+=("${slug}"$'\x1f'"${branch}"$'\x1f'"${current_path}"$'\x1f'"${ahead}"$'\x1f'"${behind}"$'\x1f'"${state}"$'\x1f'"${upstream_state}"$'\x1f'"${tip_epoch}"$'\x1f'"${conv_csv}"$'\x1f'"${head_info}")
+                fi
+            fi
+            current_path=""
+            current_branch=""
+            continue
+        fi
+        case "$line" in
+            worktree\ *)
+                current_path="${line#worktree }"
+                ;;
+            branch\ *)
+                current_branch="${line#branch }"
+                ;;
+        esac
+    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain; printf '\n')
 }
 
 guard_not_inside_worktree() {
@@ -430,6 +588,7 @@ EOF
 cmd_list() {
     local base_ref="$DEFAULT_BASE_REF"
     local porcelain=false
+    local json_output=false
     while (($# > 0)); do
         case "$1" in
             --base)
@@ -440,6 +599,9 @@ cmd_list() {
             --porcelain)
                 porcelain=true
                 ;;
+            --json)
+                json_output=true
+                ;;
             *)
                 die "Unknown option for list: $1"
                 ;;
@@ -447,76 +609,72 @@ cmd_list() {
         shift
     done
 
+    if [[ "$porcelain" == "true" && "$json_output" == "true" ]]; then
+        die "Cannot combine --porcelain with --json."
+    fi
+
     require_base_commit "$base_ref"
+    collect_wt_worktrees "$base_ref"
 
-    local current_path="" current_branch="" line
-    local found=0
-    local rows=()
-
-    while IFS= read -r line; do
-        line="${line%$'\r'}"
-        if [[ -z "$line" ]]; then
-            local is_rebasing=false
-            if [[ -z "$current_branch" && -n "$current_path" && "$current_path" != "$PRIMARY_ROOT" ]]; then
-                local rebase_ref=""
-                rebase_ref="$(worktree_rebase_branch_ref "$current_path" || true)"
-                if [[ "$rebase_ref" == refs/heads/wt/* ]]; then
-                    current_branch="$rebase_ref"
-                    is_rebasing=true
-                fi
-            fi
-            if [[ "$current_branch" == refs/heads/wt/* && -n "$current_path" ]]; then
-                local branch="${current_branch#refs/heads/}"
-                local slug="${branch#wt/}"
-                local ahead behind dirty_state head_info
-                ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-                behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
-                if [[ "$is_rebasing" == "true" ]]; then
-                    dirty_state="rebasing"
-                elif [[ -d "$current_path" ]] && is_dir_dirty "$current_path"; then
-                    dirty_state="dirty"
-                elif [[ ! -d "$current_path" ]]; then
-                    dirty_state="missing"
-                else
-                    dirty_state="clean"
-                fi
-                head_info="$(git -C "$PRIMARY_ROOT" log -n 1 --format='%h %s' "$branch" | tr -d '\r')"
-                rows+=("${slug}"$'\t'"${branch}"$'\t'"${current_path}"$'\t'"${ahead}"$'\t'"${behind}"$'\t'"${dirty_state}"$'\t'"${head_info}")
-                found=$((found + 1))
-            fi
-            current_path=""
-            current_branch=""
-            continue
+    if [[ "$json_output" == "true" ]]; then
+        if ((${#_WT_ROWS[@]} == 0)); then
+            echo "[]"
+            return 0
         fi
-        case "$line" in
-            worktree\ *)
-                current_path="${line#worktree }"
-                ;;
-            branch\ *)
-                current_branch="${line#branch }"
-                ;;
-        esac
-    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain; printf '\n')
+        resolve_python_cmd || die "Python 3.9+ is required for --json."
+        local payload="" row
+        for row in "${_WT_ROWS[@]}"; do
+            payload+="${row}"$'\n'
+        done
+        printf '%s' "$payload" | PYTHONUTF8=1 "${PYTHON_CMD[@]}" -c '
+import json, sys
+for stream in (sys.stdin, sys.stdout):
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="replace")
+items = []
+for line in sys.stdin:
+    line = line.rstrip("\r\n")
+    if not line:
+        continue
+    parts = line.split("\x1f", 9)
+    while len(parts) < 10:
+        parts.append("")
+    items.append({
+        "ahead": int(parts[3]),
+        "behind": int(parts[4]),
+        "branch": parts[1],
+        "has_upstream": parts[6] == "yes",
+        "head": parts[9],
+        "slug": parts[0],
+        "state": parts[5],
+        "tip_epoch": int(parts[7]) if parts[7].isdigit() else 0,
+        "worktree": parts[2],
+    })
+print(json.dumps(items, indent=2, ensure_ascii=False))
+'
+        return 0
+    fi
 
-    if ((found == 0)); then
+    if ((${#_WT_ROWS[@]} == 0)); then
         if [[ "$porcelain" == "false" ]]; then
             echo "No active wt/* worktrees."
         fi
         return 0
     fi
 
+    local row slug branch path ahead behind state upstream_state tip_epoch conv_csv head_info
     if [[ "$porcelain" == "true" ]]; then
-        local row
-        for row in "${rows[@]}"; do
-            printf '%s\n' "$row"
+        for row in "${_WT_ROWS[@]}"; do
+            IFS=$'\x1f' read -r slug branch path ahead behind state upstream_state tip_epoch conv_csv head_info <<<"$row"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$slug" "$branch" "$path" "$ahead" "$behind" "$state" "$head_info"
         done
         return 0
     fi
 
     printf '%-24s %-7s %-7s %-8s %s\n' "SLUG" "AHEAD" "BEHIND" "STATE" "WORKTREE"
-    local row slug branch path ahead behind state head_info
-    for row in "${rows[@]}"; do
-        IFS=$'\t' read -r slug branch path ahead behind state head_info <<<"$row"
+    for row in "${_WT_ROWS[@]}"; do
+        IFS=$'\x1f' read -r slug branch path ahead behind state upstream_state tip_epoch conv_csv head_info <<<"$row"
         printf '%-24s %-7s %-7s %-8s %s (%s)\n' "$slug" "$ahead" "$behind" "$state" "$path" "$head_info"
     done
 }
@@ -525,6 +683,7 @@ cmd_ready_list() {
     local base_ref="$DEFAULT_BASE_REF"
     local raw_slug=""
     local porcelain=false
+    local json_output=false
     local allow_current_merging=false
     while (($# > 0)); do
         case "$1" in
@@ -544,12 +703,19 @@ cmd_ready_list() {
             --porcelain)
                 porcelain=true
                 ;;
+            --json)
+                json_output=true
+                ;;
             *)
                 die "Unknown option for ready-list: $1"
                 ;;
         esac
         shift
     done
+
+    if [[ "$porcelain" == "true" && "$json_output" == "true" ]]; then
+        die "Cannot combine --porcelain with --json."
+    fi
 
     require_base_commit "$base_ref"
     local filter_slug=""
@@ -560,101 +726,44 @@ cmd_ready_list() {
     [[ -f "$WT_TITLE_SCRIPT" ]] || die "Missing title script: $WT_TITLE_SCRIPT"
     resolve_python_cmd || die "Python 3.9+ is required for ready-list."
 
-    local current_path="" current_branch="" line
-    local found=0
-    local queue_input=""
+    collect_wt_worktrees "$base_ref" "$filter_slug"
 
-    while IFS= read -r line; do
-        line="${line%$'\r'}"
-        if [[ -z "$line" ]]; then
-            local is_rebasing=false
-            if [[ -n "$current_path" && "$current_path" != "$PRIMARY_ROOT" ]]; then
-                if [[ -z "$current_branch" ]]; then
-                    local rebase_ref=""
-                    rebase_ref="$(worktree_rebase_branch_ref "$current_path" || true)"
-                    if [[ "$rebase_ref" == refs/heads/wt/* ]]; then
-                        current_branch="$rebase_ref"
-                        is_rebasing=true
-                    fi
-                elif worktree_is_rebasing "$current_path"; then
-                    is_rebasing=true
-                fi
-            fi
-            if [[ "$current_branch" == refs/heads/wt/* && -n "$current_path" ]]; then
-                local branch="${current_branch#refs/heads/}"
-                local slug="${branch#wt/}"
-                if [[ -z "$filter_slug" || "$slug" == "$filter_slug" ]]; then
-                    local ahead behind dirty_state upstream_state tip_epoch
-                    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-                    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
-                    if [[ "$current_path" == "$PRIMARY_ROOT" ]]; then
-                        dirty_state="primary_root"
-                    elif [[ "$is_rebasing" == "true" ]]; then
-                        dirty_state="rebasing"
-                    elif [[ -d "$current_path" ]] && is_dir_dirty "$current_path"; then
-                        dirty_state="dirty"
-                    elif [[ ! -d "$current_path" ]]; then
-                        dirty_state="missing"
-                    else
-                        dirty_state="clean"
-                    fi
-                    if branch_has_upstream "$branch"; then
-                        upstream_state="yes"
-                    else
-                        upstream_state="no"
-                    fi
-                    tip_epoch="$(git -C "$PRIMARY_ROOT" log -n 1 --format=%ct "$branch" | tr -d '\r')"
-                    local conv_csv="" conv_id
-                    while IFS= read -r conv_id; do
-                        if [[ -n "$conv_csv" ]]; then
-                            conv_csv="${conv_csv},${conv_id}"
-                        else
-                            conv_csv="$conv_id"
-                        fi
-                    done < <(read_branch_conversation_ids "$branch")
-                    queue_input+="${slug}"$'\t'"${branch}"$'\t'"${current_path}"$'\t'"${ahead}"$'\t'"${behind}"$'\t'"${dirty_state}"$'\t'"${upstream_state}"$'\t'"${tip_epoch}"$'\t'"${conv_csv}"$'\n'
-                    found=$((found + 1))
-                fi
-            fi
-            current_path=""
-            current_branch=""
-            continue
-        fi
-        case "$line" in
-            worktree\ *)
-                current_path="${line#worktree }"
-                ;;
-            branch\ *)
-                current_branch="${line#branch }"
-                ;;
-        esac
-    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain; printf '\n')
-
-    if [[ -n "$filter_slug" && "$found" -eq 0 ]]; then
+    if [[ -n "$filter_slug" && ${#_WT_ROWS[@]} -eq 0 ]]; then
         die "No active worktree registered for 'wt/${filter_slug}'."
     fi
 
+    local queue_input="" row slug branch path ahead behind state upstream_state tip_epoch conv_csv head_info
+    for row in "${_WT_ROWS[@]}"; do
+        IFS=$'\x1f' read -r slug branch path ahead behind state upstream_state tip_epoch conv_csv head_info <<<"$row"
+        queue_input+="${slug}"$'\t'"${branch}"$'\t'"${path}"$'\t'"${ahead}"$'\t'"${behind}"$'\t'"${state}"$'\t'"${upstream_state}"$'\t'"${tip_epoch}"$'\t'"${conv_csv}"$'\n'
+    done
+
     local script_path
     script_path="$(to_native_path "$WT_TITLE_SCRIPT")"
-    local py_args=(-B "$script_path" ready-queue)
+    local py_args=("$script_path" ready-queue)
     [[ "$porcelain" == "true" ]] && py_args+=(--porcelain)
+    [[ "$json_output" == "true" ]] && py_args+=(--json)
     [[ "$allow_current_merging" == "true" ]] && py_args+=(--allow-current-merging)
     printf '%s' "$queue_input" | "${PYTHON_CMD[@]}" "${py_args[@]}"
 }
 
 cmd_status() {
     if (($# < 1)); then
-        die "Missing <slug>. Usage: scripts/wt.sh status <slug> [--base <ref>]"
+        die "Missing <slug>. Usage: scripts/wt.sh status <slug> [--base <ref>] [--json]"
     fi
     local raw_slug="$1"
     shift
     local base_ref="$DEFAULT_BASE_REF"
+    local json_output=false
     while (($# > 0)); do
         case "$1" in
             --base)
                 shift
                 (($# > 0)) || die "Missing value for --base."
                 base_ref="$1"
+                ;;
+            --json)
+                json_output=true
                 ;;
             *)
                 die "Unknown option for status: $1"
@@ -673,8 +782,9 @@ cmd_status() {
     [[ -n "$wt_path" && -d "$wt_path" ]] || die "No active worktree directory registered for '$branch'."
 
     local ahead behind wt_dirty wt_head_ref wt_head_state rebase_in_progress primary_branch primary_dirty upstream_state base_commit
-    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+    read_ahead_behind "$base_ref" "$branch"
+    ahead="$_AB_AHEAD"
+    behind="$_AB_BEHIND"
     base_commit="$(git -C "$PRIMARY_ROOT" merge-base "$base_ref" "$branch" | cut -c1-12 | tr -d '\r')"
     if is_dir_dirty "$wt_path"; then
         wt_dirty="dirty"
@@ -702,6 +812,46 @@ cmd_status() {
         upstream_state="yes"
     else
         upstream_state="no"
+    fi
+
+    if [[ "$json_output" == "true" ]]; then
+        resolve_python_cmd || die "Python 3.9+ is required for --json."
+        local commits_tsv=""
+        if ((ahead > 0)); then
+            commits_tsv="$(git -C "$PRIMARY_ROOT" log --format=$'%h\t%s' "${base_ref}..${branch}" | tr -d '\r')"
+        fi
+        printf '%s' "$commits_tsv" | PYTHONUTF8=1 "${PYTHON_CMD[@]}" -c '
+import json, sys
+for stream in (sys.stdin, sys.stdout):
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="replace")
+commits = []
+for line in sys.stdin:
+    line = line.rstrip("\r\n")
+    if not line:
+        continue
+    sha, _, subject = line.partition("\t")
+    commits.append({"sha": sha, "subject": subject})
+payload = {
+    "ahead": int(sys.argv[6]),
+    "base_commit": sys.argv[5],
+    "base_ref": sys.argv[4],
+    "behind": int(sys.argv[7]),
+    "branch": sys.argv[2],
+    "commits": commits,
+    "has_upstream": sys.argv[13] == "yes",
+    "primary_branch": sys.argv[11],
+    "primary_dirty": sys.argv[12] == "dirty",
+    "rebase_in_progress": sys.argv[10] == "true",
+    "slug": sys.argv[1],
+    "worktree": sys.argv[3],
+    "worktree_dirty": sys.argv[8] == "dirty",
+    "worktree_head": sys.argv[9],
+}
+print(json.dumps(payload, indent=2, ensure_ascii=False))
+' "$slug" "$branch" "$wt_path" "$base_ref" "$base_commit" "$ahead" "$behind" "$wt_dirty" "$wt_head_state" "$rebase_in_progress" "$primary_branch" "$primary_dirty" "$upstream_state"
+        return 0
     fi
 
     cat <<EOF
@@ -780,9 +930,9 @@ verify_merge_preflight() {
         die "Worktree '$wt_path' must be clean before merging."
     fi
 
-    local ahead behind
-    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+    read_ahead_behind "$base_ref" "$branch"
+    local ahead="$_AB_AHEAD"
+    local behind="$_AB_BEHIND"
     if ((ahead == 0)); then
         die "Branch '$branch' has 0 commits ahead of '$base_ref'. Nothing to merge."
     fi
@@ -997,17 +1147,8 @@ ensure_managed_pre_push_hook() {
         hook_path="${PRIMARY_ROOT}/${hook_path}"
     fi
 
-    if [[ -f "$hook_path" ]] && ! grep -Fq "$MANAGED_PRE_PUSH_MARKER" "$hook_path" 2>/dev/null; then
-        if [[ "$force" != "true" ]]; then
-            if [[ "$quiet" != "true" ]]; then
-                die "Existing custom pre-push hook found at '$hook_path'. Re-run with --force to replace it."
-            fi
-            return 0
-        fi
-    fi
-
-    mkdir -p "$(dirname "$hook_path")"
-    cat >"$hook_path" <<'EOF'
+    local desired_hook
+    IFS= read -r -d '' desired_hook <<'EOF' || true
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Stefan Stark
@@ -1041,14 +1182,44 @@ if [[ "${STRATOMICON_SKIP_PRE_PUSH_VERIFY:-0}" == "1" ]]; then
     exit 0
 fi
 
-ROOT_DIR="$(git rev-parse --show-toplevel)"
+ROOT_DIR="$(git rev-parse --show-toplevel | tr -d '\r')"
 if [[ -f "${ROOT_DIR}/scripts/verify.sh" ]]; then
     echo "pre-push: running full verification gate (scripts/verify.sh --push)..."
     cd "$ROOT_DIR"
     "${BASH:-bash}" scripts/verify.sh --push
 fi
 EOF
-    chmod +x "$hook_path"
+
+    if [[ -f "$hook_path" ]]; then
+        if ! grep -Fq "$MANAGED_PRE_PUSH_MARKER" "$hook_path" 2>/dev/null; then
+            if [[ "$force" != "true" ]]; then
+                if [[ "$quiet" != "true" ]]; then
+                    die "Existing custom pre-push hook found at '$hook_path'. Re-run with --force to replace it."
+                fi
+                return 0
+            fi
+        elif [[ "$force" != "true" && -x "$hook_path" ]]; then
+            local existing_hook=""
+            IFS= read -r -d '' existing_hook < "$hook_path" || true
+            if [[ "$existing_hook" == "$desired_hook" ]]; then
+                if [[ "$quiet" != "true" ]]; then
+                    echo "Stratomicon pre-push hook is already up to date at '${hook_path}'."
+                fi
+                return 0
+            fi
+        fi
+    fi
+
+    local hook_dir tmp_hook
+    hook_dir="$(dirname "$hook_path")"
+    mkdir -p "$hook_dir"
+    tmp_hook="$(mktemp "${hook_dir}/.pre-push-XXXXXX")"
+    if ! printf '%s' "$desired_hook" > "$tmp_hook" \
+        || ! chmod +x "$tmp_hook" \
+        || ! mv -f "$tmp_hook" "$hook_path"; then
+        rm -f "$tmp_hook"
+        die "Failed to install Stratomicon pre-push hook at '${hook_path}'."
+    fi
     if [[ "$quiet" != "true" ]]; then
         echo "Installed Stratomicon pre-push hook at '${hook_path}'."
     fi

@@ -6,11 +6,15 @@ set -euo pipefail
 
 # Unified verification gate runner for stratomicon-files.
 # Uses scripts/impact-scope.py for deterministic automated scoped verification (--changed,
-# --since, --staged, --mode task|merge) and supports full pre-push (--push) and CI (--full)
+# --since, --staged, --paths, --mode task|merge) and supports full pre-push (--push) and CI (--full)
 # gates with quiet failure-only output by default and cross-commit stamp reuse.
 # Run `scripts/verify.sh --help` for all options.
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/_common.sh
+source "${SCRIPT_DIR}/_common.sh"
+
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "$ROOT_DIR"
 
 FAST_MODE=false
@@ -21,27 +25,35 @@ ALLOW_MISSING_TSC=false
 CHANGED_MODE=false
 STAGED_MODE=false
 SINCE_REF=""
+EXPLICIT_PATHS=()
 SCOPE_MODE="task"
 EXPLAIN_SCOPE=false
 QUIET_MODE=true
 SERIAL_MODE=false
 IF_DIRTY_MODE=false
+TIMING_MODE=false
+PACK_PLUGIN_RAN=false
 
 IS_WINDOWS_HOST=false
+if is_windows_host; then
+    IS_WINDOWS_HOST=true
+fi
+IS_CI_ENV=false
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    IS_CI_ENV=true
+fi
+
 DEFAULT_RULES_TIMEOUT_SECS=60
 DEFAULT_PACK_TIMEOUT_SECS=60
 DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=120
 DEFAULT_NODE_SUITE_TIMEOUT_SECS=120
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-        IS_WINDOWS_HOST=true
-        DEFAULT_RULES_TIMEOUT_SECS=120
-        DEFAULT_PACK_TIMEOUT_SECS=120
-        DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=420
-        DEFAULT_NODE_SUITE_TIMEOUT_SECS=240
-        ;;
-esac
-if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
+    DEFAULT_RULES_TIMEOUT_SECS=120
+    DEFAULT_PACK_TIMEOUT_SECS=120
+    DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=420
+    DEFAULT_NODE_SUITE_TIMEOUT_SECS=240
+fi
+if [[ "$IS_CI_ENV" == "true" ]]; then
     REQUIRE_TSC=true
     DEFAULT_RULES_TIMEOUT_SECS=120
     DEFAULT_PACK_TIMEOUT_SECS=120
@@ -54,6 +66,35 @@ SCRIPT_TESTS_TIMEOUT_SECS="${STRATOMICON_SCRIPT_TESTS_TIMEOUT_SECS:-$DEFAULT_SCR
 NODE_SUITE_TIMEOUT_SECS="${STRATOMICON_NODE_SUITE_TIMEOUT_SECS:-$DEFAULT_NODE_SUITE_TIMEOUT_SECS}"
 VERIFY_STAMP_FILE="build/.verify-stamp"
 PRE_VERIFY_STAMP_HASH=""
+
+# Script-level cleanup registry (avoids Bash local-variable trap leakage on EXIT/INT/TERM).
+_VERIFY_ACTIVE_PIDS=()
+_VERIFY_LOG_DIR=""
+_VERIFY_TMP_FILES=()
+
+now_ms() {
+    local raw="${EPOCHREALTIME:-}"
+    if [[ -n "$raw" ]]; then
+        local normalized="${raw/,/.}"
+        local secs="${normalized%%.*}"
+        local frac="${normalized#*.}"
+        frac="${frac:0:3}"
+        while ((${#frac} < 3)); do
+            frac="${frac}0"
+        done
+        printf '%s\n' "$((10#${secs} * 1000 + 10#${frac}))"
+        return 0
+    fi
+    printf '%s\n' "$((SECONDS * 1000))"
+}
+
+format_ms() {
+    local ms="${1:-0}"
+    if ((ms < 0)); then
+        ms=0
+    fi
+    printf '%d.%02ds' "$((ms / 1000))" "$(((ms % 1000) / 10))"
+}
 
 print_usage() {
     cat <<'EOF'
@@ -70,12 +111,15 @@ Full & Inner-Loop Modes:
                         the exact impacted JS ES-module import graph, rules, pack, and script cluster.
   --since <ref>         Include committed branch changes (<ref>...HEAD) with --changed (implies --changed).
   --staged              Inspect only staged Git changes (implies --changed).
+  --paths <file...>     Verify an explicit list of repository-relative paths via scripts/impact-scope.py
+                        without inspecting Git status or diffs.
   --mode <task|merge>   Scoped verification depth (task=inner loop, merge=pre-commit merge cluster;
-                        implies --changed).
+                        implies --changed unless --paths is provided).
   --explain-scope       Print the resolved scripts/impact-scope.py cluster and exit without running tests.
 
 Modifiers:
   --verbose             Show full passing test output instead of quiet failure-only summaries.
+  --timing              Print concise per-track timing breakdown on completion.
   --require-tsc         Fail when an active tsc binary is unavailable (default).
   --allow-missing-tsc   Allow skipping static JS type check when tsc is unavailable (non-CI/non-full only).
   --serial              Run verification tracks sequentially instead of in parallel.
@@ -143,6 +187,22 @@ while (($# > 0)); do
             CHANGED_MODE=true
             SINCE_REF="$1"
             ;;
+        --paths)
+            shift
+            local_paths_added=0
+            while (($# > 0)) && [[ "$1" != -* ]]; do
+                if [[ -n "$1" ]]; then
+                    EXPLICIT_PATHS+=("$1")
+                    local_paths_added=$((local_paths_added + 1))
+                fi
+                shift
+            done
+            if ((local_paths_added == 0)); then
+                echo "Missing path value(s) for --paths." >&2
+                exit 2
+            fi
+            continue
+            ;;
         --mode)
             shift
             if (($# == 0)) || [[ -z "$1" ]]; then
@@ -165,6 +225,9 @@ while (($# > 0)); do
             ;;
         --verbose)
             QUIET_MODE=false
+            ;;
+        --timing)
+            TIMING_MODE=true
             ;;
         --serial)
             SERIAL_MODE=true
@@ -199,12 +262,17 @@ if [[ -n "${STRATOMICON_NODE_TEST_TIMEOUT_MS:-}" ]]; then
     validate_positive_int "STRATOMICON_NODE_TEST_TIMEOUT_MS" "$STRATOMICON_NODE_TEST_TIMEOUT_MS"
 fi
 
-if [[ "$MODE_EXPLICIT" == "true" || "$EXPLAIN_SCOPE" == "true" ]]; then
+if ((${#EXPLICIT_PATHS[@]} > 0)) && [[ "$CHANGED_MODE" == "true" || "$STAGED_MODE" == "true" || -n "$SINCE_REF" ]]; then
+    echo "Cannot combine --paths with --changed, --since, or --staged." >&2
+    exit 2
+fi
+
+if [[ ( "$MODE_EXPLICIT" == "true" || "$EXPLAIN_SCOPE" == "true" ) && ${#EXPLICIT_PATHS[@]} -eq 0 ]]; then
     CHANGED_MODE=true
 fi
 
 HAS_SCOPED_TARGETS=false
-if [[ "$CHANGED_MODE" == "true" ]]; then
+if [[ "$CHANGED_MODE" == "true" ]] || ((${#EXPLICIT_PATHS[@]} > 0)); then
     HAS_SCOPED_TARGETS=true
 fi
 
@@ -214,11 +282,11 @@ if [[ "$FAST_MODE" == "true" && ( "$FULL_MODE" == "true" || "$PUSH_MODE" == "tru
 fi
 
 if [[ "$HAS_SCOPED_TARGETS" == "true" && ( "$FULL_MODE" == "true" || "$PUSH_MODE" == "true" || "$IF_DIRTY_MODE" == "true" ) ]]; then
-    echo "Cannot combine scoped flags (--changed/--since/--staged/--mode/--explain-scope) with --full, --push, or --if-dirty." >&2
+    echo "Cannot combine scoped flags (--changed/--since/--staged/--paths/--mode/--explain-scope) with --full, --push, or --if-dirty." >&2
     exit 2
 fi
 
-if [[ "$ALLOW_MISSING_TSC" == "true" && ( "$FULL_MODE" == "true" || "${CI:-}" == "true" || "${CI:-}" == "1" ) ]]; then
+if [[ "$ALLOW_MISSING_TSC" == "true" && ( "$FULL_MODE" == "true" || "$IS_CI_ENV" == "true" ) ]]; then
     echo "Cannot combine --allow-missing-tsc with --full or CI." >&2
     exit 2
 fi
@@ -264,17 +332,6 @@ run_with_timeout() {
         echo "ERROR: Command timed out after ${seconds}s (exit ${rc}): $*" >&2
     fi
     return "$rc"
-}
-
-list_child_pids() {
-    local parent_pid="$1"
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -P "$parent_pid" 2>/dev/null || true
-        return 0
-    fi
-    if command -v ps >/dev/null 2>&1; then
-        ps -o pid=,ppid= 2>/dev/null | awk -v parent="$parent_pid" '$2 == parent { print $1 }' || true
-    fi
 }
 
 collect_descendant_pids() {
@@ -332,34 +389,68 @@ kill_process_tree() {
     wait "$root_pid" 2>/dev/null || true
 }
 
-PYTHON_CMD=()
-resolve_python_cmd() {
-    if ((${#PYTHON_CMD[@]} > 0)); then
-        return 0
-    fi
-    local probe='import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)'
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            if command -v python >/dev/null 2>&1 && python -B -c "$probe" >/dev/null 2>&1; then
-                PYTHON_CMD=(python -B)
-                return 0
-            fi
-            ;;
-    esac
-    if command -v python3 >/dev/null 2>&1 && python3 -B -c "$probe" >/dev/null 2>&1; then
-        PYTHON_CMD=(python3 -B)
-    elif command -v python >/dev/null 2>&1 && python -B -c "$probe" >/dev/null 2>&1; then
-        PYTHON_CMD=(python -B)
-    elif command -v py >/dev/null 2>&1 && py -3 -B -c "$probe" >/dev/null 2>&1; then
-        PYTHON_CMD=(py -3 -B)
+_verify_remove_active_pid() {
+    local target_pid="$1"
+    local remaining=()
+    local pid
+    for pid in "${_VERIFY_ACTIVE_PIDS[@]+"${_VERIFY_ACTIVE_PIDS[@]}"}"; do
+        if [[ "$pid" != "$target_pid" ]]; then
+            remaining+=("$pid")
+        fi
+    done
+    if ((${#remaining[@]} > 0)); then
+        _VERIFY_ACTIVE_PIDS=("${remaining[@]}")
     else
+        _VERIFY_ACTIVE_PIDS=()
+    fi
+}
+
+_verify_cleanup() {
+    local pid tmp_file
+    for pid in "${_VERIFY_ACTIVE_PIDS[@]+"${_VERIFY_ACTIVE_PIDS[@]}"}"; do
+        kill_process_tree "$pid"
+    done
+    _VERIFY_ACTIVE_PIDS=()
+    if [[ -n "$_VERIFY_LOG_DIR" && -d "$_VERIFY_LOG_DIR" ]]; then
+        rm -rf "$_VERIFY_LOG_DIR"
+    fi
+    _VERIFY_LOG_DIR=""
+    for tmp_file in "${_VERIFY_TMP_FILES[@]}"; do
+        if [[ -n "$tmp_file" && -e "$tmp_file" ]]; then
+            rm -f "$tmp_file"
+        fi
+    done
+    _VERIFY_TMP_FILES=()
+}
+
+_verify_on_signal() {
+    local exit_code="$1"
+    trap - EXIT INT TERM
+    _verify_cleanup
+    exit "$exit_code"
+}
+
+trap _verify_cleanup EXIT
+trap '_verify_on_signal 130' INT
+trap '_verify_on_signal 143' TERM
+
+require_python_cmd() {
+    if ! resolve_python_cmd; then
         echo "Python 3.9+ is required to run verification scripts." >&2
         return 1
     fi
 }
 
+RESOLVED_NODE_VERSION=""
 require_node() {
-    if ! command -v node >/dev/null 2>&1 || ! node --version >/dev/null 2>&1; then
+    if [[ -n "$RESOLVED_NODE_VERSION" ]]; then
+        return 0
+    fi
+    if ! command -v node >/dev/null 2>&1; then
+        echo "Node.js is required to run plugin tests." >&2
+        return 1
+    fi
+    if ! RESOLVED_NODE_VERSION="$(node --version 2>/dev/null | tr -d '\r')" || [[ -z "$RESOLVED_NODE_VERSION" ]]; then
         echo "Node.js is required to run plugin tests." >&2
         return 1
     fi
@@ -379,12 +470,10 @@ detect_cpu_cores() {
 }
 
 default_node_concurrency() {
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            echo "2"
-            return 0
-            ;;
-    esac
+    if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
+        echo "2"
+        return 0
+    fi
     local cores
     cores="$(detect_cpu_cores)"
     local target=$((cores / 2))
@@ -416,92 +505,16 @@ resolve_bash_for_child_env() {
     if [[ -z "$candidate" ]]; then
         return 0
     fi
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            if command -v cygpath >/dev/null 2>&1; then
-                local win_path
-                win_path="$(cygpath -w "$candidate" | tr -d '\r')"
-                if [[ "$win_path" != *.exe && "$win_path" != *.EXE && -f "${win_path}.exe" ]]; then
-                    win_path="${win_path}.exe"
-                fi
-                printf '%s\n' "$win_path"
-                return 0
-            fi
-            ;;
-    esac
-    printf '%s\n' "$candidate"
-}
-
-resolve_primary_repo_root() {
-    local dot_git="${ROOT_DIR}/.git"
-    if [[ -f "${dot_git}" && ! -L "${dot_git}" ]]; then
-        local git_dir_line
-        git_dir_line="$(sed -n 's/^[Gg][Ii][Tt][Dd][Ii][Rr]:[[:space:]]*//p' "${dot_git}" | head -n 1 | tr -d '\r')"
-        if [[ -n "${git_dir_line}" ]]; then
-            local resolved_git_dir
-            if [[ "${git_dir_line}" == /* || "${git_dir_line}" =~ ^[A-Za-z]:[\\/] ]]; then
-                resolved_git_dir="${git_dir_line}"
-            else
-                resolved_git_dir="${ROOT_DIR}/${git_dir_line}"
-            fi
-            if [[ -f "${resolved_git_dir}/commondir" ]]; then
-                local common_rel
-                common_rel="$(head -n 1 "${resolved_git_dir}/commondir" | tr -d '\r')"
-                if [[ -n "${common_rel}" && -d "${resolved_git_dir}/${common_rel}" ]]; then
-                    local common_dir
-                    common_dir="$(cd "${resolved_git_dir}/${common_rel}" && pwd)"
-                    dirname "${common_dir}"
-                    return 0
-                fi
-            fi
+    if [[ "$IS_WINDOWS_HOST" == "true" ]] && command -v cygpath >/dev/null 2>&1; then
+        local win_path
+        win_path="$(cygpath -w "$candidate" | tr -d '\r')"
+        if [[ "$win_path" != *.exe && "$win_path" != *.EXE && -f "${win_path}.exe" ]]; then
+            win_path="${win_path}.exe"
         fi
-    fi
-    return 1
-}
-
-resolve_strat_plugin_bin() {
-    if [[ "${STRAT_PLUGIN_BIN:-}" == "none" ]]; then
-        return 1
-    fi
-    if [[ -n "${STRAT_PLUGIN_BIN:-}" ]]; then
-        printf '%s\n' "${STRAT_PLUGIN_BIN}"
+        printf '%s\n' "$win_path"
         return 0
     fi
-    local bin_ext=""
-    if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
-        bin_ext=".exe"
-    fi
-    local candidates=()
-    local from_path=""
-    if from_path="$(command -v "strat-plugin${bin_ext}" 2>/dev/null || true)" && [[ -n "${from_path}" ]]; then
-        candidates+=("${from_path}")
-    fi
-    local search_roots=("$(dirname "${ROOT_DIR}")")
-    local primary_root=""
-    if primary_root="$(resolve_primary_repo_root 2>/dev/null || true)" && [[ -n "${primary_root}" ]]; then
-        search_roots+=("$(dirname "${primary_root}")")
-    fi
-    search_roots+=("$(dirname "$(dirname "${ROOT_DIR}")")")
-    local parent_dir
-    for parent_dir in "${search_roots[@]}"; do
-        local stratomicon_root="${parent_dir}/stratomicon"
-        if [[ -d "${stratomicon_root}" ]]; then
-            candidates+=(
-                "${stratomicon_root}/build/cargo/release/strat-plugin${bin_ext}"
-                "${stratomicon_root}/build/cargo/debug/strat-plugin${bin_ext}"
-                "${stratomicon_root}/target/release/strat-plugin${bin_ext}"
-                "${stratomicon_root}/target/debug/strat-plugin${bin_ext}"
-            )
-        fi
-    done
-    local candidate
-    for candidate in "${candidates[@]}"; do
-        if [[ -x "${candidate}" && ! -d "${candidate}" ]]; then
-            printf '%s\n' "${candidate}"
-            return 0
-        fi
-    done
-    return 1
+    printf '%s\n' "$candidate"
 }
 
 run_strat_plugin_check() {
@@ -518,18 +531,16 @@ run_strat_plugin_check() {
         return 0
     fi
     local strat_bin=""
-    if ! strat_bin="$(resolve_strat_plugin_bin)"; then
+    if ! strat_bin="$(resolve_strat_plugin_bin "${ROOT_DIR}")"; then
         return 0
     fi
-    local target_dir="${ROOT_DIR}"
-    if [[ "$IS_WINDOWS_HOST" == "true" ]] && command -v cygpath >/dev/null 2>&1; then
-        target_dir="$(cygpath -w "${ROOT_DIR}" | tr -d '\r')"
-    fi
+    local target_dir
+    target_dir="$(to_host_path "${ROOT_DIR}")"
     run_with_timeout "$RULES_TIMEOUT_SECS" "${strat_bin}" check "${target_dir}"
 }
 
 run_python_rules_check() {
-    resolve_python_cmd
+    require_python_cmd
     run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" scripts/check-rules.py "$@"
 }
 
@@ -544,14 +555,21 @@ run_shell_syntax_check() {
         echo "No shell scripts found under scripts/." >&2
         return 1
     fi
-    local script_path
-    for script_path in "${shell_scripts[@]}"; do
-        run_with_timeout "$RULES_TIMEOUT_SECS" "${BASH:-bash}" -n "$script_path"
-    done
+    local bash_bin="${BASH:-bash}"
+    run_with_timeout "$RULES_TIMEOUT_SECS" "$bash_bin" -c '
+        shell_bin="$1"
+        shift
+        rc=0
+        for script_path in "$@"; do
+            "$shell_bin" -n "$script_path" || rc=$?
+        done
+        exit "$rc"
+    ' _ "$bash_bin" "${shell_scripts[@]}"
 }
 
 run_pack_plugin() {
     run_with_timeout "$PACK_TIMEOUT_SECS" "${BASH:-bash}" scripts/pack-plugin.sh
+    PACK_PLUGIN_RAN=true
 }
 
 run_node_tests() {
@@ -582,17 +600,21 @@ run_node_tests() {
     if [[ "$QUIET_MODE" == "true" && -f scripts/node-test-reporter.mjs ]]; then
         reporter_args=(--test-reporter=./scripts/node-test-reporter.mjs)
     fi
+    local verify_dist_nomp="0"
+    if [[ "$PACK_PLUGIN_RAN" == "true" ]]; then
+        verify_dist_nomp="1"
+    fi
     local bash_for_tests=""
     bash_for_tests="$(resolve_bash_for_child_env)"
     if [[ -n "$bash_for_tests" ]]; then
-        STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$NODE_SUITE_TIMEOUT_SECS" node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${reporter_args[@]}" "${test_files[@]}"
+        STRATOMICON_VERIFY_DIST_NOMP="$verify_dist_nomp" STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$NODE_SUITE_TIMEOUT_SECS" node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${reporter_args[@]}" "${test_files[@]}"
     else
-        run_with_timeout "$NODE_SUITE_TIMEOUT_SECS" node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${reporter_args[@]}" "${test_files[@]}"
+        STRATOMICON_VERIFY_DIST_NOMP="$verify_dist_nomp" run_with_timeout "$NODE_SUITE_TIMEOUT_SECS" node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${reporter_args[@]}" "${test_files[@]}"
     fi
 }
 
 run_python_script_tests() {
-    resolve_python_cmd
+    require_python_cmd
     local workers="${STRATOMICON_SCRIPT_TEST_WORKERS:-$(default_script_test_workers)}"
     if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]]; then
         echo "STRATOMICON_SCRIPT_TEST_WORKERS must be a positive integer, got: ${workers}" >&2
@@ -601,178 +623,19 @@ run_python_script_tests() {
     if [[ "$SERIAL_MODE" == "true" ]]; then
         workers=1
     fi
-    local quiet_flag="1"
+    local runner_args=(scripts/_run-script-tests.py --workers "$workers")
     if [[ "$QUIET_MODE" != "true" ]]; then
-        quiet_flag="0"
+        runner_args+=(--verbose)
+    fi
+    if (($# > 0)); then
+        runner_args+=("$@")
     fi
     local bash_for_tests=""
     bash_for_tests="$(resolve_bash_for_child_env)"
-    local test_targets=("$@")
-    local runner_code
-    runner_code='
-import concurrent.futures, io, os, pathlib, signal, subprocess, sys, threading, time, unittest
-
-sys.dont_write_bytecode = True
-workers = max(1, int(sys.argv[1]))
-quiet = sys.argv[2] == "1"
-target_args = list(dict.fromkeys(sys.argv[3:]))
-start_dir = pathlib.Path("tests/scripts")
-if target_args:
-    suite = unittest.TestSuite()
-    for raw_target in target_args:
-        target_path = pathlib.Path(raw_target)
-        if not target_path.is_file():
-            sys.stderr.write(f"Script test target not found: {raw_target}\n")
-            raise SystemExit(1)
-        loader = unittest.TestLoader()
-        suite.addTests(loader.discover(str(target_path.parent), pattern=target_path.name, top_level_dir=str(start_dir)))
-else:
-    suite = unittest.defaultTestLoader.discover(str(start_dir), pattern="test_*.py")
-
-test_ids = []
-has_load_error = False
-
-def collect_ids(node):
-    global has_load_error
-    if isinstance(node, unittest.TestSuite):
-        for child in node:
-            collect_ids(child)
-        return
-    if type(node).__name__ == "_FailedTest":
-        has_load_error = True
-    test_ids.append(node.id())
-
-collect_ids(suite)
-if not test_ids:
-    sys.stderr.write("No script tests found under tests/scripts.\n")
-    raise SystemExit(1)
-
-started = time.monotonic()
-if has_load_error or workers == 1 or len(test_ids) <= 1:
-    buf = io.StringIO()
-    result = unittest.TextTestRunner(stream=buf, verbosity=1 if quiet else 2).run(suite)
-    elapsed = time.monotonic() - started
-    if not result.wasSuccessful():
-        sys.stderr.write(buf.getvalue())
-        raise SystemExit(1)
-    if not quiet:
-        sys.stdout.write(buf.getvalue())
-    print(f"Ran {len(test_ids)} script test(s) across 1 worker(s) in {elapsed:.2f}s.")
-    raise SystemExit(0)
-
-shard_count = min(workers, len(test_ids))
-shards = [[] for _ in range(shard_count)]
-for index, test_id in enumerate(test_ids):
-    shards[index % shard_count].append(test_id)
-
-active_lock = threading.Lock()
-active_procs = set()
-
-def signal_proc(proc, sig):
-    if os.name == "posix":
-        try:
-            os.killpg(proc.pid, sig)
-            return
-        except OSError:
-            pass
-    try:
-        if sig == signal.SIGTERM:
-            proc.terminate()
-        else:
-            proc.kill()
-    except OSError:
-        pass
-
-def terminate_active():
-    with active_lock:
-        snapshot = list(active_procs)
-    for proc in snapshot:
-        signal_proc(proc, signal.SIGTERM)
-    deadline = time.monotonic() + 0.5
-    for proc in snapshot:
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-            signal_proc(proc, kill_sig)
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-        except OSError:
-            pass
-
-def on_signal(signum, _frame):
-    terminate_active()
-    raise SystemExit(128 + signum)
-
-for sig_name in ("SIGINT", "SIGTERM"):
-    sig = getattr(signal, sig_name, None)
-    if sig is not None:
-        signal.signal(sig, on_signal)
-
-def run_shard(shard_ids):
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{start_dir.resolve()}{os.pathsep}{existing_pythonpath}"
-        if existing_pythonpath
-        else str(start_dir.resolve())
-    )
-    cmd = [sys.executable, "-B", "-m", "unittest"]
-    if not quiet:
-        cmd.append("-v")
-    cmd.extend(shard_ids)
-    popen_kwargs = {}
-    if os.name == "posix":
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        **popen_kwargs,
-    )
-    with active_lock:
-        active_procs.add(proc)
-    try:
-        output, _ = proc.communicate()
-        return proc.returncode, output
-    finally:
-        with active_lock:
-            active_procs.discard(proc)
-
-failures = []
-outputs = []
-try:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=shard_count) as pool:
-        for returncode, output in pool.map(run_shard, shards):
-            if returncode != 0:
-                failures.append(output)
-            elif not quiet:
-                outputs.append(output)
-finally:
-    terminate_active()
-
-elapsed = time.monotonic() - started
-if failures:
-    for output in failures:
-        sys.stderr.write(output)
-    raise SystemExit(1)
-if not quiet:
-    for output in outputs:
-        sys.stdout.write(output)
-print(f"Ran {len(test_ids)} script test(s) across {shard_count} worker(s) in {elapsed:.2f}s.")
-'
     if [[ -n "$bash_for_tests" ]]; then
-        PYTHONDONTWRITEBYTECODE=1 STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "$quiet_flag" "${test_targets[@]}"
+        PYTHONDONTWRITEBYTECODE=1 STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" "${runner_args[@]}"
     else
-        PYTHONDONTWRITEBYTECODE=1 run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "$quiet_flag" "${test_targets[@]}"
+        PYTHONDONTWRITEBYTECODE=1 run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" "${runner_args[@]}"
     fi
 }
 
@@ -833,7 +696,7 @@ check_pinned_typescript_version() {
         return 1
     fi
     if [[ "$actual_version" != "$expected_version" ]]; then
-        if [[ "$FULL_MODE" == "true" || "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+        if [[ "$FULL_MODE" == "true" || "$IS_CI_ENV" == "true" ]]; then
             echo "Active tsc (${actual_version}) does not match pinned .github/workflows/ci.yml (${expected_version})." >&2
             return 1
         fi
@@ -867,9 +730,29 @@ run_js_typecheck() {
 }
 
 compute_workspace_stamp() {
-    resolve_python_cmd
-    "${PYTHON_CMD[@]}" - <<'PY'
-import hashlib, os, pathlib, stat, subprocess, sys
+    require_python_cmd
+    local node_ver="${RESOLVED_NODE_VERSION:-}"
+    if [[ -z "$node_ver" ]] && command -v node >/dev/null 2>&1; then
+        node_ver="$(node --version 2>/dev/null | tr -d '\r' || true)"
+    fi
+    local tsc_ver="${RESOLVED_TSC_VERSION:-none}"
+    local strat_state="absent"
+    local strat_bin_host=""
+    if [[ "${STRAT_PLUGIN_BIN:-}" == "none" ]]; then
+        strat_state="disabled"
+    else
+        local strat_bin=""
+        if strat_bin="$(resolve_strat_plugin_bin "${ROOT_DIR}" 2>/dev/null || true)" && [[ -n "$strat_bin" ]]; then
+            strat_state="bin"
+            strat_bin_host="$(to_host_path "$strat_bin")"
+        fi
+    fi
+
+    "${PYTHON_CMD[@]}" - "$node_ver" "$tsc_ver" "$strat_state" "$strat_bin_host" <<'PY'
+import hashlib, os, pathlib, re, stat, subprocess, sys
+
+node_ver, tsc_ver, strat_state, strat_bin_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root = pathlib.Path.cwd().resolve()
 
 try:
     proc = subprocess.run(
@@ -897,8 +780,85 @@ rel_paths = sorted(
     }
 )
 
+def fingerprint_file(path: pathlib.Path) -> str:
+    try:
+        st = path.stat()
+    except OSError:
+        return "missing"
+    return f"{path.resolve().as_posix()}:{st.st_size}:{st.st_mtime_ns}"
+
+def primary_root_from_worktree(repo_root: pathlib.Path) -> pathlib.Path | None:
+    dot_git = repo_root / ".git"
+    if not dot_git.is_file() or dot_git.is_symlink():
+        return None
+    raw = dot_git.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"^gitdir:\s*(.+)$", raw, re.IGNORECASE | re.MULTILINE)
+    if m is None:
+        return None
+    git_dir = (repo_root / m.group(1).strip()).resolve()
+    common_file = git_dir / "commondir"
+    if not common_file.is_file() or common_file.is_symlink():
+        return None
+    common_raw = common_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not common_raw:
+        return None
+    return (git_dir / common_raw).resolve().parent
+
+def first_existing(candidates: list[pathlib.Path]) -> str:
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            return fingerprint_file(candidate)
+    return "absent"
+
+search_parents = [root.parent]
+prim = primary_root_from_worktree(root)
+if prim is not None:
+    search_parents.append(prim.parent)
+search_parents.append(root.parent.parent)
+
+sdk_env = os.environ.get("STRATOMICON_SDK_DIR", "").strip()
+ui_env = os.environ.get("STRATOMICON_UI_PATH", "").strip()
+
+ui_candidates: list[pathlib.Path] = []
+if ui_env:
+    p = pathlib.Path(ui_env)
+    ui_candidates.append(p / "index.js" if p.is_dir() else p)
+if sdk_env:
+    ui_candidates.extend([
+        pathlib.Path(sdk_env) / "stratomicon-ui" / "index.js",
+        pathlib.Path(sdk_env).parent / "frontend" / "stratomicon-ui" / "index.js",
+    ])
+for parent in search_parents:
+    ui_candidates.append(parent / "stratomicon" / "frontend" / "stratomicon-ui" / "index.js")
+
+sdk_types_candidates: list[pathlib.Path] = []
+sdk_host_candidates: list[pathlib.Path] = []
+if sdk_env:
+    sdk_types_candidates.append(pathlib.Path(sdk_env) / "types" / "stratomicon-plugin-sdk.d.ts")
+    sdk_host_candidates.extend([
+        pathlib.Path(sdk_env) / "test-host" / "index.mjs",
+        pathlib.Path(sdk_env) / "plugin-test-host" / "index.mjs",
+    ])
+for parent in search_parents:
+    sdk_types_candidates.append(parent / "stratomicon" / "sdk" / "types" / "stratomicon-plugin-sdk.d.ts")
+    sdk_host_candidates.append(parent / "stratomicon" / "sdk" / "plugin-test-host" / "index.mjs")
+
+strat_fp = strat_state
+if strat_state == "bin" and strat_bin_path:
+    strat_fp = f"bin:{fingerprint_file(pathlib.Path(strat_bin_path))}"
+
 h = hashlib.sha256()
-h.update(b"tree-v2\n")
+h.update(b"tree-v3\n")
+for label, value in (
+    ("node", node_ver),
+    ("tsc", tsc_ver),
+    ("strat_plugin", strat_fp),
+    ("sibling_ui", first_existing(ui_candidates)),
+    ("sibling_sdk_types", first_existing(sdk_types_candidates)),
+    ("sibling_sdk_host", first_existing(sdk_host_candidates)),
+):
+    h.update(f"{label}={value}\n".encode("utf-8", errors="surrogateescape"))
+
 for rel in rel_paths:
     path = pathlib.Path(rel)
     try:
@@ -934,7 +894,7 @@ check_verify_stamp() {
     fi
     local saved_line=""
     saved_line="$(tr -d '\r' < "$VERIFY_STAMP_FILE" | head -n 1)"
-    if [[ ! "$saved_line" =~ ^v2:full=([01]):tsc=([01]):([0-9a-f]{64})$ ]]; then
+    if [[ ! "$saved_line" =~ ^v3:full=([01]):tsc=([01]):([0-9a-f]{64})$ ]]; then
         return 1
     fi
     local saved_full="${BASH_REMATCH[1]}"
@@ -962,6 +922,9 @@ check_verify_stamp() {
 }
 
 write_verify_stamp() {
+    if [[ "$IS_CI_ENV" == "true" && "$IF_DIRTY_MODE" != "true" ]]; then
+        return 0
+    fi
     if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         return 0
     fi
@@ -990,23 +953,31 @@ write_verify_stamp() {
     stamp_dir="$(dirname "$VERIFY_STAMP_FILE")"
     mkdir -p "$stamp_dir"
     tmp_stamp="$(mktemp "${stamp_dir}/.verify-stamp-XXXXXX")"
-    if ! printf 'v2:full=%s:tsc=%s:%s\n' "$full_bit" "$tsc_bit" "$post_hash" > "$tmp_stamp" \
+    _VERIFY_TMP_FILES+=("$tmp_stamp")
+    if ! printf 'v3:full=%s:tsc=%s:%s\n' "$full_bit" "$tsc_bit" "$post_hash" > "$tmp_stamp" \
+        || ! chmod 0644 "$tmp_stamp" \
         || ! mv -f "$tmp_stamp" "$VERIFY_STAMP_FILE"; then
         rm -f "$tmp_stamp"
+        _VERIFY_TMP_FILES=()
         return 1
     fi
+    _VERIFY_TMP_FILES=()
 }
 
 print_track_summary() {
     local title="$1"
     local rc="$2"
     local log_file="$3"
+    local repro_cmd="${4:-}"
     if ((rc != 0)); then
         echo "=== FAILED TRACK: ${title} (exit ${rc}) ===" >&2
         if [[ -f "$log_file" ]]; then
             cat "$log_file" >&2
         else
             echo "(track log unavailable: ${log_file})" >&2
+        fi
+        if [[ -n "$repro_cmd" ]]; then
+            echo "REPRO: ${repro_cmd}" >&2
         fi
         return 0
     fi
@@ -1020,23 +991,50 @@ print_track_summary() {
     grep -E '^(\[(Fast|Full|scope)|  -> OK|Rule check |Check passed:|Packed |Node tests |Ran [0-9]+ script test|WARNING:|NOTE:|Skipping static JS type check)' "$log_file" || true
 }
 
+read_track_ms() {
+    local time_file="$1"
+    if [[ -f "$time_file" ]]; then
+        tr -d '\r\n' < "$time_file"
+    else
+        echo "0"
+    fi
+}
+
+has_runtime_path_changes() {
+    local p
+    for p in "$@"; do
+        case "$p" in
+            plugin.nom|rulesets/*|ui/*|assets/*)
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
 run_scoped_verification() {
-    local start_sec=$SECONDS
-    resolve_python_cmd
+    local start_ms
+    start_ms="$(now_ms)"
+    local pack_ms=0 static_ms=0 dynamic_ms=0
+    require_python_cmd
     if [[ ! -f scripts/impact-scope.py ]]; then
         echo "Missing scripts/impact-scope.py required for scoped verification." >&2
         return 1
     fi
 
     local scope_args=(--mode "$SCOPE_MODE")
-    if [[ "$CHANGED_MODE" == "true" ]]; then
-        scope_args+=(--changed)
-    fi
-    if [[ -n "$SINCE_REF" ]]; then
-        scope_args+=(--since "$SINCE_REF")
-    fi
-    if [[ "$STAGED_MODE" == "true" ]]; then
-        scope_args+=(--staged)
+    if ((${#EXPLICIT_PATHS[@]} > 0)); then
+        scope_args+=(--paths "${EXPLICIT_PATHS[@]}")
+    else
+        if [[ "$CHANGED_MODE" == "true" ]]; then
+            scope_args+=(--changed)
+        fi
+        if [[ -n "$SINCE_REF" ]]; then
+            scope_args+=(--since "$SINCE_REF")
+        fi
+        if [[ "$STAGED_MODE" == "true" ]]; then
+            scope_args+=(--staged)
+        fi
     fi
 
     if [[ "$EXPLAIN_SCOPE" == "true" ]]; then
@@ -1074,7 +1072,9 @@ run_scoped_verification() {
     done <<<"$scope_records"
 
     if ((${#changed_paths[@]} == 0)); then
-        if [[ "$STAGED_MODE" == "true" && -n "$SINCE_REF" ]]; then
+        if ((${#EXPLICIT_PATHS[@]} > 0)); then
+            echo "No valid paths supplied to --paths."
+        elif [[ "$STAGED_MODE" == "true" && -n "$SINCE_REF" ]]; then
             echo "No modified files detected since '${SINCE_REF}' or in staged index (--staged --since)."
         elif [[ "$STAGED_MODE" == "true" ]]; then
             echo "No staged changes detected (--staged)."
@@ -1097,14 +1097,45 @@ run_scoped_verification() {
         echo "  reason:       ${item}"
     done
 
+    local run_strat_check=false
+    if [[ "$pack_plugin" == "true" ]] || has_runtime_path_changes "${changed_paths[@]}"; then
+        run_strat_check=true
+    fi
+
     if [[ "$run_tsc" == "true" ]]; then
         ensure_tsc_resolved || true
     fi
 
-    # Build fresh deterministic .nomp archive before launching parallel Node tests so package_parity sees it.
     if [[ "$pack_plugin" == "true" ]]; then
         echo "[scope] Building deterministic .nomp package..."
-        run_pack_plugin
+        local t_pack
+        t_pack="$(now_ms)"
+        if ! run_pack_plugin; then
+            echo "REPRO: bash scripts/pack-plugin.sh" >&2
+            return 1
+        fi
+        pack_ms=$(( $(now_ms) - t_pack ))
+    fi
+
+    local static_repro="python3 -B scripts/check-rules.py"
+    if [[ "$check_full_rules" != "true" && ${#rule_paths[@]} -gt 0 ]]; then
+        static_repro="python3 -B scripts/check-rules.py --paths ${rule_paths[*]}"
+    fi
+    if [[ "$run_tsc" == "true" ]]; then
+        static_repro="${static_repro} && tsc --noEmit -p jsconfig.json"
+    fi
+
+    local dynamic_repro=""
+    if ((${#script_tests[@]} > 0)); then
+        dynamic_repro="python3 -B scripts/_run-script-tests.py ${script_tests[*]}"
+    fi
+    if ((${#js_tests[@]} > 0)); then
+        local node_repro="node --test --test-force-exit --test-timeout=${STRATOMICON_NODE_TEST_TIMEOUT_MS:-60000} ${js_tests[*]}"
+        if [[ -n "$dynamic_repro" ]]; then
+            dynamic_repro="${dynamic_repro} && ${node_repro}"
+        else
+            dynamic_repro="$node_repro"
+        fi
     fi
 
     run_scoped_static_checks() {
@@ -1115,7 +1146,9 @@ run_scoped_verification() {
             echo "[scope] Checking rules for ${#rule_paths[@]} path(s)..."
             run_python_rules_check --paths "${rule_paths[@]}"
         fi
-        run_strat_plugin_check
+        if [[ "$run_strat_check" == "true" ]]; then
+            run_strat_plugin_check
+        fi
         if ((${#shell_checks[@]} > 0)); then
             echo "[scope] Checking shell syntax (${#shell_checks[@]} script(s))..."
             run_shell_syntax_check "${shell_checks[@]}"
@@ -1138,7 +1171,7 @@ run_scoped_verification() {
     }
 
     local has_static=false
-    if [[ "$check_full_rules" == "true" || "$run_tsc" == "true" ]] || ((${#rule_paths[@]} > 0 || ${#shell_checks[@]} > 0)); then
+    if [[ "$check_full_rules" == "true" || "$run_tsc" == "true" || "$run_strat_check" == "true" ]] || ((${#rule_paths[@]} > 0 || ${#shell_checks[@]} > 0)); then
         has_static=true
     fi
     local has_dynamic=false
@@ -1147,78 +1180,101 @@ run_scoped_verification() {
     fi
 
     if [[ "$has_static" == "true" && "$has_dynamic" == "true" && "$SERIAL_MODE" != "true" && "$IS_WINDOWS_HOST" != "true" ]]; then
-        local scope_log_dir
-        scope_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-files-scope-XXXXXX")"
-        local static_log="${scope_log_dir}/static.log"
-        local dynamic_log="${scope_log_dir}/dynamic.log"
+        _VERIFY_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-files-scope-XXXXXX")"
+        local static_log="${_VERIFY_LOG_DIR}/static.log"
+        local dynamic_log="${_VERIFY_LOG_DIR}/dynamic.log"
+        local static_time="${_VERIFY_LOG_DIR}/static.ms"
+        local dynamic_time="${_VERIFY_LOG_DIR}/dynamic.ms"
         local static_pid="" dynamic_pid=""
-        cleanup_scoped_parallel() {
-            kill_process_tree "${static_pid:-}"
-            kill_process_tree "${dynamic_pid:-}"
-            if [[ -n "${scope_log_dir:-}" && -d "$scope_log_dir" ]]; then
-                rm -rf "$scope_log_dir"
-            fi
-        }
-        on_scoped_parallel_signal() {
-            local exit_code="$1"
-            trap - EXIT INT TERM
-            cleanup_scoped_parallel
-            exit "$exit_code"
-        }
-        trap cleanup_scoped_parallel EXIT
-        trap 'on_scoped_parallel_signal 130' INT
-        trap 'on_scoped_parallel_signal 143' TERM
+        _VERIFY_ACTIVE_PIDS=()
 
         (
             set -euo pipefail
+            t0="$(now_ms)"
             run_scoped_static_checks
+            echo "$(( $(now_ms) - t0 ))" > "$static_time"
         ) >"$static_log" 2>&1 &
         static_pid=$!
+        _VERIFY_ACTIVE_PIDS+=("$static_pid")
         (
             set -euo pipefail
+            t0="$(now_ms)"
             run_scoped_dynamic_tests
+            echo "$(( $(now_ms) - t0 ))" > "$dynamic_time"
         ) >"$dynamic_log" 2>&1 &
         dynamic_pid=$!
+        _VERIFY_ACTIVE_PIDS+=("$dynamic_pid")
 
         local static_rc=0 dynamic_rc=0
         wait "$static_pid" || static_rc=$?
-        static_pid=""
+        _verify_remove_active_pid "$static_pid"
         wait "$dynamic_pid" || dynamic_rc=$?
-        dynamic_pid=""
+        _verify_remove_active_pid "$dynamic_pid"
 
-        print_track_summary "Static" "$static_rc" "$static_log"
-        print_track_summary "Tests" "$dynamic_rc" "$dynamic_log"
-        trap - EXIT INT TERM
-        rm -rf "$scope_log_dir"
+        static_ms="$(read_track_ms "$static_time")"
+        dynamic_ms="$(read_track_ms "$dynamic_time")"
+
+        print_track_summary "Static" "$static_rc" "$static_log" "$static_repro"
+        print_track_summary "Tests" "$dynamic_rc" "$dynamic_log" "$dynamic_repro"
+        rm -rf "$_VERIFY_LOG_DIR"
+        _VERIFY_LOG_DIR=""
         if ((static_rc != 0 || dynamic_rc != 0)); then
-            echo "Scoped verification failed in $((SECONDS - start_sec))s (Static exit=${static_rc}, Tests exit=${dynamic_rc})." >&2
+            local total_ms=$(( $(now_ms) - start_ms ))
+            if [[ "$TIMING_MODE" == "true" ]]; then
+                echo "Timing: pack=$(format_ms "$pack_ms") static=$(format_ms "$static_ms") tests=$(format_ms "$dynamic_ms") total=$(format_ms "$total_ms")"
+            fi
+            echo "Scoped verification failed in $((total_ms / 1000))s (Static exit=${static_rc}, Tests exit=${dynamic_rc})." >&2
             return 1
         fi
     else
         if [[ "$has_static" == "true" ]]; then
-            run_scoped_static_checks
+            local t_static
+            t_static="$(now_ms)"
+            if ! run_scoped_static_checks; then
+                echo "REPRO: ${static_repro}" >&2
+                return 1
+            fi
+            static_ms=$(( $(now_ms) - t_static ))
         fi
         if [[ "$has_dynamic" == "true" ]]; then
-            run_scoped_dynamic_tests
+            local t_dyn
+            t_dyn="$(now_ms)"
+            if ! run_scoped_dynamic_tests; then
+                echo "REPRO: ${dynamic_repro}" >&2
+                return 1
+            fi
+            dynamic_ms=$(( $(now_ms) - t_dyn ))
         fi
     fi
 
-    echo "Scoped verification passed in $((SECONDS - start_sec))s."
+    local total_ms=$(( $(now_ms) - start_ms ))
+    if [[ "$TIMING_MODE" == "true" ]]; then
+        echo "Timing: pack=$(format_ms "$pack_ms") static=$(format_ms "$static_ms") tests=$(format_ms "$dynamic_ms") total=$(format_ms "$total_ms")"
+    fi
+    echo "Scoped verification passed in $((total_ms / 1000))s."
 }
 
 CURRENT_STEP=0
 TOTAL_STEPS=0
-TOTAL_START=$SECONDS
+TOTAL_START_MS="$(now_ms)"
+SERIAL_TIMING_PARTS=()
 
 run_step() {
     local label="$1"
-    shift
+    local repro_cmd="$2"
+    local timing_key="$3"
+    shift 3
     CURRENT_STEP=$((CURRENT_STEP + 1))
     echo "[${CURRENT_STEP}/${TOTAL_STEPS}] ${label}..."
-    local step_start=$SECONDS
-    "$@"
-    local elapsed=$((SECONDS - step_start))
-    echo "  -> OK (${elapsed}s)"
+    local step_start_ms
+    step_start_ms="$(now_ms)"
+    if ! "$@"; then
+        echo "REPRO: ${repro_cmd}" >&2
+        return 1
+    fi
+    local elapsed_ms=$(( $(now_ms) - step_start_ms ))
+    SERIAL_TIMING_PARTS+=("${timing_key}=$(format_ms "$elapsed_ms")")
+    echo "  -> OK ($((elapsed_ms / 1000))s)"
 }
 
 run_parallel_suite() {
@@ -1226,123 +1282,149 @@ run_parallel_suite() {
     local mode_lower="$2"
     local include_pack="$3"
 
-    resolve_python_cmd
+    local pack_ms=0 static_ms=0 script_ms=0 node_ms=0
+    require_python_cmd
     ensure_tsc_resolved || true
 
     if [[ "$include_pack" == "true" ]]; then
         echo "[${mode_label}] Building deterministic .nomp package..."
-        local pack_start=$SECONDS
-        run_pack_plugin
-        echo "  -> OK ($((SECONDS - pack_start))s)"
+        local pack_start_ms
+        pack_start_ms="$(now_ms)"
+        if ! run_pack_plugin; then
+            echo "REPRO: bash scripts/pack-plugin.sh" >&2
+            return 1
+        fi
+        pack_ms=$(( $(now_ms) - pack_start_ms ))
+        echo "  -> OK ($((pack_ms / 1000))s)"
     fi
 
-    local log_dir
-    log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-files-verify-XXXXXX")"
-    local static_log="${log_dir}/static.log"
-    local script_log="${log_dir}/scripts.log"
-    local node_log="${log_dir}/node.log"
+    _VERIFY_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-files-verify-XXXXXX")"
+    local static_log="${_VERIFY_LOG_DIR}/static.log"
+    local script_log="${_VERIFY_LOG_DIR}/scripts.log"
+    local node_log="${_VERIFY_LOG_DIR}/node.log"
+    local static_time="${_VERIFY_LOG_DIR}/static.ms"
+    local script_time="${_VERIFY_LOG_DIR}/scripts.ms"
+    local node_time="${_VERIFY_LOG_DIR}/node.ms"
     local static_pid="" script_pid="" node_pid=""
 
-    cleanup_parallel_verify() {
-        kill_process_tree "${static_pid:-}"
-        kill_process_tree "${script_pid:-}"
-        kill_process_tree "${node_pid:-}"
-        if [[ -n "${log_dir:-}" && -d "$log_dir" ]]; then
-            rm -rf "$log_dir"
-        fi
-    }
-    on_parallel_verify_signal() {
-        local exit_code="$1"
-        trap - EXIT INT TERM
-        cleanup_parallel_verify
-        exit "$exit_code"
-    }
-    trap cleanup_parallel_verify EXIT
-    trap 'on_parallel_verify_signal 130' INT
-    trap 'on_parallel_verify_signal 143' TERM
+    local static_repro="python3 -B scripts/check-rules.py && bash -n scripts/*.sh && tsc --noEmit -p jsconfig.json"
+    local script_repro="python3 -B scripts/_run-script-tests.py"
+    local node_repro="node --test --test-force-exit --test-timeout=${STRATOMICON_NODE_TEST_TIMEOUT_MS:-60000} tests/*.test.mjs"
 
     if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
         echo "Running ${mode_lower} verification (parallel tracks: Static/Scripts + Node)..."
+        _VERIFY_ACTIVE_PIDS=()
         (
             set -euo pipefail
-            t0=$SECONDS
+            t0="$(now_ms)"
             echo "[${mode_label} 1/2] Repository rules, shell syntax, tsc, and Python script tests..."
             run_python_rules_check
             run_strat_plugin_check
             run_shell_syntax_check
             run_js_typecheck
             run_python_script_tests
-            echo "  -> OK ($((SECONDS - t0))s)"
+            elapsed_ms=$(( $(now_ms) - t0 ))
+            echo "$elapsed_ms" > "$static_time"
+            echo "  -> OK ($((elapsed_ms / 1000))s)"
         ) >"$static_log" 2>&1 &
         static_pid=$!
+        _VERIFY_ACTIVE_PIDS+=("$static_pid")
         (
             set -euo pipefail
-            t0=$SECONDS
+            t0="$(now_ms)"
             echo "[${mode_label} 2/2] Node UI, adapter, and package parity tests..."
             run_node_tests
-            echo "  -> OK ($((SECONDS - t0))s)"
+            elapsed_ms=$(( $(now_ms) - t0 ))
+            echo "$elapsed_ms" > "$node_time"
+            echo "  -> OK ($((elapsed_ms / 1000))s)"
         ) >"$node_log" 2>&1 &
         node_pid=$!
+        _VERIFY_ACTIVE_PIDS+=("$node_pid")
 
         local static_rc=0 node_rc=0
         wait "$static_pid" || static_rc=$?
-        static_pid=""
+        _verify_remove_active_pid "$static_pid"
         wait "$node_pid" || node_rc=$?
-        node_pid=""
+        _verify_remove_active_pid "$node_pid"
 
-        print_track_summary "Static/Scripts" "$static_rc" "$static_log"
-        print_track_summary "Node" "$node_rc" "$node_log"
-        trap - EXIT INT TERM
-        rm -rf "$log_dir"
+        static_ms="$(read_track_ms "$static_time")"
+        node_ms="$(read_track_ms "$node_time")"
+
+        print_track_summary "Static/Scripts" "$static_rc" "$static_log" "${static_repro} && ${script_repro}"
+        print_track_summary "Node" "$node_rc" "$node_log" "$node_repro"
+        rm -rf "$_VERIFY_LOG_DIR"
+        _VERIFY_LOG_DIR=""
+        local total_ms=$(( $(now_ms) - TOTAL_START_MS ))
+        if [[ "$TIMING_MODE" == "true" ]]; then
+            echo "Timing: pack=$(format_ms "$pack_ms") static_scripts=$(format_ms "$static_ms") node=$(format_ms "$node_ms") total=$(format_ms "$total_ms")"
+        fi
         if ((static_rc != 0 || node_rc != 0)); then
-            echo "${mode_label} verification failed in $((SECONDS - TOTAL_START))s (Static/Scripts exit=${static_rc}, Node exit=${node_rc})." >&2
+            echo "${mode_label} verification failed in $((total_ms / 1000))s (Static/Scripts exit=${static_rc}, Node exit=${node_rc})." >&2
             return 1
         fi
     else
         echo "Running ${mode_lower} verification (parallel tracks: Static + Scripts + Node)..."
+        _VERIFY_ACTIVE_PIDS=()
         (
             set -euo pipefail
-            t0=$SECONDS
+            t0="$(now_ms)"
             echo "[${mode_label} 1/3] Repository rules, shell syntax, and static JS type check..."
             run_python_rules_check
             run_strat_plugin_check
             run_shell_syntax_check
             run_js_typecheck
-            echo "  -> OK ($((SECONDS - t0))s)"
+            elapsed_ms=$(( $(now_ms) - t0 ))
+            echo "$elapsed_ms" > "$static_time"
+            echo "  -> OK ($((elapsed_ms / 1000))s)"
         ) >"$static_log" 2>&1 &
         static_pid=$!
+        _VERIFY_ACTIVE_PIDS+=("$static_pid")
         (
             set -euo pipefail
-            t0=$SECONDS
+            t0="$(now_ms)"
             echo "[${mode_label} 2/3] Python script tests..."
             run_python_script_tests
-            echo "  -> OK ($((SECONDS - t0))s)"
+            elapsed_ms=$(( $(now_ms) - t0 ))
+            echo "$elapsed_ms" > "$script_time"
+            echo "  -> OK ($((elapsed_ms / 1000))s)"
         ) >"$script_log" 2>&1 &
         script_pid=$!
+        _VERIFY_ACTIVE_PIDS+=("$script_pid")
         (
             set -euo pipefail
-            t0=$SECONDS
+            t0="$(now_ms)"
             echo "[${mode_label} 3/3] Node UI, adapter, and package parity tests..."
             run_node_tests
-            echo "  -> OK ($((SECONDS - t0))s)"
+            elapsed_ms=$(( $(now_ms) - t0 ))
+            echo "$elapsed_ms" > "$node_time"
+            echo "  -> OK ($((elapsed_ms / 1000))s)"
         ) >"$node_log" 2>&1 &
         node_pid=$!
+        _VERIFY_ACTIVE_PIDS+=("$node_pid")
 
         local static_rc=0 script_rc=0 node_rc=0
         wait "$static_pid" || static_rc=$?
-        static_pid=""
+        _verify_remove_active_pid "$static_pid"
         wait "$script_pid" || script_rc=$?
-        script_pid=""
+        _verify_remove_active_pid "$script_pid"
         wait "$node_pid" || node_rc=$?
-        node_pid=""
+        _verify_remove_active_pid "$node_pid"
 
-        print_track_summary "Static" "$static_rc" "$static_log"
-        print_track_summary "Scripts" "$script_rc" "$script_log"
-        print_track_summary "Node" "$node_rc" "$node_log"
-        trap - EXIT INT TERM
-        rm -rf "$log_dir"
+        static_ms="$(read_track_ms "$static_time")"
+        script_ms="$(read_track_ms "$script_time")"
+        node_ms="$(read_track_ms "$node_time")"
+
+        print_track_summary "Static" "$static_rc" "$static_log" "$static_repro"
+        print_track_summary "Scripts" "$script_rc" "$script_log" "$script_repro"
+        print_track_summary "Node" "$node_rc" "$node_log" "$node_repro"
+        rm -rf "$_VERIFY_LOG_DIR"
+        _VERIFY_LOG_DIR=""
+        local total_ms=$(( $(now_ms) - TOTAL_START_MS ))
+        if [[ "$TIMING_MODE" == "true" ]]; then
+            echo "Timing: pack=$(format_ms "$pack_ms") static=$(format_ms "$static_ms") scripts=$(format_ms "$script_ms") node=$(format_ms "$node_ms") total=$(format_ms "$total_ms")"
+        fi
         if ((static_rc != 0 || script_rc != 0 || node_rc != 0)); then
-            echo "${mode_label} verification failed in $((SECONDS - TOTAL_START))s (Static exit=${static_rc}, Scripts exit=${script_rc}, Node exit=${node_rc})." >&2
+            echo "${mode_label} verification failed in $((total_ms / 1000))s (Static exit=${static_rc}, Scripts exit=${script_rc}, Node exit=${node_rc})." >&2
             return 1
         fi
     fi
@@ -1356,46 +1438,56 @@ fi
 if [[ "$FAST_MODE" == "true" ]]; then
     if [[ "$SERIAL_MODE" == "true" ]]; then
         TOTAL_STEPS=6
-        run_step "Checking repository rules and hygiene" run_python_rules_check
-        run_step "Checking plugin via strat-plugin CLI (if available)" run_strat_plugin_check
-        run_step "Checking shell syntax" run_shell_syntax_check
-        run_step "Running Node tests" run_node_tests
-        run_step "Running Python script tests" run_python_script_tests
-        run_step "Running static JSDoc/TypeScript check" run_js_typecheck
-        echo "Fast verification passed in $((SECONDS - TOTAL_START))s."
+        run_step "Checking repository rules and hygiene" "python3 -B scripts/check-rules.py" "rules" run_python_rules_check
+        run_step "Checking plugin via strat-plugin CLI (if available)" "strat-plugin check ." "strat_check" run_strat_plugin_check
+        run_step "Checking shell syntax" "bash -n scripts/*.sh" "shell" run_shell_syntax_check
+        run_step "Running Node tests" "node --test --test-force-exit --test-timeout=${STRATOMICON_NODE_TEST_TIMEOUT_MS:-60000} tests/*.test.mjs" "node" run_node_tests
+        run_step "Running Python script tests" "python3 -B scripts/_run-script-tests.py" "scripts" run_python_script_tests
+        run_step "Running static JSDoc/TypeScript check" "tsc --noEmit -p jsconfig.json" "tsc" run_js_typecheck
+        total_ms=$(( $(now_ms) - TOTAL_START_MS ))
+        if [[ "$TIMING_MODE" == "true" ]]; then
+            echo "Timing: ${SERIAL_TIMING_PARTS[*]} total=$(format_ms "$total_ms")"
+        fi
+        echo "Fast verification passed in $((total_ms / 1000))s."
     else
         run_parallel_suite "Fast" "fast" "false"
-        echo "Fast verification passed in $((SECONDS - TOTAL_START))s."
+        total_ms=$(( $(now_ms) - TOTAL_START_MS ))
+        echo "Fast verification passed in $((total_ms / 1000))s."
     fi
     exit 0
 fi
 
 # Pre-warm cached probes before evaluating stamps or spawning parallel tracks.
-resolve_python_cmd
+require_python_cmd
 ensure_tsc_resolved || true
 
 if check_verify_stamp; then
     exit 0
 fi
 
-if [[ -z "$PRE_VERIFY_STAMP_HASH" ]] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [[ -z "$PRE_VERIFY_STAMP_HASH" && ( "$IS_CI_ENV" != "true" || "$IF_DIRTY_MODE" == "true" ) ]] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     PRE_VERIFY_STAMP_HASH="$(compute_workspace_stamp 2>/dev/null || true)"
 fi
 
 if [[ "$SERIAL_MODE" == "true" ]]; then
     TOTAL_STEPS=7
-    run_step "Checking repository rules and hygiene" run_python_rules_check
-    run_step "Checking plugin via strat-plugin CLI (if available)" run_strat_plugin_check
-    run_step "Checking shell syntax" run_shell_syntax_check
-    run_step "Building deterministic .nomp package" run_pack_plugin
-    run_step "Running Node UI, adapter, and package parity tests" run_node_tests
-    run_step "Running Python script tests" run_python_script_tests
-    run_step "Running static JSDoc/TypeScript check" run_js_typecheck
+    run_step "Checking repository rules and hygiene" "python3 -B scripts/check-rules.py" "rules" run_python_rules_check
+    run_step "Checking plugin via strat-plugin CLI (if available)" "strat-plugin check ." "strat_check" run_strat_plugin_check
+    run_step "Checking shell syntax" "bash -n scripts/*.sh" "shell" run_shell_syntax_check
+    run_step "Building deterministic .nomp package" "bash scripts/pack-plugin.sh" "pack" run_pack_plugin
+    run_step "Running Node UI, adapter, and package parity tests" "node --test --test-force-exit --test-timeout=${STRATOMICON_NODE_TEST_TIMEOUT_MS:-60000} tests/*.test.mjs" "node" run_node_tests
+    run_step "Running Python script tests" "python3 -B scripts/_run-script-tests.py" "scripts" run_python_script_tests
+    run_step "Running static JSDoc/TypeScript check" "tsc --noEmit -p jsconfig.json" "tsc" run_js_typecheck
     write_verify_stamp
-    echo "All verification gates passed in $((SECONDS - TOTAL_START))s."
+    total_ms=$(( $(now_ms) - TOTAL_START_MS ))
+    if [[ "$TIMING_MODE" == "true" ]]; then
+        echo "Timing: ${SERIAL_TIMING_PARTS[*]} total=$(format_ms "$total_ms")"
+    fi
+    echo "All verification gates passed in $((total_ms / 1000))s."
     exit 0
 fi
 
 run_parallel_suite "Full" "full" "true"
 write_verify_stamp
-echo "All verification gates passed in $((SECONDS - TOTAL_START))s."
+total_ms=$(( $(now_ms) - TOTAL_START_MS ))
+echo "All verification gates passed in $((total_ms / 1000))s."

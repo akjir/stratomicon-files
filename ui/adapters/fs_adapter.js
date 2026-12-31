@@ -7,7 +7,7 @@
  * automatically to `fs_adapter_vault.js` on Stratomicon v1 hosts.
  */
 
-import { JOB_CANCELLED_ERROR_CODE, MAX_RECENTS } from "../domain/file_browser_constants.js";
+import { MAX_RECENTS } from "../domain/file_browser_constants.js";
 import { buildOpenFileOptions } from "../domain/file_browser_formatters.js";
 import {
     isSafeSingleSegment,
@@ -17,11 +17,14 @@ import {
 } from "../domain/file_browser_path_security.js";
 import { getParentPath, resolveVaultRelativePathFromSystemPath } from "../domain/file_browser_paths.js";
 import { matchesSearchFilter, parseSearchQuery } from "../domain/file_browser_sort.js";
-import { buildSystemCapabilities } from "./fs_adapter_capabilities.js";
-import { createCodedError } from "./fs_adapter_outcome_helpers.js";
+import { buildSystemCapabilities, normalizePlacesList } from "./fs_adapter_capabilities.js";
+import {
+    createCodedError,
+    JOB_CANCELLED_ERROR_CODE,
+    sanitizeJobId,
+} from "./fs_adapter_outcome_helpers.js";
 import {
     normalizeOpenWithApps,
-    normalizePlacesList,
     normalizeSystemEntries,
     normalizeSystemEntry,
     normalizeSystemOpenSiblings,
@@ -31,7 +34,7 @@ import {
     resolveArchiveTargetPath,
     resolveValidatedEntryPaths,
     resolveValidatedSystemPath,
-    sanitizeJobId,
+    resolveValidatedTrashIds,
     sanitizeTransferOptions,
 } from "./fs_adapter_system_codec.js";
 import { createVaultFallbackAdapter } from "./fs_adapter_vault.js";
@@ -51,12 +54,6 @@ export function createFsAdapter(context) {
 }
 
 /**
- * Builds validated `compressEntries` host options from the target archive path and caller overrides.
- * @param {string} targetArchive Validated destination archive path.
- * @param {{ format?: string, jobId?: string }} [options] Caller options.
- * @returns {{ format: string, jobId?: string }}
- */
-/**
  * Resolves validated archive compression options (`format: "tar.gz" | "zip"` and optional `jobId`).
  * @param {string} targetArchive Validated archive output path.
  * @param {{ format?: string, jobId?: string } | null | undefined} options Raw caller options.
@@ -75,7 +72,7 @@ function buildCompressOptions(targetArchive, options) {
             } else if (normalized === "tar.gz" || normalized === "tgz") {
                 format = "tar.gz";
             } else {
-                throw new Error("Unsupported archive format. Choose ZIP or TAR.GZ.");
+                throw createCodedError("Unsupported archive format. Choose ZIP or TAR.GZ.", "invalid_path");
             }
         }
     }
@@ -116,6 +113,8 @@ function createSystemFsAdapter(context, systemFs) {
     const activeBridgeJobs = new Map();
     let cachedHomePath = "";
     let cachedSeparator = /** @type {"/" | "\\"} */ ("/");
+    /** @type {Array<SystemPlaceEntry> | null} */
+    let warmPlacesCache = null;
 
     const runMaybeBridgedTransfer = async (mode, resolvedEntries, validTargetDir, options) => {
         const safeJobId = sanitizeJobId(options?.jobId);
@@ -171,7 +170,10 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async compressEntries(entries, archiveName, parentDir, options = {}) {
             if (typeof systemFs.compressEntries !== "function") {
-                throw new Error("Archive compression requires Stratomicon system_fs:write support.");
+                throw createCodedError(
+                    "Archive compression requires Stratomicon system_fs:write support.",
+                    "capability_unavailable"
+                );
             }
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const targetArchive = resolveArchiveTargetPath(
@@ -185,7 +187,10 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async copyEntries(entries, targetDir, options = {}) {
             if (typeof systemFs.copyEntries !== "function") {
-                throw new Error("Copying entries requires Stratomicon system_fs:write support.");
+                throw createCodedError(
+                    "Copying entries requires Stratomicon system_fs:write support.",
+                    "capability_unavailable"
+                );
             }
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
@@ -203,27 +208,36 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async createDirectory(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
-                throw new Error("Enter a valid folder name without path separators or traversal.");
+                throw createCodedError(
+                    "Enter a valid folder name without path separators or traversal.",
+                    "invalid_path"
+                );
             }
             const validParent = resolveValidatedSystemPath(parentPath, cachedHomePath, cachedSeparator);
             if (typeof systemFs.createDirectory !== "function") {
-                throw new Error("Folder creation is unavailable.");
+                throw createCodedError("Folder creation is unavailable.", "capability_unavailable");
             }
             await systemFs.createDirectory(validParent, name);
         },
         async createFile(parentPath, name) {
             if (!isSafeSingleSegment(name)) {
-                throw new Error("Enter a valid file name without path separators or traversal.");
+                throw createCodedError(
+                    "Enter a valid file name without path separators or traversal.",
+                    "invalid_path"
+                );
             }
             const validParent = resolveValidatedSystemPath(parentPath, cachedHomePath, cachedSeparator);
             if (typeof systemFs.createFile !== "function") {
-                throw new Error("File creation is unavailable.");
+                throw createCodedError("File creation is unavailable.", "capability_unavailable");
             }
             await systemFs.createFile(validParent, name);
         },
         async deletePermanently(entries, options = {}) {
             if (typeof systemFs.deletePermanently !== "function") {
-                throw new Error("Permanent deletion requires Stratomicon system_fs:write support.");
+                throw createCodedError(
+                    "Permanent deletion requires Stratomicon system_fs:write support.",
+                    "capability_unavailable"
+                );
             }
             const paths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const safeJobId = sanitizeJobId(options?.jobId);
@@ -231,7 +245,10 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async emptyTrash() {
             if (typeof systemFs.emptyTrash !== "function") {
-                throw new Error("Emptying Trash requires Stratomicon system_fs:trash support.");
+                throw createCodedError(
+                    "Emptying Trash requires Stratomicon system_fs:trash support.",
+                    "capability_unavailable"
+                );
             }
             await systemFs.emptyTrash();
         },
@@ -239,6 +256,7 @@ function createSystemFsAdapter(context, systemFs) {
             const resolved = await buildSystemCapabilities(systemFs, shell, cachedHomePath);
             cachedHomePath = resolved.homePath;
             cachedSeparator = resolved.separator;
+            warmPlacesCache = resolved.places;
             return resolved.capabilities;
         },
         async listDirectory(dirPath, options = {}) {
@@ -248,7 +266,10 @@ function createSystemFsAdapter(context, systemFs) {
             });
             const { listingPath, parentPath } = resolveListingPaths(rawListing, validDirPath);
             return {
-                entries: normalizeSystemEntries(rawListing?.entries),
+                entries: normalizeSystemEntries(rawListing?.entries, {
+                    parentPath: listingPath,
+                    separator: cachedSeparator,
+                }),
                 parentPath,
                 path: listingPath,
                 truncated: Boolean(rawListing?.truncated),
@@ -262,6 +283,11 @@ function createSystemFsAdapter(context, systemFs) {
             return normalizeOpenWithApps(await systemFs.listOpenWithApps(validPath));
         },
         async listPlaces() {
+            if (warmPlacesCache !== null) {
+                const cachedPlaces = warmPlacesCache;
+                warmPlacesCache = null;
+                return cachedPlaces.map((place) => ({ ...place }));
+            }
             if (typeof systemFs.listPlaces !== "function") {
                 return [];
             }
@@ -286,7 +312,10 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async moveEntries(entries, targetDir, options = {}) {
             if (typeof systemFs.moveEntries !== "function") {
-                throw new Error("Moving entries requires Stratomicon system_fs:write support.");
+                throw createCodedError(
+                    "Moving entries requires Stratomicon system_fs:write support.",
+                    "capability_unavailable"
+                );
             }
             const sourcePaths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             const validTargetDir = resolveValidatedSystemPath(targetDir, cachedHomePath, cachedSeparator);
@@ -322,7 +351,10 @@ function createSystemFsAdapter(context, systemFs) {
                 await systemFs.openWithApp(validPath, safeAppId);
                 return;
             }
-            throw new Error("Opening files externally requires Stratomicon os:launch support.");
+            throw createCodedError(
+                "Opening files externally requires Stratomicon os:launch support.",
+                "capability_unavailable"
+            );
         },
         async openExternally(entry) {
             const validPath = resolveValidatedSystemPath(entry?.path, cachedHomePath, cachedSeparator);
@@ -330,22 +362,34 @@ function createSystemFsAdapter(context, systemFs) {
                 await systemFs.openWithApp(validPath, null);
                 return;
             }
-            throw new Error("Opening files externally requires Stratomicon os:launch support.");
+            throw createCodedError(
+                "Opening files externally requires Stratomicon os:launch support.",
+                "capability_unavailable"
+            );
         },
         async openTerminal(dirPath) {
             if (typeof systemFs.openTerminal !== "function") {
-                throw new Error("Open Terminal Here requires Stratomicon os:launch support.");
+                throw createCodedError(
+                    "Open Terminal Here requires Stratomicon os:launch support.",
+                    "capability_unavailable"
+                );
             }
             const validDirPath = resolveValidatedSystemPath(dirPath, cachedHomePath, cachedSeparator);
             await systemFs.openTerminal(validDirPath);
         },
         async renameEntry(entry, newName) {
             if (!isSafeSingleSegment(newName)) {
-                throw new Error("Enter a valid name without path separators or traversal.");
+                throw createCodedError(
+                    "Enter a valid name without path separators or traversal.",
+                    "invalid_path"
+                );
             }
             const validEntryPath = resolveValidatedSystemPath(entry?.path, cachedHomePath, cachedSeparator);
             if (typeof systemFs.renameEntry !== "function") {
-                throw new Error("Renaming entries requires Stratomicon system_fs:write support.");
+                throw createCodedError(
+                    "Renaming entries requires Stratomicon system_fs:write support.",
+                    "capability_unavailable"
+                );
             }
             const updated = await systemFs.renameEntry(validEntryPath, newName);
             return updated && typeof updated === "object"
@@ -354,15 +398,22 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async restoreTrashEntries(trashIds) {
             if (typeof systemFs.restoreTrashEntries !== "function") {
-                throw new Error("Restoring Trash entries requires Stratomicon system_fs:trash support.");
+                throw createCodedError(
+                    "Restoring Trash entries requires Stratomicon system_fs:trash support.",
+                    "capability_unavailable"
+                );
             }
-            if (!Array.isArray(trashIds)) {
-                throw new Error("Invalid Trash entry list.");
+            const validatedIds = resolveValidatedTrashIds(trashIds);
+            if (validatedIds.length === 0) {
+                return;
             }
-            await systemFs.restoreTrashEntries(trashIds);
+            await systemFs.restoreTrashEntries(validatedIds);
         },
         async revealInExplorer() {
-            throw new Error("Reveal in system explorer is only available for vault-relative entries.");
+            throw createCodedError(
+                "Reveal in system explorer is only available for vault-relative entries.",
+                "capability_unavailable"
+            );
         },
         async searchDirectory(rootPath, rawQuery, options = {}) {
             const validRootPath = resolveValidatedSystemPath(rootPath, cachedHomePath, cachedSeparator);
@@ -376,7 +427,10 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async setExecutable(entryPath, executable) {
             if (typeof systemFs.setExecutable !== "function") {
-                throw new Error("Changing executable permissions requires Stratomicon system_fs:write support.");
+                throw createCodedError(
+                    "Changing executable permissions requires Stratomicon system_fs:write support.",
+                    "capability_unavailable"
+                );
             }
             const validEntryPath = resolveValidatedSystemPath(entryPath, cachedHomePath, cachedSeparator);
             await systemFs.setExecutable(validEntryPath, Boolean(executable));
@@ -399,7 +453,10 @@ function createSystemFsAdapter(context, systemFs) {
         },
         async trashEntries(entries) {
             if (typeof systemFs.trashEntries !== "function") {
-                throw new Error("Moving items to Trash requires Stratomicon system_fs:trash support.");
+                throw createCodedError(
+                    "Moving items to Trash requires Stratomicon system_fs:trash support.",
+                    "capability_unavailable"
+                );
             }
             const paths = resolveValidatedEntryPaths(entries, cachedHomePath, cachedSeparator);
             await systemFs.trashEntries(paths);
@@ -462,9 +519,21 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry, homePa
     }
     const rawSiblings = options?.siblings;
     if (typeof shell?.openSystemFile === "function") {
-        const activeVaultPath = isStrictAbsoluteSystemPath(options?.activeVaultPath)
+        let activeVaultPath = isStrictAbsoluteSystemPath(options?.activeVaultPath)
             ? /** @type {string} */ (options.activeVaultPath)
             : "";
+        if (
+            activeVaultPath.length === 0 &&
+            Array.isArray(rawSiblings) &&
+            rawSiblings.length > 0 &&
+            typeof shell.getVaultSnapshot === "function"
+        ) {
+            const snapshot = await Promise.resolve(shell.getVaultSnapshot()).catch(() => null);
+            const snapshotVaultPath = typeof snapshot?.vaultPath === "string" ? snapshot.vaultPath.trim() : "";
+            if (isStrictAbsoluteSystemPath(snapshotVaultPath)) {
+                activeVaultPath = snapshotVaultPath;
+            }
+        }
         const inVaultRelativePath =
             activeVaultPath.length > 0
                 ? resolveVaultRelativePathFromSystemPath(validPath, activeVaultPath)
@@ -503,12 +572,12 @@ async function tryOpenViaStratomiconFileHandling(shell, validPath, entry, homePa
                 separator
             );
             const openOptions = buildOpenFileOptions(entry?.mimeType, siblings);
-            const opened = await Promise.resolve(
+            await Promise.resolve(
                 openOptions
                     ? shell.openVaultFile(vaultRelativePath, openOptions)
                     : shell.openVaultFile(vaultRelativePath)
             );
-            return opened !== false;
+            return true;
         }
     }
     return false;

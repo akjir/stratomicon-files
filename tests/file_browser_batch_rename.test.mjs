@@ -829,3 +829,88 @@ test("audit hardening: bounds spec text/entry count, rejects roots/duplicates/ov
     documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
     assert.equal(await truncatedPromise, null);
 });
+
+test("computeBatchRenamePlan rejects case-folded source collisions when caseInsensitive is true and preserves fast-path Unicode replacement", () => {
+    // 1. Linux Vault with Note.nom and note.nom under the same parent must fail closed instead of dropping one step.
+    const vaultCollisionEntries = [
+        makeEntry({ mode: "vault", name: "Note.nom", parent: "docs" }),
+        makeEntry({ mode: "vault", name: "note.nom", parent: "docs" }),
+    ];
+    const vaultCollisionPlan = computeBatchRenamePlan(
+        vaultCollisionEntries,
+        {
+            ...createDefaultBatchRenameSpec(),
+            digits: 2,
+            keepExtension: true,
+            mode: BATCH_RENAME_MODES.PATTERN,
+            pattern: "doc-{n}",
+            start: 1,
+        },
+        { caseInsensitive: true, mode: "vault", separator: "/" }
+    );
+    assert.equal(vaultCollisionPlan.canExecute, false, "case-folded source collision in Vault must block execution");
+    assert.equal(vaultCollisionPlan.steps.length, 0);
+    assert.equal(vaultCollisionPlan.items[0].status, "error");
+    assert.equal(vaultCollisionPlan.items[1].status, "error");
+
+    // Same names on case-sensitive Linux system mode succeed cleanly with 2 steps.
+    const linuxDistinctPlan = computeBatchRenamePlan(
+        [
+            makeEntry({ name: "Note.txt", parent: "/home/stefan/docs" }),
+            makeEntry({ name: "note.txt", parent: "/home/stefan/docs" }),
+        ],
+        {
+            ...createDefaultBatchRenameSpec(),
+            digits: 2,
+            keepExtension: true,
+            mode: BATCH_RENAME_MODES.PATTERN,
+            pattern: "doc-{n}",
+            start: 1,
+        },
+        { caseInsensitive: false, mode: "system", separator: "/" }
+    );
+    assert.equal(linuxDistinctPlan.canExecute, true);
+    assert.equal(linuxDistinctPlan.steps.length, 2);
+
+    // 2. Case-insensitive literal replacement fast path (single, replace-all, no-match) and Turkish İ boundary safety.
+    const fastReplacePlan = computeBatchRenamePlan(
+        [
+            makeEntry({ name: "Foo-FOO-foo.txt", parent: "/home/stefan/docs" }),
+            makeEntry({ name: "unchanged.txt", parent: "/home/stefan/docs" }),
+        ],
+        {
+            ...createDefaultBatchRenameSpec(),
+            findText: "foo",
+            keepExtension: true,
+            matchCase: false,
+            mode: BATCH_RENAME_MODES.REPLACE,
+            replaceAll: false,
+            replaceText: "bar",
+        },
+        { caseInsensitive: false, mode: "system", separator: "/" }
+    );
+    assert.equal(fastReplacePlan.canExecute, true);
+    assert.deepEqual(
+        fastReplacePlan.items.map((item) => item.newName),
+        ["bar-FOO-foo.txt", "unchanged.txt"]
+    );
+
+    const turkishBoundaryPlan = computeBatchRenamePlan(
+        [makeEntry({ name: "\u0130stanbul.txt", parent: "/home/stefan/docs" })],
+        {
+            ...createDefaultBatchRenameSpec(),
+            findText: "i",
+            keepExtension: true,
+            matchCase: false,
+            mode: BATCH_RENAME_MODES.REPLACE,
+            replaceAll: true,
+            replaceText: "x",
+        },
+        { caseInsensitive: false, mode: "system", separator: "/" }
+    );
+    assert.equal(
+        turkishBoundaryPlan.items[0].newName,
+        "\u0130stanbul.txt",
+        "searching for 'i' must not split expanding Turkish 'İ' code point"
+    );
+});

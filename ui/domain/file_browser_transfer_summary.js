@@ -13,9 +13,8 @@ import {
     isSameOrDescendantPath,
     normalizePathCompareKey,
     normalizePathForCompare,
+    WINDOWS_DRIVE_PREFIX_PATTERN,
 } from "./file_browser_paths.js";
-
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:\//;
 
 /**
  * Appends outcomes from one transfer batch result into `batchContext`'s aggregate arrays.

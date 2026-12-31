@@ -8,6 +8,7 @@
 
 import { createFsAdapter } from "../adapters/fs_adapter.js";
 import {
+    DEFAULT_SETTINGS_BUCKET,
     loadNormalizedConfigOptions,
     persistConfigOption,
 } from "../domain/file_browser_config.js";
@@ -23,6 +24,7 @@ import {
     resetPaneRuntimeState,
     resolvePaneViewMode,
     setActiveVaultIdentity,
+    setPendingFocusPath,
     snapshotNavigationAndSelection,
     trimPaneRuntimeCaches,
 } from "../domain/file_browser_state.js";
@@ -53,6 +55,7 @@ import {
 } from "../ops/file_browser_session.js";
 import { createExplorerThumbnailService } from "../ops/file_browser_thumbnails.js";
 import { buildExplorerActions } from "./file_browser_actions.js";
+import { resolveVaultActionNavigationTarget } from "./file_browser_commands.js";
 import {
     applyLaunchParamsLocation,
     buildLoadedLocationKey,
@@ -64,6 +67,7 @@ import {
     captureSingleWindowCloseState,
     EXPLORER_WORKSPACE_STATE_VERSION,
     registerExplorerWindowStateProvider,
+    resetExplorerWindowState,
     restoreExplorerWindowState,
 } from "./file_browser_workspace_state.js";
 
@@ -80,7 +84,7 @@ export function createFileExplorerController(options) {
     const {
         context, contextMenu = null, documentObject, isTileHidden = null, lifecycleSignal,
         onResetTypeahead, overlays, pluginId, renderAll, renderChromeOnly, renderPaneOnly: renderSinglePaneView,
-        renderSelectionOnly, syncHeader = () => {}, state,
+        renderPaneSelectionOnly = null, renderSelectionOnly, syncHeader = () => {}, state,
     } = options;
     const { globalObject, log, settings, shell } = context;
     const { clearSelection } = state.ui.selection;
@@ -88,10 +92,21 @@ export function createFileExplorerController(options) {
     const resetTypeahead = typeof onResetTypeahead === "function" ? onResetTypeahead : () => {};
 
     let initialized = false;
+    let bootReady = false;
+    let bufferingInitialRestore = false;
+    /** @type {() => void} */
+    let resolveBootReady = () => {};
+    const bootReadyPromise = new Promise((resolve) => {
+        resolveBootReady = () => resolve(undefined);
+    });
+    /** @type {{ resolve: (value: boolean | undefined) => void, saved: { data: unknown, version: number } | null | undefined } | null} */
+    let pendingAutoRestore = null;
     /** @type {(() => void) | null} */
     let onConfigWritesSettled = null;
     /** @type {WindowStateProviderHandle | null} */
     let stateProviderHandle = null;
+    /** @type {(() => void) | null} */
+    let stateProviderDisposer = null;
 
     const isActiveOwner = () =>
         !lifecycleSignal.aborted &&
@@ -144,16 +159,14 @@ export function createFileExplorerController(options) {
     });
 
     const syncShellHeader = () => {
-        if (lifecycleSignal.aborted || !state.windowMounted) {
-            return;
+        if (!lifecycleSignal.aborted && state.windowMounted) {
+            syncHeader();
         }
-        syncHeader();
     };
     const syncAllViews = () => {
-        if (lifecycleSignal.aborted) {
-            return;
+        if (!lifecycleSignal.aborted) {
+            renderAll();
         }
-        renderAll();
     };
     const renderPaneOnly = () => {
         if (lifecycleSignal.aborted) {
@@ -167,30 +180,34 @@ export function createFileExplorerController(options) {
         }
     };
     const syncSelectionView = () => {
-        if (lifecycleSignal.aborted) {
-            return;
+        if (!lifecycleSignal.aborted) {
+            if (typeof renderSelectionOnly === "function") {
+                renderSelectionOnly();
+            } else {
+                syncAllViews();
+            }
         }
-        if (typeof renderSelectionOnly === "function") {
-            renderSelectionOnly();
-        } else {
-            syncAllViews();
+    };
+    const syncPaneSelectionOnly = () => {
+        if (!lifecycleSignal.aborted) {
+            if (typeof renderPaneSelectionOnly === "function") {
+                renderPaneSelectionOnly();
+            } else {
+                syncSelectionView();
+            }
         }
     };
 
     const getSelected = () => getSelectedEntries(state);
     const resolveViewMode = () => resolvePaneViewMode(state);
     /** @type {CommittedPaneTracker} */
-    const committedPane = {
-        entriesRef: null,
-        locationKey: null,
-        snapshot: null,
-    };
+    const committedPane = { entriesRef: null, locationKey: null, snapshot: null };
     const linkState = createOpenLinkCoordinationState();
     const handleLoaderPaneRendered = () => {
         committedPane.locationKey = buildLoadedLocationKey(state.navigation, state.capabilities.mode);
         committedPane.entriesRef = state.pane.entries;
         committedPane.snapshot = snapshotNavigationAndSelection(state.navigation, state.pane);
-        renderPaneOnly();
+        syncAllViews();
     };
     const loader = createPaneLoader({
         adapter, getSelected, isActiveOwner, isInitialized: () => initialized, lifecycleSignal,
@@ -198,28 +215,58 @@ export function createFileExplorerController(options) {
         resolveViewMode, state, syncSelectionView, syncShellHeader,
     });
 
+    const runTrackedConfigWrite = async (writeFn) => {
+        state.configEpoch += 1;
+        state.pendingConfigWrites += 1;
+        try {
+            await writeFn();
+        } finally {
+            state.pendingConfigWrites = Math.max(0, state.pendingConfigWrites - 1);
+            if (state.pendingConfigWrites === 0 && !lifecycleSignal.aborted) {
+                onConfigWritesSettled?.();
+            }
+        }
+    };
+    const persistOptionsBatch = async (entries) => {
+        if (!Array.isArray(entries) || entries.length === 0) {
+            return;
+        }
+        await runTrackedConfigWrite(async () => {
+            if (typeof settings?.setBatch === "function") {
+                /** @type {Record<string, SettingsValue | null>} */
+                const batchPayload = {};
+                for (const [key, value] of entries) {
+                    batchPayload[key] =
+                        value === null || (Array.isArray(value) && value.length === 0) ? null : value;
+                }
+                try {
+                    await settings.setBatch(batchPayload, { bucket: DEFAULT_SETTINGS_BUCKET });
+                } catch (error) {
+                    logWarning("files.settings_write_failed", error);
+                }
+                return;
+            }
+            for (const [key, value] of entries) {
+                if (lifecycleSignal.aborted) {
+                    break;
+                }
+                await persistConfigOption(settings, key, value, logWarning);
+            }
+        });
+    };
+
     /** @type {ControllerRuntime} */
     const runtime = {
         clearSelection,
         clipboard: null,
         committedPane,
         isActiveOwner, lifecycleSignal, linkState, loader,
-        markHostStateDirty: () => {
-            stateProviderHandle?.markDirty?.();
-        },
+        markHostStateDirty: () => stateProviderHandle?.markDirty?.(),
         notifyStatus,
-        persistOption: async (key, value) => {
-            state.configEpoch += 1;
-            state.pendingConfigWrites += 1;
-            try {
-                await persistConfigOption(settings, key, value, logWarning);
-            } finally {
-                state.pendingConfigWrites = Math.max(0, state.pendingConfigWrites - 1);
-                if (state.pendingConfigWrites === 0 && !lifecycleSignal.aborted) {
-                    onConfigWritesSettled?.();
-                }
-            }
-        },
+        pendingVaultAction: null,
+        persistOption: (key, value) =>
+            runTrackedConfigWrite(() => persistConfigOption(settings, key, value, logWarning)),
+        persistOptionsBatch,
         pluginId,
         renderChromeOnly, renderPaneOnly, resetTypeahead, shell, state, syncAllViews, syncSelectionView, syncShellHeader,
     };
@@ -234,13 +281,14 @@ export function createFileExplorerController(options) {
     const openNewWindow = (explicitPath = null) => spawnExplorerWindow(runtime, explicitPath);
 
     const {
-        cancelPaneSearchJob, disposeWatches, handleFsChangedEvent, rebuildAllRows,
-        refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane, refreshPlaces,
-        schedulePaneSearch, scheduleRefresh,
+        cancelPaneSearchJob, collapseSubtree, disposeWatches, expandSubtree, handleFsChangedEvent,
+        rebuildAllRows, refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane,
+        refreshPlaces, reprojectPlaces, schedulePaneSearch, scheduleRefresh,
     } = loader;
     const fileOps = createFileOperations({
         adapter, documentObject, globalObject, lifecycleSignal, navigatePane,
         notifyStatus, overlays, pluginId, refreshAllPanes, renderChromeOnly, shell, state,
+        syncSelectionView,
     });
     const clipboard = createExplorerClipboardController({
         adapter, context, fileOps, getSelectedEntries: getSelected, isInteractionBlocked,
@@ -248,8 +296,66 @@ export function createFileExplorerController(options) {
     });
     runtime.clipboard = clipboard;
 
+    const discardPendingAutoRestore = () => {
+        if (pendingAutoRestore !== null) {
+            const queued = pendingAutoRestore;
+            pendingAutoRestore = null;
+            queued.resolve(undefined);
+        }
+    };
+
+    const registerSessionStateProvider = () => {
+        if (!state.hasHostSessionState) {
+            return () => {};
+        }
+        if (stateProviderDisposer !== null) {
+            if (state.launchLocationApplied || state.sessionRestoreApplied) {
+                stateProviderHandle?.markDirty?.();
+            }
+            return stateProviderDisposer;
+        }
+        const handle = registerExplorerWindowStateProvider(state.windowShell, runtime, adapter, {
+            resetToDefault: async () => {
+                if (!bootReady) {
+                    await bootReadyPromise;
+                }
+                if (!lifecycleSignal.aborted) {
+                    await resetExplorerWindowState(runtime);
+                }
+            },
+            restore: async (saved) => {
+                if (bufferingInitialRestore) {
+                    return new Promise((resolve) => {
+                        discardPendingAutoRestore();
+                        pendingAutoRestore = { resolve, saved };
+                    });
+                }
+                if (!bootReady) {
+                    await bootReadyPromise;
+                }
+                return lifecycleSignal.aborted ? undefined : restoreExplorerWindowState(runtime, adapter, saved);
+            },
+        });
+        stateProviderHandle = handle;
+        const disposer = () => {
+            if (stateProviderHandle === handle) {
+                stateProviderHandle = null;
+                stateProviderDisposer = null;
+            }
+            discardPendingAutoRestore();
+            handle();
+        };
+        stateProviderDisposer = disposer;
+        lifecycleSignal.addEventListener("abort", disposer, { once: true });
+        if (state.launchLocationApplied || state.sessionRestoreApplied) {
+            handle.markDirty();
+        }
+        return disposer;
+    };
+
     const builtActions = buildExplorerActions({
-        adapter, cancelPaneSearchJob, clipboard, contextMenu, documentObject, fileOps, getSelected,
+        adapter, cancelPaneSearchJob, clipboard, collapseSubtree, contextMenu, documentObject,
+        expandSubtree, fileOps, getSelected,
         handleHidePlace: (placePath) => hideSidebarPlace(runtime, placePath),
         handleOpenNewWindow: openNewWindow,
         handlePinFolders: (paths) => pinSidebarFolders(runtime, paths),
@@ -259,8 +365,9 @@ export function createFileExplorerController(options) {
         handleTogglePin: (directoryPath) => toggleSidebarPin(runtime, directoryPath),
         isActiveOwner, lifecycleSignal, markSessionStateDirty: () => scheduleSessionPersist(runtime),
         navigateHistory, navigatePane, notifyStatus, overlays,
-        persistOption: runtime.persistOption, rebuildAllRows, refreshAllPanes, refreshInspectorApps,
-        refreshInspectorPreview, refreshPane, refreshPlaces, renderPaneOnly, resolveViewMode, schedulePaneSearch,
+        persistOption: runtime.persistOption, persistOptionsBatch, rebuildAllRows, refreshAllPanes,
+        refreshInspectorApps, refreshInspectorPreview, refreshPane, refreshPlaces, renderPaneOnly,
+        reprojectPlaces, resolveViewMode, schedulePaneSearch,
         shell, state, syncAllViews, syncSelectionView,
     });
 
@@ -281,54 +388,60 @@ export function createFileExplorerController(options) {
         clipboard,
         disposeWatches, handleFsChangedEvent,
         initialize: (initOptions = {}) =>
-            initializeExplorer(runtime, context, adapter, loadConfigOptions, () => {
-                initialized = true;
-                state.initialized = true;
+            initializeExplorer(runtime, context, adapter, loadConfigOptions, {
+                beginAutoRestoreBuffering: () => {
+                    bufferingInitialRestore = true;
+                    registerSessionStateProvider();
+                },
+                consumePendingAutoRestore: () => {
+                    const queued = pendingAutoRestore;
+                    pendingAutoRestore = null;
+                    return queued;
+                },
+                discardPendingAutoRestore,
+                finishBootCoordination: () => {
+                    bufferingInitialRestore = false;
+                    if (!bootReady) {
+                        bootReady = true;
+                        resolveBootReady();
+                    }
+                },
+                markInitialized: () => {
+                    initialized = true;
+                    state.initialized = true;
+                },
             }, initOptions),
         isActiveOwner, isInteractionBlocked, loadConfigOptions,
         markSessionStateDirty: () => scheduleSessionPersist(runtime),
         openLocalPathLink: (payload) => runOpenLocalPathLink(runtime, adapter, payload, navigatePaneWithOutcome),
-        refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane,
-        registerSessionStateProvider: () => {
-            if (!state.hasHostSessionState) {
-                return () => {};
+        queuePendingVaultAction: (actionContext) => {
+            if (!lifecycleSignal.aborted) {
+                runtime.pendingVaultAction = actionContext;
             }
-            const handle = registerExplorerWindowStateProvider(state.windowShell, runtime, adapter);
-            stateProviderHandle = handle;
-            if (state.launchLocationApplied || state.sessionRestoreApplied) {
-                handle.markDirty();
-            }
-            return () => {
-                if (stateProviderHandle === handle) {
-                    stateProviderHandle = null;
-                }
-                handle();
-            };
         },
+        rebuildAllRows,
+        refreshAllPanes, refreshInspectorApps, refreshInspectorPreview, refreshPane, refreshPlaces,
+        registerSessionStateProvider,
+        renderChromeOnly,
+        reprojectPlaces,
         resetForVaultChange: (resetOptions = {}) =>
             applyResetForVaultChange(
-                state,
-                loader,
-                clearSelection,
+                runtime,
                 clearStatusFeedback,
                 () => fileOps.cancelAllOperations({ clearList: true }),
-                committedPane,
-                linkState,
-                resetTypeahead,
                 resetOptions
             ),
         scheduleRefresh,
         setOnConfigWritesSettled: (handler) => {
             onConfigWritesSettled = typeof handler === "function" ? handler : null;
         },
-        syncAllViews, syncSelectionView, syncShellHeader,
+        syncAllViews, syncPaneSelectionOnly, syncSelectionView, syncShellHeader,
         trimMemory: () => trimExplorerMemory(runtime, documentObject),
     };
 }
 
-function applyResetForVaultChange(
-    state, loader, clearSelection, clearStatusFeedback, cancelOperations, committedPane, linkState, resetTypeahead, resetOptions
-) {
+function applyResetForVaultChange(runtime, clearStatusFeedback, cancelOperations, resetOptions) {
+    const { clearSelection, clipboard, committedPane, linkState, loader, resetTypeahead, state } = runtime;
     const { clearPlaces = true, resetToRoot = true } = resetOptions;
     clearRefreshTimer(state);
     clearStatusFeedback();
@@ -338,6 +451,7 @@ function applyResetForVaultChange(
     committedPane.entriesRef = null;
     committedPane.locationKey = null;
     committedPane.snapshot = null;
+    runtime.pendingVaultAction = null;
     linkState.openLinkEpoch += 1;
     linkState.pendingLaunchLinkEcho = null;
     linkState.pendingOpenLinkTarget = null;
@@ -346,7 +460,6 @@ function applyResetForVaultChange(
     bumpEntryMenuEpoch(state);
     state.sessionRestoreEpoch += 1;
     state.launchLocationApplied = false;
-    state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
     state.undoStack.length = 0;
     state.redoStack.length = 0;
     state.thumbnailService?.clearCache();
@@ -355,6 +468,11 @@ function applyResetForVaultChange(
     }
     void loader.disposeWatches();
     resetPaneRuntimeState(state.pane, clearSelection);
+    if (clipboard && typeof clipboard.clearCutState === "function") {
+        clipboard.clearCutState();
+    } else {
+        state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
+    }
     if (resetToRoot) {
         resetWindowNavigation(state.navigation, state.navigation.defaultLocation);
     }
@@ -397,92 +515,166 @@ async function captureInitialVaultIdentity(state, shell, lifecycleSignal) {
  * @param {ShellPluginContext} context Plugin activation context.
  * @param {import("../adapters/fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
  * @param {() => Promise<void>} loadConfigOptions Normalized config loader callback.
- * @param {() => void} markInitialized Callback marking the controller initialized.
+ * @param {{
+ *   beginAutoRestoreBuffering: () => void,
+ *   consumePendingAutoRestore: () => ({ resolve: (value: boolean | undefined) => void, saved: { data: unknown, version: number } | null | undefined } | null),
+ *   discardPendingAutoRestore: () => void,
+ *   finishBootCoordination: () => void,
+ *   markInitialized: () => void,
+ * }} bootHooks Boot coordination callbacks.
  * @param {{ launchParams?: Record<string, unknown> | null, restoredState?: unknown }} [initOptions] Launch or restore params.
  */
-async function initializeExplorer(runtime, context, adapter, loadConfigOptions, markInitialized, initOptions = {}) {
+async function initializeExplorer(runtime, context, adapter, loadConfigOptions, bootHooks, initOptions = {}) {
     const { lifecycleSignal, linkState, loader, notifyStatus, shell, state } = runtime;
     const rawLaunchParams = initOptions?.launchParams ?? null;
+    const restoredCloseState = initOptions?.restoredState ?? null;
     recordPendingLaunchLinkEcho(linkState, rawLaunchParams);
     state.hasHostSessionState = hasWindowStateProvider(state.windowShell);
     state.isHostSessionStateEnabled = state.hasHostSessionState
         ? () => (typeof context.state?.isEnabled === "function" ? Boolean(context.state.isEnabled()) : true)
         : () => false;
-    await captureInitialVaultIdentity(state, shell, lifecycleSignal);
-    if (lifecycleSignal.aborted) {
-        return;
-    }
-    state.capabilities = await adapter.getCapabilities();
-    if (lifecycleSignal.aborted) {
-        return;
-    }
-    runtime.clipboard?.syncFromHostCutState();
-    await loadConfigOptions();
-    if (lifecycleSignal.aborted) {
-        return;
-    }
-    const { homeLabel, homePath } = state.capabilities;
-    const homeLocation = createExplorerLocation(
-        { kind: "directory", path: homePath, title: homeLabel, tooltip: homePath || homeLabel },
-        homeLabel
+
+    const hasExplicitLaunch = Boolean(
+        rawLaunchParams ||
+            (restoredCloseState && typeof restoredCloseState === "object") ||
+            runtime.pendingVaultAction !== null ||
+            linkState.pendingOpenLinkTarget !== null
     );
-    state.navigation.defaultLocation = homeLocation;
-    navigateLocation(state.navigation, homeLocation, { replaceHistory: true });
-    markInitialized();
+    const earlyAutoRestoreStarted = state.hasHostSessionState && !hasExplicitLaunch;
+    if (earlyAutoRestoreStarted) {
+        bootHooks.beginAutoRestoreBuffering();
+    }
 
-    const preLaunchRestoreEpoch = state.sessionRestoreEpoch;
-    const preLaunchHistoryEpoch = state.historyEpoch;
-    const queuedPreInitTarget = linkState.pendingOpenLinkTarget;
-    linkState.pendingOpenLinkTarget = null;
-    if (queuedPreInitTarget !== null) {
-        linkState.pendingLaunchLinkEcho = null;
-    }
-    const effectiveLaunchParams =
-        queuedPreInitTarget !== null ? { kind: "local_path", target: queuedPreInitTarget } : rawLaunchParams;
-    const launchOutcome = await applyLaunchParamsLocation(runtime, adapter, effectiveLaunchParams);
-    if (lifecycleSignal.aborted || state.sessionRestoreEpoch !== preLaunchRestoreEpoch || state.historyEpoch !== preLaunchHistoryEpoch) {
-        return;
-    }
-    const emitLinkFeedback = () => {
-        if (!lifecycleSignal.aborted && launchOutcome.feedbackResolution) {
-            notifyLocalPathLinkFeedback(notifyStatus, launchOutcome.feedbackResolution, {
-                homeLabel,
-                showHidden: state.config.showHidden,
-            });
-        }
-    };
-    if (launchOutcome.applied) {
-        state.launchLocationApplied = true;
-        runtime.syncShellHeader();
-        await loader.refreshAllPanes();
-        emitLinkFeedback();
-        return;
-    }
-    emitLinkFeedback();
-
-    const restoredCloseState = initOptions?.restoredState ?? null;
-    if (restoredCloseState && typeof restoredCloseState === "object") {
-        const appliedCloseState = await restoreExplorerWindowState(runtime, adapter, {
-            data: restoredCloseState,
-            version: EXPLORER_WORKSPACE_STATE_VERSION,
-        });
+    try {
+        const [, capabilities] = await Promise.all([
+            captureInitialVaultIdentity(state, shell, lifecycleSignal),
+            adapter.getCapabilities(),
+            loadConfigOptions(),
+        ]);
         if (lifecycleSignal.aborted) {
             return;
         }
-        if (appliedCloseState === true) {
-            state.sessionRestoreApplied = true;
-            return;
-        }
-    }
+        state.capabilities = capabilities;
+        runtime.clipboard?.syncFromHostCutState();
+        const { homeLabel, homePath } = state.capabilities;
+        const homeLocation = createExplorerLocation(
+            { kind: "directory", path: homePath, title: homeLabel, tooltip: homePath || homeLabel },
+            homeLabel
+        );
+        state.navigation.defaultLocation = homeLocation;
+        navigateLocation(state.navigation, homeLocation, { replaceHistory: true });
+        bootHooks.markInitialized();
 
-    if (!state.hasHostSessionState) {
-        const restoredLegacy = await applyLegacySessionRestore(runtime, adapter, homeLocation);
-        if (!restoredLegacy || lifecycleSignal.aborted) {
+        const preLaunchRestoreEpoch = state.sessionRestoreEpoch;
+        const preLaunchHistoryEpoch = state.historyEpoch;
+
+        const queuedVaultAction = runtime.pendingVaultAction;
+        runtime.pendingVaultAction = null;
+        if (queuedVaultAction !== null) {
+            const actionTarget = resolveVaultActionNavigationTarget(queuedVaultAction, {
+                activeVaultPath: state.activeVaultPath,
+                mode: state.capabilities.mode,
+                pathSeparator: state.capabilities.pathSeparator,
+            });
+            if (actionTarget !== null) {
+                bootHooks.discardPendingAutoRestore();
+                bootHooks.finishBootCoordination();
+                navigateLocation(
+                    state.navigation,
+                    createExplorerLocation({ kind: "directory", path: actionTarget.directoryPath }, homeLabel),
+                    { replaceHistory: true }
+                );
+                setPendingFocusPath(state, actionTarget.focusPath);
+                state.launchLocationApplied = true;
+                runtime.syncShellHeader();
+                await loader.refreshAllPanes();
+                if (!lifecycleSignal.aborted && state.windowMounted && state.windowId && typeof shell?.focusWindow === "function") {
+                    void Promise.resolve(shell.focusWindow(state.windowId)).catch(() => {});
+                }
+                return;
+            }
+        }
+
+        const queuedPreInitTarget = linkState.pendingOpenLinkTarget;
+        linkState.pendingOpenLinkTarget = null;
+        if (queuedPreInitTarget !== null) {
+            linkState.pendingLaunchLinkEcho = null;
+        }
+        const effectiveLaunchParams =
+            queuedPreInitTarget !== null ? { kind: "local_path", target: queuedPreInitTarget } : rawLaunchParams;
+        const launchOutcome = await applyLaunchParamsLocation(runtime, adapter, effectiveLaunchParams);
+        if (
+            lifecycleSignal.aborted ||
+            state.sessionRestoreEpoch !== preLaunchRestoreEpoch ||
+            state.historyEpoch !== preLaunchHistoryEpoch
+        ) {
             return;
         }
+        const emitLinkFeedback = () => {
+            if (!lifecycleSignal.aborted && launchOutcome.feedbackResolution) {
+                notifyLocalPathLinkFeedback(notifyStatus, launchOutcome.feedbackResolution, {
+                    homeLabel,
+                    showHidden: state.config.showHidden,
+                });
+            }
+        };
+        if (launchOutcome.applied) {
+            bootHooks.discardPendingAutoRestore();
+            bootHooks.finishBootCoordination();
+            state.launchLocationApplied = true;
+            runtime.syncShellHeader();
+            await loader.refreshAllPanes();
+            emitLinkFeedback();
+            return;
+        }
+        emitLinkFeedback();
+
+        if (restoredCloseState && typeof restoredCloseState === "object") {
+            bootHooks.discardPendingAutoRestore();
+            bootHooks.finishBootCoordination();
+            const appliedCloseState = await restoreExplorerWindowState(runtime, adapter, {
+                data: restoredCloseState,
+                version: EXPLORER_WORKSPACE_STATE_VERSION,
+            });
+            if (lifecycleSignal.aborted) {
+                return;
+            }
+            if (appliedCloseState === true) {
+                state.sessionRestoreApplied = true;
+                return;
+            }
+        }
+
+        if (earlyAutoRestoreStarted) {
+            await Promise.resolve();
+            if (lifecycleSignal.aborted) {
+                return;
+            }
+            const queuedRestore = bootHooks.consumePendingAutoRestore();
+            bootHooks.finishBootCoordination();
+            if (queuedRestore !== null) {
+                const restored = await restoreExplorerWindowState(runtime, adapter, queuedRestore.saved);
+                queuedRestore.resolve(restored);
+                if (lifecycleSignal.aborted || restored === true) {
+                    return;
+                }
+            }
+        } else {
+            bootHooks.finishBootCoordination();
+        }
+
+        if (!state.hasHostSessionState) {
+            const restoredLegacy = await applyLegacySessionRestore(runtime, adapter, homeLocation);
+            if (!restoredLegacy || lifecycleSignal.aborted) {
+                return;
+            }
+        }
+        runtime.syncShellHeader();
+        await loader.refreshAllPanes();
+    } finally {
+        bootHooks.discardPendingAutoRestore();
+        bootHooks.finishBootCoordination();
     }
-    runtime.syncShellHeader();
-    await loader.refreshAllPanes();
 }
 
 /**
@@ -537,6 +729,7 @@ function trimExplorerMemory(runtime, documentObject) {
  *   renderAll: () => void,
  *   renderChromeOnly: () => void,
  *   renderPaneOnly?: () => void,
+ *   renderPaneSelectionOnly?: () => void,
  *   renderSelectionOnly?: () => void,
  *   state: ExplorerRuntimeState,
  *   syncHeader?: () => void,
@@ -550,6 +743,8 @@ function trimExplorerMemory(runtime, documentObject) {
  *   committedPane: CommittedPaneTracker,
  *   isActiveOwner: () => boolean,
  *   linkState: import("../ops/file_browser_links.js").OpenLinkCoordinationState,
+ *   pendingVaultAction: unknown,
+ *   persistOptionsBatch: (entries: ReadonlyArray<[string, SettingsValue | null]>) => Promise<void>,
  *   pluginId: string,
  *   renderPaneOnly: () => void,
  *   resetTypeahead: () => void,
@@ -577,15 +772,21 @@ function trimExplorerMemory(runtime, documentObject) {
  *   loadConfigOptions: () => Promise<void>,
  *   markSessionStateDirty: () => void,
  *   openLocalPathLink: (payload: unknown) => Promise<void>,
- *   refreshAllPanes: () => Promise<void>,
+ *   queuePendingVaultAction: (actionContext: unknown) => void,
+ *   rebuildAllRows: () => void,
+ *   refreshAllPanes: (options?: { includePlaces?: boolean }) => Promise<void>,
  *   refreshInspectorApps: () => Promise<boolean>,
  *   refreshInspectorPreview: () => Promise<boolean>,
  *   refreshPane: () => Promise<"aborted" | "error" | "ok">,
+ *   refreshPlaces: (options?: { useCachedRaw?: boolean }) => Promise<void>,
  *   registerSessionStateProvider: () => () => void,
+ *   renderChromeOnly: () => void,
+ *   reprojectPlaces: () => boolean,
  *   resetForVaultChange: (resetOptions?: { clearPlaces?: boolean, resetToRoot?: boolean }) => void,
  *   scheduleRefresh: () => void,
  *   setOnConfigWritesSettled?: (handler: (() => void) | null) => void,
  *   syncAllViews: () => void,
+ *   syncPaneSelectionOnly: () => void,
  *   syncSelectionView: () => void,
  *   syncShellHeader: () => void,
  *   trimMemory: () => void,

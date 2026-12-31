@@ -1,33 +1,60 @@
 ---
 name: stratomicon-files-dev-workflow
-description: Develops, builds, packages, deploys, and tests the external Stratomicon Files plugin (zero-WASM STRAT-PLUGIN 0.5.0 vanilla ES-module Tile App Shell UI) using Red-Green-Refactor TDD, sibling host contract checks, and AGENTS.md invariants.
+description: >-
+  TDD development, packaging, local vault deploy, and host-contract checks for external
+  STRAT-PLUGIN 0.5.0 Stratomicon Files.
 ---
 
 # Stratomicon Files Development Workflow
 
-Enforce `AGENTS.md` and **`javascript-standards`** (`.agents/skills/javascript-standards/SKILL.md`) for all `.js`/`.mjs` work.
-Load on demand: [references/host-sandbox-and-clipboard.md](references/host-sandbox-and-clipboard.md) when editing `ui/entries/*.js` / `ui/stratomicon-files.js` mounts, `plugin-bridge/1` host integration, `STRAT-PLUGIN-023`/`024`/`025` context menus/transfer/clipboard, `Settings -> File handling`, thumbnail pooling/visibility restoration, CSS theme alignment, or `tests/shell_iframe_sandbox.test.mjs`.
-Load on demand: [references/scripts-and-verification.md](references/scripts-and-verification.md) when editing `scripts/*.{py,sh,mjs}`, `tests/scripts/*.py`, `.github/workflows/ci.yml`, `stratomicon-files.code-workspace`, or orchestrating parallel multi-agent waves.
+Enforce `AGENTS.md` and [javascript-standards](../javascript-standards/SKILL.md) for `.js`/`.mjs`.
+Load on demand:
+- [references/host-sandbox-and-clipboard.md](references/host-sandbox-and-clipboard.md): iframe mounts,
+  `plugin-bridge/1`, `STRAT-PLUGIN-023`/`024`/`025`, File handling, thumbnail restore, sandbox tests.
+- [references/scripts-and-verification.md](references/scripts-and-verification.md): `scripts/*`,
+  `tests/scripts/*`, CI, `stratomicon-files.code-workspace`, and cross-OS verification.
 
-## 1. Orientation & Host Boundary Checks
-- Check `docs/codebase-map.md`, `docs/architecture.md`, and `docs/specs/stratomicon-host-api-extensions.md` first for module boundaries; range-read large files (`P-FILE-SIZE`).
-- When debugging iframe layout, Settings surfaces, `plugin-bridge/1` RPCs, `STRAT-PLUGIN-023`/`024`/`025` context menus/transfer/clipboard, or `Settings -> File handling` routing, inspect the sibling `../stratomicon` repository read-only (`frontend/plugin-host/`, `frontend/shell/`, `frontend/shared/`, `plugins/core/app-docs/ui/`, `frontend/styles/`, `types/frontend/`, `crates/`) to separate plugin bugs from host gaps. Never modify `../stratomicon` from this repo; exhaust plugin-side fixes first and provide a minimal Stratomicon Core prompt with verified file/line evidence only when host changes are strictly necessary.
-- Preserve the unidirectional ES-module DAG (`0` circular SCCs across `ui/`), zero WASM, zero runtime npm dependencies, and zero frontend build step (`P-MINIMAL-DEPS`).
-- Enforce strict `ui/domain/` purity (`0` upward runtime imports into `adapters/`, `ops/`, `views/`, or `shell/`, verified by `tests/architecture_optimization.test.mjs`), keep fallback parity across all sibling handlers whenever an optional controller (such as `clipboard = null`) remains supported, and when reusing virtualizers or observers across refreshes (`setTotalCount`, `tryReuseVirtualizedView`), toggle scroll/`ResizeObserver` listeners dynamically across `VIRTUALIZE_THRESHOLD`, verify `globalObject` identity, and drain every entry in `virtualMountedByIndex` (`unmountAllVirtualRows`).
-- Scripts: `./scripts/verify.sh` (automated impact-scoped `--changed [--since <ref>] [--staged] [--mode task|merge]`, `--explain-scope`, `--fast`, quiet failure-only default with `--verbose` opt-in; full pre-push `--push` with cross-commit `build/.verify-stamp` reuse; strict CI/release `--full` enforcing `.github/workflows/ci.yml` pinned `tsc`; `--serial` and `--allow-missing-tsc` local opt-outs; on Windows hosts hitting CPU contention, run with `--serial` and `STRATOMICON_RULES_TIMEOUT_SECS=180`, invoking `python` after refreshing `$env:PATH` when `python3` hits the `WindowsApps` stub; never `npx tsc`), `scripts/impact-scope.py` (deterministic static JS ES-module reverse-import graph and manifest/ruleset/packaging/script fan-out resolver), `scripts/node-test-reporter.mjs` (compact failure-only Node test reporter), `scripts/check-rules.py` (rules/hygiene + SDK type parity + `--scope`/`--paths` + `--audit-diff <range>` zero-token security/perf diff pre-scanner + CI/`verify.sh` parity), `scripts/bump-versions.py` (commit-time minor version bumps and mirror sync), `./scripts/pack-plugin.sh` (atomic deterministic `.nomp` archive preferring `strat-plugin pack` with Python fallback), `./scripts/wt.sh` + `scripts/wt-title.py` (isolated `wt/<slug>` worktrees, fail-closed `ready-list`, `WT`/`WTC` `--prefix` and `--origin-only` title sync, reserved slug guards `all|list|discard`, and `install-hooks` local `pre-push` hook).
-- **Syncing Skills & Tooling from `../stratomicon`:** Inspect all skills under `../stratomicon/.agents/skills/` (including `stratomicon-dev-workflow/references/*.md`, `wt-merge/references/*.md`, and `autonomous-campaign/references/*.md`), plus `git -C ../stratomicon log` and uncommitted `git -C ../stratomicon status --short` / `diff`, read-only. Sync project-independent standards (`javascript-standards`, `rust-standards`) verbatim, adapt workflow, campaign, audit, documentation, release, and commit skills (`stratomicon-files-dev-workflow`, `autonomous-campaign`, `wt-campaign`, `wt-task`, `wt-merge`, `commit`, `red-team-audit`, `release`, `changelog-updater`, `spec-verification-loop`, `update-documentation`) to `stratomicon-files` boundaries (zero Rust/Cargo/WASM, commit-time minor version bumps via `scripts/bump-versions.py` starting at `0.10.0` with independent `rulesets/config.nom` schema `0.1.0`, single `jsconfig.json`, `../stratomicon-files-wt/<slug>` worktree root, and secret staging guards blocking `settings.json` while exempting tracked `rulesets/config.nom`), and skip Stratomicon-core-only `nom-spec-workflow`.
+## 1. Orientation & Host Boundary
+- Use `AGENTS.md` (Command Cheat Sheet, Task-to-File Routing, Gotchas), `docs/codebase-map.md`,
+  `docs/architecture.md`, and `docs/specs/stratomicon-host-api-extensions.md`; range-read large files.
+- **Read-only `../stratomicon` boundary:** Inspect `../stratomicon` (`frontend/{plugin-host,shell,shared,styles}/`,
+  `plugins/core/app-docs/ui/`, `types/frontend/`, `crates/`) read-only to separate plugin bugs from
+  host gaps. Never edit `../stratomicon`; exhaust plugin fixes first and cite file:line proof if
+  host changes are required.
+- **Core invariants:** Acyclic DAG, 100% DOM-free `ui/domain/` (`file_browser_transfer_hit_test.js`
+  in `ui/shell/`; enforced by `check-rules.py` & `tests/architecture_optimization.test.mjs`), isolated
+  `files_settings_entry.js`, zero WASM/npm/build (`P-MINIMAL-DEPS`), fallback parity for optional
+  controllers (`clipboard = null`), and virtualizer reuse safety (`setTotalCount` toggle,
+  `globalObject` check, `virtualMountedByIndex` drain).
+- **Upstream skill sync (`../stratomicon/.agents/skills/`):** Inspect read-only (plus `git -C ../stratomicon`
+  status/log/diff). Sync `javascript-standards` (keep `tests/helpers/mock_dom.mjs`), adapt project
+  skills to external zero-Rust boundaries (`bump-versions.py`, `rulesets/config.nom` `0.1.0`,
+  `jsconfig.json`, `../stratomicon-files-wt/<slug>`), and **skip BOTH `rust-standards` and
+  `nom-spec-workflow`**.
 
 ## 2. TDD Cycle (`P-TDD-FIRST`, `P-ANTI-HANG`)
-1. **Baseline:** Verify the targeted scope (`timeout 60 node --test --test-force-exit --test-timeout=30000 tests/<suite>.test.mjs` or `./scripts/verify.sh --changed`). For fast JS static type checks, run `tsc --noEmit -p jsconfig.json` directly (never `npx tsc`; the workspace has no `package.json`). Always set `NotificationTimeoutSeconds` on long commands.
-2. **Red (`P-TEST-MIRROR`):** Add or update mirrored tests (using `t.after(...)` cleanup in Node tests; `scripts/impact-scope.py` automatically discovers every `tests/*.test.mjs` suite via its static ES-module imports, verified by `scripts/check-rules.py`) per `javascript-standards` Sec 5 and `AGENTS.md` Sec 4 (`M-HOST-UI-RESOLUTION`, `M-PATH-EDGE-TESTS`, `M-DELIM-INJECT-TESTS`, `M-ADAPTER-TESTS`, `M-SHELL-LIFECYCLE-TESTS`, `M-PACKAGE-PARITY-TESTS`); confirm failure. In `tests/helpers/mock_dom.mjs`, destructure `const { windowId } = harness.mountWindow()` when passing window IDs to `dropTransfer`/`unmountWindow`, and never pass raw DOM/mock elements or cyclic graphs directly to `assert.equal`/`assert.deepEqual` (project to primitives via `assert.ok(!el, ...)` or `assert.equal(el === null, true, ...)`); if `node --test` stalls and exits with `Interrupted while running`, inspect for a killed worker or `myersDiff` hang rather than assuming an uncleaned timer.
-3. **Green:** Implement minimal vanilla ES-module code enforcing `context.ui` safe-DOM builders, `ui/adapters/fs_adapter.js` host mediation (`Settings -> File handling` on non-symlink desktop files via `shell.openSystemFile` first when available, legacy `shell.openVaultFile` fallback on older hosts excluding dot-prefixed segments, before `systemFs.openWithApp`; Vault index sync via `ui/adapters/fs_adapter_vault_bridge.js`), Sentence case UI, reactive `core:*` and sibling-window updates, vault-identity keying (`vault_epoch`/vault path, not open/closed booleans alone) so direct Vault A -> Vault B switches reset drafts and discard stale responses, lock-free `shell.getVaultSnapshot()` hydration (never bounded `listEntities({})`), `flex: 0 0 auto` / `height: auto` on auto-sized `settings` iframe surfaces, `touch-action: none` on pointer-capture drag handles, `dispose()`/`AbortController` guards, and `context.log` diagnostics. Because `jsconfig.json` runs with `strictNullChecks: false`, avoid boolean-literal JSDoc discriminated unions narrowed via `if (!result.ok)` (fails `TS2339`); prefer unified optional-property shapes (`{ error?: unknown, ok: boolean, value?: T }`) or `"prop" in result` checks, and declare explicit `@param {T | null} [arg]` JSDoc on functions with `= null` default parameters so types stay portable under strict null checking too.
-4. **Refactor:** Audit against `javascript-standards` (load `references/` for DOM/security/async). Review domain/UI splits only if a prod file >~800L or JS closure >~300L. Run `./scripts/verify.sh --changed` during iterations.
-5. **Parallel Waves (`P-SUBAGENT-ISOLATION`):** Disjoint `Write Set`s per write subagent; verify assigned targets per subagent using scoped checks; set a `schedule` watchdog timer while waiting; terminate completed/wedged subagents; have disjoint JS/UI write subagents report any cross-boundary string, CSS token, type, or manifest/mirror updates outside their write set so the parent reconciles them before running `tsc` and `node --test`; run full `./scripts/verify.sh` once at the wave barrier.
-6. **Sync & Verify:** Apply `update-documentation` (and `changelog-updater` only when `CHANGELOG.md` applies), then run `./scripts/verify.sh --changed --mode merge` (or `./scripts/verify.sh --push` before pushing / `./scripts/verify.sh --full` for strict CI parity). Do not bump `plugin.nom` during implementation; architectural minor bumps (`0.X.0` -> `0.(X+1).0`) happen strictly during `/commit` or `/wt-merge` (`.agents/skills/commit/SKILL.md`).
+1. **Baseline:** Check callers (`python3 -B scripts/impact-scope.py --reverse-deps <path> --json`),
+   run `./scripts/verify.sh --paths <files...>` (or `--changed`), and `tsc --noEmit -p jsconfig.json`
+   (never `npx tsc`). Always set `NotificationTimeoutSeconds`.
+2. **Red (`P-TEST-MIRROR`):** Add mirrored tests with `t.after(...)` cleanup covering `M-*` suites
+   (`AGENTS.md`). Destructure `const { windowId } = harness.mountWindow()` in `tests/helpers/mock_dom.mjs`.
+   Project DOM/cyclic objects to primitives before `node:assert/strict` assertions; treat
+   `Interrupted while running` stalls as OOM/`myersDiff` candidates.
+3. **Green:** Minimal ES-module code per `AGENTS.md` Gotchas and
+   [references/host-sandbox-and-clipboard.md](references/host-sandbox-and-clipboard.md). Under
+   `strictNullChecks: false` (`jsconfig.json`), avoid boolean-literal JSDoc unions narrowed via
+   `if (!result.ok)` (`TS2339`); prefer `{ error?: unknown, ok: boolean, value?: T }` or `"prop" in result`,
+   and annotate `= null` defaults with `@param {T | null} [arg]`.
+4. **Refactor & Waves:** Audit per `javascript-standards`; split only on clear boundaries (`>~800`L
+   file / `>~300`L closure); re-run `--paths` in a separate turn. For parallel waves
+   (`P-SUBAGENT-ISOLATION`), use disjoint `Write Set`s, watchdogs, cross-boundary handoffs (`types/`,
+   CSS, `EXPECTED_RUNTIME_FILES`, docs) reconciled before `tsc`, and one barrier `./scripts/verify.sh`.
+5. **Sync & Verify:** Apply [update-documentation](../update-documentation/SKILL.md) (and
+   [changelog-updater](../changelog-updater/SKILL.md) if applicable), then `./scripts/verify.sh --changed --mode merge`
+   (or `--push`/`--full`). Never bump `plugin.nom` during dev (commit-time only via [commit](../commit/SKILL.md)).
 
-## 3. Deploying `.nomp` to the Active Local Stratomicon Vault
-When the user asks to copy or install the packaged `.nomp` into their active/start vault:
-1. Resolve the active vault path from `~/.local/share/stratomicon/config.nom` (`vaults.active_id` -> matching `vault <id> { path "..." }`).
-2. Ensure `dist/plugins/stratomicon-files-<version>.nomp` is fresh (`./scripts/pack-plugin.sh` if source files changed).
-3. Copy the archive into `<vault>/.stratomicon/plugins/` and confirm parity with `sha256sum`.
-4. Note in the reply that if the package SHA-256 changed, external host permissions (`clipboard:read`, `clipboard:write`, `system_fs:*`, `os:launch`) must be re-approved under **Settings -> Plugins** in Stratomicon.
+## 3. Deploying `.nomp` to Active Local Vault
+1. Resolve active vault from `~/.local/share/stratomicon/config.nom` (`vaults.active_id` -> `vault <id>`).
+2. Pack `dist/plugins/stratomicon-files-<version>.nomp` via `./scripts/pack-plugin.sh`.
+3. Copy to `<vault>/.stratomicon/plugins/` and confirm parity with `sha256sum`.
+4. Note that a changed SHA-256 requires re-approving host permissions under **Settings -> Plugins**.

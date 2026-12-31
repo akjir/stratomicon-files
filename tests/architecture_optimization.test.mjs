@@ -201,7 +201,7 @@ test("renderListView reuses virtualizer, root DOM, and IntersectionObserver acro
             globalObject,
             thumbnails: createMockThumbnailsApi({
                 async request() {
-                    return { animated: false, mimeType: "image/png", release() {}, status: "ready", url: "blob:test" };
+                    return { animated: false, mimeType: "image/png", release() {}, status: "ready", url: "blob:null/test" };
                 },
             }),
         },
@@ -623,7 +623,7 @@ test("tryReuseVirtualizedView does not reuse stale globalObject observers across
         context: {
             thumbnails: createMockThumbnailsApi({
                 async request() {
-                    return { animated: false, mimeType: "image/png", release() {}, status: "ready", url: "blob:test" };
+                    return { animated: false, mimeType: "image/png", release() {}, status: "ready", url: "blob:null/test" };
                 },
             }),
         },
@@ -672,4 +672,95 @@ test("tryReuseVirtualizedView does not reuse stale globalObject observers across
     disposePaneVirtualizer(host);
     thumbnailService.dispose();
     abortController.abort();
+});
+
+test("ui/domain/ has zero DOM query or non-virtualizer scroll mutations and fs_adapter_system_codec does not import fs_adapter_vault*", () => {
+    const domainDir = path.join(REPOSITORY_ROOT, "ui", "domain");
+    assert.equal(
+        fs.existsSync(path.join(domainDir, "file_browser_transfer_hit_test.js")),
+        false,
+        "file_browser_transfer_hit_test.js must be moved out of ui/domain/ into ui/shell/"
+    );
+    assert.equal(
+        fs.existsSync(path.join(REPOSITORY_ROOT, "ui", "shell", "file_browser_transfer_hit_test.js")),
+        true,
+        "ui/shell/file_browser_transfer_hit_test.js must exist"
+    );
+
+    const domQueryRe =
+        /\b(?:querySelector|querySelectorAll|elementFromPoint|getElementById|getElementsBy\w+|closest|scrollIntoView|getBoundingClientRect)\s*\(/;
+    const scrollMutationRe = /\.(?:scrollTop|scrollLeft)\s*=/;
+    const files = fs.readdirSync(domainDir).filter((name) => name.endsWith(".js"));
+    const violations = [];
+    for (const fileName of files) {
+        const relPath = `ui/domain/${fileName}`;
+        const clean = stripJsComments(fs.readFileSync(path.join(domainDir, fileName), "utf8"));
+        if (domQueryRe.test(clean)) {
+            violations.push(`${relPath}: forbidden DOM query/layout call`);
+        }
+        if (fileName !== "file_browser_virtualizer.js" && scrollMutationRe.test(clean)) {
+            violations.push(`${relPath}: forbidden scroll mutation`);
+        }
+    }
+    assert.deepEqual(violations, [], `ui/domain/ purity violations: ${violations.join(", ")}`);
+
+    const systemCodecPath = path.join(REPOSITORY_ROOT, "ui", "adapters", "fs_adapter_system_codec.js");
+    const systemCodecClean = stripJsComments(fs.readFileSync(systemCodecPath, "utf8"));
+    assert.equal(
+        /fs_adapter_vault/.test(systemCodecClean),
+        false,
+        "fs_adapter_system_codec.js must not import fs_adapter_vault*.js"
+    );
+});
+
+test("mountExplorerWindowSurface separates renderPaneOnly from drawer mounts and avoids redundant chrome passes", async () => {
+    const { mountExplorerWindowSurface } = await import("../ui/shell/file_browser_shell_surfaces.js");
+    const documentObject = new MockDocument();
+    const state = createInitialExplorerState(STRATOMICON_UI, "win-mount-perf");
+    const windowContainer = documentObject.createElement("div");
+    const leftContainer = documentObject.createElement("div");
+    const rightContainer = documentObject.createElement("div");
+
+    let paneOnlyCalls = 0;
+    let chromeOnlyCalls = 0;
+    const abortController = new AbortController();
+    const mounted = mountExplorerWindowSurface({
+        controller: /** @type {any} */ ({
+            actions: { cancelActiveOperation() {}, menuActions: {} },
+            canGoBack: () => false,
+            canGoForward: () => false,
+            canGoUp: () => false,
+            captureCloseState: () => ({}),
+            clearStatusFeedback() {},
+            clipboard: null,
+            isInteractionBlocked: () => false,
+        }),
+        documentObject,
+        dragController: /** @type {any} */ ({ beginDrag() {}, shouldSuppressClick: () => false }),
+        globalObject: {},
+        renderChromeOnly: () => {
+            chromeOnlyCalls += 1;
+        },
+        renderPaneOnly: () => {
+            paneOnlyCalls += 1;
+        },
+        shell: /** @type {any} */ ({}),
+        state,
+        windowContext: /** @type {any} */ ({
+            container: windowContainer,
+            signal: abortController.signal,
+            windowId: "win-mount-perf",
+            windowShell: {
+                registerDrawerView(side, spec) {
+                    return spec.mount(side === "left" ? leftContainer : rightContainer);
+                },
+            },
+        }),
+    });
+
+    assert.equal(paneOnlyCalls, 1, "mountWindowPane must invoke renderPaneOnly exactly once");
+    assert.equal(chromeOnlyCalls, 0, "mountExplorerWindowSurface must render each drawer independently without redundant renderChromeOnly passes");
+    assert.equal(leftContainer.children.length, 1, "Left drawer must mount and render on its own mount");
+    assert.equal(rightContainer.children.length, 1, "Right drawer must mount and render on its own mount");
+    mounted.cleanup();
 });

@@ -84,6 +84,19 @@
                             "line": 2,
                             "message": 3
                         }
+                    },
+                    {
+                        "owner": "stratomicon-node-tests",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^FAIL\\s+([^:\\s][^:]*):(\\d+)\\s+::\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
                     }
                 ]
             },
@@ -114,6 +127,19 @@
                         ],
                         "pattern": {
                             "regexp": "^\\s*\\[error\\]\\s+([^:\\s][^:]*):(\\d+):\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
+                    },
+                    {
+                        "owner": "stratomicon-node-tests",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^FAIL\\s+([^:\\s][^:]*):(\\d+)\\s+::\\s+(.+)$",
                             "file": 1,
                             "line": 2,
                             "message": 3
@@ -154,6 +180,19 @@
                             "line": 2,
                             "message": 3
                         }
+                    },
+                    {
+                        "owner": "stratomicon-node-tests",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^FAIL\\s+([^:\\s][^:]*):(\\d+)\\s+::\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
                     }
                 ]
             },
@@ -184,6 +223,19 @@
                         ],
                         "pattern": {
                             "regexp": "^\\s*\\[error\\]\\s+([^:\\s][^:]*):(\\d+):\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
+                    },
+                    {
+                        "owner": "stratomicon-node-tests",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^FAIL\\s+([^:\\s][^:]*):(\\d+)\\s+::\\s+(.+)$",
                             "file": 1,
                             "line": 2,
                             "message": 3
@@ -222,6 +274,19 @@
                             "line": 2,
                             "message": 3
                         }
+                    },
+                    {
+                        "owner": "stratomicon-node-tests",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^FAIL\\s+([^:\\s][^:]*):(\\d+)\\s+::\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
                     }
                 ]
             },
@@ -256,8 +321,41 @@
                             "line": 2,
                             "message": 3
                         }
+                    },
+                    {
+                        "owner": "stratomicon-node-tests",
+                        "fileLocation": [
+                            "relative",
+                            "${workspaceFolder}"
+                        ],
+                        "pattern": {
+                            "regexp": "^FAIL\\s+([^:\\s][^:]*):(\\d+)\\s+::\\s+(.+)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        }
                     }
                 ]
+            },
+            {
+                "label": "Explain impact scope",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--changed",
+                    "--explain-scope"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "none",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": []
             },
             {
                 "label": "Pack plugin (.nomp)",
@@ -321,6 +419,36 @@
                         }
                     }
                 ]
+            },
+            {
+                "label": "Audit diff (HEAD)",
+                "type": "shell",
+                "command": "python3",
+                "args": [
+                    "-B",
+                    "scripts/check-rules.py",
+                    "--audit-diff",
+                    "HEAD"
+                ],
+                "windows": {
+                    "command": "python",
+                    "args": [
+                        "-B",
+                        "scripts/check-rules.py",
+                        "--audit-diff",
+                        "HEAD"
+                    ]
+                },
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": []
             },
             {
                 "label": "Bump plugin version (dry-run)",
@@ -423,6 +551,25 @@
                 "problemMatcher": []
             },
             {
+                "label": "Ready worktrees",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/wt.sh",
+                    "ready-list"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "none",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": true
+                },
+                "problemMatcher": []
+            },
+            {
                 "label": "Install git pre-push hook",
                 "type": "shell",
                 "command": "bash",
@@ -447,6 +594,8 @@
                 "command": "node",
                 "args": [
                     "--test",
+                    "--test-force-exit",
+                    "--test-timeout=60000",
                     "${file}"
                 ],
                 "options": {

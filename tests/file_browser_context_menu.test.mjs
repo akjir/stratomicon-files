@@ -594,4 +594,22 @@ test("stratomicon-files.css enforces scrollable context menus, inspector stage f
     const searchFocusBlock = css.match(/\.sf-search-bar:focus-within\s*\{[^}]*\}/);
     assert.ok(searchFocusBlock, ".sf-search-bar:focus-within focus indicator must exist");
     assert.match(searchFocusBlock[0], /var\(--accent/);
+
+    for (const selector of [
+        ".sf-list-row",
+        ".sf-pathbar",
+        ".sf-breadcrumbs",
+        ".sf-status-bar",
+        ".sf-inspector-stage",
+    ]) {
+        const escaped = selector.replace(/\./g, "\\.");
+        const block = css.match(new RegExp(`${escaped}\\s*\\{[^}]*\\}`));
+        assert.ok(block, `${selector} block must exist`);
+        assert.match(block[0], /contain\s*:\s*layout\s+style/, `${selector} must declare contain: layout style`);
+    }
+    const gridTileBlock = css.match(/\.sf-grid-tile\s*\{[^}]*\}/);
+    assert.ok(gridTileBlock, ".sf-grid-tile block must exist");
+    assert.match(gridTileBlock[0], /contain\s*:\s*layout\s+style\s+paint/);
+    assert.doesNotMatch(css, /^\.sf-ui-icon\s*\{/m, "verbatim .sf-ui-icon duplicate of .skit-icon must be pruned");
+    assert.doesNotMatch(css, /^\.sf-icon-btn-active\s*\{/m, "redundant .sf-icon-btn-active override must be pruned");
 });

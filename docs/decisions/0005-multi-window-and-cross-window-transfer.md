@@ -1,6 +1,7 @@
 # ADR 0005: Multi-Window Explorer and Cross-Window Drag and Drop
 
 - **Status:** Accepted
+- **Superseded in part by:** [ADR 0007](0007-adopt-strat-plugin-050-and-dev-sdk.md)
 - **Date:** 2026-12-27
 - **Scope:** `stratomicon-files` (`0.1.0`) adopting Stratomicon Tile Shell `window_mode multi` and `STRAT-PLUGIN-024` cross-window drag and drop
 

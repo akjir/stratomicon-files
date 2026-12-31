@@ -13,19 +13,19 @@ import {
     isStrictAbsoluteSystemPath,
     isTildeShorthand,
     MAX_SEGMENT_BYTES,
+    measureUtf8ByteLength,
+    POSIX_ROOT_ONLY_PATTERN,
+    stripTrailingSystemSeparators,
     TRAILING_DOTS_AND_SPACES_PATTERN,
-    UTF8_ENCODER,
+    TRAILING_SEPARATORS_PATTERN,
     WINDOWS_DRIVE_PATTERN,
 } from "./file_browser_path_security.js";
 
 const CONSECUTIVE_SLASHES_PATTERN = /\/{2,}/g;
 const LEADING_SEPARATORS_PATTERN = /^[\\/]+/;
-const POSIX_ROOT_ONLY_PATTERN = /^\/+$/;
-const TRAILING_SEPARATORS_PATTERN = /[\\/]+$/;
 const TRAILING_SLASHES_PATTERN = /\/+$/;
 const WINDOWS_DRIVE_OR_ROOT_PATTERN = /^[A-Za-z]:[\\/]?$/;
 const WINDOWS_DRIVE_ROOT_PATTERN = /^[A-Za-z]:\/$/;
-const WINDOWS_DRIVE_ROOT_TRAILING_PATTERN = /^[A-Za-z]:[\\/]+$/;
 
 export const NATURAL_NAME_COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 export const WINDOWS_DRIVE_ONLY_PATTERN = /^[A-Za-z]:$/;
@@ -214,17 +214,54 @@ export function getParentPath(rawPath, mode = "vault") {
  * @param {string} ancestorPath Potential ancestor directory path.
  * @param {string} candidatePath Candidate target path.
  * @param {"system" | "vault"} [mode] Path mode.
- * @param {string} [separator] Native separator for system paths.
+ * @param {string} [_separator] Unused legacy separator parameter retained for caller compatibility.
  * @returns {boolean}
  */
-export function isSameOrDescendantPath(ancestorPath, candidatePath, mode = "vault", separator = "/") {
+export function isSameOrDescendantPath(ancestorPath, candidatePath, mode = "vault", _separator = "/") {
     if (typeof ancestorPath !== "string" || typeof candidatePath !== "string") {
         return false;
     }
-    if (normalizePathCompareKey(ancestorPath, mode) === normalizePathCompareKey(candidatePath, mode)) {
+    if (mode === "vault") {
+        const normalizedAncestor = normalizePathForCompare(ancestorPath, "vault");
+        const normalizedCandidate = normalizePathForCompare(candidatePath, "vault");
+        if (normalizedAncestor === normalizedCandidate) {
+            return true;
+        }
+        if (normalizedCandidate.length === 0) {
+            return false;
+        }
+        if (normalizedAncestor.length === 0) {
+            return true;
+        }
+        return (
+            normalizedCandidate.length > normalizedAncestor.length &&
+            normalizedCandidate.charCodeAt(normalizedAncestor.length) === 0x2f &&
+            normalizedCandidate.startsWith(normalizedAncestor)
+        );
+    }
+    const normalizedAncestor = normalizePathCompareKey(ancestorPath, "system");
+    const normalizedCandidate = normalizePathCompareKey(candidatePath, "system");
+    if (normalizedAncestor === normalizedCandidate) {
         return true;
     }
-    return resolveImmediateChildPath(candidatePath, ancestorPath, mode, separator) !== null;
+    if (normalizedAncestor.length === 0 || normalizedCandidate.length === 0) {
+        return false;
+    }
+    const ancestorIsWindows = WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedAncestor);
+    if (
+        ancestorIsWindows !== WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedCandidate) ||
+        normalizedAncestor.startsWith("/") !== normalizedCandidate.startsWith("/")
+    ) {
+        return false;
+    }
+    if (normalizedAncestor.endsWith("/")) {
+        return normalizedCandidate.startsWith(normalizedAncestor);
+    }
+    return (
+        normalizedCandidate.length > normalizedAncestor.length &&
+        normalizedCandidate.charCodeAt(normalizedAncestor.length) === 0x2f &&
+        normalizedCandidate.startsWith(normalizedAncestor)
+    );
 }
 
 /**
@@ -290,6 +327,21 @@ export function resolveImmediateChildPath(descendantPath, ancestorPath, mode = "
 }
 
 /**
+ * Infers `"system"` or `"vault"` path mode from a raw path string (`/` POSIX root, Windows drive
+ * root, or `~` home shorthand resolve to `"system"`; all other paths resolve to `"vault"`).
+ * @param {unknown} rawPath Candidate path string.
+ * @returns {"system" | "vault"}
+ */
+export function resolvePathMode(rawPath) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) {
+        return "vault";
+    }
+    return rawPath.startsWith("/") || WINDOWS_DRIVE_PATTERN.test(rawPath) || isTildeShorthand(rawPath)
+        ? "system"
+        : "vault";
+}
+
+/**
  * Resolves a validated absolute desktop path from a vault-relative path (`""` for vault root)
  * anchored strictly inside `vaultPath`, returning `null` if either path is unsafe or escapes `vaultPath`.
  * @param {unknown} relativePath Vault-relative path (`""` for vault root).
@@ -331,10 +383,12 @@ export function resolveVaultDirRelativePathFromSystemPath(systemDirPath, vaultPa
     if (!isStrictAbsoluteSystemPath(systemDirPath) || !isStrictAbsoluteSystemPath(vaultPath)) {
         return null;
     }
-    const relativeSegments = resolveRelativeSystemSegments(
-        /** @type {string} */ (systemDirPath),
-        /** @type {string} */ (vaultPath)
-    );
+    const systemPath = /** @type {string} */ (systemDirPath);
+    const rootPath = /** @type {string} */ (vaultPath);
+    if (!WINDOWS_DRIVE_PATTERN.test(rootPath) && (systemPath.includes("\\") || rootPath.includes("\\"))) {
+        return null;
+    }
+    const relativeSegments = resolveRelativeSystemSegments(systemPath, rootPath);
     if (!relativeSegments) {
         return null;
     }
@@ -384,16 +438,7 @@ export function stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot) {
  * @returns {string}
  */
 export function stripTrailingSeparatorsPreservingRoot(rawPath) {
-    const value = String(rawPath ?? "").trim();
-    if (value.length === 0) {
-        return "";
-    }
-    if (POSIX_ROOT_ONLY_PATTERN.test(value)) {
-        return "/";
-    }
-    return WINDOWS_DRIVE_ROOT_TRAILING_PATTERN.test(value)
-        ? value.slice(0, 3)
-        : value.replace(TRAILING_SEPARATORS_PATTERN, "");
+    return stripTrailingSystemSeparators(String(rawPath ?? "").trim());
 }
 
 /**
@@ -409,8 +454,8 @@ function buildBoundedCopyCandidate(stem, copyTag, suffix) {
     if (!exceedsUtf8ByteLimit(candidate, MAX_SEGMENT_BYTES)) {
         return candidate;
     }
-    const copyTagBytes = UTF8_ENCODER.encode(copyTag).length;
-    const suffixBytes = UTF8_ENCODER.encode(suffix).length;
+    const copyTagBytes = measureUtf8ByteLength(copyTag);
+    const suffixBytes = measureUtf8ByteLength(suffix);
     if (copyTagBytes + suffixBytes <= MAX_SEGMENT_BYTES) {
         const truncatedStem = truncateUtf8ByCodePoints(stem, MAX_SEGMENT_BYTES - copyTagBytes - suffixBytes);
         return truncatedStem.length > 0
@@ -418,7 +463,7 @@ function buildBoundedCopyCandidate(stem, copyTag, suffix) {
             : `${copyTag.trimStart()}${suffix}`;
     }
     const cleanTag = copyTag.trimStart();
-    const cleanTagBytes = UTF8_ENCODER.encode(cleanTag).length;
+    const cleanTagBytes = measureUtf8ByteLength(cleanTag);
     const cleanedSuffix = truncateUtf8ByCodePoints(suffix, MAX_SEGMENT_BYTES - cleanTagBytes).replace(
         TRAILING_DOTS_AND_SPACES_PATTERN,
         ""

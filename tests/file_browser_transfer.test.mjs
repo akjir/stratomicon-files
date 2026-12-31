@@ -1060,3 +1060,90 @@ test("runTransferBatch checks cancellation before trashing target during Replace
     assert.equal(outcomeCancelSummary.cancelled, true);
     assert.equal(outcomeCancelSummary.failed.length, 0, "system_fs_job_cancelled outcome must not remain in failed");
 });
+
+test("runTransferBatch checks lifecycleSignal abort inside replaceConflictingEntry before trashEntries and deletePermanently even when operation is null", async () => {
+    const fileA = makeEntry({ name: "a.bin", path: "/home/stefan/src/a.bin" });
+
+    // 1. Aborting lifecycleSignal during source pre-stat must stop BEFORE adapter.trashEntries when operation is null.
+    const trashAbort = new AbortController();
+    let trashCalls = 0;
+    const trashAbortSummary = await runTransferBatch({
+        adapter: /** @type {any} */ ({
+            async copyEntries() {
+                const conflict = {
+                    destinationPath: null,
+                    errorCode: "system_fs_conflict",
+                    sourcePath: fileA.path,
+                    status: "error",
+                };
+                return { failed: [conflict], outcomes: [conflict], skipped: [], succeeded: [] };
+            },
+            async statPath(entryPath) {
+                if (entryPath === fileA.path) {
+                    trashAbort.abort();
+                }
+                return makeEntry({ name: "a.bin", path: entryPath });
+            },
+            async trashEntries() {
+                trashCalls += 1;
+            },
+        }),
+        capabilities: makeCapabilities({ canTrash: true, mode: "system" }),
+        crossDirEntries: [fileA],
+        entryByPath: new Map([[fileA.path, fileA]]),
+        lifecycleSignal: trashAbort.signal,
+        mode: "copy",
+        operation: null,
+        overlays: /** @type {any} */ ({
+            async choose() {
+                return { actionId: "replace", applyToAll: false };
+            },
+        }),
+        sameParentEntries: [],
+        targetDir: "/home/stefan/dest",
+    });
+    assert.equal(trashAbortSummary.cancelled, true);
+    assert.equal(trashCalls, 0, "lifecycleSignal abort during source pre-stat must prevent trashEntries");
+
+    // 2. Aborting lifecycleSignal during non-Trash type-mismatch pre-stat must stop BEFORE adapter.deletePermanently.
+    const deleteAbort = new AbortController();
+    let deleteCalls = 0;
+    const dirSource = makeEntry({ isDir: true, name: "dir", path: "/home/stefan/src/dir" });
+    const deleteAbortSummary = await runTransferBatch({
+        adapter: /** @type {any} */ ({
+            async copyEntries() {
+                const conflict = {
+                    destinationPath: null,
+                    errorCode: "system_fs_conflict",
+                    sourcePath: dirSource.path,
+                    status: "error",
+                };
+                return { failed: [conflict], outcomes: [conflict], skipped: [], succeeded: [] };
+            },
+            async deletePermanently() {
+                deleteCalls += 1;
+            },
+            async statPath(entryPath) {
+                if (entryPath === dirSource.path) {
+                    deleteAbort.abort();
+                }
+                return makeEntry({ isDir: false, name: "dir", path: entryPath });
+            },
+        }),
+        capabilities: makeCapabilities({ canDeleteNonNom: true, canTrash: false, mode: "system" }),
+        crossDirEntries: [dirSource],
+        entryByPath: new Map([[dirSource.path, dirSource]]),
+        lifecycleSignal: deleteAbort.signal,
+        mode: "copy",
+        operation: null,
+        overlays: /** @type {any} */ ({
+            async choose() {
+                return { actionId: "replace", applyToAll: false };
+            },
+        }),
+        sameParentEntries: [],
+        targetDir: "/home/stefan/dest",
+    });
+    assert.equal(deleteAbortSummary.cancelled, true);
+    assert.equal(deleteCalls, 0, "lifecycleSignal abort during type-mismatch pre-stat must prevent deletePermanently");
+});

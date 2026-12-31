@@ -47,6 +47,7 @@ export const NUMBER_PLACEMENTS = Object.freeze({
  * @param {Map<string, Set<string>>} siblingsByParent Existing sibling names per parent key.
  * @param {"system" | "vault"} pathMode Active path mode.
  * @param {boolean} caseInsensitive Whether filename comparison folds case.
+ * @param {ReadonlyMap<string, { parentKey: string, parentName: string }> | null} [parentInfoByDir] Optional memoized parent metadata cache.
  */
 export function applyCollisionErrors(
     items,
@@ -54,7 +55,8 @@ export function applyCollisionErrors(
     selectedSourcesByParent,
     siblingsByParent,
     pathMode,
-    caseInsensitive
+    caseInsensitive,
+    parentInfoByDir = null
 ) {
     for (const bucketByTarget of targetsByParent.values()) {
         for (const collidingItems of bucketByTarget.values()) {
@@ -71,7 +73,9 @@ export function applyCollisionErrors(
         if (item.status !== "changed") {
             continue;
         }
-        const parentKey = normalizePathCompareKey(item.parentDir, pathMode);
+        const parentKey =
+            parentInfoByDir?.get(item.parentDir)?.parentKey ??
+            normalizePathCompareKey(item.parentDir, pathMode);
         const existingSiblings = siblingsByParent.get(parentKey);
         if (!existingSiblings || existingSiblings.size === 0) {
             continue;
@@ -91,12 +95,14 @@ export function applyCollisionErrors(
  * @param {number} index Zero-based selection index.
  * @param {string} parentDir Parent directory path.
  * @param {BatchRenameSpec} spec Normalized rename specification.
+ * @param {string | null} [precomputedParentName] Optional memoized `{parent}` token name.
  * @returns {string}
  */
-export function computeTargetName(entry, index, parentDir, spec) {
+export function computeTargetName(entry, index, parentDir, spec, precomputedParentName = null) {
     const { extension, stem } = splitEntryName(entry);
     const counter = String(spec.start + index * spec.step).padStart(spec.digits, "0");
-    const parentName = resolveParentTokenName(parentDir);
+    const parentName =
+        typeof precomputedParentName === "string" ? precomputedParentName : resolveParentTokenName(parentDir);
 
     if (spec.mode === BATCH_RENAME_MODES.PATTERN) {
         const rendered = replacePatternTokens(spec.pattern, {
@@ -269,6 +275,19 @@ export function normalizeSiblingsIndex(rawMap, pathMode, caseInsensitive) {
 }
 
 /**
+ * Extracts the `{parent}` token name for `parentDir`, returning `""` for root directories.
+ * @param {string} parentDir Parent directory path.
+ * @returns {string}
+ */
+export function resolveParentTokenName(parentDir) {
+    if (typeof parentDir !== "string" || parentDir.length === 0 || parentDir === "/" || DRIVE_ROOT_PATTERN.test(parentDir)) {
+        return "";
+    }
+    const base = extractBasename(parentDir);
+    return base === "/" || DRIVE_ROOT_PATTERN.test(base) ? "" : base;
+}
+
+/**
  * Converts `name` into its case-folded or exact comparison key.
  * @param {string} name Entry name.
  * @param {boolean} caseInsensitive Whether to fold case.
@@ -367,6 +386,25 @@ function replaceLiteralText(source, findText, replaceText, matchCase, replaceAll
     }
 
     const lowerFind = findText.toLowerCase();
+    const rawLower = source.toLowerCase();
+    if (rawLower.length === source.length) {
+        let matchPos = rawLower.indexOf(lowerFind);
+        if (matchPos < 0) {
+            return source;
+        }
+        if (!replaceAll) {
+            return `${source.slice(0, matchPos)}${replaceText}${source.slice(matchPos + lowerFind.length)}`;
+        }
+        let sourceCursor = 0;
+        let result = "";
+        while (matchPos >= 0) {
+            result += `${source.slice(sourceCursor, matchPos)}${replaceText}`;
+            sourceCursor = matchPos + lowerFind.length;
+            matchPos = rawLower.indexOf(lowerFind, sourceCursor);
+        }
+        return `${result}${source.slice(sourceCursor)}`;
+    }
+
     /** @type {Array<string>} */
     const lowerParts = [];
     /** @type {Array<number>} */
@@ -454,14 +492,6 @@ function replacePatternTokens(template, values) {
     }
 
     return { text: result, usedExt };
-}
-
-function resolveParentTokenName(parentDir) {
-    if (typeof parentDir !== "string" || parentDir.length === 0 || parentDir === "/" || DRIVE_ROOT_PATTERN.test(parentDir)) {
-        return "";
-    }
-    const base = extractBasename(parentDir);
-    return base === "/" || DRIVE_ROOT_PATTERN.test(base) ? "" : base;
 }
 
 function splitEntryName(entry) {

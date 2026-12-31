@@ -1,6 +1,7 @@
 # ADR 0001: Desktop System File Explorer Architecture and Host Boundaries
 
 - **Status:** Accepted
+- **Superseded in part by:** [ADR 0002](0002-adopt-strat-plugin-030-and-system-fs.md), [ADR 0003](0003-host-provided-stratomicon-ui.md), [ADR 0004](0004-adopt-tile-shell-040-and-iframe-sandbox.md), [ADR 0005](0005-multi-window-and-cross-window-transfer.md)
 - **Date:** 2026-12-06
 - **Scope:** `stratomicon-files` (`0.1.0`)
 

@@ -6,7 +6,10 @@ import test from "node:test";
 
 import { createExplorerLocation } from "../ui/domain/file_browser_model.js";
 import { createInitialExplorerState } from "../ui/domain/file_browser_state.js";
-import { resolveIncomingTransferTarget } from "../ui/domain/file_browser_transfer_hit_test.js";
+import {
+    canPinDirectoryPaths,
+    resolveIncomingTransferTarget,
+} from "../ui/shell/file_browser_transfer_hit_test.js";
 import { navigateLocation } from "../ui/domain/file_browser_workspace.js";
 import {
     buildEntryDragSpec,
@@ -689,4 +692,60 @@ test("createExplorerTransferDragController enforces tilde guard, 256 candidate c
     assert.equal(nodeB.classList.contains("sf-item-dragging"), false);
 
     transferDrag.dispose();
+});
+
+test("transfer hit-test uses O(1) elementFromPoint fast path without querySelectorAll scan and memoizes pinnedKeys by array identity", () => {
+    const { documentObject, leftRefs, paneRefs, state } = createMountedState({
+        currentPath: "/home/stefan/Vault/docs",
+    });
+    const folderRow = documentObject.createElement("div");
+    folderRow.setAttribute("data-sf-drop-dir", "/home/stefan/Vault/docs/sub");
+    folderRow.setBoundingRect({ bottom: 160, height: 40, left: 220, right: 600, top: 120, width: 380 });
+    const innerLabel = documentObject.createElement("span");
+    folderRow.appendChild(innerLabel);
+    paneRefs.contentHost.appendChild(folderRow);
+
+    let queryAllCalls = 0;
+    const origQueryAll = paneRefs.root.querySelectorAll.bind(paneRefs.root);
+    paneRefs.root.querySelectorAll = (selector) => {
+        queryAllCalls += 1;
+        return origQueryAll(selector);
+    };
+
+    // Wire elementFromPoint on ownerDocument so O(1) fast path runs without scanning querySelectorAll.
+    documentObject.elementFromPoint = (x, y) => (x === 300 && y === 140 ? innerLabel : null);
+    const offer = {
+        allowedEffects: ["move", "copy"],
+        hints: { allDirs: false, hasFolders: false, kinds: ["file"], mode: "system" },
+        isSamePlugin: true,
+        isSameWindow: true,
+        itemCount: 1,
+        localX: 300,
+        localY: 140,
+        requestedEffect: "move",
+        samePluginMeta: {
+            entries: [{ isDir: false, path: "/home/stefan/Vault/docs/note.md" }],
+            mode: "system",
+            sourceDir: "/home/stefan/Vault/docs",
+            truncated: false,
+        },
+        types: [TRANSFER_TYPE_SYSTEM_FS],
+    };
+    const fastHit = resolveIncomingTransferTarget(state, offer);
+    assert.equal(fastHit?.kind, "directory");
+    assert.equal(fastHit?.path, "/home/stefan/Vault/docs/sub");
+    assert.equal(queryAllCalls, 0, "O(1) elementFromPoint fast path must avoid querySelectorAll scan");
+
+    // Verify memoized pinnedKeys respects pinnedPaths updates when array reference changes.
+    state.config.pinnedPaths = ["/home/stefan/Vault/docs/sub"];
+    assert.equal(canPinDirectoryPaths(state, ["/home/stefan/Vault/docs/sub"]), false);
+    assert.equal(canPinDirectoryPaths(state, ["/home/stefan/Vault/docs/other"]), true);
+    state.config.pinnedPaths = ["/home/stefan/Vault/docs/other"];
+    assert.equal(canPinDirectoryPaths(state, ["/home/stefan/Vault/docs/sub"]), true);
+    assert.equal(canPinDirectoryPaths(state, ["/home/stefan/Vault/docs/other"]), false);
+
+    // Overflowing sidebar clips out-of-viewport leftRefs items cleanly even with elementFromPoint.
+    leftRefs.root.scrollHeight = 900;
+    leftRefs.root.clientHeight = 600;
+    assert.equal(resolveIncomingTransferTarget(state, { ...offer, localX: 50, localY: 750 }), null);
 });

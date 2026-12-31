@@ -1,6 +1,7 @@
 # ADR 0004: Adopt `STRAT-PLUGIN 0.4.0` Tile App Shell and External Iframe Sandbox
 
 - **Status:** Accepted
+- **Superseded in part by:** [ADR 0005](0005-multi-window-and-cross-window-transfer.md), [ADR 0006](0006-local-path-link-handler.md), [ADR 0007](0007-adopt-strat-plugin-050-and-dev-sdk.md)
 - **Date:** 2026-12-27
 - **Scope:** `stratomicon-files` (`0.1.0`) adapting to upstream `akjir/stratomicon` Tile App Shell (`STRAT-PLUGIN 0.4.0`)
 

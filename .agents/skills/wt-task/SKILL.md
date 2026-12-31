@@ -1,80 +1,84 @@
 ---
 name: wt-task
-description: Executes a task inside an isolated local-only wt/<slug> Git branch and sibling worktree with user plan review, TDD implementation, script-driven impact verification, sharpened 2-pass security/performance audit, token discipline, and local worktree auto-commits. Triggered by /wt-task [<slug>] <task> or /wt-task continue <slug> <follow-up>.
+description: >-
+  Runs a task in an isolated local wt/<slug> worktree with plan review, TDD, scoped verify, 2-pass
+  audit, and auto-commits. Trigger: /wt-task [<slug>] <task> | continue <slug> <follow-up>.
 ---
 
 # Isolated Worktree Task Workflow (`/wt-task`)
 
 Trigger: `/wt-task [<slug>] <task>` or `/wt-task continue <slug> <follow-up>`.
 
-Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively** on the `wt/<slug>` branch inside its sibling worktree (`../stratomicon-files-wt/<slug>`).
-- Never commit on `main` or any non-`wt/` branch.
-- Never run `git push` on `wt/<slug>` and never set an upstream tracking branch.
-- Never apply commit-time architectural minor version bumps (`0.X.0` -> `0.(X+1).0`) inside `/wt-task` unless the user explicitly instructs a target version jump; version bumps happen strictly when landing into `main` via `/wt-merge` (or `/commit`). Keep `rulesets/config.nom` independent schema version (`0.1.0`) untouched unless the schema changes (`AGENTS.md` Sec 1).
-- **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, `WT: MERGE: RUN: <Title>` while `/wt-merge` runs, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
-- **Script-driven verification and token discipline:** Never decide verification scope by LLM guesswork or run redundant overlapping ad-hoc checks. Always delegate scope calculation to `scripts/verify.sh --changed --since main` (backed by `scripts/impact-scope.py`: static JS ES-module reverse-import graph, manifest/ruleset/packaging fan-out, and script/doc rules) with default quiet failure-only output (`--verbose` only when debugging raw passing traces). Orient via `docs/codebase-map.md` and `grep -n`, range-read large files (`StartLine`/`EndLine`), and batch independent read, search, and edit tool calls in parallel.
-- Run verification and test commands inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds` (`P-ANTI-HANG`).
+Authorizes local-only auto-commits **exclusively** on `wt/<slug>` inside `../stratomicon-files-wt/<slug>`:
+- Never commit on `main` or non-`wt/` branches; never push `wt/<slug>` or set an upstream.
+- Never apply commit-time minor version bumps inside `/wt-task` unless explicitly instructed (bumps
+  happen on landing via `/wt-merge` or `/commit`). Keep `rulesets/config.nom` schema `0.1.0` untouched.
+- Sync Antigravity titles via `scripts/wt.sh title` (`WT:` -> `WT: MERGE:` -> `WT: MERGE: RUN:` ->
+  cleared; silent no-op outside Antigravity).
+- Delegate verification scope to `scripts/verify.sh --changed --since main` (or `--paths <files...>`
+  for fast TDD loops) and check callers via `scripts/impact-scope.py --reverse-deps`. Always pass OS
+  `timeout` and `NotificationTimeoutSeconds` (`P-ANTI-HANG`).
 
-## 1. Sync Conversation Title, Create Branch and Worktree (from Clean `main` HEAD)
-- **Conversation title (always first, before any guard or worktree creation):** Immediately run `scripts/wt.sh title active --fallback "<concise task title>"` (adding `--slug <slug>` when invoked as `continue <slug> ...`). This ensures the conversation title shows `WT: <Title>` on every `/wt-task` start regardless of whether a worktree is created yet, and resets `WT: MERGE: <Title>` back to `WT: <Title>` on `continue`.
-- **Question / clarification guard:** If the prompt only asks a question or describes no actionable repository change, answer or clarify first without creating a branch or worktree (keeping `WT: <Title>` on the conversation until resolved or cancelled via `scripts/wt.sh title clear`).
-- **New task:** Derive a short lowercase kebab-case `<slug>` (`[a-z0-9._-]`, max 64 chars) or use the provided `<slug>`. Run `scripts/wt.sh create <slug>` to branch local-only `wt/<slug>` (`--no-track`) from the latest commit of `main` into `../stratomicon-files-wt/<slug>`, ensure the managed local `pre-push` hook when no custom hook exists, and bind the current conversation ID to local `branch.wt/<slug>` config. Record `worktree` from stdout. Never modify the primary `main` checkout.
-- **Follow-up (`continue <slug> <follow-up>`):** Run `scripts/wt.sh status <slug>` to resolve the existing `worktree`, confirm `wt/<slug>` exists, then proceed to Step 2 inside that worktree. If the follow-up is a narrow, unambiguous verification, typecheck, or test fix (1 to 3 files, zero architectural or UX choices), skip the Step 2 approval pause and proceed directly to Step 3.
+## 1. Sync Title, Create or Resume Worktree
+1. **Title first:** Run `scripts/wt.sh title active --fallback "<task title>"` (with `--slug <slug>`
+   on `continue`) before any guard or worktree creation.
+2. **Question guard:** If no repo change is requested, answer/clarify without creating a worktree
+   (keep `WT:` until resolved or run `scripts/wt.sh title clear` on cancel).
+3. **New task:** Derive lowercase kebab-case `<slug>` (`[a-z0-9._-]`, <= 64 chars) and run
+   `scripts/wt.sh create <slug>` (branches `wt/<slug>` `--no-track` from `main`, installs `pre-push`
+   hook if absent, binds conversation ID). Record `worktree`. Never modify primary `main`.
+4. **Follow-up (`continue <slug> <follow-up>`):** Run `scripts/wt.sh status <slug>` to locate
+   `worktree`. Skip Step 2 pause ONLY for narrow 1-3 file unambiguous test/typecheck/verify fixes.
 
-## 2. Plan and Refine (User Approval Gate)
-1. Inspect relevant code, specs, and tests strictly inside `<worktree>` (not the primary checkout, so unrelated uncommitted edits on `main` never leak into the plan). When inspecting the sibling `stratomicon` host repository read-only for host contracts, resolve `../stratomicon` relative to the primary checkout (`../../stratomicon` from `../stratomicon-files-wt/<slug>`).
-2. Draft a concise implementation plan covering scope, affected files, invariants, a 2-line **Security and Performance Risk Check** (trust boundaries, path/UTF-8 bounds, allocations/complexity, listener/timer/observer/ObjectURL/watch disposal), TDD test plan, and open edge cases. If inspection reveals that a prompt naturally splits into `2..=6` ordered work packages (or mixes a multi-module architectural feature with independent follow-ups), explicitly propose the ordered package breakdown and offer executing it autonomously via `.agents/skills/wt-campaign/SKILL.md` (`/wt-campaign`) using sequential `wt/<slug>` worktrees and local `/wt-merge` landings (discarding or reusing any empty initial worktree once approved).
-3. Present the plan to the user and **stop to wait for approval or refinements**. Do not edit code before explicit approval.
-4. If the user cancels during plan review on a newly created empty worktree, run `scripts/wt.sh discard <slug>` so no orphan branch or directory remains (this also strips the `WT:` title prefix back to `<Title>`). If cancelled before any worktree was created, run `scripts/wt.sh title clear`.
+## 2. Plan & Refine (User Approval Gate)
+1. Inspect code, specs, and tests strictly inside `<worktree>` (`../../stratomicon` for read-only
+   host checks); run `python3 -B scripts/impact-scope.py --reverse-deps <path> --json` for shared modules.
+2. Draft a concise plan: scope, files, invariants, 2-line **Security & Performance Risk Check**
+   (trust boundaries, path/UTF-8 bounds, complexity, resource disposal), TDD plan, and edge cases.
+   If the task splits into `2..=6` ordered packages, propose [wt-campaign](../wt-campaign/SKILL.md).
+3. Present the plan and **wait for explicit approval** before editing code.
+4. On cancel: run `scripts/wt.sh discard <slug>` for an empty new worktree, or `scripts/wt.sh title clear`.
 
-## 3. Implement and Run Script-Driven Scoped Verification (TDD)
-1. **Sync fresh base before first edit:** If `<worktree>` is clean with `0` commits ahead of base and `main` advanced during plan review (`git -C "<worktree>" rev-list --count HEAD..main` > 0), run `git -C "<worktree>" merge --ff-only main` and re-read any planned target files that changed in `HEAD..main` before editing.
-2. Implement the approved plan strictly inside `<worktree>` following `AGENTS.md`, `stratomicon-files-dev-workflow` (`P-TDD-FIRST`), `javascript-standards`, and `update-documentation` (sync affected `docs/` and `stratomicon-files.code-workspace` when modules, contracts, scripts, tests, or exclusions change).
-3. Never invoke test or verification commands in the same parallel tool turn as `edit_file` or `write_file`. For JS static type checks, run `tsc --noEmit -p jsconfig.json` directly (never `npx tsc`; the workspace has no `package.json`).
-4. Before committing, run automated scoped verification inside `<worktree>` (`tests/helpers/stratomicon_ui.mjs` automatically resolves Stratomicon's `stratomicon-ui` via `STRATOMICON_UI_PATH`, linked-worktree `.git`/`commondir` primary sibling, or `../../stratomicon`):
+## 3. Implement & Run Scoped Verification (TDD)
+1. **Fresh base sync:** If clean with `0` commits ahead and `git -C "<worktree>" rev-list --count HEAD..main` > 0,
+   run `git -C "<worktree>" merge --ff-only main` and re-read changed targets.
+2. Implement inside `<worktree>` per `AGENTS.md` (Invariants & Gotchas),
+   [stratomicon-files-dev-workflow](../stratomicon-files-dev-workflow/SKILL.md),
+   [javascript-standards](../javascript-standards/SKILL.md), and
+   [update-documentation](../update-documentation/SKILL.md).
+3. Never run tests in the same turn as edits; run `tsc --noEmit -p jsconfig.json` (never `npx tsc`).
+   Use `./scripts/verify.sh --paths <files...>` in inner loops, then before committing:
    ```bash
    cd "<worktree>" && timeout 180 ./scripts/verify.sh --changed --since main
    ```
-   Fix all failures until green.
 
 ## 4. Auto-Commit 1 (Implementation)
-1. Verify current branch in `<worktree>` equals `wt/<slug>`: `git -C "<worktree>" branch --show-current`. Abort if not `wt/<slug>`.
-2. Stage with `git -C "<worktree>" add -A`, then inspect `git -C "<worktree>" status --short` and `git -C "<worktree>" diff --cached --stat`.
-3. Enforce the staging guard from `.agents/skills/commit/SKILL.md` Step 4: abort immediately if any disposable build/package artifacts (`build/`, `dist/`, `__pycache__/`, `*.py[cod]`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `settings.json`, vault or global `config.nom` outside `rulesets/`, `.env`, private keys, credentials) are staged.
-4. Commit with a concise factual imperative English subject (`P-LANG-RULES`, no version-bump body): `git -C "<worktree>" commit -m "<subject>"`.
+Verify branch equals `wt/<slug>`, run `git -C "<worktree>" add -A`, inspect `status --short` /
+`diff --cached --stat`, enforce [commit/SKILL.md](../commit/SKILL.md) Section 4 staging guard, and
+commit with a factual imperative subject (`P-LANG-RULES`, no version trailer).
 
-## 5. Sharpened Two-Pass Security, Performance, and Defect Audit
-Invest deliberate rigor here rather than rushing through a single superficial check. Operate strictly on `git -C "<worktree>" diff main...HEAD` (three-dot merge-base syntax; inspect touched hunks and only the minimum surrounding lines needed to verify invariants, never re-reading whole unchanged files).
+## 5. Sharpened Two-Pass Security, Performance & Defect Audit
+Audit strictly `git -C "<worktree>" diff main...HEAD` (never re-read unchanged files):
+1. **Pass 5a (Diff Scan + Security):** Run
+   `cd "<worktree>" && timeout 60 python3 -B scripts/check-rules.py --audit-diff main...HEAD --json`
+   (`python -B` on Windows), inspect cues, and check hunks against
+   [security-checklist.md](../javascript-standards/references/security-checklist.md) and `AGENTS.md`
+   Gotchas (permissions, fail-closed `permission_denied`, path/BiDi/symlink guards, XSS/proto/ReDoS,
+   data-only `surfaceContext`, `.nomp` bounds, secrets, cross-OS parity).
+2. **Pass 5b (Performance & Disposal):** Check hunks against
+   [performance-and-testing.md](../javascript-standards/references/performance-and-testing.md)
+   (`O(n * m)` scans, allocs, DOM batching, virtualization, `O(delta)` selection, disposal,
+   post-`await` abort/epoch/vault-switch races, missing `M-*` tests). Reject speculative rewrites.
+3. **Remediate & Confirm (max `2` rounds, `P-CONVERGENCE`):** Apply minimal fixes + TDD tests ->
+   re-run `cd "<worktree>" && timeout 180 ./scripts/verify.sh --changed --since main` (separate turn)
+   -> on non-trivial fixes run `check-rules.py --audit-diff HEAD~1..HEAD --json` + hunk check.
 
-1. **Pass 5a (Automated Diff Pre-Scan + Adversarial Security Lens):**
-   - Run the zero-token mechanical pre-scanner first (use `python -B` on Windows hosts where `python3` hits the `WindowsApps` stub):
-     ```bash
-     cd "<worktree>" && timeout 60 python3 -B scripts/check-rules.py --audit-diff main...HEAD
-     ```
-   - Inspect every emitted cue and adversarially audit all changed hunks against `.agents/skills/javascript-standards/references/security-checklist.md`:
-     - Trust boundaries, `origin "external"` and least-privilege permissions (`clipboard:*`, `system_fs:*`, `os:launch`), fail-closed `permission_denied`, `ui/adapters/fs_adapter.js` host mediation, zero `fetch()`/`EventSource`/`__TAURI__`.
-     - Path containment (`.`, `..`, `\0`, `%2F`, `%5C`, `\`, `:`, `.stratomicon/`, C0/DEL/C1/BiDi), symlink File handling skips, injection/XSS/prototype pollution/ReDoS, data-only `surfaceContext` across iframe boundaries, `.nomp` packaging bounds, secret/PII redaction, and Windows/Linux behavior.
-2. **Pass 5b (Adversarial Performance, Memory, and Disposal Lens):**
-   - Audit all changed hunks against `.agents/skills/javascript-standards/references/performance-and-testing.md`:
-     - Algorithmic complexity (`O(n * m)` on large directories/vaults), avoidable hot-path allocations/re-scans, DOM layout thrashing/batching, windowed virtualization and `O(delta)` selection sync, listener/timer/observer/ObjectURL/watch disposal, post-`await` disposed/`signal.aborted`/epoch/vault-switch races, and missing `M-*` security, boundary, or lifecycle regression tests.
-   - Reject speculative rewrites and scope expansion (`P-CONVERGENCE`).
-3. **Remediate, Verify, and Confirm (Bounded Max 2 Rounds):**
-   - If Pass 5a or Pass 5b finds verifiable security, performance, stability, or test defects, apply minimal targeted fixes with TDD regression tests proving each fix, then re-run automated scoped verification (in a separate tool turn after edits complete):
-     ```bash
-     cd "<worktree>" && timeout 180 ./scripts/verify.sh --changed --since main
-     ```
-   - When non-trivial production logic changed during remediation, run one final bounded confirmation pass (`python3 -B scripts/check-rules.py --audit-diff HEAD~1..HEAD` + hunk check on the new fix diff) to confirm zero introduced regressions, capped at max `2` audit-fix rounds total (`P-CONVERGENCE`).
+## 6. Auto-Commit 2 (Conditional)
+Skip if Step 5 changed nothing; else verify `wt/<slug>`, enforce [commit/SKILL.md](../commit/SKILL.md)
+Section 4 staging guard, and commit `"Fix and optimize <topic>"`.
 
-## 6. Auto-Commit 2 (Fixes and Optimizations, Conditional)
-- If Step 5 produced zero file changes (`git -C "<worktree>" status --porcelain` is empty), skip Commit 2 (never create an empty commit).
-- Otherwise, re-verify branch `wt/<slug>`, run `git -C "<worktree>" add -A` with the same Step 4 artifact/secret staging guard, and commit concisely (`git -C "<worktree>" commit -m "Fix and optimize <topic>"`).
-
-## 7. Summary and Handoff
-Confirm `git -C "<worktree>" status --short` is empty, run `scripts/wt.sh title ready --slug <slug>` to update the Antigravity conversation title to `WT: MERGE: <Title>`, then stop and report concisely:
-- Branch (`wt/<slug>`), worktree path, and base `main` commit
-- Commits created (`git -C "<worktree>" log --oneline main..HEAD`)
-- Changed files (`git -C "<worktree>" diff --stat main...HEAD`)
-- Security, performance, and defect findings addressed in Step 5 (or `none`)
-- Automated scoped verification summary passed
-- Version-bump note (when applicable): explicitly note if edits under `plugin.nom`, `rulesets/`, `ui/`, or `assets/` are comment- or formatting-only so `/wt-merge` skips a minor bump
-- Next steps: `/wt-merge <slug>` to squash-merge, version-bump, run impact-scoped merge verification, commit on `main`, and clean up; `/wt-merge <slug> push` to also run the full pre-push gate and push `main`; `/wt-merge all [push]` to autonomously merge all ready `wt/*` worktrees sequentially; `/wt-task continue <slug> <adjustment>` for follow-up edits; or `/wt-merge discard <slug>` to abort cleanly.
+## 7. Summary & Handoff
+Confirm clean `status --short`, run `scripts/wt.sh title ready --slug <slug>` (`WT: MERGE: <Title>`),
+and report: branch/worktree/base, commits (`main..HEAD`), diff stat (`main...HEAD`), Step 5 fixes
+(or `none`), verification summary, comment-only bump note (if any), and next commands (`/wt-merge <slug> [push]`,
+`/wt-merge all [push]`, `/wt-task continue <slug> ...`, `/wt-merge discard <slug>`).

@@ -19,7 +19,7 @@ import {
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST_PATH = path.join(REPOSITORY_ROOT, "plugin.nom");
 const RULESET_PATH = path.join(REPOSITORY_ROOT, "rulesets", "config.nom");
-const EXPECTED_PLUGIN_VERSION = "0.21.0";
+const EXPECTED_PLUGIN_VERSION = "0.22.0";
 const EXPECTED_RULESET_SCHEMA_VERSION = "0.1.0";
 const DEFAULT_NOMP_PATH = path.join(
     REPOSITORY_ROOT,
@@ -52,7 +52,6 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/domain/file_browser_state.js",
     "ui/domain/file_browser_thumbnail_policy.js",
     "ui/domain/file_browser_transfer_codec.js",
-    "ui/domain/file_browser_transfer_hit_test.js",
     "ui/domain/file_browser_transfer_summary.js",
     "ui/domain/file_browser_ui_helpers.js",
     "ui/domain/file_browser_virtualizer.js",
@@ -62,6 +61,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/ops/file_browser_batch_rename.js",
     "ui/ops/file_browser_batch_rename_plan.js",
     "ui/ops/file_browser_clipboard.js",
+    "ui/ops/file_browser_inspector_loader.js",
     "ui/ops/file_browser_jobs.js",
     "ui/ops/file_browser_links.js",
     "ui/ops/file_browser_loader.js",
@@ -84,6 +84,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/shell/file_browser_shell_surfaces.js",
     "ui/shell/file_browser_shortcuts.js",
     "ui/shell/file_browser_transfer_drag.js",
+    "ui/shell/file_browser_transfer_hit_test.js",
     "ui/shell/file_browser_window_runtime.js",
     "ui/shell/file_browser_workspace_state.js",
     "ui/stratomicon-files.css",
@@ -99,6 +100,7 @@ const EXPECTED_RUNTIME_FILES = [
     "ui/views/file_browser_pane_items.js",
     "ui/views/file_browser_pane_view.js",
     "ui/views/file_browser_pane_virtual_slice.js",
+    "ui/views/file_browser_preview_modal.js",
     "ui/views/file_browser_settings_view.js",
     "ui/views/file_browser_thumbnail_bindings.js",
     "ui/views/file_icons.js",
@@ -345,12 +347,19 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.5.0 .nomp archive with
             true,
             "packing must be deterministic byte-for-byte"
         );
-        if (fs.existsSync(DEFAULT_NOMP_PATH)) {
+        if (process.env.STRATOMICON_VERIFY_DIST_NOMP === "1" && fs.existsSync(DEFAULT_NOMP_PATH)) {
             const distBytes = fs.readFileSync(DEFAULT_NOMP_PATH);
             assert.equal(
                 computeCanonicalPackageSha256(parseZipArchive(distBytes)),
                 computeCanonicalPackageSha256(parseZipArchive(firstBytes)),
                 "pre-built dist .nomp archive must match freshly packed canonical SHA-256"
+            );
+        }
+        if (process.platform !== "win32") {
+            assert.equal(
+                fs.statSync(fallbackArchive).mode & 0o777,
+                0o644,
+                "Python fallback .nomp archive must have 0644 permissions"
             );
         }
 
@@ -403,6 +412,133 @@ test("pack-plugin.sh creates deterministic STRAT-PLUGIN 0.5.0 .nomp archive with
         const unpackedDigest = computeCanonicalPackageSha256(collectDirectoryEntries(extractedDir));
         assert.equal(archiveDigest, unpackedDigest, "unpacked directory and .nomp SHA-256 must match");
         assert.equal(archiveDigest, fallbackDigest, "strat-plugin and Python fallback canonical SHA-256 must match");
+    } finally {
+        fs.rmSync(tempDir, { force: true, recursive: true });
+    }
+});
+
+test("pack-plugin.sh fails closed on runtime symlinks, multiple .wasm files, and brace-adjacent wasm blocks", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-files-pack-sec-"));
+    try {
+        const mockRepo = path.join(tempDir, "repo");
+        const mockScripts = path.join(mockRepo, "scripts");
+        const mockUi = path.join(mockRepo, "ui");
+        const mockRulesets = path.join(mockRepo, "rulesets");
+        fs.mkdirSync(mockScripts, { recursive: true });
+        fs.mkdirSync(mockUi, { recursive: true });
+        fs.mkdirSync(mockRulesets, { recursive: true });
+
+        fs.copyFileSync(path.join(REPOSITORY_ROOT, "scripts", "_common.sh"), path.join(mockScripts, "_common.sh"));
+        fs.copyFileSync(path.join(REPOSITORY_ROOT, "scripts", "pack-plugin.sh"), path.join(mockScripts, "pack-plugin.sh"));
+        if (process.platform !== "win32") {
+            fs.chmodSync(path.join(mockScripts, "pack-plugin.sh"), 0o755);
+        }
+
+        const baseManifest = [
+            "NOM 1.0.0",
+            "",
+            "plugin 5fIlEbRw01 2026-12-06T00:00:00Z {",
+            "    plugin_spec 0.5.0",
+            "    id stratomicon-files",
+            `    version ${EXPECTED_PLUGIN_VERSION}`,
+            "    origin external",
+            "    ui {",
+            '        entry "ui/stratomicon-files.js"',
+            "    }",
+            "}",
+            "",
+        ].join("\n");
+        fs.writeFileSync(path.join(mockRepo, "plugin.nom"), baseManifest);
+        fs.writeFileSync(path.join(mockRulesets, "config.nom"), "NOM 1.0.0\n");
+        fs.writeFileSync(path.join(mockUi, "stratomicon-files.js"), "export function activate() {}\n");
+
+        const runMockPack = (outPath, extraEnv = {}) => {
+            const packScript = path.join(mockScripts, "pack-plugin.sh");
+            const env = { ...process.env, ...extraEnv };
+            const options = { cwd: mockRepo, encoding: "utf8", env, stdio: "pipe" };
+            if (process.platform === "win32") {
+                const bashBin = process.env.STRATOMICON_BASH || "bash";
+                return execFileSync(bashBin, [packScript, outPath], options);
+            }
+            return execFileSync(packScript, [outPath], options);
+        };
+
+        // 1. Clean pack produces 0644 archive in Python fallback mode.
+        const cleanOut = path.join(tempDir, "clean.nomp");
+        runMockPack(cleanOut, { STRAT_PLUGIN_BIN: "none" });
+        assert.equal(fs.existsSync(cleanOut), true, "clean mock pack must succeed");
+        if (process.platform !== "win32") {
+            assert.equal(fs.statSync(cleanOut).mode & 0o777, 0o644, "fallback archive must be chmod 0644");
+        }
+
+        // 2. Multiple .wasm files must fail closed in both Python fallback and bash guard (no SIGPIPE bypass).
+        const stubStrat = path.join(tempDir, "stub-strat-plugin.sh");
+        fs.writeFileSync(stubStrat, "#!/usr/bin/env bash\necho 'SHOULD_NOT_RUN'\nexit 0\n");
+        if (process.platform !== "win32") {
+            fs.chmodSync(stubStrat, 0o755);
+        }
+        const wasmOne = path.join(mockUi, "a.wasm");
+        const wasmTwo = path.join(mockUi, "b.wasm");
+        fs.writeFileSync(wasmOne, Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+        fs.writeFileSync(wasmTwo, Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+        assert.throws(
+            () => runMockPack(path.join(tempDir, "wasm-py.nomp"), { STRAT_PLUGIN_BIN: "none" }),
+            /Zero-WASM invariant violated/,
+            "Python fallback must reject multiple .wasm files under ui/"
+        );
+        if (process.platform !== "win32") {
+            assert.throws(
+                () => runMockPack(path.join(tempDir, "wasm-cli.nomp"), { STRAT_PLUGIN_BIN: stubStrat }),
+                /Zero-WASM invariant violated/,
+                "bash zero-WASM guard must reject multiple .wasm files without SIGPIPE bypass"
+            );
+        }
+        fs.unlinkSync(wasmOne);
+        fs.unlinkSync(wasmTwo);
+
+        // 3. Brace-adjacent `wasm{` in plugin.nom must fail closed in both paths.
+        fs.writeFileSync(
+            path.join(mockRepo, "plugin.nom"),
+            baseManifest.replace("    ui {", "    wasm{\n    }\n    ui {")
+        );
+        assert.throws(
+            () => runMockPack(path.join(tempDir, "wasm-block-py.nomp"), { STRAT_PLUGIN_BIN: "none" }),
+            /Zero-WASM invariant violated/,
+            "Python fallback must reject brace-adjacent wasm{ block"
+        );
+        if (process.platform !== "win32") {
+            assert.throws(
+                () => runMockPack(path.join(tempDir, "wasm-block-cli.nomp"), { STRAT_PLUGIN_BIN: stubStrat }),
+                /Zero-WASM invariant violated/,
+                "bash guard must reject brace-adjacent wasm{ block"
+            );
+        }
+        fs.writeFileSync(path.join(mockRepo, "plugin.nom"), baseManifest);
+
+        // 4. File and directory symlinks inside runtime dirs must fail closed in Python fallback.
+        if (process.platform !== "win32") {
+            const outsideFile = path.join(tempDir, "secret.txt");
+            fs.writeFileSync(outsideFile, "secret\n");
+            const fileLink = path.join(mockUi, "linked.js");
+            fs.symlinkSync(outsideFile, fileLink);
+            assert.throws(
+                () => runMockPack(path.join(tempDir, "symlink-file.nomp"), { STRAT_PLUGIN_BIN: "none" }),
+                /Symlink disallowed inside runtime tree/,
+                "Python fallback must fail closed on symlinked file under ui/"
+            );
+            fs.unlinkSync(fileLink);
+
+            const outsideDir = path.join(tempDir, "ext-dir");
+            fs.mkdirSync(outsideDir, { recursive: true });
+            const dirLink = path.join(mockUi, "linked-dir");
+            fs.symlinkSync(outsideDir, dirLink);
+            assert.throws(
+                () => runMockPack(path.join(tempDir, "symlink-dir.nomp"), { STRAT_PLUGIN_BIN: "none" }),
+                /Symlink disallowed inside runtime tree/,
+                "Python fallback must fail closed on symlinked directory under ui/"
+            );
+            fs.unlinkSync(dirLink);
+        }
     } finally {
         fs.rmSync(tempDir, { force: true, recursive: true });
     }

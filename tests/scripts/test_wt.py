@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import pathlib
 import subprocess
@@ -1577,6 +1578,255 @@ class WorktreeScriptTests(unittest.TestCase):
         for cid in ("conv-a", "conv-b", "conv-c"):
             self.assertFalse(dead_payload["conversations"][cid]["found"])
             self.assertEqual(dead_payload["conversations"][cid]["error"], "request_failed")
+
+    def test_wt_json_outputs_detached_visibility_hook_idempotency_and_wt_title_hardening(self) -> None:
+        """Verifies --json on list/ready-list/status, detached visibility, hook idempotency, loopback guard, keep-alive, and TSV safety."""
+        server = MockConversationServer({"conv-a": "WT: MERGE: Json Task"})
+        self.addCleanup(server.close)
+
+        created = parse_kv(self.run_wt("create", "json-task", env=server.env_for("conv-a")).stdout)
+        wt_path = pathlib.Path(created["worktree"])
+        (wt_path / "item.txt").write_text("ok\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=wt_path)
+        run_cmd(["git", "commit", "-m", "Add item"], cwd=wt_path)
+        server.titles["conv-a"] = "WT: MERGE: Json Task"
+
+        # 1. list --json, ready-list --json, and status --json emit structured JSON.
+        list_json = json.loads(self.run_wt("list", "--json").stdout)
+        self.assertEqual(len(list_json), 1)
+        self.assertEqual(list_json[0]["slug"], "json-task")
+        self.assertEqual(list_json[0]["ahead"], 1)
+        self.assertEqual(list_json[0]["state"], "clean")
+
+        ready_json = json.loads(
+            self.run_wt("ready-list", "--json", env=server.env_for("conv-a")).stdout
+        )
+        self.assertEqual(len(ready_json), 1)
+        self.assertEqual(ready_json[0]["status"], "ready")
+        self.assertEqual(ready_json[0]["slug"], "json-task")
+
+        status_json = json.loads(self.run_wt("status", "json-task", "--json").stdout)
+        self.assertEqual(status_json["slug"], "json-task")
+        self.assertEqual(status_json["ahead"], 1)
+        self.assertEqual(len(status_json["commits"]), 1)
+        self.assertEqual(status_json["commits"][0]["subject"], "Add item")
+
+        # 2. Detached non-rebasing HEAD stays visible in list (state=detached) and skips fail-closed in ready-list.
+        run_cmd(["git", "checkout", "--detach", "HEAD"], cwd=wt_path)
+        detached_list = json.loads(self.run_wt("list", "--json").stdout)
+        self.assertEqual(len(detached_list), 1)
+        self.assertEqual(detached_list[0]["state"], "detached")
+        detached_ready = json.loads(
+            self.run_wt("ready-list", "--json", env=server.env_for("conv-a")).stdout
+        )
+        self.assertEqual(detached_ready[0]["status"], "skip")
+        self.assertEqual(detached_ready[0]["reason"], "detached")
+
+        # 3. install-hooks skips rewriting when identical managed hook already exists.
+        hook_path = self.repo_dir / ".git" / "hooks" / "pre-push"
+        first_install = self.run_wt("install-hooks")
+        self.assertTrue(hook_path.is_file())
+        self.assertIn("tr -d '\\r'", hook_path.read_text(encoding="utf-8"))
+        before_stat = hook_path.stat()
+        second_install = self.run_wt("install-hooks")
+        self.assertIn("already up to date", second_install.stdout)
+        self.assertEqual(hook_path.stat().st_ino, before_stat.st_ino)
+        self.assertTrue("Installed" in first_install.stdout or "already up to date" in first_install.stdout)
+
+        # 4. wt-title.py rejects non-loopback addresses, invalid timeouts, and malformed TSV rows fail-closed.
+        wt_title_script = REPO_ROOT / "scripts" / "wt-title.py"
+        for bad_addr in ("example.com:8080", "192.168.1.5:8080", "127.0.0.1:0", "127.0.0.1:70000", "127.0.0.1:80/path"):
+            res = run_cmd(
+                [sys.executable, "-B", str(wt_title_script), "inspect", "--conversation-id", "conv-a"],
+                cwd=self.repo_dir,
+                env={"ANTIGRAVITY_LS_ADDRESS": bad_addr, "ANTIGRAVITY_CSRF_TOKEN": "x"},
+            )
+            payload = json.loads(res.stdout)
+            self.assertFalse(payload["available"], f"Expected non-loopback rejection for {bad_addr}")
+            self.assertEqual(payload["reason"], "unavailable")
+
+        for bad_timeout in ("0", "-1", "nan", "inf", "61"):
+            res = run_cmd(
+                [sys.executable, "-B", str(wt_title_script), "inspect", "--timeout", bad_timeout],
+                cwd=self.repo_dir,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 2, f"Expected exit 2 for timeout {bad_timeout}")
+
+        malformed_tsv = subprocess.run(
+            [sys.executable, "-B", str(wt_title_script), "ready-queue", "--json"],
+            cwd=str(self.repo_dir),
+            input="bad-slug\twt/bad-slug\t/tmp/wt\tnot-an-int\t0\tclean\tno\t12345\tconv-a\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(malformed_tsv.returncode, 0, malformed_tsv.stderr)
+        malformed_rows = json.loads(malformed_tsv.stdout)
+        self.assertEqual(len(malformed_rows), 1)
+        self.assertEqual(malformed_rows[0]["status"], "skip")
+        self.assertEqual(malformed_rows[0]["reason"], "invalid_row")
+
+        # 5. HTTP/1.1 keep-alive reuses a single TCP connection across multiple inspect RPCs.
+        accepted_connections = 0
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                nonlocal accepted_connections
+                accepted_connections += 1
+                super().setup()
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                cid = str(body.get("conversationId", ""))
+                encoded = json.dumps(
+                    {
+                        "id": cid,
+                        "annotations": {"title": f"WT: MERGE: {cid}"},
+                        "state": {"runState": "RUN_STATE_IDLE"},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        ka_server = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        ka_thread = threading.Thread(target=ka_server.serve_forever, daemon=True)
+        ka_thread.start()
+        self.addCleanup(lambda: (ka_server.shutdown(), ka_server.server_close(), ka_thread.join(timeout=5)))
+        ka_res = run_cmd(
+            [
+                sys.executable,
+                "-B",
+                str(wt_title_script),
+                "inspect",
+                "--conversation-id",
+                "c1",
+                "--conversation-id",
+                "c2",
+                "--conversation-id",
+                "c3",
+            ],
+            cwd=self.repo_dir,
+            env={
+                "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{ka_server.server_port}",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        )
+        ka_payload = json.loads(ka_res.stdout)
+        self.assertTrue(ka_payload["available"])
+        self.assertEqual(len(ka_payload["conversations"]), 3)
+        self.assertEqual(accepted_connections, 1, "Expected single reused HTTP/1.1 keep-alive connection")
+
+    def test_json_utf8_subjects_colliding_tags_and_broken_pipe_reconnect(self) -> None:
+        """Covers UTF-8 commit subjects in --json, colliding wt/<slug> tags, and BrokenPipeError reconnect."""
+        # 1. Non-ASCII UTF-8 commit subject (-> and c-caron) survives list --json and status --json under C locale.
+        utf8_subject = "Refactor path a → b (č)"
+        created_utf8 = parse_kv(self.run_wt("create", "utf8-task").stdout)
+        wt_utf8 = pathlib.Path(created_utf8["worktree"])
+        (wt_utf8 / "utf8.txt").write_text("č\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=wt_utf8)
+        run_cmd(["git", "commit", "-m", utf8_subject], cwd=wt_utf8)
+
+        c_locale_env = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0"}
+        list_utf8 = json.loads(self.run_wt("list", "--json", env=c_locale_env).stdout)
+        utf8_rows = [row for row in list_utf8 if row["slug"] == "utf8-task"]
+        self.assertEqual(len(utf8_rows), 1)
+        self.assertIn(utf8_subject, utf8_rows[0]["head"])
+
+        status_utf8 = json.loads(self.run_wt("status", "utf8-task", "--json", env=c_locale_env).stdout)
+        self.assertEqual(status_utf8["commits"][0]["subject"], utf8_subject)
+        self.run_wt("discard", "utf8-task")
+
+        # 2. Colliding tag refs/tags/wt/<slug> must not break preload_wt_branch_metadata lookups.
+        created_tag = parse_kv(self.run_wt("create", "tag-clash").stdout)
+        wt_tag = pathlib.Path(created_tag["worktree"])
+        (wt_tag / "tag.txt").write_text("tag\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=wt_tag)
+        run_cmd(["git", "commit", "-m", "Commit on colliding branch"], cwd=wt_tag)
+        run_cmd(["git", "tag", "wt/tag-clash", "main"], cwd=self.repo_dir)
+
+        list_tag = json.loads(self.run_wt("list", "--json").stdout)
+        self.assertEqual(len(list_tag), 1)
+        self.assertEqual(list_tag[0]["slug"], "tag-clash")
+        self.assertEqual(list_tag[0]["ahead"], 1)
+        self.assertGreater(list_tag[0]["tip_epoch"], 0)
+        self.assertIn("Commit on colliding branch", list_tag[0]["head"])
+
+        # Detached HEAD lookup also relies on _WT_REF_EXISTS["wt/tag-clash"].
+        run_cmd(["git", "checkout", "--detach", "HEAD"], cwd=wt_tag)
+        detached_tag_list = json.loads(self.run_wt("list", "--json").stdout)
+        self.assertEqual(len(detached_tag_list), 1)
+        self.assertEqual(detached_tag_list[0]["slug"], "tag-clash")
+        self.assertEqual(detached_tag_list[0]["state"], "detached")
+        self.run_wt("discard", "tag-clash", "--force")
+
+        # 3. ConversationRpcClient.post() reconnects on BrokenPipeError and ConnectionAbortedError.
+        wt_title_path = REPO_ROOT / "scripts" / "wt-title.py"
+        spec = importlib.util.spec_from_file_location("stratomicon_wt_title_mod", wt_title_path)
+        assert spec is not None and spec.loader is not None
+        wt_title_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wt_title_mod)
+
+        accepted_connections = 0
+
+        class ReconnectHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                nonlocal accepted_connections
+                accepted_connections += 1
+                super().setup()
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                cid = str(body.get("conversationId", ""))
+                encoded = json.dumps({"id": cid, "annotations": {"title": f"WT: {cid}"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        rc_server = ThreadingHTTPServer(("127.0.0.1", 0), ReconnectHandler)
+        rc_thread = threading.Thread(target=rc_server.serve_forever, daemon=True)
+        rc_thread.start()
+        self.addCleanup(lambda: (rc_server.shutdown(), rc_server.server_close(), rc_thread.join(timeout=5)))
+
+        with wt_title_mod.ConversationRpcClient("127.0.0.1", rc_server.server_port, "tok", 5.0) as client:
+            first = client.post("GetConversation", {"conversationId": "c1"})
+            self.assertEqual(first["id"], "c1")
+            self.assertEqual(accepted_connections, 1)
+
+            def raise_broken_pipe(*_args: object, **_kwargs: object) -> None:
+                raise BrokenPipeError("simulated broken keep-alive pipe")
+
+            setattr(client._conn, "request", raise_broken_pipe)
+            second = client.post("GetConversation", {"conversationId": "c2"})
+            self.assertEqual(second["id"], "c2")
+            self.assertEqual(accepted_connections, 2)
+
+            def raise_conn_aborted(*_args: object, **_kwargs: object) -> None:
+                raise ConnectionAbortedError("simulated aborted keep-alive pipe")
+
+            setattr(client._conn, "request", raise_conn_aborted)
+            third = client.post("GetConversation", {"conversationId": "c3"})
+            self.assertEqual(third["id"], "c3")
+            self.assertEqual(accepted_connections, 3)
 
 
 if __name__ == "__main__":

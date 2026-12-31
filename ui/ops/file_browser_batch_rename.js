@@ -26,6 +26,7 @@ import {
     hasNomExtension,
     normalizeAndValidateSpec,
     normalizeSiblingsIndex,
+    resolveParentTokenName,
     toCompareKey,
     validateEntryTarget,
 } from "./file_browser_batch_rename_plan.js";
@@ -94,22 +95,38 @@ export function computeBatchRenamePlan(entries, rawSpec, options = {}) {
 
     /** @type {Array<BatchRenamePreviewItem>} */
     const items = [];
+    /** @type {Map<string, { parentKey: string, parentName: string }>} */
+    const parentInfoByDir = new Map();
     /** @type {Map<string, Map<string, Array<BatchRenamePreviewItem>>>} */
     const targetsByParent = new Map();
     /** @type {Map<string, Set<string>>} */
     const selectedSourcesByParent = new Map();
+    /** @type {Map<string, Map<string, Array<BatchRenamePreviewItem>>>} */
+    const sourceItemsByParent = new Map();
     /** @type {Set<string>} */
     const seenEntryKeys = new Set();
+
+    const getParentInfo = (parentDir) => {
+        let info = parentInfoByDir.get(parentDir);
+        if (!info) {
+            info = {
+                parentKey: normalizePathCompareKey(parentDir, pathMode),
+                parentName: resolveParentTokenName(parentDir),
+            };
+            parentInfoByDir.set(parentDir, info);
+        }
+        return info;
+    };
 
     for (let index = 0; index < entries.length; index += 1) {
         const entry = entries[index];
         const rawParentDir = getParentPath(entry.path, pathMode);
         const parentDir = rawParentDir ?? "";
-        const parentKey = normalizePathCompareKey(parentDir, pathMode);
+        const { parentKey, parentName } = getParentInfo(parentDir);
         const entryKey = normalizePathCompareKey(entry.path, pathMode);
         const isDuplicateSource = seenEntryKeys.has(entryKey);
         seenEntryKeys.add(entryKey);
-        const newName = computeTargetName(entry, index, parentDir, spec);
+        const newName = computeTargetName(entry, index, parentDir, spec, parentName);
         const newPath =
             rawParentDir !== null && newName.length > 0
                 ? joinDirectoryPath(parentDir, newName, pathMode, separator)
@@ -129,12 +146,27 @@ export function computeBatchRenamePlan(entries, rawSpec, options = {}) {
         };
         items.push(item);
 
+        const sourceKey = toCompareKey(entry.name, caseInsensitive);
         let sourceSet = selectedSourcesByParent.get(parentKey);
         if (!sourceSet) {
             sourceSet = new Set();
             selectedSourcesByParent.set(parentKey, sourceSet);
         }
-        sourceSet.add(toCompareKey(entry.name, caseInsensitive));
+        sourceSet.add(sourceKey);
+
+        if (caseInsensitive && !isDuplicateSource) {
+            let bucketBySource = sourceItemsByParent.get(parentKey);
+            if (!bucketBySource) {
+                bucketBySource = new Map();
+                sourceItemsByParent.set(parentKey, bucketBySource);
+            }
+            let sourceBucket = bucketBySource.get(sourceKey);
+            if (!sourceBucket) {
+                sourceBucket = [];
+                bucketBySource.set(sourceKey, sourceBucket);
+            }
+            sourceBucket.push(item);
+        }
 
         if (error === null) {
             let bucketByTarget = targetsByParent.get(parentKey);
@@ -152,7 +184,19 @@ export function computeBatchRenamePlan(entries, rawSpec, options = {}) {
         }
     }
 
-    applyCollisionErrors(items, targetsByParent, selectedSourcesByParent, siblingsByParent, pathMode, caseInsensitive);
+    if (caseInsensitive) {
+        applyCaseFoldedSourceCollisionErrors(sourceItemsByParent);
+    }
+
+    applyCollisionErrors(
+        items,
+        targetsByParent,
+        selectedSourcesByParent,
+        siblingsByParent,
+        pathMode,
+        caseInsensitive,
+        parentInfoByDir
+    );
 
     let changedCount = 0;
     let errorCount = 0;
@@ -181,20 +225,21 @@ export function computeBatchRenamePlan(entries, rawSpec, options = {}) {
 
     const schedule = buildExecutionSteps(items, {
         caseInsensitive,
+        parentInfoByDir,
         pathMode,
         selectedSourcesByParent,
         separator,
         siblingsByParent,
         tempTokenGenerator: options.tempTokenGenerator,
     });
-    if (schedule.error !== null) {
+    if (schedule.error !== null || schedule.steps.length < changedCount) {
         return {
             canExecute: false,
             changedCount,
             errorCount: errorCount + 1,
             items,
             steps: [],
-            summaryError: schedule.error,
+            summaryError: schedule.error ?? "Cannot schedule all selected items safely.",
             unchangedCount,
         };
     }
@@ -410,11 +455,32 @@ function allocateCycleTempName(head, token, cycleIndex, occupiedKeys, pathMode, 
 }
 
 /**
+ * Marks distinct source entries under the same parent whose names collide under case-insensitive
+ * matching so scheduling never silently drops one entry.
+ * @param {Map<string, Map<string, Array<BatchRenamePreviewItem>>>} sourceItemsByParent Source buckets per parent key.
+ */
+function applyCaseFoldedSourceCollisionErrors(sourceItemsByParent) {
+    for (const bucketBySource of sourceItemsByParent.values()) {
+        for (const collidingItems of bucketBySource.values()) {
+            if (collidingItems.length > 1) {
+                for (const item of collidingItems) {
+                    if (item.error === null) {
+                        item.error = "Source names collide under case-insensitive matching.";
+                        item.status = "error";
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Schedules changed items across parent directories deepest-first, peeling chains in `O(n)`
  * and breaking disjoint cycles with collision-free temporary sibling hops.
  * @param {ReadonlyArray<BatchRenamePreviewItem>} items Validated preview items.
  * @param {{
  *   caseInsensitive: boolean,
+ *   parentInfoByDir: ReadonlyMap<string, { parentKey: string, parentName: string }>,
  *   pathMode: "system" | "vault",
  *   selectedSourcesByParent: Map<string, Set<string>>,
  *   separator: "/" | "\\",
@@ -424,7 +490,15 @@ function allocateCycleTempName(head, token, cycleIndex, occupiedKeys, pathMode, 
  * @returns {{ error: string | null, steps: Array<BatchRenameStep> }}
  */
 function buildExecutionSteps(items, options) {
-    const { caseInsensitive, pathMode, selectedSourcesByParent, separator, siblingsByParent, tempTokenGenerator } = options;
+    const {
+        caseInsensitive,
+        parentInfoByDir,
+        pathMode,
+        selectedSourcesByParent,
+        separator,
+        siblingsByParent,
+        tempTokenGenerator,
+    } = options;
     /** @type {Map<string, { depth: number, items: Array<BatchRenamePreviewItem>, order: number, parentDir: string, parentKey: string }>} */
     const groupsByParent = new Map();
     let groupOrder = 0;
@@ -433,7 +507,9 @@ function buildExecutionSteps(items, options) {
         if (item.status !== "changed") {
             continue;
         }
-        const parentKey = normalizePathCompareKey(item.parentDir, pathMode);
+        const parentKey =
+            parentInfoByDir.get(item.parentDir)?.parentKey ??
+            normalizePathCompareKey(item.parentDir, pathMode);
         let group = groupsByParent.get(parentKey);
         if (!group) {
             group = {

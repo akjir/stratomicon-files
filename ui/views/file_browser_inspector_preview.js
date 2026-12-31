@@ -6,6 +6,7 @@
  * binding helpers for the `stratomicon-files` Details Inspector and Quick Preview modal.
  */
 
+import { resolveLowercaseExtension } from "../domain/file_browser_sort.js";
 import { isThumbnailEligibleEntry } from "../domain/file_browser_thumbnail_policy.js";
 
 const DUPLICATE_CHIP_KEYS = Object.freeze(new Set(["extension", "size"]));
@@ -57,7 +58,7 @@ export function resolveStageThumbnailBindingSpec(entry, model, preview, thumbnai
     const size = model.inQuickPreview ? "xl" : "lg";
     const isZeroByteEntry =
         typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) && entry.sizeBytes <= 0;
-    const isNomEntry = entry.isNom === true || String(entry.extension ?? "").toLowerCase() === "nom";
+    const isNomEntry = entry.isNom === true || resolveLowercaseExtension(entry) === "nom";
     const allowPreviewThumbnail = preview?.thumbnailSupported === true && !isNomEntry && !isZeroByteEntry;
     if (!entry.isDir && (isThumbnailEligibleEntry(entry) || allowPreviewThumbnail)) {
         return {

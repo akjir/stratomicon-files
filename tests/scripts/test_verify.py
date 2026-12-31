@@ -28,6 +28,9 @@ from shell_helpers import CommandExecutionError, resolve_bash_executable, run_cm
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.sh"
+COMMON_SH_SCRIPT = REPO_ROOT / "scripts" / "_common.sh"
+COMMON_PY_SCRIPT = REPO_ROOT / "scripts" / "_common.py"
+SCRIPT_RUNNER = REPO_ROOT / "scripts" / "_run-script-tests.py"
 IMPACT_SCRIPT = REPO_ROOT / "scripts" / "impact-scope.py"
 REPORTER_SCRIPT = REPO_ROOT / "scripts" / "node-test-reporter.mjs"
 BASH_EXECUTABLE = resolve_bash_executable()
@@ -46,6 +49,9 @@ class VerifyScriptTests(unittest.TestCase):
 
         scripts_dir = self.repo_dir / "scripts"
         scripts_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(COMMON_SH_SCRIPT, scripts_dir / "_common.sh")
+        shutil.copy2(COMMON_PY_SCRIPT, scripts_dir / "_common.py")
+        shutil.copy2(SCRIPT_RUNNER, scripts_dir / "_run-script-tests.py")
         shutil.copy2(VERIFY_SCRIPT, scripts_dir / "verify.sh")
         shutil.copy2(IMPACT_SCRIPT, scripts_dir / "impact-scope.py")
         shutil.copy2(REPORTER_SCRIPT, scripts_dir / "node-test-reporter.mjs")
@@ -164,9 +170,10 @@ class VerifyScriptTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         combined = f"{res.stdout}\n{res.stderr}"
-        self.assertIn("FAIL tests/fail_demo.test.mjs :: intentional red check", combined)
+        self.assertIn("FAIL tests/fail_demo.test.mjs:3 :: intentional red check", combined)
         self.assertIn("expected mismatch marker", combined)
         self.assertIn("Node tests FAILED: 0 passed, 1 failed", combined)
+        self.assertIn("REPRO: ", combined)
 
     def test_cli_validation_rejects_invalid_flags_values_and_incompatible_modes(self) -> None:
         """Validates mutually exclusive flags, empty values, invalid refs, and env timeouts."""
@@ -178,6 +185,8 @@ class VerifyScriptTests(unittest.TestCase):
             (["--fast", "--if-dirty"], {}),
             (["--mode", "unknown"], {}),
             (["--since", ""], {}),
+            (["--paths", "-h"], {}),
+            (["--paths", "ui/stratomicon-files.js", "-x"], {}),
             (["--changed"], {"STRATOMICON_RULES_TIMEOUT_SECS": "0"}),
             (["--changed"], {"STRATOMICON_NODE_SUITE_TIMEOUT_SECS": "abc"}),
             (["--changed"], {"STRATOMICON_PACK_TIMEOUT_SECS": "-5"}),
@@ -407,6 +416,62 @@ class VerifyScriptTests(unittest.TestCase):
         self.assertIn("Working tree changed during verification", f"{mid_run.stdout}\n{mid_run.stderr}")
         self.assertFalse(stamp_file.exists())
 
+    def test_workspace_stamp_invalidates_when_strat_plugin_bin_changes(self) -> None:
+        """Mutating stub STRAT_PLUGIN_BIN content/mtime invalidates build/.verify-stamp (v3)."""
+        (self.repo_dir / ".gitignore").write_text("/build\n/dist\n", encoding="utf-8", newline="\n")
+        (self.repo_dir / "plugin.nom").write_text("NOM 1.0.0\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", ".gitignore", "plugin.nom"], cwd=self.repo_dir)
+        run_cmd(["git", "commit", "-m", "Add gitignore and stub plugin.nom"], cwd=self.repo_dir)
+
+        stub_bin = self._make_stub_bin(
+            {
+                "tsc": (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "--version" ]]; then echo "Version 7.1.2"; exit 0; fi\n'
+                    "exit 0\n"
+                ),
+                "strat-plugin": (
+                    "#!/usr/bin/env bash\n"
+                    'echo "Check passed: stub-v1"\n'
+                ),
+            }
+        )
+        strat_bin = stub_bin / "strat-plugin"
+        stub_path = f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        env = {"CI": "", "PATH": stub_path, "STRAT_PLUGIN_BIN": str(strat_bin)}
+
+        run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--serial"], cwd=self.repo_dir, env=env)
+        stamp_file = self.repo_dir / "build" / ".verify-stamp"
+        self.assertTrue(stamp_file.is_file())
+        stamp_v1 = stamp_file.read_text(encoding="utf-8").strip()
+        self.assertTrue(stamp_v1.startswith("v3:"), f"expected v3 stamp, got {stamp_v1!r}")
+
+        # Unchanged binary reuses v3 stamp on --push.
+        reused = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--push"], cwd=self.repo_dir, env=env)
+        self.assertIn("Skipping full verify", reused.stdout)
+
+        # Mutate stub STRAT_PLUGIN_BIN content and mtime -> v3 stamp must invalidate.
+        strat_bin.write_text(
+            "#!/usr/bin/env bash\n"
+            "# mutated binary content\n"
+            'echo "Check passed: stub-v2"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        strat_bin.chmod(strat_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        st = strat_bin.stat()
+        os.utime(strat_bin, (st.st_atime + 10, st.st_mtime + 10))
+
+        invalidated = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--push", "--serial"],
+            cwd=self.repo_dir,
+            env=env,
+        )
+        self.assertNotIn("Skipping full verify", invalidated.stdout)
+        stamp_v2 = stamp_file.read_text(encoding="utf-8").strip()
+        self.assertTrue(stamp_v2.startswith("v3:"), f"expected v3 stamp, got {stamp_v2!r}")
+        self.assertNotEqual(stamp_v1, stamp_v2)
+
     def test_timeout_diagnostics_non_gnu_timeout_guard_and_fast_parallel_mode(self) -> None:
         """run_with_timeout prints diagnostics, skips non-GNU timeout stubs, and --fast passes parallel/serial."""
         timeout_res = run_cmd(
@@ -583,6 +648,222 @@ class VerifyScriptTests(unittest.TestCase):
             env={"STRAT_PLUGIN_BIN": "none"},
         )
         self.assertNotIn("Check passed: stub-plugin", skip_res.stdout)
+
+        # Commit plugin.nom and edit ONLY docs/note.md -> scoped mode skips strat-plugin check.
+        run_cmd(["git", "add", "plugin.nom"], cwd=self.repo_dir)
+        run_cmd(["git", "commit", "-m", "Commit plugin.nom"], cwd=self.repo_dir)
+        (self.repo_dir / "docs" / "note.md").write_text("# Doc-only change\n", encoding="utf-8", newline="\n")
+        doc_only_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRAT_PLUGIN_BIN": str(stub_dir / "strat-plugin-ok")},
+        )
+        self.assertNotIn("Check passed: stub-plugin", doc_only_res.stdout)
+
+    def test_explicit_paths_timing_repro_dist_nomp_gating_and_ci_stamp_skip(self) -> None:
+        """--paths, --timing, STRATOMICON_VERIFY_DIST_NOMP gating, and CI stamp skip work cleanly."""
+        # Record STRATOMICON_VERIFY_DIST_NOMP observed by package_parity.test.mjs.
+        (self.repo_dir / "tests" / "package_parity.test.mjs").write_text(
+            'import fs from "node:fs";\n'
+            'import test from "node:test";\n'
+            'test("record dist nomp env", () => {\n'
+            '  fs.writeFileSync("build/dist_nomp_flag.txt", process.env.STRATOMICON_VERIFY_DIST_NOMP ?? "unset");\n'
+            "});\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.repo_dir / "build").mkdir(parents=True, exist_ok=True)
+        run_cmd(["git", "add", "tests/package_parity.test.mjs"], cwd=self.repo_dir)
+        run_cmd(["git", "commit", "-m", "Record env flag"], cwd=self.repo_dir)
+
+        # --paths works on a clean repo without Git diffs, and --timing emits Timing: breakdown.
+        paths_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--paths", "tests/package_parity.test.mjs", "--timing"],
+            cwd=self.repo_dir,
+        )
+        self.assertIn("Scoped verification passed", paths_res.stdout)
+        self.assertIn("Timing:", paths_res.stdout)
+        self.assertEqual((self.repo_dir / "build" / "dist_nomp_flag.txt").read_text(encoding="utf-8"), "0")
+
+        # Cannot combine --paths with --changed.
+        bad_paths = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--paths", "docs/note.md", "--changed"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertEqual(bad_paths.returncode, 2)
+
+        # Full verify runs pack-plugin and sets STRATOMICON_VERIFY_DIST_NOMP=1.
+        stub_bin = self._make_stub_bin(
+            {"tsc": '#!/usr/bin/env bash\nif [[ "${1:-}" == "--version" ]]; then echo "Version 7.1.2"; fi\n'}
+        )
+        stub_path = f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--serial", "--timing"],
+            cwd=self.repo_dir,
+            env={"CI": "", "PATH": stub_path},
+        )
+        self.assertEqual((self.repo_dir / "build" / "dist_nomp_flag.txt").read_text(encoding="utf-8"), "1")
+
+        # CI without --if-dirty skips writing build/.verify-stamp.
+        stamp_file = self.repo_dir / "build" / ".verify-stamp"
+        stamp_file.unlink(missing_ok=True)
+        run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--serial"],
+            cwd=self.repo_dir,
+            env={"CI": "true", "PATH": stub_path},
+        )
+        self.assertFalse(stamp_file.exists())
+
+    def test_reporter_primitive_causes_internal_frame_stripping_truncation_and_cancelled_list(self) -> None:
+        """node-test-reporter.mjs preserves non-object causes, strips node:internal, caps output, and lists cancelled."""
+        probe = (
+            'import reporter from "./scripts/node-test-reporter.mjs";\n'
+            "async function collect(events) {\n"
+            '  let out = "";\n'
+            "  for await (const chunk of reporter((async function* () { for (const e of events) yield e; })())) {\n"
+            "    out += chunk;\n"
+            "  }\n"
+            "  return out;\n"
+            "}\n"
+            "const longLines = Array.from({ length: 80 }, (_, i) => `    at frame_${i} (tests/big.test.mjs:${i + 1}:1)`).join('\\n');\n"
+            "const out = await collect([\n"
+            '  { type: "test:fail", data: { file: "tests/a.test.mjs", line: 12, name: "string throw", details: { error: { failureType: "testCodeFailure", cause: "raw-string-boom" } } } },\n'
+            '  { type: "test:fail", data: { file: "tests/big.test.mjs", line: 44, name: "noisy stack", details: { error: { failureType: "testCodeFailure", cause: { stack: `Error: boom\\n    at node:internal/test_runner/test:10:5\\n    at userFn (tests/big.test.mjs:45:3)\\n${longLines}` } } } } },\n'
+            '  { type: "test:fail", data: { file: "tests/a.test.mjs", line: 99, name: "cancelled child", details: { error: { failureType: "cancelledByParent" } } } },\n'
+            "]);\n"
+            'console.log(JSON.stringify({ out }));\n'
+        )
+        res = run_cmd(["node", "--input-type=module", "-e", probe], cwd=self.repo_dir)
+        out = json.loads(res.stdout)["out"]
+        self.assertIn("FAIL tests/a.test.mjs:12 :: string throw", out)
+        self.assertIn("raw-string-boom", out)
+        self.assertNotIn("[object Object]", out)
+        self.assertIn("FAIL tests/big.test.mjs:44 :: noisy stack", out)
+        self.assertNotIn("node:internal/", out)
+        self.assertIn("truncated to 60 lines / 4096 bytes", out)
+        self.assertIn("CANCELLED (1):", out)
+        self.assertIn("tests/a.test.mjs:99 :: cancelled child", out)
+
+    def test_reporter_handles_null_prototype_causes_without_crashing(self) -> None:
+        """node-test-reporter.mjs safely formats thrown Object.create(null) plain and cyclic causes."""
+        probe = (
+            'import reporter from "./scripts/node-test-reporter.mjs";\n'
+            "async function collect(events) {\n"
+            '  let out = "";\n'
+            "  for await (const chunk of reporter((async function* () { for (const e of events) yield e; })())) {\n"
+            "    out += chunk;\n"
+            "  }\n"
+            "  return out;\n"
+            "}\n"
+            'const plainNullProto = Object.assign(Object.create(null), { code: "NULL_PROTO_MARKER" });\n'
+            "const cyclicNullProto = Object.create(null);\n"
+            "cyclicNullProto.self = cyclicNullProto;\n"
+            "const out = await collect([\n"
+            '  { type: "test:fail", data: { file: "tests/null.test.mjs", line: 5, name: "plain null-proto", details: { error: { failureType: "testCodeFailure", cause: plainNullProto } } } },\n'
+            '  { type: "test:fail", data: { file: "tests/null.test.mjs", line: 9, name: "cyclic null-proto", details: { error: { failureType: "testCodeFailure", cause: cyclicNullProto } } } },\n'
+            '  { type: "test:fail", data: { file: "tests/null.test.mjs", line: 12, name: "direct null-proto", details: { error: Object.create(null) } } },\n'
+            "]);\n"
+            'console.log(JSON.stringify({ out }));\n'
+        )
+        res = run_cmd(["node", "--input-type=module", "-e", probe], cwd=self.repo_dir)
+        out = json.loads(res.stdout)["out"]
+        self.assertIn("Node tests FAILED: 0 passed, 3 failed", out)
+        self.assertIn("NULL_PROTO_MARKER", out)
+        self.assertIn("[object null-prototype]", out)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal termination test")
+    def test_run_script_tests_terminates_worker_subprocesses_on_sigterm(self) -> None:
+        """SIGTERM to _run-script-tests.py terminates active worker subprocesses without leaks."""
+        sig_tests_dir = self.repo_dir / "build" / "sig_tests"
+        sig_tests_dir.mkdir(parents=True, exist_ok=True)
+        pid_a = sig_tests_dir / "worker_a.pid"
+        pid_b = sig_tests_dir / "worker_b.pid"
+        for name, pid_file in (("test_sig_a.py", pid_a), ("test_sig_b.py", pid_b)):
+            (sig_tests_dir / name).write_text(
+                "import os, pathlib, time, unittest\n"
+                "class SlowWorkerTest(unittest.TestCase):\n"
+                "    def test_block(self):\n"
+                f"        pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8', newline='\\n')\n"
+                "        time.sleep(30)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT_RUNNER),
+                "--workers",
+                "2",
+                "--start-dir",
+                str(sig_tests_dir),
+            ],
+            cwd=str(self.repo_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            worker_pids: list[int] = []
+            try:
+                deadline = time.monotonic() + 10.0
+                while (not pid_a.is_file() or not pid_b.is_file()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(pid_a.is_file() and pid_b.is_file(), "shard workers never started")
+                worker_pids = [
+                    int(pid_a.read_text(encoding="utf-8").strip()),
+                    int(pid_b.read_text(encoding="utf-8").strip()),
+                ]
+
+                proc.terminate()
+                proc.wait(timeout=10)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+                time.sleep(0.3)
+
+                for wpid in worker_pids:
+                    still_alive = True
+                    try:
+                        os.kill(wpid, 0)
+                    except ProcessLookupError:
+                        still_alive = False
+                    self.assertFalse(still_alive, f"worker pid {wpid} leaked after SIGTERM")
+            finally:
+                for wpid in worker_pids:
+                    try:
+                        os.kill(wpid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def test_common_sh_resolves_relative_and_absolute_commondir(self) -> None:
+        """scripts/_common.sh resolve_primary_repo_root handles both relative and absolute commondir."""
+        with tempfile.TemporaryDirectory(prefix="stratomicon-common-sh-") as tmp:
+            base = pathlib.Path(tmp).resolve()
+            primary = base / "stratomicon-files"
+            wt_gitdir = primary / ".git" / "worktrees" / "demo"
+            wt_gitdir.mkdir(parents=True, exist_ok=True)
+            wt_root = base / "stratomicon-files-wt" / "demo"
+            wt_root.mkdir(parents=True, exist_ok=True)
+            (wt_root / ".git").write_text(f"gitdir: {wt_gitdir.as_posix()}\n", encoding="utf-8", newline="\n")
+
+            # Relative commondir
+            (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8", newline="\n")
+            rel_out = run_cmd(
+                [BASH_EXECUTABLE, "-c", f'source scripts/_common.sh && resolve_primary_repo_root "{wt_root.as_posix()}"'],
+                cwd=self.repo_dir,
+            )
+            self.assertEqual(pathlib.Path(rel_out.stdout.strip()).resolve(), primary)
+
+            # Absolute commondir
+            (wt_gitdir / "commondir").write_text(f"{(primary / '.git').as_posix()}\n", encoding="utf-8", newline="\n")
+            abs_out = run_cmd(
+                [BASH_EXECUTABLE, "-c", f'source scripts/_common.sh && resolve_primary_repo_root "{wt_root.as_posix()}"'],
+                cwd=self.repo_dir,
+            )
+            self.assertEqual(pathlib.Path(abs_out.stdout.strip()).resolve(), primary)
 
 
 class ResolveBashExecutableTests(unittest.TestCase):

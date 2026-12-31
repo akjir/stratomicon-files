@@ -1,88 +1,163 @@
-# Stratomicon Files Plugin Contract (v0.21.0)
+# Stratomicon Files Plugin Contract (v0.22.0)
 
-This specification defines the `0.21.0` manifest, configuration ruleset, path validation rules, dual-mode filesystem adapter contract, and Tile App Shell UI behavior of `stratomicon-files`. Upstream host contracts live in Stratomicon's `STRAT-PLUGIN 0.5.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG`, `STRAT-UI`, `STRAT-UIKIT`, and `UI Framework` specifications; desktop host capabilities live in [`docs/specs/stratomicon-host-api-extensions.md`](stratomicon-host-api-extensions.md).
+This specification defines the `0.22.0` manifest, config ruleset, path security rules, dual-mode FS adapter, and Tile
+App Shell UI contract of `stratomicon-files`. Host APIs live in
+[Stratomicon Host API and Shell Extensions](stratomicon-host-api-extensions.md).
 
 ## 1. Manifest Contract (`plugin.nom`)
 
-- Base framing: `NOM 1.0.0`, root entity `plugin`, `plugin_spec 0.5.0`.
-- Identity and provenance: `id stratomicon-files`, `name "Files"`, `version 0.21.0`, `origin external`.
-- Forbidden Core-only declarations: MUST NOT declare `required true`, `ribbon_bottom`, `log:read`, or `log:manage`.
-- Zero WASM: Omits any `wasm` block and `wasm:execute` permission (`RiskLevel::High`, `host_access`, `"High (Host access)"` because of desktop host permissions; each desktop permission requires explicit hash-pinned approval in Stratomicon Settings -> Plugins).
-- Permissions: `clipboard:read`, `clipboard:write`, `file:read`, `file:write`, `settings:read`, `settings:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`.
-- UI entry: `ui/stratomicon-files.js` (combined fallback `ui.entry`) with scoped stylesheet `ui/stratomicon-files.css` (omits `ui.tag_name`), plus per-slot entrypoints `ui/entries/files_window_entry.js` and `ui/entries/files_settings_entry.js`. Requires Stratomicon's host-injected 7-namespace `context.ui` (`stratomicon-ui` v`1.0.0`, `components`/`dom`/`overlays`/`pointerDrag`/`selection`/`shortcuts`/`theme`, backed by `frontend/stratomicon-ui/` and `stratomicon-ui.css`); `activate(context)` rejects cleanly if `context.ui` is missing or incomplete.
-- Declared UI slots:
-  - `files-browser` (`region window`, `icon folder`, `window_mode multi`, `placement top`, `min_width 360`, `min_height 260`, `default false`, `order 35`, `entry "ui/entries/files_window_entry.js"`)
-  - `files-settings` (`region settings`, `order 40`, `entry "ui/entries/files_settings_entry.js"`)
-- Declared link handler:
-  - `link_handler lh-local-path` (`targets local_path`, `window_slot files-browser`, `priority 100`) routing local filesystem links from `.nom` documents directly into `files-browser` windows (configurable per device in Stratomicon **Settings -> File handling**).
-- Declarative config ruleset: `ruleset_file` targeting `rulesets/config.nom`, `config_section` declaring `section config` with `storage_bucket device`.
+| Property | Normative Requirement |
+| :--- | :--- |
+| Framing & identity | `NOM 1.0.0`, `plugin_spec 0.5.0`, `id stratomicon-files`, `name "Files"`, `version 0.22.0`, `origin external`. |
+| Forbidden items | MUST NOT declare `required true`, `ribbon_bottom`, `log:read`, `log:manage`, `wasm`, `wasm:execute`, `config:*`, `tier_policy`. |
+| Trust & zero WASM | Zero WASM (`RiskLevel::High`, `host_access` from desktop grants; hash-pinned in **Settings -> Plugins**). |
+| Permissions | `clipboard:read`, `clipboard:write`, `file:read`, `file:write`, `settings:read`, `settings:write`, `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`. |
+| UI entries & CSS | Fallback `ui/stratomicon-files.js`, CSS `ui/stratomicon-files.css` (no `ui.tag_name`); per-slot `ui/entries/files_window_entry.js` & `files_settings_entry.js`. Rejects cleanly if 7-namespace `context.ui` is incomplete. |
+| Slot `files-browser` | `region window`, `icon folder`, `window_mode multi`, `placement top`, `min_width 360`, `min_height 260`, `default false`, `order 35`, `entry "ui/entries/files_window_entry.js"`. |
+| Slot `files-settings` | `region settings`, `order 40`, `entry "ui/entries/files_settings_entry.js"`. |
+| Link handler | `link_handler lh-local-path` (`targets local_path`, `window_slot files-browser`, `priority 100`). |
+| Config binding | `ruleset_file` `rulesets/config.nom`, `config_section` `section config` with `storage_bucket device`. |
 
 ## 2. Configuration Schema (`rulesets/config.nom`)
 
-`rulesets/config.nom` declares an independent `STRAT-RULESET 0.5.0` schema version (currently `0.1.0`, incremented only when configuration schema fields change, independent of `plugin.nom`'s release version). `stratomicon-files::config` (applying to `config` with `unknown_fields reject`) defines:
+Independent `STRAT-RULESET 0.5.0` schema version `0.1.0` (bumped only on schema edits). `stratomicon-files::config`
+(`applies_to config`, `unknown_fields reject`) defines:
 
 | Field | Type | Allowed Values / Bounds | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | `sort_by` | `enum` | `name`, `kind`, `newest`, `oldest`, `size` | `name` | Active directory sort field. |
 | `sort_direction` | `enum` | `asc`, `desc` | `asc` | Active directory sort direction. |
-| `folders_first` | `bool` | `true`, `false` | `true` | Place folders before files in sorted views. |
+| `folders_first` | `bool` | `true`, `false` | `true` | Place folders before files. |
 | `view_mode` | `enum` | `list`, `grid` | `list` | Default display mode for new windows. |
-| `show_hidden` | `bool` | `true`, `false` | `false` | Include dot-prefixed entries in listings. |
-| `restore_session` | `bool` | `true`, `false` | `false` | Legacy fallback toggle for hosts without `context.state`; ignored when host-managed workspace state is active. |
-| `session_path` | `string` | `1..=512` chars | *(omitted)* | Legacy fallback directory path when `context.state` is unavailable. |
-| `pinned_paths` | `string` (`rest`) | `1..=64` strings, `1..=512` chars | *(omitted)* | User-pinned sidebar folder paths. |
-| `hidden_places` | `string` (`rest`) | `1..=64` strings, `1..=512` chars | *(omitted)* | Sidebar places hidden by the user. |
+| `show_hidden` | `bool` | `true`, `false` | `false` | Include dot-prefixed entries. |
+| `restore_session` | `bool` | `true`, `false` | `false` | Legacy fallback when host state is absent. |
+| `session_path` | `string` | `1..=512` chars | *(omitted)* | Legacy fallback directory path. |
+| `pinned_paths` | `string` (`rest`) | `1..=64` items, `1..=512` chars | *(omitted)* | User-pinned sidebar folders. |
+| `hidden_places` | `string` (`rest`) | `1..=64` items, `1..=512` chars | *(omitted)* | Hidden sidebar places. |
 
-## 3. Path Validation Rules
+## 3. Path and URI Security (`ui/domain/file_browser_path_security.js`)
 
-`ui/domain/file_browser_paths.js` enforces strict input validation prior to any navigation or host mutation:
+All paths and link targets MUST pass strict validation before navigation or any host RPC:
 
-- **Single segments (`isSafeSingleSegment`):** Non-empty UTF-8 `<= 256` bytes, no `/`, `\`, `:`, `%2F`, `%5C`, leading/trailing whitespace, `.` or `..`, `.stratomicon`, or control/BiDi scalars.
-- **Vault-relative paths (`isSafeVaultRelativePath`):** Forward slashes `/` only, `<= 256` bytes, `<= 32` segments, no leading/trailing `/`, no traversal segments, no `.stratomicon` root segment, no NUL/C0/DEL/C1/BiDi scalars.
-- **Desktop System-FS paths (`isSafeSystemPath`):** Absolute POSIX (`/`, `~`, `~/...`, `~\...`) or Windows drive (`C:\...`, `C:/...`) paths `<= 4096` bytes, rejecting `.`/`..` segments and NUL/C0/DEL/C1/BiDi scalars; `expandHomeShorthand` expands leading `~` against the host home path prior to navigation.
-- **Local path link targets (`normalizeFileUriToLocalPath`, `normalizeLocalPathLinkTarget`):** Accepts lowercase `file:///...` URIs (fatal UTF-8 percent-decoding, stripping leading `/` on Windows drives, rejecting raw spaces, `%00`/NUL, malformed `%XX`, bare `file:///C:`, non-local `file://host/...`, UNC/mixed double separators, and encoded/raw `.` or `..` traversal), POSIX/Windows absolute paths, and `~` shorthands without root/drive resets, bounded to `4096` UTF-8 bytes and free of lone surrogates, Windows ADS `:`, and control/BiDi scalars.
+- **Single segments (`isSafeSingleSegment`):** Non-empty UTF-8 `<= 256` B; rejects `/`, `\`, `:`, `%2F`, `%5C`,
+  leading/trailing whitespace, `.`/`..`, `.stratomicon`, Windows reserved device names, and control/BiDi scalars.
+- **Vault paths (`isSafeVaultRelativePath`):** `/` only, `<= 256` B, `<= 32` segments; rejects leading/trailing `/`,
+  `.`/`..`, `.stratomicon` root, and NUL/C0/DEL/C1/BiDi scalars.
+- **System paths (`isSafeSystemPath`):** POSIX (`/`, `~`, `~/...`, `~\...`) or Windows drive (`C:\...`, `C:/...`),
+  `<= 4096` B; rejects `.`/`..` and NUL/C0/DEL/C1/BiDi scalars; `expandHomeShorthand` expands leading `~`.
+- **Local links (`normalizeFileUriToLocalPath`, `normalizeLocalPathLinkTarget`):** Accepts lowercase `file:///...`
+  (fatal UTF-8 percent-decode, strips leading `/` on Windows drives), POSIX/Windows paths, and `~` (`<= 4096` B);
+  rejects spaces, `%00`/NUL, bad `%XX`, bare `file:///C:`, `file://host/...`, UNC/double separators, raw/encoded
+  `.`/`..`, lone surrogates, Windows ADS `:`, `~` resets, and control/BiDi scalars.
 
-## 4. Tile App Shell UI Surfaces and Behavior
+## 4. Tile App Shell Surfaces and Behavior
 
-- **Isolated External Iframe Lifecycle (`activate(context)`):**
-  - Sandboxed `files-browser` iframes execute `ui/entries/files_window_entry.js` (calling manifest-driven `shell.mountWindowSlot("files-browser", ...)`); sandboxed `files-settings` iframes execute `ui/entries/files_settings_entry.js` (calling `shell.registerSettingsSection(...)`). Root `ui/stratomicon-files.js` remains as a thin combined fallback for in-process harnesses.
-  - Neither `files-settings` nor combined `activate()` registers window state before a `files-browser` window mounts, so the standalone Settings iframe never touches window session state.
-- **Tile Window (`stratomicon-files:files-browser`):**
-  - Mounts `files-browser` via `shell.mountWindowSlot("files-browser", mount)` using metadata declared in `plugin.nom` (`icon "folder"`, `title "Files"`, `window_mode multi`, `placement top`, `min_width 360`, `min_height 260`, `default false`, `order 35`).
-  - Renders a single explorer view per window with zero internal tabs and zero internal vertical split (`ui/domain/file_browser_workspace.js`). Users spawn additional side-by-side windows via the toolbar `New window` button, folder context-menu `Open in new window` (`launchParams.initialPath`), or Command Palette `New Files window`.
-  - **Local filesystem link handling (`link_handler` / `local_path`):** Handles `launchParams.kind === "local_path"` on fresh window spawns and host-only `"shell:open-link"` deliveries on existing windows (scoped by `windowId`, deduplicating the host's immediate pre-mount spawn echo, coalescing pre-init events, and guarding async `statPath` completions with monotonic epochs). Directory targets open directly; file targets remain strictly reveal-only (navigating to the parent directory and selecting, focusing, and scrolling to the file without launching or executing it; hidden files revealed while `showHidden` is off open the parent directory with an informational hint without mutating `show_hidden`). In Vault mode (`system_fs:read` unapproved), in-vault absolute paths map to vault-relative folders/files while out-of-vault and `~` paths fail closed with a warning pointing to **Settings -> Plugins**.
-  - Updates window header metadata (`setTitle` set to the active folder name, home label, `Vault`, `Recents`, or `Trash` so the Fast Window Switcher and top-bar switcher pill display the current folder instead of a static `"Files"` label; `setSubtitle` set to the full parent-qualified path when distinct from the title; `setHeaderBadge`; and one-time `setHeaderActions` with rejection rollback), relying on Stratomicon `0.5.0` host header deduplication and updating even during background/hidden-workspace state restores. Registers host-routed Command Palette commands (`shell.registerCommand`: `new-window` with `routing: "spawn_or_focus"`, plus `new-folder`, `new-file`, `cycle-view-mode`, `toggle-hidden`, `open-shortcuts` with `routing: "focused_window"`, all specifying `windowTypeId: "stratomicon-files:files-browser"`), registers contextual `STRAT-PLUGIN-023` action `open-in-files` (`Open in Files`, `routing: "spawn_or_focus"`) via `shell.registerAction` for `vault-file`, `vault-folder`, and `nom-entity` contexts (validating vault-relative paths fail-closed and navigating/focusing the target in Vault or Desktop System-FS mode), registers `windowShell.registerDropTarget` for `STRAT-PLUGIN-024` cross-window drag and drop, registers `windowShell.registerClipboardTarget` for `STRAT-PLUGIN-025` unified Shell clipboard routing, binds `windowShell.onExternalFileDrop`, and registers `windowShell.onCaptureCloseState` / `restoredState` for Tile Shell window Undo.
-  - Renders a breadcrumb / editable address bar (`Ctrl+L`, `Tab`/`Shift+Tab` directory completion with longest-common-prefix expansion and candidate cycling, `Escape` cancels cleanly), Back (`Ctrl+[`), Forward (`Ctrl+]`), Up (`Backspace`), Search, New folder, and New window buttons, collapsible inline search (`/` with `ext:jpg,png` and cancelable `jobId`, plus local filtering in `Recents` and `Trash`), truncated-listing notice (`truncated: true`), Trash banner (`Empty Trash`), and two view modes (`list` with sticky clickable `Name`, `Size`, and `Modified` sort column headers, expandable `>` tree chevrons, and static `sm` thumbnails for eligible files; `grid` with `md` thumbnails supporting `preserveAnimation`, `ANIM` badge, diagnostic `!` error badge, and SVG fallbacks). Per-window view mode switches (`Ctrl+1`/`2` or footer toggle) stay isolated per window without overwriting the global `view_mode` default.
-  - **Central thumbnails and Tier B previews (`ui/ops/file_browser_thumbnails.js`):** Requests thumbnails strictly via `context.thumbnails.createPool` for non-directory, non-symlink, non-Trash eligible files (images, video, audio cover art, PDF, EPUB, office/ODF, 3D, fonts; excluding TypeScript `.ts` source files) mapped per view (`list`: `sm`, `preserveAnimation: false`; `grid`: `md`, `preserveAnimation: true`; Right Inspector: `lg`, `preserveAnimation: true`; `Space` Quick Preview modal: `xl`, `preserveAnimation: true`; `.nom` entities with `coverRelativePath` display their vault cover thumbnail in Inspector/Quick Preview). Delegates bounded concurrency (`maxConcurrent: 4`), priority scheduling, singleflight dedup, ref-counted LRU caching (`maxEntries: 96`), and `memory:trim` telemetry to the host pool while keeping entry revision cache-bust tokens, post-mount `IntersectionObserver` lazy loading (including across virtualized windows), strict error display (diagnostic tooltip/badge in Grid/List, error caption + `Retry` in Inspector/Quick Preview, never falling back to raw file bytes), cache clearing on refresh (`Ctrl+R`) and vault switch, and `blob:` revocation on `trimMemory()`, hidden visibility, and `dispose()`. Tier B `context.previews.inspect` (`64`-entry LRU cache) populates Inspector and Quick Preview metadata chips (filtering duplicate `size`/`extension` chips), safe-DOM `<pre>` text/document excerpts, and `<ul>` archive/folder sample lists in place without resetting `<select data-sf-opens-with>` focus.
-  - Applies natural alphanumeric sorting (`Intl.Collator` with `numeric: true`) and directional sort toggles (`asc`/`desc`) synchronized across List column headers and the Sort popover.
-  - Enables windowed virtualization (>200 entries) across `list` and `grid` views with top/bottom spacers, animation-frame-coalesced scroll/resize updates, and viewport-aware cursor scroll targeting.
-  - Search results and `Recents` display concise relative parent subpaths, wrap matched text spans in safe-DOM `<mark>` elements, and expose `Open containing folder` in the entry context menu. Entries surface state indicators and badges for `hidden`, `symlink`, `executable`, and `readonly` flags.
-  - **Per-window host session state (`windowShell.registerStateProvider`):** When Stratomicon provides `windowShell.registerStateProvider`, each mounted `files-browser` window registers an independent `version: 2` provider (`ui/shell/file_browser_workspace_state.js`) storing `{ mode, window }` (stripping transient search and tree-expansion state and progressively compacting below `56,000` UTF-8 bytes so payloads stay within Stratomicon's `64 KiB` external-plugin quota). Restoration verifies directories asynchronously in deduplicated bounded batches, preserves Vault root `""`, capability-gated `Recents`/`Trash` views, and per-window `viewMode`, migrates legacy `version: 1` split snapshots and legacy `version: 2` multi-window envelopes, and returns `false` on version/mode mismatch or missing target directories so Stratomicon resets stale state. On hosts without `windowShell.registerStateProvider`, the legacy `restore_session` / `session_path` plugin-settings fallback remains active (`250` ms debounce).
-- **Window Drawers (`windowShell.registerDrawerView`):**
-  - Left drawer (`files-places`, `default: true`): Combines scrollable grouped sections `HOME` (user places), `PINNED` (pinned folders supporting drag-to-pin folder drops and drag-reordering, plus `Unpin`), `DEVICES` (OS drives/mounts), and `VIEWS` (`Recents`, `Trash` with drag-to-Trash support) above a sticky `.sf-left-footer` (`?` Keyboard shortcuts modal, View mode toggle `List` <-> `Grid`, and Sort popover toggle trigger).
-  - Right drawer (`files-inspector`, `default: true`): Mirrors the window's selection with the central thumbnail stage (`lg`, `ANIM` badge, strict error + `Retry`, or SVG placeholder fallback), Tier B preview metadata chips/excerpts/lists, metadata table (`Created`, `Modified`, `Permissions`, `Symlink target`, `Location`, `Opens with`), and primary open action whose label and launch target update live when `Opens with` changes.
-- **In-Window Operation Progress Bar (`.sf-operation-bar`), Status Bar (`.sf-status-bar`), and Notifications:**
-  - Long-running copy, move, compress, and permanent delete operations allocate unique per-step host `jobId`s via `ui/ops/file_browser_jobs.js`, reveal a collapsible `.sf-operation-bar` directly above `.sf-status-bar` after a `180` ms anti-flicker delay using `context.ui.components.createProgressBar` (indeterminate, switching to `"warn"` while cancelling) and an inline `Cancel` button (`context.ui.components.createButton`), and support cooperative cancellation via `Cancel`, non-editable `Escape`, window dispose, and vault switch across Desktop System-FS, Desktop Vault-bridge, and Vault fallback adapters while preserving active Cut clipboards on cancelled moves.
-  - `.sf-status-bar` displays the active filesystem mode (`System` or `Vault`), total item count in the window, selected item count with selected file byte totals (`formatFileSize`), transient status feedback, and an actionable `Undo` button for undoable file mutations, paired with `shell.notify(message, tone)`.
-- **Standalone Settings Section (`files-settings`):**
-  - Mounts an isolated card with a `"This device"` scope badge (`data-settings-scope-badge="device"`) reading/writing device-scoped plugin preferences via `context.settings` (`bucket: "device"`), probing filesystem and clipboard capabilities (`probeExplorerCapabilities`, `resolveClipboardCapabilities`), reporting approved `Clipboard read` / `Clipboard write` grants, synchronizing bi-directionally with open explorer windows via `context.settings.watch`, displaying a live host session-state note (or legacy `Restore last session` switch), and providing an `Open Files` launcher button (`spawnWindow("stratomicon-files:files-browser")` before `closeSettings()`).
-- **Selection, Unified Clipboard, Copy/Move Conflict Resolution, Cross-Window Drag-and-Drop, and Shortcuts:**
-  - Supports single click (in-place selection sync without detaching entry DOM nodes), clicking empty pane space to clear selection, double-click (navigating into folders, launching System-FS files via File handling with sorted/filtered visible `siblings` or `openWithApp(path, null)`, opening Vault files via `shell.openVaultFile(relativePath, { mimeType?, siblings? })` while retaining `Open externally` in the Vault file context menu, and opening Quick Preview for Trash entries), `Shift+Click` / `Shift+Arrow` range, `Ctrl+Click` / `Ctrl+Space` toggle, `Ctrl+Arrow` cursor move, `Ctrl+A`, 2D Grid stepping, viewport-scaled `PageUp`/`PageDown`, incremental printable-key type-ahead filename jump, and empty-space marquee rectangle selection.
-  - Returning to a parent or ancestor directory (`ArrowLeft`, `Backspace`, Up button, `Ctrl+[`, Back button, or ancestor breadcrumb) selects and focuses the departed child folder; Back/Forward (`Ctrl+[` / `Ctrl+]`, mouse buttons 3/4) restore remembered per-entry focus paths, and collapsing an expanded inline tree folder focuses that folder when a descendant was selected.
-  - Copy (`Ctrl+C`), Cut (`Ctrl+X`), and Paste (`Ctrl+V`, context menu, and Shell Command Palette) route through `ui/ops/file_browser_clipboard.js` (`STRAT-PLUGIN-025` `context.shell.clipboard` + `windowShell.registerClipboardTarget`):
-    - Desktop System-FS copies/cuts write `stratomicon/system-fs-entries` (which Stratomicon `>= 0.36.0` mirrors to the native OS file clipboard via `write_clipboard_files` with SHA-256 self-write suppression so files paste into external OS file managers while preserving internal `cut` state), dual `stratomicon/vault-files` for non-symlink non-dotfile entries inside `state.activeVaultPath`, and bounded `text/plain` paths.
-    - Vault mode copies/cuts write `stratomicon/vault-files`, `stratomicon/nom-entities` (for entity-backed files), and bounded `text/plain` paths. Folder copy requires host `context.files.copyFolder` (`canCopyFolder`).
-    - Paste accepts items from sibling Files windows, Stratomicon's Vault Workspace (`app-docs`), and native OS file managers (when `system_fs:read` / Desktop System-FS mode is active), returning `consumeCut: true` only when at least one cut item moved and the operation was not canceled.
-    - Active cut items render with `.sf-item-cut` dimming across all open sibling Files windows (including newly spawned windows) via bounded `cutKeys` (`<= 256` keys, `<= 256` UTF-8 bytes each) and host `shell.clipboard.getCutState()` / `onCutStateChange()` (preserving >256-byte local cut paths in the originating window), clearing automatically on `clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, or vault switch.
-    - When `clipboard:read` or `clipboard:write` is denied (`permission_denied`), Copy, Cut, Paste, and `Copy path` fail closed without falling back to local memory and notify the user to approve the permission in **Settings -> Plugins** (legacy local fallback activates only on older hosts lacking `context.shell.clipboard`).
-    - Standalone `Duplicate` (`Ctrl+Shift+D`, context menu `Duplicate`) is removed in favor of standard `Copy` + `Paste` (same-directory paste auto-renames via `Keep both`); Stratomicon Shell `Alt+D` (`shell:duplicate-window`) remains untouched.
-  - Entry drags use `STRAT-PLUGIN-024` (`windowShell.startDrag` + `windowShell.registerDropTarget` via `ui/shell/file_browser_transfer_drag.js`) across same-window folders/breadcrumbs/sidebar (`PINNED`, `HOME`, `Trash`), sibling `stratomicon-files` windows, and Stratomicon's Vault Workspace (`app-docs`), emitting `stratomicon/vault-files`, `stratomicon/system-fs-entries`, or dual offers for non-symlink in-vault Desktop entries. Sidebar pin drag-reordering stays local on `context.ui.pointerDrag`.
-  - Cross-directory copy, move, paste, cross-window drag-and-drop, and external OS file drops (`windowShell.onExternalFileDrop`) probe conflicts with `conflictPolicy: "fail"` and open a Folio-aligned conflict dialog (`"<name>" already exists in <folder>.`) with `Replace`, `Skip`, default-focused `Keep both`, and batch `Apply to remaining N items`. Desktop System-FS transfers touching the active vault route through `ui/adapters/fs_adapter_vault_bridge.js` (`context.files`) to keep the Vault index synchronized.
-  - Desktop System-FS `Compress` opens a safe-DOM modal (`ui/views/file_browser_compress_dialog.js` via `overlays.showCustomModal`) with an archive filename input and a format selector (`ZIP (.zip)` default and `TAR.GZ (.tar.gz)`), syncing trailing extensions with the selected format, validating single-segment bounds and direct sibling collisions inline, and passing explicit `{ format, jobId }` to `context.systemFs.compressEntries`.
-  - `F2` and `Rename...` support both single-entry rename and multi-entry batch rename (`ui/ops/file_browser_batch_rename.js`, `ui/views/file_browser_batch_rename_modal.js`, bounded to `2000` entries): opens a safe-DOM modal (`Pattern`, `Prefix / suffix`, and literal `Find & replace` with numbering and live collision preview), executes deepest-parent-first chain/cycle-safe renames on top of `adapter.renameEntry` with automatic rollback on failure, and records a single atomic `Ctrl+Z` / `Ctrl+Shift+Z` Undo/Redo step.
-  - Reserves zero `Alt+ArrowLeft`/`Alt+ArrowRight`/`Alt+D` bindings and leaves removed tab/split/Columns/Duplicate shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+\`, `Ctrl+3`, `Ctrl+Shift+D`, `F5`, `F6`) unbound; retains `Alt+Home`, `Ctrl+L`, `Ctrl+[`, `Ctrl+]`, `Shift+ArrowRight`/`Shift+ArrowLeft` (List tree), `Ctrl+1`/`2`, `Ctrl+H`, `Ctrl+P`, `Ctrl+R`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `F2`, `F7`/`Ctrl+Shift+N`, `Ctrl+Alt+N`, `Ctrl+Shift+Enter`, `Ctrl+Shift+C`, `F8`/`Delete`, `Shift+Delete`, `Ctrl+Z`/`Ctrl+Shift+Z`, `Space`, `Shift+F10`/`ContextMenu`, `?`, and `/`.
-- **Safety, Host-Brokered Context Menus (`STRAT-PLUGIN-023`), and Teardown Guards:**
-  - Delegates entry, empty-pane, and sidebar-place context menus to Stratomicon's Tier 4 host overlay via `shell.openContextMenu({ clientX, clientY, context, includeGlobal: false, items, trigger })` (`ui/shell/file_browser_menu_actions.js` + `ui/shell/file_browser_menu_dispatch.js` + `ui/views/file_browser_menus.js` + `ui/domain/file_browser_menu_policy.js`), preserving modifier/button triggers for Kando-style radial pie menu, marking mode, and `Shift+Right-Click` classic fallback, emitting `vault-file`/`vault-folder` (when path length `<= 128` chars) or `stratomicon-files:*` contexts for cross-plugin contributions, relying on host auto-budgeting while capping `Open with >` at `MAX_OPEN_WITH_MENU_APPS = 8` entries overflowing into a `More apps in Details...` item that opens the Right Details drawer. Falls back lazily to the in-iframe floating menu (`ui/views/file_browser_context_menu.js`, `z-index <= 1200`) only when `shell.openContextMenu` is absent or rejects with `transport_unavailable` / `unknown_method` (never on `permission_denied`).
-  - Suspends keyboard shortcuts via `createShortcutManager({ guardOverlays: true, ignoreWhenHidden: true, isActive, isSuspended, shell })` and guards type-ahead jump and context menus while `document.visibilityState === "hidden"`, `shell.isModalOpen()`, `shell.isContextMenuOpen()`, `contextMenu.isOpen()`, or a local modal/popover is active, ignoring already-handled (`defaultPrevented`) keyboard events.
-  - Renders all untrusted filenames exclusively via safe DOM APIs (`textContent`, `createElement`, `createElementNS`, `DocumentFragment`, `replaceChildren`) and `context.ui.components` / `context.ui.theme.createStyleScope("sf")`.
-  - `activate(context)` returns `{ dispose, trimMemory }`, and entrypoints export `trimPluginMemory()` alongside a `visibilitychange` handler that trims transient caches after `30` s hidden, gates visibility restoration (`restoreTrimmed({ requireVisible: true })`) on connected non-hidden/non-inert containers (restoring hidden Details drawer thumbnails on drawer activation), and re-hydrates deferred dirty state when returning to visible. Styles target Stratomicon's single fixed interface scale (no `html[data-density]` or `:root[data-density]` selectors; only `html[data-theme="light"]` and `html[data-motion="reduce"]` apply) and disable transitions and animations under both `html[data-motion="reduce"]` and `@media (prefers-reduced-motion: reduce)`. Host `context.signal`, `windowContext.signal`, and explicit `dispose()` share an idempotent teardown disposing all controllers, watchers, surfaces, commands, drawers, event listeners, `settings.watch` subscriptions, thumbnail pools, and `windowShell.registerStateProvider` handles while reclaiming closed-window entry/place/undo state.
+### 4.1 Isolated Slot Lifecycle & Window Shell (`files-browser`, `files-settings`)
+
+- `files-browser` boots `ui/entries/files_window_entry.js` (`shell.mountWindowSlot`); `files-settings` boots
+  `ui/entries/files_settings_entry.js` (`shell.registerSettingsSection`). `ui/stratomicon-files.js` is a dynamic
+  fallback. `files-settings` NEVER touches window state or explorer modules.
+- **Multi-window model:** Single view per window; zero internal tabs or split (`file_browser_workspace.js`). Spawn
+  siblings via toolbar **New window**, **Open in new window** (`launchParams.initialPath`), or Command Palette.
+- **Header & commands:** `setTitle` tracks active folder/view name; `setSubtitle` shows parent-qualified path when
+  distinct; `setHeaderBadge` & once-per-mount `setHeaderActions` (with rejection rollback) rely on host deduplication.
+- **Host-routed registrations:** `shell.registerCommand` (`new-window` `spawn_or_focus`; `new-folder`, `new-file`,
+  `cycle-view-mode`, `toggle-hidden`, `open-shortcuts` `focused_window`; `stratomicon-files:files-browser`) and
+  `registerAction` `open-in-files` (`Open in Files`, `spawn_or_focus`, `vault-file`/`vault-folder`/`nom-entity`).
+- **Settings card (`files-settings`):** `"This device"` badge (`data-settings-scope-badge="device"`), device-bucket
+  `context.settings` + `settings.watch`, capability probes, host session guidance, `Open Files` (`spawnWindow` before
+  `closeSettings()`).
+
+### 4.2 Navigation, Views, Virtualization, and Drawers
+
+- **Navigation chrome:** Breadcrumb/address bar (`Ctrl+L`, `Tab`/`Shift+Tab` completion, `Escape` cancel), Back
+  (`Ctrl+[`), Forward (`Ctrl+]`), Up (`Backspace`), inline search (`/` with `ext:jpg,png`, cancelable `jobId`, local
+  filter in `Recents`/`Trash`), truncation banner (`truncated: true`), and Trash banner (`Empty Trash`).
+- **Views & virtualization:** Isolated per-window `list` (sticky clickable `Name`/`Size`/`Modified` headers, `>` tree
+  chevrons, static `sm` thumbs) and `grid` (`md` animated thumbs, `ANIM` badge, `!` error badge, SVG fallback).
+  Virtualization (>200 rows) reuses virtualizers & `PaneThumbnailScope` on same-mode refreshes (`rAF`-coalesced).
+- **Sorting, search & flags:** Natural alphanumeric sort (`Intl.Collator` `numeric: true`) synced across headers and
+  Sort popover; search/`Recents` show relative subpaths, `<mark>` highlights, and `Open containing folder`; entries
+  indicate `hidden`, `symlink`, `executable`, and `readonly`.
+- **Left drawer (`files-places`, `default: true`):** Grouped `HOME`, `PINNED` (drag-to-pin, reorder, `Unpin`),
+  `DEVICES`, and `VIEWS` (`Recents`, `Trash`) above sticky `.sf-left-footer` (`?`, view toggle, Sort popover).
+- **Right drawer (`files-inspector`, `default: true`):** Mirrored selection with `lg` thumbnail stage, Tier B preview,
+  metadata (`Created`, `Modified`, `Permissions`, `Symlink target`, `Location`, `Opens with`), and live open button.
+- **Progress & status bars:** `.sf-operation-bar` reveals after `180` ms with indeterminate progress (`"warn"` while
+  cancelling) and `Cancel` (`Escape`/dispose/vault switch cancel cooperatively while keeping active Cut clipboards).
+  `.sf-status-bar` shows mode, item/byte counts, feedback, and `Undo`, paired with `shell.notify`.
+
+### 4.3 `local_path` Link Handler (`lh-local-path`)
+
+- Handles `launchParams.kind === "local_path"` on spawn and host-only `"shell:open-link"` on existing windows
+  (`windowId`-scoped, spawn-echo dedup, pre-init coalescing, monotonic epoch guards on `statPath`).
+- Directories open directly; files are reveal-only (open parent, select/focus/scroll without executing; hidden files
+  with `showHidden` off show an info hint without changing `show_hidden`).
+- In Vault mode, in-vault absolute paths map to vault targets; out-of-vault or `~` fail closed with a warning pointing
+  to **Settings -> Plugins**.
+
+### 4.4 Central Thumbnails (`context.thumbnails.createPool`) & Tier B Previews
+
+| Surface | Size | `preserveAnimation` | Error Handling |
+| :--- | :--- | :--- | :--- |
+| List rows | `sm` (`64px`) | `false` | Diagnostic tooltip/badge + SVG placeholder |
+| Grid cards | `md` (`256px`) | `true` (`ANIM` badge) | Diagnostic `!` badge + SVG placeholder |
+| Right Inspector | `lg` (`512px`) | `true` | Error caption + `Retry` button |
+| `Space` Quick Preview | `xl` (`1024px`) | `true` | Error caption + `Retry` button |
+
+- Eligible: non-dir, non-symlink, non-Trash supported media/docs/fonts/3D (excluding `.ts`); `.nom` entities with
+  `coverRelativePath` show vault covers in Inspector/Quick Preview.
+- Host `createPool` handles `maxConcurrent: 4`, priority queue, singleflight dedup, ref-counted LRU (`96`), and
+  `memory:trim`; plugin handles path/URL guards, revision cache-bust tokens, `IntersectionObserver`, zero raw fallback.
+- Tier B `context.previews.inspect` (`64`-entry LRU) updates chips (deduping `size`/`extension`), `<pre>` excerpts,
+  and `<ul>` sample lists without resetting `<select data-sf-opens-with>` focus.
+
+### 4.5 Per-Window State (`windowShell.registerStateProvider`)
+
+- Registers independent `version: 2` state (`{ mode, window }`) per window, stripping search/tree expansion and
+  compacting below `56,000` UTF-8 B (`< 64 KiB` quota).
+- Restores directories asynchronously in batches, preserves Vault root `""`, `Recents`/`Trash`, and per-window
+  `viewMode`, migrates legacy v1/v2 snapshots, and returns `false` on mismatch or missing target.
+- Registers `onCaptureCloseState` / `restoredState` for window Undo; falls back to legacy `restore_session` /
+  `session_path` (`250` ms debounce) when `registerStateProvider` is absent.
+
+### 4.6 Selection, File Handling, Clipboard (`025`), DnD (`024`), Mutations, and Shortcuts
+
+- **Selection & open:** In-place click sync, empty-space clear, `Shift`/`Ctrl`/marquee multi-select, 2D Grid stepping,
+  `PageUp`/`PageDown`, type-ahead jump, and double-click open. Default opens (`appId === null`) honor
+  **Settings -> File handling** (`shell.openSystemFile` -> `openVaultFile` -> `openWithApp(path, null)`) with bounded
+  `siblings`, skipping File handling for symlinks and dot-segments. Trash entries open Quick Preview.
+- **Focus restoration:** Returning to parent/ancestor focuses departed child; Back/Forward restore per-entry focus;
+  collapsing an expanded tree focuses that folder when a descendant was selected.
+- **Unified clipboard (`025`):** `Ctrl+C`/`X`/`V` use `context.shell.clipboard` + `registerClipboardTarget`. Desktop
+  writes `stratomicon/system-fs-entries` (host mirrors to OS file clipboard), dual `stratomicon/vault-files` for
+  regular in-vault entries, and `text/plain`; Vault writes `vault-files`, `nom-entities`, and `text/plain`.
+- **Cut dimming & fail-closed permissions:** Host `cutKeys` (`<= 256` keys, `<= 256` B each) + `onCutStateChange()`
+  dim sibling items (preserving >256 B local cuts in origin), clearing on `clipboard:changed`/`consumed`/`cut-changed`
+  or vault switch. Denied `clipboard:*` fails closed with a **Settings -> Plugins** notice. `Duplicate` (`Ctrl+Shift+D`)
+  is removed; same-folder paste auto-renames (`Keep both`).
+- **Cross-window DnD (`024`):** `startDrag` + `registerDropTarget` across folders, breadcrumbs, sidebar (`PINNED`,
+  `HOME`, `Trash`), sibling Files windows, and `app-docs` (dual offers for in-vault Desktop entries; Move default,
+  `Ctrl`-Copy). Sidebar pin reordering stays local on `pointerDrag`.
+- **Conflicts, Vault bridge, Compress & Batch rename:** Transfers & external drops probe `conflictPolicy: "fail"` and
+  prompt `Replace`/`Skip`/default `Keep both` + `Apply to remaining N items`. In-vault Desktop transfers sync via
+  `fs_adapter_vault_bridge.js`. Compress supports `.zip`/`.tar.gz` with collision checks and `jobId`. `F2` supports
+  single & batch rename (`<= 2000` entries, `Pattern`/`Prefix / suffix`/`Find & replace`, cycle-safe rollback, Undo).
+- **Shortcuts:** Leave `Alt+ArrowLeft/Right`, `Alt+D`, `Ctrl+T/W/Tab/Shift+Tab/\`, `Ctrl+3`, `Ctrl+Shift+D`, `F5`,
+  `F6` unbound. Bind `Alt+Home`, `Ctrl+L`, `Ctrl+[/]`, `Shift+ArrowLeft/Right`, `Ctrl+1/2`, `Ctrl+H/P/R/C/X/V`, `F2`,
+  `F7`/`Ctrl+Shift+N`, `Ctrl+Alt+N`, `Ctrl+Shift+Enter/C`, `F8`/`Delete`, `Shift+Delete`, `Ctrl+Z/Shift+Z`, `Space`,
+  `Shift+F10`/`ContextMenu`, `?`, `/`.
+
+### 4.7 Host Context Menus (`023`), Safety, Motion, and Teardown
+
+- Delegates menus to Tier 4 host `shell.openContextMenu` (radial pie, marking mode, `Shift+Right-Click` classic,
+  `vault-file`/`vault-folder` <= 128 chars or `stratomicon-files:*`, host auto-budgeting, 8-app `Open with >` cap
+  overflowing to `"More apps in Details..."`). Lazy `file_browser_context_menu.js` (`z-index <= 1200`) loads only when
+  `openContextMenu` is absent or fails with `transport_unavailable`/`unknown_method` (never `permission_denied`).
+- Suspends shortcuts via `createShortcutManager({ guardOverlays: true, ignoreWhenHidden: true, ... })` and guards
+  type-ahead/context menus while hidden or when any overlay/menu is open.
+- Safe DOM only; single fixed interface scale (zero `data-density`); reduced motion via `html[data-motion="reduce"]`
+  and `prefers-reduced-motion`.
+- `activate` returns `{ dispose, trimMemory }`; entrypoints export `trimPluginMemory()`. Hidden windows trim after
+  `30` s (`visibilitychange` + `observeTileVisibility`), restore only connected visible containers
+  (`restoreTrimmed({ requireVisible: true })`), and share idempotent `createDisposableScope` teardown.

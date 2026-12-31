@@ -3,8 +3,8 @@
 
 /**
  * Reactive Core (`shell.watchVault` + non-vault Core topics), `context.settings.watch`,
- * host clipboard, link, and sibling FS mutation subscriptions plus vault-transition tracking
- * for `stratomicon-files` (`STRAT-PLUGIN 0.5.0`).
+ * host clipboard, link, capability re-probe, and sibling FS mutation subscriptions plus
+ * vault-transition tracking for `stratomicon-files` (`STRAT-PLUGIN 0.5.0`).
  */
 
 import { DEFAULT_SETTINGS_BUCKET, normalizeConfigOptions } from "../domain/file_browser_config.js";
@@ -12,20 +12,29 @@ import {
     buildPluginEventTopic,
     PLUGIN_EVENT_TOPICS,
 } from "../domain/file_browser_constants.js";
+import { createExplorerLocation, getExplorerViewState } from "../domain/file_browser_model.js";
+import { isStrictAbsoluteSystemPath } from "../domain/file_browser_path_security.js";
+import {
+    getLocationPath,
+    getParentPath,
+    isSameOrDescendantPath,
+    normalizePathCompareKey,
+    resolveSystemPathFromVaultRelativePath,
+} from "../domain/file_browser_paths.js";
+import { bumpEntryMenuEpoch } from "../domain/file_browser_state.js";
 
-const SUPPLEMENTAL_CORE_TOPICS = Object.freeze([
-    "core:document:created",
-    "core:document:deleted",
-    "core:document:moved",
-    "core:document:updated",
-    "core:entity:created",
-    "core:entity:deleted",
-    "core:entity:moved",
-    "core:entity:updated",
-    "core:folder:created",
-    "core:fs:changed",
-    "core:plugins:changed",
+const EVENT_PATH_FIELDS = Object.freeze([
+    "destinationPath", "folderPath", "newPath", "newRelativePath", "oldPath",
+    "oldRelativePath", "path", "relativePath", "sourcePath", "targetDir",
 ]);
+const NO_DEFERRED_RAW_ENTRIES = Symbol("no-deferred-raw-entries");
+const PANE_EVENT_REFRESH_DEBOUNCE_MS = 60;
+const SUPPLEMENTAL_VAULT_TOPICS = Object.freeze([
+    "core:document:created", "core:document:deleted", "core:document:moved", "core:document:updated",
+    "core:entity:created", "core:entity:deleted", "core:entity:moved", "core:entity:updated",
+    "core:folder:created",
+]);
+const VAULT_WATCH_DEBOUNCE_MS = 50;
 
 /**
  * Updates tracked vault path and epoch on `state` and reports whether the active vault changed.
@@ -60,11 +69,295 @@ export function resolveVaultTransition(state, shell, rawPayload) {
  * @param {ShellEventDeps} deps Subscription dependencies.
  */
 export function subscribeToShellEvents(deps) {
-    subscribeCoreTopics(deps);
+    const scheduler = createTargetedRefreshScheduler(deps);
+    subscribeCoreTopics(deps, scheduler);
     subscribeConfigAndSessionEvents(deps);
     subscribeClipboardEvents(deps);
     subscribeLinkEvents(deps);
-    subscribeSiblingFsEvents(deps);
+    subscribeSiblingFsEvents(deps, scheduler);
+}
+
+function areCapabilitiesEqual(left, right) {
+    if (!left || !right) {
+        return false;
+    }
+    const keys = Object.keys(left);
+    if (keys.length !== Object.keys(right).length) {
+        return false;
+    }
+    for (const key of keys) {
+        if (left[key] !== right[key]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function areStringListsEqual(left, right) {
+    if (left.length !== right.length) {
+        return false;
+    }
+    for (let index = 0; index < left.length; index += 1) {
+        if (left[index] !== right[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function collectEventPathsFromRecord(record, out) {
+    if (!record || typeof record !== "object") {
+        return;
+    }
+    for (const field of EVENT_PATH_FIELDS) {
+        const value = record[field];
+        if (typeof value === "string") {
+            out.push(value);
+        }
+    }
+    for (const arrayField of ["changedPaths", "paths"]) {
+        const list = record[arrayField];
+        if (Array.isArray(list)) {
+            for (const entry of list) {
+                if (typeof entry === "string") {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+}
+
+function createTargetedRefreshScheduler(deps) {
+    const { controller, lifecycleSignal, renderChromeOnly, state } = deps;
+    let pendingIncludePlaces = false;
+    let pendingRefreshPane = false;
+    const isActive = () =>
+        typeof controller.isActiveOwner === "function" ? controller.isActiveOwner() : true;
+    const clearScheduledTimer = () => {
+        if (state.refreshTimerId !== null) {
+            clearTimeout(state.refreshTimerId);
+            state.refreshTimerId = null;
+        }
+        pendingIncludePlaces = false;
+        pendingRefreshPane = false;
+    };
+    const runRefreshNow = (includePlaces) => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        if (!isActive()) {
+            state.dirtyWhileInactive = true;
+            return;
+        }
+        const effectiveIncludePlaces =
+            Boolean(includePlaces) || (state.refreshTimerId !== null && pendingIncludePlaces);
+        clearScheduledTimer();
+        if (typeof controller.refreshAllPanes !== "function") {
+            controller.scheduleRefresh();
+            return;
+        }
+        void controller.refreshAllPanes(effectiveIncludePlaces ? undefined : { includePlaces: false });
+    };
+    const runPlacesOnlyNow = () => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        if (!isActive()) {
+            state.dirtyWhileInactive = true;
+            return;
+        }
+        if (state.refreshTimerId !== null && pendingRefreshPane) {
+            runRefreshNow(true);
+            return;
+        }
+        clearScheduledTimer();
+        if (typeof controller.refreshPlaces !== "function") {
+            runRefreshNow(true);
+            return;
+        }
+        void controller.refreshPlaces().then(() => {
+            if (!lifecycleSignal.aborted) {
+                renderChromeOnly();
+            }
+        });
+    };
+    const schedule = (includePlaces, refreshPane = true) => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        if (!isActive()) {
+            state.dirtyWhileInactive = true;
+            return;
+        }
+        if (refreshPane && typeof controller.refreshAllPanes !== "function") {
+            controller.scheduleRefresh();
+            return;
+        }
+        if (state.refreshTimerId === null) {
+            pendingIncludePlaces = Boolean(includePlaces);
+            pendingRefreshPane = Boolean(refreshPane);
+        } else {
+            if (includePlaces) {
+                pendingIncludePlaces = true;
+            }
+            if (refreshPane) {
+                pendingRefreshPane = true;
+            }
+            return;
+        }
+        state.refreshTimerId = setTimeout(() => {
+            state.refreshTimerId = null;
+            const shouldRefreshPane = pendingRefreshPane;
+            const shouldRefreshPlaces = pendingIncludePlaces;
+            pendingRefreshPane = false;
+            pendingIncludePlaces = false;
+            if (shouldRefreshPane) {
+                runRefreshNow(shouldRefreshPlaces);
+            } else if (shouldRefreshPlaces) {
+                runPlacesOnlyNow();
+            }
+        }, PANE_EVENT_REFRESH_DEBOUNCE_MS);
+    };
+    return { runPlacesOnlyNow, runRefreshNow, schedule };
+}
+
+function doesPathAffectWindow(state, candidatePath, treatAsTargetDir) {
+    const location = state.navigation.location;
+    if (location.kind === "recents") {
+        return true;
+    }
+    if (location.kind !== "directory") {
+        return false;
+    }
+    const mode = state.capabilities.mode;
+    const separator = state.capabilities.pathSeparator;
+    const activeDir = getLocationPath(location);
+    const activeDirKey = normalizePathCompareKey(activeDir, mode);
+    const viewState = getExplorerViewState(state.navigation);
+    const hasActiveSearch = viewState.searchQuery.trim().length > 0;
+    const candidateKey = normalizePathCompareKey(candidatePath, mode);
+
+    if (treatAsTargetDir) {
+        if (
+            candidateKey === activeDirKey ||
+            isSameOrDescendantPath(candidatePath, activeDir, mode, separator)
+        ) {
+            return true;
+        }
+        if (hasActiveSearch && isSameOrDescendantPath(activeDir, candidatePath, mode, separator)) {
+            return true;
+        }
+        for (const expandedDir of viewState.expandedDirs) {
+            if (
+                normalizePathCompareKey(expandedDir, mode) === candidateKey ||
+                isSameOrDescendantPath(candidatePath, expandedDir, mode, separator)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const parentPath = getParentPath(candidatePath, mode);
+    const parentKey = parentPath !== null ? normalizePathCompareKey(parentPath, mode) : null;
+    if (
+        candidateKey === activeDirKey ||
+        parentKey === activeDirKey ||
+        isSameOrDescendantPath(candidatePath, activeDir, mode, separator) ||
+        (hasActiveSearch && isSameOrDescendantPath(activeDir, candidatePath, mode, separator))
+    ) {
+        return true;
+    }
+    for (const expandedDir of viewState.expandedDirs) {
+        const expandedKey = normalizePathCompareKey(expandedDir, mode);
+        if (
+            candidateKey === expandedKey ||
+            parentKey === expandedKey ||
+            isSameOrDescendantPath(candidatePath, expandedDir, mode, separator)
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function extractEnvelopePaths(rawEnvelope) {
+    /** @type {Array<string>} */
+    const paths = [];
+    if (!rawEnvelope || typeof rawEnvelope !== "object") {
+        return paths;
+    }
+    const record = /** @type {Record<string, unknown>} */ (rawEnvelope);
+    collectEventPathsFromRecord(record, paths);
+    if (record.event && typeof record.event === "object") {
+        collectEventPathsFromRecord(/** @type {Record<string, unknown>} */ (record.event), paths);
+    }
+    return paths;
+}
+
+function extractPayloadAffectedDirs(payload) {
+    if (!payload || typeof payload !== "object") {
+        return null;
+    }
+    /** @type {Array<string>} */
+    const dirs = [];
+    if (Array.isArray(payload.affectedDirs)) {
+        for (const item of payload.affectedDirs) {
+            if (typeof item === "string") {
+                dirs.push(item);
+            }
+        }
+    }
+    if (dirs.length === 0 && typeof payload.targetDir === "string") {
+        dirs.push(payload.targetDir);
+    }
+    return dirs.length > 0 ? dirs : null;
+}
+
+function invalidateAdapterCache(controller) {
+    const adapter = /** @type {{ invalidateCache?: () => void } | null | undefined} */ (controller?.adapter);
+    adapter?.invalidateCache?.();
+}
+
+function isDesktopWindowInsideVault(state) {
+    if (state.capabilities.mode !== "system") {
+        return true;
+    }
+    if (!isStrictAbsoluteSystemPath(state.activeVaultPath)) {
+        return false;
+    }
+    const location = state.navigation.location;
+    if (location.kind === "recents") {
+        return true;
+    }
+    if (location.kind !== "directory") {
+        return false;
+    }
+    const vaultPath = state.activeVaultPath;
+    const separator = state.capabilities.pathSeparator;
+    const activeDir = getLocationPath(location);
+    if (isSameOrDescendantPath(vaultPath, activeDir, "system", separator)) {
+        return true;
+    }
+    for (const expandedDir of getExplorerViewState(state.navigation).expandedDirs) {
+        if (isSameOrDescendantPath(vaultPath, expandedDir, "system", separator)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function mayAffectPlacesForPaths(paths, mode) {
+    for (const pathValue of paths) {
+        if (mode === "vault") {
+            if (pathValue === "" || getParentPath(pathValue, "vault") === "") {
+                return true;
+            }
+        } else if (getParentPath(pathValue, "system") === null) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function readIncomingVaultEpoch(rawPayload, shell) {
@@ -108,6 +401,28 @@ function readIncomingVaultPath(rawPayload, shell) {
     return null;
 }
 
+function resolveVaultPathsForActiveMode(rawPaths, state) {
+    /** @type {Array<string>} */
+    const resolved = [];
+    const mode = state.capabilities.mode;
+    const separator = state.capabilities.pathSeparator;
+    for (const rawPath of rawPaths) {
+        if (mode === "vault") {
+            resolved.push(rawPath);
+            continue;
+        }
+        if (isStrictAbsoluteSystemPath(rawPath)) {
+            resolved.push(rawPath);
+            continue;
+        }
+        const mapped = resolveSystemPathFromVaultRelativePath(rawPath, state.activeVaultPath, separator);
+        if (mapped !== null) {
+            resolved.push(mapped);
+        }
+    }
+    return resolved;
+}
+
 function subscribeClipboardEvents(deps) {
     const { controller, disposers, lifecycleSignal, shell } = deps;
     if (!controller?.clipboard) {
@@ -139,18 +454,6 @@ function subscribeClipboardEvents(deps) {
     controller.clipboard.syncFromHostCutState();
 }
 
-function areStringListsEqual(left, right) {
-    if (left.length !== right.length) {
-        return false;
-    }
-    for (let index = 0; index < left.length; index += 1) {
-        if (left[index] !== right[index]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 function subscribeConfigAndSessionEvents(deps) {
     const { controller, disposers, lifecycleSignal, renderChromeOnly, settings = null, shell, state } = deps;
     const applyConfigTransition = (previousConfig) => {
@@ -166,58 +469,115 @@ function subscribeConfigAndSessionEvents(deps) {
                 controller.markSessionStateDirty();
             }
         }
-        const paneChanged =
+        const showHiddenChanged = previousConfig.showHidden !== nextConfig.showHidden;
+        const sortOrViewChanged =
             previousConfig.foldersFirst !== nextConfig.foldersFirst ||
-            previousConfig.showHidden !== nextConfig.showHidden ||
             previousConfig.sortBy !== nextConfig.sortBy ||
             previousConfig.sortDirection !== nextConfig.sortDirection ||
             previousConfig.viewMode !== nextConfig.viewMode;
+        const needsExpandedTreeLoad =
+            previousConfig.viewMode !== nextConfig.viewMode &&
+            getExplorerViewState(state.navigation).viewMode === null &&
+            nextConfig.viewMode === "list" &&
+            state.navigation.location.kind === "directory" &&
+            getExplorerViewState(state.navigation).expandedDirs.size > 0 &&
+            state.pane.expandedChildren.size === 0;
         const placesChanged =
             !areStringListsEqual(previousConfig.pinnedPaths, nextConfig.pinnedPaths) ||
             !areStringListsEqual(previousConfig.hiddenPlaces, nextConfig.hiddenPlaces);
         const sessionChanged =
             previousConfig.restoreSession !== nextConfig.restoreSession ||
             previousConfig.sessionPath !== nextConfig.sessionPath;
-        if (paneChanged) {
+
+        if (showHiddenChanged || needsExpandedTreeLoad) {
             if (!controller.isActiveOwner()) {
                 state.dirtyWhileInactive = true;
                 return;
             }
-            void controller.refreshAllPanes();
+            void controller.refreshAllPanes(placesChanged ? undefined : { includePlaces: false });
             return;
         }
         if (placesChanged) {
-            void controller.refreshPlaces().then(() => {
-                if (!lifecycleSignal.aborted) {
-                    renderChromeOnly();
-                }
-            });
+            if (!controller.isActiveOwner()) {
+                state.dirtyWhileInactive = true;
+                return;
+            }
+            const reprojected =
+                typeof controller.reprojectPlaces === "function" ? Boolean(controller.reprojectPlaces()) : false;
+            if (sortOrViewChanged) {
+                controller.rebuildAllRows?.();
+                controller.syncAllViews();
+            } else if (reprojected) {
+                renderChromeOnly();
+            }
+            if (!reprojected && typeof controller.refreshPlaces === "function") {
+                void controller.refreshPlaces({ useCachedRaw: true }).then(() => {
+                    if (!lifecycleSignal.aborted) {
+                        renderChromeOnly();
+                    }
+                });
+            }
+            return;
+        }
+        if (sortOrViewChanged) {
+            if (!controller.isActiveOwner()) {
+                state.dirtyWhileInactive = true;
+                return;
+            }
+            if (typeof controller.rebuildAllRows === "function") {
+                controller.rebuildAllRows();
+                controller.syncAllViews();
+            } else {
+                void controller.refreshAllPanes({ includePlaces: false });
+            }
             return;
         }
         if (sessionChanged) {
             renderChromeOnly();
         }
     };
+
     let deferredConfigReload = false;
+    /** @type {unknown} */
+    let deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
+
+    const applyRawEntries = (rawEntries) => {
+        const previousConfig = state.config;
+        state.configEpoch += 1;
+        state.config = normalizeConfigOptions(rawEntries);
+        applyConfigTransition(previousConfig);
+    };
+
     const applyLoadedConfig = () => {
         if (lifecycleSignal.aborted) {
             return;
         }
         if (state.pendingConfigWrites > 0) {
             deferredConfigReload = true;
+            deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
             return;
         }
         deferredConfigReload = false;
+        deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
         const previousConfig = state.config;
         void controller.loadConfigOptions().then(() => {
             applyConfigTransition(previousConfig);
         });
     };
+
     if (typeof controller.setOnConfigWritesSettled === "function") {
         controller.setOnConfigWritesSettled(() => {
-            if (deferredConfigReload && !lifecycleSignal.aborted && state.pendingConfigWrites === 0) {
-                applyLoadedConfig();
+            if (!deferredConfigReload || lifecycleSignal.aborted || state.pendingConfigWrites !== 0) {
+                return;
             }
+            const capturedRawEntries = deferredRawEntries;
+            deferredConfigReload = false;
+            deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
+            if (capturedRawEntries !== NO_DEFERRED_RAW_ENTRIES) {
+                applyRawEntries(capturedRawEntries);
+                return;
+            }
+            applyLoadedConfig();
         });
         disposers.push(() => controller.setOnConfigWritesSettled?.(null));
     }
@@ -228,16 +588,17 @@ function subscribeConfigAndSessionEvents(deps) {
                     if (lifecycleSignal.aborted) {
                         return;
                     }
+                    const hasValidEntries =
+                        Boolean(rawEntries) && typeof rawEntries === "object" && !Array.isArray(rawEntries);
                     if (state.pendingConfigWrites > 0) {
                         deferredConfigReload = true;
+                        deferredRawEntries = hasValidEntries ? rawEntries : NO_DEFERRED_RAW_ENTRIES;
                         return;
                     }
                     deferredConfigReload = false;
-                    if (rawEntries && typeof rawEntries === "object" && !Array.isArray(rawEntries)) {
-                        const previousConfig = state.config;
-                        state.configEpoch += 1;
-                        state.config = normalizeConfigOptions(rawEntries);
-                        applyConfigTransition(previousConfig);
+                    deferredRawEntries = NO_DEFERRED_RAW_ENTRIES;
+                    if (hasValidEntries) {
+                        applyRawEntries(rawEntries);
                         return;
                     }
                     applyLoadedConfig();
@@ -255,10 +616,11 @@ function subscribeConfigAndSessionEvents(deps) {
     );
 }
 
-function subscribeCoreTopics(deps) {
+function subscribeCoreTopics(deps, scheduler) {
     const { controller, disposers, lifecycleSignal, renderChromeOnly, shell, state } = deps;
     let vaultTransitionEpoch = 0;
     let vaultClosedSinceLastOpen = false;
+    let capabilitiesProbeEpoch = 0;
 
     const handleVaultClosed = () => {
         vaultTransitionEpoch += 1;
@@ -266,6 +628,8 @@ function subscribeCoreTopics(deps) {
         state.activeVaultPath = null;
         state.activeVaultEpoch = null;
         if (state.capabilities.mode !== "vault") {
+            bumpEntryMenuEpoch(state);
+            controller.clipboard?.clearCutState?.();
             renderChromeOnly();
             return;
         }
@@ -288,6 +652,10 @@ function subscribeCoreTopics(deps) {
             if (state.capabilities.mode === "vault") {
                 controller.resetForVaultChange({ clearPlaces: false, resetToRoot: true });
                 controller.syncAllViews();
+            } else {
+                bumpEntryMenuEpoch(state);
+                controller.clipboard?.clearCutState?.();
+                renderChromeOnly();
             }
             void controller.loadConfigOptions().then(() => {
                 if (!lifecycleSignal.aborted && transitionEpoch === vaultTransitionEpoch) {
@@ -320,12 +688,56 @@ function subscribeCoreTopics(deps) {
         controller.scheduleRefresh();
     };
 
+    const handlePluginsChanged = () => {
+        if (lifecycleSignal.aborted) {
+            return;
+        }
+        if (typeof controller.adapter?.getCapabilities !== "function") {
+            controller.scheduleRefresh();
+            return;
+        }
+        const probeEpoch = ++capabilitiesProbeEpoch;
+        const startHistoryEpoch = state.historyEpoch;
+        void Promise.resolve(controller.adapter.getCapabilities())
+            .then((nextCapabilities) => {
+                if (
+                    lifecycleSignal.aborted ||
+                    probeEpoch !== capabilitiesProbeEpoch ||
+                    state.historyEpoch !== startHistoryEpoch ||
+                    !nextCapabilities
+                ) {
+                    return;
+                }
+                if (areCapabilitiesEqual(state.capabilities, nextCapabilities)) {
+                    return;
+                }
+                const modeChanged = state.capabilities.mode !== nextCapabilities.mode;
+                state.capabilities = nextCapabilities;
+                if (modeChanged) {
+                    state.navigation.defaultLocation = createExplorerLocation(
+                        {
+                            kind: "directory",
+                            path: nextCapabilities.homePath,
+                            title: nextCapabilities.homeLabel,
+                            tooltip: nextCapabilities.homePath || nextCapabilities.homeLabel,
+                        },
+                        nextCapabilities.homeLabel
+                    );
+                    controller.resetForVaultChange({ clearPlaces: true, resetToRoot: true });
+                }
+                controller.syncAllViews();
+                controller.scheduleRefresh();
+            })
+            .catch(() => {});
+    };
+
     if (typeof shell?.watchVault === "function") {
         disposers.push(
-            shell.watchVault({ debounceMs: 0, signal: lifecycleSignal }, (batch) => {
+            shell.watchVault({ debounceMs: VAULT_WATCH_DEBOUNCE_MS, signal: lifecycleSignal }, (batch) => {
                 if (lifecycleSignal.aborted || !batch) {
                     return;
                 }
+                invalidateAdapterCache(controller);
                 if (batch.kind === "vault_closed") {
                     handleVaultClosed();
                     return;
@@ -338,17 +750,87 @@ function subscribeCoreTopics(deps) {
                     handleVaultOpened(firstEvent);
                     return;
                 }
-                controller.scheduleRefresh();
+                if (state.capabilities.mode === "system" && !isDesktopWindowInsideVault(state)) {
+                    return;
+                }
+                if (batch.kind === "delta") {
+                    /** @type {Array<string>} */
+                    const rawPaths = [];
+                    if (Array.isArray(batch.changedPaths)) {
+                        for (const item of batch.changedPaths) {
+                            if (typeof item === "string") {
+                                rawPaths.push(item);
+                            }
+                        }
+                    }
+                    if (Array.isArray(batch.events)) {
+                        for (const event of batch.events) {
+                            rawPaths.push(...extractEnvelopePaths(event));
+                        }
+                    }
+                    if (rawPaths.length > 0) {
+                        const resolved = resolveVaultPathsForActiveMode(rawPaths, state);
+                        if (resolved.length === 0) {
+                            scheduler.runRefreshNow(true);
+                            return;
+                        }
+                        const relevant = resolved.some((candidate) => doesPathAffectWindow(state, candidate, false));
+                        const affectsPlaces = mayAffectPlacesForPaths(resolved, state.capabilities.mode);
+                        if (relevant) {
+                            scheduler.runRefreshNow(affectsPlaces);
+                        } else if (affectsPlaces) {
+                            scheduler.runPlacesOnlyNow();
+                        }
+                        return;
+                    }
+                    scheduler.runRefreshNow(true);
+                    return;
+                }
+                scheduler.runRefreshNow(true);
             })
         );
     }
 
-    for (const topic of SUPPLEMENTAL_CORE_TOPICS) {
-        if (topic === "core:fs:changed") {
-            disposers.push(shell.on(topic, (envelope) => controller.handleFsChangedEvent(envelope)));
-        } else {
-            disposers.push(shell.on(topic, controller.scheduleRefresh));
-        }
+    disposers.push(
+        shell.on("core:fs:changed", (envelope) => {
+            if (!lifecycleSignal.aborted) {
+                invalidateAdapterCache(controller);
+                controller.handleFsChangedEvent(envelope);
+            }
+        })
+    );
+    disposers.push(shell.on("core:plugins:changed", handlePluginsChanged));
+
+    for (const topic of SUPPLEMENTAL_VAULT_TOPICS) {
+        disposers.push(
+            shell.on(topic, (envelope) => {
+                if (lifecycleSignal.aborted) {
+                    return;
+                }
+                invalidateAdapterCache(controller);
+                if (state.capabilities.mode === "system" && !isDesktopWindowInsideVault(state)) {
+                    return;
+                }
+                const rawPaths = extractEnvelopePaths(envelope);
+                if (rawPaths.length > 0) {
+                    const resolved = resolveVaultPathsForActiveMode(rawPaths, state);
+                    if (resolved.length === 0) {
+                        scheduler.schedule(topic === "core:folder:created", true);
+                        return;
+                    }
+                    const relevant = resolved.some((candidate) => doesPathAffectWindow(state, candidate, false));
+                    const affectsPlaces =
+                        topic === "core:folder:created" && mayAffectPlacesForPaths(resolved, state.capabilities.mode);
+                    if (relevant) {
+                        scheduler.schedule(affectsPlaces, true);
+                    } else if (affectsPlaces) {
+                        scheduler.schedule(true, false);
+                    }
+                    return;
+                }
+                scheduler.schedule(topic === "core:folder:created", true);
+            })
+        );
     }
 }
 
@@ -366,7 +848,7 @@ function subscribeLinkEvents(deps) {
     );
 }
 
-function subscribeSiblingFsEvents(deps) {
+function subscribeSiblingFsEvents(deps, scheduler) {
     const { controller, disposers, lifecycleSignal, pluginId, shell, state } = deps;
     disposers.push(
         shell.on(buildPluginEventTopic(pluginId, PLUGIN_EVENT_TOPICS.FS_MUTATED), (rawPayload) => {
@@ -377,7 +859,28 @@ function subscribeSiblingFsEvents(deps) {
             if (state.windowId !== null && payload?.sourceWindowId === state.windowId) {
                 return;
             }
-            controller.scheduleRefresh();
+            invalidateAdapterCache(controller);
+            const affectedDirs = extractPayloadAffectedDirs(payload);
+            if (affectedDirs !== null) {
+                const affectsTrash =
+                    payload?.affectsTrash === true && state.navigation.location.kind === "trash";
+                const relevant =
+                    affectsTrash || affectedDirs.some((dir) => doesPathAffectWindow(state, dir, true));
+                const affectsPlaces =
+                    payload?.affectsPlaces === true ||
+                    affectedDirs.some((dir) =>
+                        state.capabilities.mode === "vault"
+                            ? dir.length === 0
+                            : getParentPath(dir, "system") === null
+                    );
+                if (relevant) {
+                    scheduler.schedule(affectsPlaces, true);
+                } else if (affectsPlaces) {
+                    scheduler.schedule(true, false);
+                }
+                return;
+            }
+            scheduler.schedule(true, true);
         })
     );
 }

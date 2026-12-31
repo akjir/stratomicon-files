@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Undo/redo history controller, Quick Preview modal renderer, chunked external-drop statting,
- * and pure validation/grouping helpers shared by `file_browser_ops.js`.
+ * Undo/redo history controller, legacy cut-clipboard cleanup, chunked external-drop statting,
+ * and pure validation/grouping helpers shared by `file_browser_ops.js` and `file_browser_clipboard.js`.
  */
 
 import { boundOpenSiblingPaths, formatPluginError } from "../domain/file_browser_formatters.js";
@@ -15,9 +15,8 @@ import {
 import { extractBasename, getParentPath, normalizePathCompareKey } from "../domain/file_browser_paths.js";
 import { classifyFileCategory } from "../domain/file_browser_sort.js";
 import { hydrateTransferCandidates } from "../domain/file_browser_transfer_codec.js";
-import { getFirstElementChild } from "../domain/file_browser_ui_helpers.js";
-import { disposeInspectorThumbnails, renderDetailsInspector } from "../views/file_browser_inspector_view.js";
 
+const DEFAULT_MAX_SYSTEM_PATHS = 2000;
 const MAX_COPIED_STATUS_CHARS = 240;
 const MAX_STAT_CONCURRENCY = 16;
 const MAX_UNDO_HISTORY = 30;
@@ -64,19 +63,36 @@ export function buildDirectSiblingNameSet(entries, targetDir, mode, caseInsensit
 }
 
 /**
- * Collects sibling entry names into a `Set<string>`, optionally folded to lowercase.
- * @param {ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>} entries Directory entries.
- * @param {boolean} caseInsensitive Whether names are compared case-insensitively.
- * @returns {Set<string>}
+ * Extracts, sanitizes, deduplicates, and bounds clipboard-safe paths from one or more entries.
+ * @param {import("../adapters/fs_adapter.js").ExplorerEntry | ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry> | null | undefined} entryOrEntries Entry or entry list.
+ * @param {{ homeLabel: string, maxPathChars: number, maxPaths: number, maxTextChars: number }} options Copy bounds and root label.
+ * @returns {Array<string>}
  */
-function buildSiblingNameSet(entries, caseInsensitive) {
-    const names = new Set();
-    for (const item of entries) {
-        if (typeof item?.name === "string" && item.name.length > 0) {
-            names.add(caseInsensitive ? item.name.toLowerCase() : item.name);
+export function collectCopyPaths(entryOrEntries, options) {
+    const { homeLabel, maxPathChars, maxPaths, maxTextChars } = options;
+    const entries = normalizeCopyPathEntries(entryOrEntries);
+    /** @type {Array<string>} */
+    const resolvedPaths = [];
+    /** @type {Set<string>} */
+    const seenPaths = new Set();
+    let totalChars = 0;
+    for (const entry of entries) {
+        if (resolvedPaths.length >= maxPaths) {
+            break;
         }
+        const candidate = resolveEntryCopyPath(entry, homeLabel, maxPathChars);
+        if (candidate.length === 0 || seenPaths.has(candidate)) {
+            continue;
+        }
+        const nextLength = resolvedPaths.length === 0 ? candidate.length : totalChars + 1 + candidate.length;
+        if (nextLength > maxTextChars) {
+            break;
+        }
+        seenPaths.add(candidate);
+        resolvedPaths.push(candidate);
+        totalChars = nextLength;
     }
-    return names;
+    return resolvedPaths;
 }
 
 /**
@@ -130,39 +146,6 @@ export function collectOpenSiblingPaths(visibleRows, targetEntry) {
         siblingPaths.push(candidate.path);
     }
     return currentIndex >= 0 ? boundOpenSiblingPaths(siblingPaths, currentIndex) : null;
-}
-
-/**
- * Extracts, sanitizes, deduplicates, and bounds clipboard-safe paths from one or more entries.
- * @param {import("../adapters/fs_adapter.js").ExplorerEntry | ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry> | null | undefined} entryOrEntries Entry or entry list.
- * @param {{ homeLabel: string, maxPathChars: number, maxPaths: number, maxTextChars: number }} options Copy bounds and root label.
- * @returns {Array<string>}
- */
-export function collectCopyPaths(entryOrEntries, options) {
-    const { homeLabel, maxPathChars, maxPaths, maxTextChars } = options;
-    const entries = normalizeCopyPathEntries(entryOrEntries);
-    /** @type {Array<string>} */
-    const resolvedPaths = [];
-    /** @type {Set<string>} */
-    const seenPaths = new Set();
-    let totalChars = 0;
-    for (const entry of entries) {
-        if (resolvedPaths.length >= maxPaths) {
-            break;
-        }
-        const candidate = resolveEntryCopyPath(entry, homeLabel, maxPathChars);
-        if (candidate.length === 0 || seenPaths.has(candidate)) {
-            continue;
-        }
-        const nextLength = resolvedPaths.length === 0 ? candidate.length : totalChars + 1 + candidate.length;
-        if (nextLength > maxTextChars) {
-            break;
-        }
-        seenPaths.add(candidate);
-        resolvedPaths.push(candidate);
-        totalChars = nextLength;
-    }
-    return resolvedPaths;
 }
 
 /**
@@ -249,7 +232,7 @@ export function createMoveUndoAction(adapter, movedRecords, targetDir, shouldCon
                 targetDir,
                 { conflictPolicy: "fail" }
             );
-            assertTransferBatchSucceeded(result, "Redo move");
+            assertTransferBatchSucceeded(result, "Redo move", movedRecords.length);
         },
         undo: async () => {
             const groupsByParent = groupMovedRecordsByParent(movedRecords);
@@ -260,7 +243,7 @@ export function createMoveUndoAction(adapter, movedRecords, targetDir, shouldCon
                 const result = await adapter.moveEntries(group, parentDir, {
                     conflictPolicy: "fail",
                 });
-                assertTransferBatchSucceeded(result, "Undo move");
+                assertTransferBatchSucceeded(result, "Undo move", group.length);
             }
         },
     };
@@ -283,6 +266,7 @@ export function createMoveUndoAction(adapter, movedRecords, targetDir, shouldCon
  */
 export function createUndoHistoryController(deps) {
     const { lifecycleSignal, notifyStatus, refreshAllPanes, state } = deps;
+    let stackRevision = 0;
     let undoInProgress = false;
 
     /** @param {"redo" | "undo"} direction */
@@ -297,13 +281,16 @@ export function createUndoHistoryController(deps) {
             return;
         }
         const expectedEpoch = readHistoryEpoch(state);
+        const expectedRevision = stackRevision;
         undoInProgress = true;
         try {
             await (direction === "undo" ? action.undo() : action.redo());
             if (lifecycleSignal.aborted || readHistoryEpoch(state) !== expectedEpoch) {
                 return;
             }
-            pushBoundedHistory(targetStack, action);
+            if (stackRevision === expectedRevision) {
+                pushBoundedHistory(targetStack, action);
+            }
             notifyStatus(`${direction === "undo" ? "Undid" : "Redid"} ${action.label}.`, "info");
             await refreshAllPanes();
         } catch (error) {
@@ -332,6 +319,7 @@ export function createUndoHistoryController(deps) {
             };
         },
         pushUndoAction(action) {
+            stackRevision += 1;
             pushBoundedHistory(state.undoStack, action);
             state.redoStack.length = 0;
         },
@@ -341,13 +329,19 @@ export function createUndoHistoryController(deps) {
 }
 
 /**
- * Validates and deduplicates external desktop drop paths using strict absolute paths (rejecting
- * `~` shorthands) and canonical path comparison keys.
+ * Validates, deduplicates, and bounds external desktop drop paths using strict absolute paths
+ * (rejecting `~` shorthands) and canonical path comparison keys.
  * @param {ReadonlyArray<string>} rawPaths Raw dropped paths.
+ * @param {number} [maxPaths] Maximum unique paths retained (defaults to `2000`).
  * @returns {Array<string>}
  */
-export function deduplicateValidSystemPaths(rawPaths) {
+export function deduplicateValidSystemPaths(rawPaths, maxPaths = DEFAULT_MAX_SYSTEM_PATHS) {
+    const limit =
+        typeof maxPaths === "number" && Number.isSafeInteger(maxPaths) && maxPaths > 0
+            ? maxPaths
+            : DEFAULT_MAX_SYSTEM_PATHS;
     const seen = new Set();
+    /** @type {Array<string>} */
     const unique = [];
     for (const candidate of rawPaths) {
         if (!isStrictAbsoluteSystemPath(candidate)) {
@@ -355,6 +349,9 @@ export function deduplicateValidSystemPaths(rawPaths) {
         }
         const compareKey = normalizePathCompareKey(candidate, "system");
         if (!seen.has(compareKey)) {
+            if (unique.length >= limit) {
+                break;
+            }
             seen.add(compareKey);
             unique.push(candidate);
         }
@@ -388,17 +385,45 @@ export function formatCopyPathToast(resolvedPaths, maxToastChars) {
 }
 
 /**
- * Opens the `Space` Quick Preview modal rendering `renderDetailsInspector` and live Open With controls.
- * @param {PreviewModalOptions} options Quick Preview dependencies.
+ * Removes successfully moved paths from local Cut clipboard state after a legacy Cut paste
+ * completes, guarding against lifecycle abort, vault-epoch switches, and overwritten clipboards.
+ * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ * @param {"copy" | "cut"} transferClipboardMode Clipboard mode captured before transfer.
+ * @param {import("./file_browser_transfer.js").TransferExecutionSummary} result Transfer summary.
+ * @param {{
+ *   expectedEpoch?: number,
+ *   lifecycleSignal?: AbortSignal | null,
+ *   onCleared?: () => void,
+ *   syncSelectionView?: () => void,
+ * }} [options] Optional staleness guards and view-sync callbacks.
+ * @returns {boolean}
  */
-export function openEntryPreviewModal(options) {
-    /** @type {{ close: () => void } | null} */
-    let modalHandle = null;
-    modalHandle = options.overlays.showCustomModal({
-        body: (container) => mountPreviewModalBody(options, container, () => modalHandle?.close()),
-        title: options.entry.name,
-        width: "lg",
-    });
+export function pruneCompletedCutClipboardEntries(state, transferClipboardMode, result, options = {}) {
+    const { expectedEpoch, lifecycleSignal = null, onCleared, syncSelectionView } = options;
+    if (
+        lifecycleSignal?.aborted ||
+        (typeof expectedEpoch === "number" && state.historyEpoch !== expectedEpoch) ||
+        transferClipboardMode !== "cut" ||
+        state.clipboard.mode !== "cut" ||
+        result.succeeded.length === 0
+    ) {
+        return false;
+    }
+    const movedSources = new Set(result.succeeded.map((item) => item.sourcePath));
+    const remainingEntries = state.clipboard.entries.filter((item) => !movedSources.has(item.path));
+    if (remainingEntries.length === 0) {
+        if (typeof onCleared === "function") {
+            onCleared();
+        } else {
+            state.clipboard = { clipboardId: null, entries: [], mode: "copy", paths: [] };
+            syncSelectionView?.();
+        }
+        return true;
+    }
+    state.clipboard.entries = remainingEntries;
+    state.clipboard.paths = remainingEntries.map((item) => item.path);
+    syncSelectionView?.();
+    return true;
 }
 
 /**
@@ -444,11 +469,13 @@ export function validateCreateCandidate(rawValue, isFile, existingNames, caseIns
 }
 
 /**
- * Throws a descriptive Error when an Undo or Redo batch transfer fails or moves zero entries.
+ * Throws a descriptive Error when an Undo or Redo batch transfer fails, skips entries, or moves
+ * fewer entries than `expectedCount`.
  * @param {import("../adapters/fs_adapter.js").TransferBatchResult | null | undefined} result Adapter batch result.
  * @param {string} actionLabel Human-readable label (`"Undo move"` or `"Redo move"`).
+ * @param {number} expectedCount Expected moved entry count.
  */
-function assertTransferBatchSucceeded(result, actionLabel) {
+function assertTransferBatchSucceeded(result, actionLabel, expectedCount) {
     if (!result || !Array.isArray(result.failed) || !Array.isArray(result.succeeded)) {
         return;
     }
@@ -456,45 +483,32 @@ function assertTransferBatchSucceeded(result, actionLabel) {
         const reason = result.failed[0]?.errorCode ?? "operation_failed";
         throw new Error(`${actionLabel} failed (${reason}).`);
     }
-    if (result.succeeded.length === 0) {
-        throw new Error(`${actionLabel} failed (no items moved).`);
+    const skippedCount = Array.isArray(result.skipped) ? result.skipped.length : 0;
+    if (skippedCount > 0) {
+        throw new Error(`${actionLabel} failed (${skippedCount} item${skippedCount === 1 ? "" : "s"} skipped).`);
+    }
+    if (result.succeeded.length !== expectedCount) {
+        if (result.succeeded.length === 0) {
+            throw new Error(`${actionLabel} failed (no items moved).`);
+        }
+        throw new Error(`${actionLabel} failed (moved ${result.succeeded.length} of ${expectedCount} items).`);
     }
 }
 
 /**
- * Wires the Open With selector and primary open button inside the Quick Preview modal using a
- * per-render abort signal so inspector DOM reuse never attaches duplicate listeners.
- * @param {PreviewModalOptions} options Quick Preview dependencies.
- * @param {HTMLElement} container Modal body container.
- * @param {ReadonlyArray<SystemAppInfo>} apps Available Open With apps.
- * @param {AbortSignal} controlsSignal Per-render abort signal.
- * @param {() => void} closeModal Callback closing the active modal.
- * @param {(nextAppId: string | null) => void} onSelectApp Callback persisting user-selected app ID across re-renders.
+ * Collects sibling entry names into a `Set<string>`, optionally folded to lowercase.
+ * @param {ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>} entries Directory entries.
+ * @param {boolean} caseInsensitive Whether names are compared case-insensitively.
+ * @returns {Set<string>}
  */
-function bindPreviewModalControls(options, container, apps, controlsSignal, closeModal, onSelectApp) {
-    const { entry, onOpenEntry } = options;
-    const selectElement = /** @type {HTMLSelectElement | null} */ (
-        container.querySelector("[data-sf-opens-with]")
-    );
-    const openButton = /** @type {HTMLButtonElement | null} */ (
-        container.querySelector("[data-sf-inspector-open]")
-    );
-    if (openButton && entry.trashId !== null) {
-        openButton.disabled = true;
+function buildSiblingNameSet(entries, caseInsensitive) {
+    const names = new Set();
+    for (const item of entries) {
+        if (typeof item?.name === "string" && item.name.length > 0) {
+            names.add(caseInsensitive ? item.name.toLowerCase() : item.name);
+        }
     }
-    selectElement?.addEventListener(
-        "change",
-        () => {
-            onSelectApp(selectElement.value.length > 0 ? selectElement.value : null);
-            syncPreviewOpenButtonLabel(openButton, apps, selectElement.value, Boolean(options.useFileHandling));
-        },
-        { signal: controlsSignal }
-    );
-    openButton?.addEventListener(
-        "click",
-        () => handlePreviewOpenClick(entry, selectElement, closeModal, onOpenEntry),
-        { signal: controlsSignal }
-    );
+    return names;
 }
 
 /**
@@ -514,114 +528,6 @@ function groupMovedRecordsByParent(movedRecords) {
         bucket.push({ ...item.entry, path: item.movedPath });
     }
     return groups;
-}
-
-/**
- * Handles clicking the primary Open button inside Quick Preview for non-trashed entries.
- * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Previewed entry.
- * @param {HTMLSelectElement | null} selectElement Optional Open With app selector.
- * @param {() => void} closeModal Callback closing the active modal.
- * @param {PreviewModalOptions["onOpenEntry"]} onOpenEntry Open handler.
- */
-function handlePreviewOpenClick(entry, selectElement, closeModal, onOpenEntry) {
-    if (entry.trashId !== null) {
-        return;
-    }
-    const chosenAppId =
-        selectElement && typeof selectElement.value === "string" && selectElement.value.length > 0
-            ? selectElement.value
-            : null;
-    closeModal();
-    void onOpenEntry(entry, chosenAppId);
-}
-
-/**
- * Lazily fetches Open With applications for the Quick Preview modal and re-renders when still open.
- * @param {import("../adapters/fs_adapter.js").ExplorerFsAdapter} adapter Active filesystem adapter.
- * @param {string} entryPath Previewed file path.
- * @param {AbortSignal} previewSignal Modal-scoped abort signal.
- * @param {AbortSignal} lifecycleSignal Plugin lifecycle abort signal.
- * @param {(apps: ReadonlyArray<SystemAppInfo>) => void} renderBody Modal re-render callback.
- */
-async function loadPreviewOpenWithApps(adapter, entryPath, previewSignal, lifecycleSignal, renderBody) {
-    const loadedApps = await adapter.listOpenWithApps(entryPath).catch(() => []);
-    if (!previewSignal.aborted && !lifecycleSignal.aborted && loadedApps.length > 0) {
-        renderBody(loadedApps);
-    }
-}
-
-/**
- * Mounts the Quick Preview inspector body, binds Open With controls with per-render listener cleanup,
- * preserves `selectedAppId` across async preview updates, and lazily loads desktop apps/previews.
- * @param {PreviewModalOptions} options Quick Preview dependencies.
- * @param {HTMLElement} container Modal body container.
- * @param {() => void} closeModal Callback closing the active modal.
- * @returns {() => void}
- */
-function mountPreviewModalBody(options, container, closeModal) {
-    const { adapter, documentObject, entry, lifecycleSignal, state } = options;
-    const previewAbort = new AbortController();
-    /** @type {AbortController | null} */
-    let controlsAbort = null;
-    let currentApps =
-        state.pane.openWithAppsPath === entry.path ? state.pane.openWithApps : [];
-    let currentPreview =
-        state.pane.inspectorPreviewPath === entry.path ? state.pane.inspectorPreview : null;
-    let selectedAppId =
-        state.pane.openWithAppsPath === entry.path ? state.pane.selectedOpenWithAppId : null;
-
-    const renderBody = (apps, preview) => {
-        if (previewAbort.signal.aborted) {
-            return;
-        }
-        currentApps = apps;
-        currentPreview = preview;
-        controlsAbort?.abort();
-        controlsAbort = new AbortController();
-        renderDetailsInspector(documentObject, state.ui, container, {
-            capabilities: state.capabilities,
-            inQuickPreview: true,
-            openWithApps: apps,
-            preview,
-            selectedAppId,
-            selectedEntries: [entry],
-            thumbnailService: state.thumbnailService ?? null,
-            useFileHandling: Boolean(options.useFileHandling),
-        });
-        bindPreviewModalControls(
-            options,
-            container,
-            apps,
-            controlsAbort.signal,
-            closeModal,
-            (nextAppId) => {
-                selectedAppId = nextAppId;
-            }
-        );
-    };
-
-    renderBody(currentApps, currentPreview);
-    if (shouldFetchPreviewApps(currentApps, entry, state.capabilities)) {
-        void loadPreviewOpenWithApps(adapter, entry.path, previewAbort.signal, lifecycleSignal, (loadedApps) => {
-            renderBody(loadedApps, currentPreview);
-        });
-    }
-    if (currentPreview === null && state.thumbnailService?.hasPreviews) {
-        void state.thumbnailService
-            .inspectEntryPreview(entry, state.capabilities.mode, { signal: previewAbort.signal })
-            .then((loadedPreview) => {
-                if (!previewAbort.signal.aborted && !lifecycleSignal.aborted && loadedPreview !== null) {
-                    renderBody(currentApps, loadedPreview);
-                }
-            })
-            .catch(() => {});
-    }
-    return () => {
-        controlsAbort?.abort();
-        controlsAbort = null;
-        previewAbort.abort();
-        disposeInspectorThumbnails(container);
-    };
 }
 
 /**
@@ -716,50 +622,6 @@ function resolveOpenSiblingGroup(entry) {
     }
     return "generic";
 }
-
-/**
- * Returns true when Quick Preview should lazily load desktop Open With apps for `entry`.
- * @param {ReadonlyArray<SystemAppInfo>} initialApps Cached apps already present on pane state.
- * @param {import("../adapters/fs_adapter.js").ExplorerEntry} entry Previewed entry.
- * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active adapter capabilities.
- * @returns {boolean}
- */
-function shouldFetchPreviewApps(initialApps, entry, capabilities) {
-    return initialApps.length === 0 && !entry.isDir && entry.trashId === null && capabilities.canOpenWith;
-}
-
-/**
- * Updates the Quick Preview open button label to match the newly chosen Open With app.
- * @param {HTMLButtonElement | null} openButton Primary open button.
- * @param {ReadonlyArray<SystemAppInfo>} apps Available Open With apps.
- * @param {string} selectedAppId Currently selected app identifier.
- * @param {boolean} [useFileHandling] True when default empty option uses Stratomicon File handling.
- */
-function syncPreviewOpenButtonLabel(openButton, apps, selectedAppId, useFileHandling = false) {
-    const selectedApp = apps.find((app) => app.id === selectedAppId) ?? null;
-    const labelNode = openButton ? getFirstElementChild(openButton) : null;
-    if (!labelNode) {
-        return;
-    }
-    if (selectedApp) {
-        labelNode.textContent = `Open with ${selectedApp.name}`;
-    } else if (useFileHandling) {
-        labelNode.textContent = "Open";
-    }
-}
-
-/**
- * @typedef {{
- *   adapter: import("../adapters/fs_adapter.js").ExplorerFsAdapter,
- *   documentObject: Document,
- *   entry: import("../adapters/fs_adapter.js").ExplorerEntry,
- *   lifecycleSignal: AbortSignal,
- *   onOpenEntry: (entry: import("../adapters/fs_adapter.js").ExplorerEntry, appId: string | null) => Promise<void>,
- *   overlays: UiOverlayService,
- *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
- *   useFileHandling?: boolean,
- * }} PreviewModalOptions
- */
 
 /**
  * @typedef {{

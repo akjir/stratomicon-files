@@ -34,8 +34,10 @@ export function createPreviewCacheController(options) {
     const inflightPreviews = new Map();
     /** @type {Map<string, FilePreview>} */
     const previewCache = new Map();
+    let clearEpoch = 0;
 
     const clear = () => {
+        clearEpoch += 1;
         previewCache.clear();
         inflightPreviews.clear();
     };
@@ -74,6 +76,7 @@ export function createPreviewCacheController(options) {
         let pending = inflightPreviews.get(cacheKey);
         if (!pending) {
             const requestEpoch = getCacheEpoch();
+            const requestClearEpoch = clearEpoch;
             const nextPending = Promise.resolve()
                 .then(() => previewsApi.inspect({ target }))
                 .then((raw) => {
@@ -84,7 +87,11 @@ export function createPreviewCacheController(options) {
                         return null;
                     }
                     const normalized = normalizeFilePreview(raw);
-                    if (normalized !== null && requestEpoch === getCacheEpoch()) {
+                    if (
+                        normalized !== null &&
+                        requestClearEpoch === clearEpoch &&
+                        requestEpoch === getCacheEpoch()
+                    ) {
                         previewCache.delete(cacheKey);
                         previewCache.set(cacheKey, normalized);
                         trimMapToCap(previewCache, maxEntries);

@@ -105,13 +105,12 @@ export function mountExplorerWindowSurface(deps) {
     };
 
     try {
+        renderStatusChrome(state);
         registerWindowShellHooks({
             controller, disposers, documentObject, dragController,
-            onCaptureCloseState, renderChromeOnly, state, transferDrag, windowShell,
+            onCaptureCloseState, state, transferDrag, windowShell,
         });
         commandManager.start();
-        syncWindowShellHeader(state, controller);
-        renderChromeOnly();
     } catch (error) {
         cleanupWindowSurface();
         throw error;
@@ -128,9 +127,18 @@ export function mountExplorerWindowSurface(deps) {
  * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
  */
 export function renderChromeViews(documentObject, state) {
+    renderStatusChrome(state);
+    renderLeftDrawerViews(documentObject, state);
+    renderRightInspectorView(documentObject, state);
+}
+
+/**
+ * Re-renders only the Left drawer Places sidebar and footer when mounted.
+ * @param {Document} documentObject DOM document factory.
+ * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ */
+export function renderLeftDrawerViews(documentObject, state) {
     const ui = state.ui;
-    renderOperationBar(state);
-    renderStatusBar(state);
     if (state.leftRefs) {
         renderLeftSidebar(documentObject, ui, state.leftRefs, {
             activeLocation: state.navigation.location,
@@ -141,19 +149,37 @@ export function renderChromeViews(documentObject, state) {
     if (state.leftFooterRefs) {
         renderLeftFooterState(documentObject, ui, state.leftFooterRefs, resolvePaneViewMode(state));
     }
-    if (state.rightInspectorRefs) {
-        const selected = getSelectedEntries(state);
-        const paneState = state.pane;
-        renderDetailsInspector(documentObject, ui, state.rightInspectorRefs.body, {
-            capabilities: state.capabilities,
-            openWithApps: resolveMatchedOpenWithApps(paneState, selected),
-            preview: resolveMatchedInspectorPreview(paneState, selected),
-            selectedAppId: paneState.selectedOpenWithAppId,
-            selectedEntries: selected,
-            thumbnailService: state.thumbnailService ?? null,
-            useFileHandling: selected.length === 1 && usesStratomiconFileHandling(selected[0], state),
-        });
+}
+
+/**
+ * Re-renders only the Right drawer Details Inspector when mounted.
+ * @param {Document} documentObject DOM document factory.
+ * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ */
+export function renderRightInspectorView(documentObject, state) {
+    if (!state.rightInspectorRefs) {
+        return;
     }
+    const selected = getSelectedEntries(state);
+    const paneState = state.pane;
+    renderDetailsInspector(documentObject, state.ui, state.rightInspectorRefs.body, {
+        capabilities: state.capabilities,
+        openWithApps: resolveMatchedOpenWithApps(paneState, selected),
+        preview: resolveMatchedInspectorPreview(paneState, selected),
+        selectedAppId: paneState.selectedOpenWithAppId,
+        selectedEntries: selected,
+        thumbnailService: state.thumbnailService ?? null,
+        useFileHandling: selected.length === 1 && usesStratomiconFileHandling(selected[0], state),
+    });
+}
+
+/**
+ * Re-renders only the bottom operation progress bar and status strip without touching side drawers.
+ * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
+ */
+export function renderStatusChrome(state) {
+    renderOperationBar(state);
+    renderStatusBar(state);
 }
 
 /**
@@ -535,7 +561,7 @@ function mountWindowPane(deps) {
 function registerWindowShellHooks(deps) {
     const {
         controller, disposers, documentObject, dragController,
-        onCaptureCloseState, renderChromeOnly, state, transferDrag, windowShell,
+        onCaptureCloseState, state, transferDrag, windowShell,
     } = deps;
     if (typeof windowShell?.registerDrawerView === "function") {
         disposers.push(
@@ -545,7 +571,12 @@ function registerWindowShellHooks(deps) {
                 id: LEFT_DRAWER_VIEW_ID,
                 mount: (drawerContainer) =>
                     mountCombinedLeftDrawer(
-                        drawerContainer, documentObject, state, controller, dragController, renderChromeOnly
+                        drawerContainer,
+                        documentObject,
+                        state,
+                        controller,
+                        dragController,
+                        () => renderLeftDrawerViews(documentObject, state)
                     ),
                 order: 10,
                 title: "Places",
@@ -557,7 +588,13 @@ function registerWindowShellHooks(deps) {
                 icon: "file-text",
                 id: RIGHT_DRAWER_VIEW_ID,
                 mount: (drawerContainer) =>
-                    mountRightInspectorSurface(drawerContainer, documentObject, state, controller, renderChromeOnly),
+                    mountRightInspectorSurface(
+                        drawerContainer,
+                        documentObject,
+                        state,
+                        controller,
+                        () => renderRightInspectorView(documentObject, state)
+                    ),
                 onActivate: () => state.thumbnailService?.restoreTrimmed({ requireVisible: true }),
                 order: 10,
                 title: "Details",

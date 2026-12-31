@@ -18,8 +18,8 @@ import {
     createThumbnailCodedError,
     createThumbnailWarningLogger,
     createUnsupportedThumbnailResult,
-    extractErrorCode,
     extractErrorMessage,
+    extractThumbnailErrorCode,
     formatThumbnailErrorSummary,
     isNonDiagnosticThumbnailError,
     isRetryableThumbnailError,
@@ -58,7 +58,7 @@ export function createExplorerThumbnailService(options) {
     const maxCacheEntries = clampPositiveInteger(options?.maxCacheEntries, DEFAULT_MAX_CACHE_ENTRIES);
     const maxConcurrent = clampPositiveInteger(options?.maxConcurrent, DEFAULT_MAX_CONCURRENT_REQUESTS);
     const bindingHelpers = Object.freeze({
-        extractErrorCode,
+        extractErrorCode: extractThumbnailErrorCode,
         extractErrorMessage,
         formatThumbnailErrorSummary,
         isRetryableThumbnailError,
@@ -85,6 +85,7 @@ export function createExplorerThumbnailService(options) {
         pool: createHostPool(),
         previewCache: null,
         thumbnailsApi,
+        trimEpoch: 0,
         unsupportedCache: new Map(),
     };
 
@@ -103,9 +104,21 @@ export function createExplorerThumbnailService(options) {
     const requestThumbnail = (request) => requestThumbnailFromRuntime(runtime, request);
     const inspectEntryPreview = (entry, mode, inspectOptions = {}) =>
         previewCache.inspect(entry, mode, inspectOptions);
-    const clearErrorCache = () => {
+    const retryErroredSlots = () => {
+        if (isDead()) {
+            return;
+        }
+        for (const scope of [...runtime.activePaneScopes]) {
+            scope.retryErroredSlots?.();
+        }
+    };
+    const clearErrorCache = (clearOptions = {}) => {
         runtime.loggedErrorKeys.clear();
         runtime.errorCache.clear();
+        if (clearOptions?.retryMounted === false) {
+            return;
+        }
+        retryErroredSlots();
     };
     const clearCache = () => clearRuntimeCache(runtime);
 
@@ -113,6 +126,7 @@ export function createExplorerThumbnailService(options) {
         if (runtime.disposed) {
             return;
         }
+        runtime.trimEpoch += 1;
         for (const scope of [...runtime.activePaneScopes]) {
             scope.trimMemory();
         }
@@ -186,12 +200,14 @@ export function createExplorerThumbnailService(options) {
         inspectEntryPreview,
         requestThumbnail,
         restoreTrimmed,
+        retryErroredSlots,
         trimMemory,
     };
 }
 
 function clearRuntimeCache(runtime) {
     runtime.cacheEpoch += 1;
+    runtime.trimEpoch += 1;
     runtime.loggedErrorKeys.clear();
     runtime.errorCache.clear();
     runtime.unsupportedCache.clear();
@@ -221,6 +237,7 @@ function disposeThumbnailServiceRuntime(runtime) {
     }
     runtime.disposed = true;
     runtime.cacheEpoch += 1;
+    runtime.trimEpoch += 1;
     for (const scope of [...runtime.activePaneScopes]) {
         scope.dispose();
     }
@@ -241,7 +258,7 @@ function isRuntimeDead(runtime) {
 }
 
 function recordDiagnosticError(runtime, targetKey, error) {
-    const code = extractErrorCode(error);
+    const code = extractThumbnailErrorCode(error);
     if (isNonDiagnosticThumbnailError(code)) {
         return;
     }
@@ -270,6 +287,15 @@ async function requestThumbnailFromRuntime(runtime, request) {
             "Central thumbnail service is unavailable."
         );
     }
+    const entry = request?.entry ?? null;
+    if (
+        entry !== null &&
+        (entry.isSymlink === true ||
+            entry.isDir === true ||
+            (entry.trashId !== null && entry.trashId !== undefined))
+    ) {
+        return createUnsupportedThumbnailResult();
+    }
     const size = normalizeSizeBucket(request?.size);
     const preserveAnimation = Boolean(request?.preserveAnimation);
     const target = resolveValidatedTargetFromRequest(request);
@@ -280,7 +306,7 @@ async function requestThumbnailFromRuntime(runtime, request) {
     const targetKey = buildTargetKey(target);
     const policyCacheKey = buildThumbnailCacheKey(
         targetKey,
-        request?.entry ?? null,
+        entry,
         size,
         preserveAnimation,
         cacheBustToken
@@ -300,6 +326,7 @@ async function requestThumbnailFromRuntime(runtime, request) {
     }
 
     const requestEpoch = runtime.cacheEpoch;
+    const requestTrimEpoch = runtime.trimEpoch;
     const poolPriority = request?.priority === "high" ? "high" : "low";
     const poolRequest = {
         preserveAnimation,
@@ -326,7 +353,7 @@ async function requestThumbnailFromRuntime(runtime, request) {
         }
         if (handle === null) {
             const unsupported = createUnsupportedThumbnailResult();
-            if (requestEpoch === runtime.cacheEpoch) {
+            if (requestEpoch === runtime.cacheEpoch && requestTrimEpoch === runtime.trimEpoch) {
                 storeBoundedMapEntry(
                     runtime.unsupportedCache,
                     policyCacheKey,
@@ -360,10 +387,11 @@ async function requestThumbnailFromRuntime(runtime, request) {
         });
     } catch (rawError) {
         const normalizedError = normalizeThumbnailError(rawError);
-        const code = extractErrorCode(normalizedError);
+        const code = extractThumbnailErrorCode(normalizedError);
         if (
             !isRuntimeDead(runtime) &&
             requestEpoch === runtime.cacheEpoch &&
+            requestTrimEpoch === runtime.trimEpoch &&
             !request?.signal?.aborted &&
             !isNonDiagnosticThumbnailError(code)
         ) {
@@ -453,6 +481,7 @@ function storeBoundedMapEntry(map, key, value, maxSize) {
  *   pool: Readonly<PluginThumbnailPool> | null,
  *   previewCache: PreviewCacheController | null,
  *   thumbnailsApi: Readonly<PluginThumbnailsApi> | null,
+ *   trimEpoch: number,
  *   unsupportedCache: Map<string, { animated: boolean, mimeType: string }>,
  * }} ThumbnailServiceRuntime
  */
@@ -473,7 +502,7 @@ function storeBoundedMapEntry(map, key, value, maxSize) {
  * @typedef {{
  *   bindInspectorStage: (options: InspectorStageBindOptions) => InspectorThumbnailBinding,
  *   clearCache: () => void,
- *   clearErrorCache: () => void,
+ *   clearErrorCache: (options?: { retryMounted?: boolean }) => void,
  *   createPaneScope: (options: { documentObject?: Document, globalObject?: Record<string, any>, scrollContainer?: HTMLElement | null }) => PaneThumbnailScope,
  *   dispose: () => void,
  *   hasPreviews: boolean,
@@ -481,6 +510,7 @@ function storeBoundedMapEntry(map, key, value, maxSize) {
  *   inspectEntryPreview: (entry: ExplorerEntry, mode: "system" | "vault", options?: { force?: boolean, signal?: AbortSignal | null }) => Promise<FilePreview | null>,
  *   requestThumbnail: (request: ThumbnailRequestParams) => Promise<ThumbnailClientResult>,
  *   restoreTrimmed: (options?: import("../views/file_browser_thumbnail_bindings.js").ThumbnailRestoreOptions) => void,
+ *   retryErroredSlots: () => void,
  *   trimMemory: () => void,
  * }} ExplorerThumbnailService
  */

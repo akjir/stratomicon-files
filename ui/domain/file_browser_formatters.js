@@ -6,8 +6,8 @@
  * file-open option builders for `stratomicon-files`.
  */
 
-import { measureUtf8ByteLength, stripControlCharacters } from "./file_browser_path_security.js";
-import { classifyFileCategory, resolveLowercaseExtension } from "./file_browser_sort.js";
+import { stripControlCharacters } from "./file_browser_path_security.js";
+import { classifyExtensionCategory, resolveLowercaseExtension } from "./file_browser_sort.js";
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const BYTES_PER_KB = 1024;
@@ -17,9 +17,12 @@ const MAX_OPEN_MIME_TYPE_LENGTH = 128;
 const MAX_OPEN_SIBLINGS = 4096;
 const MAX_OPEN_SIBLINGS_UTF8_BYTES = 524_288;
 
+let cachedDayEndMs = Number.NEGATIVE_INFINITY;
+let cachedDayStartMs = Number.POSITIVE_INFINITY;
+
 /**
  * Returns a bounded contiguous slice of `paths` centered around `currentIndex` within both item-count
- * and UTF-8 byte limits so `plugin-bridge/1` file-open RPCs never exceed host payload caps.
+ * and JSON-serialized UTF-8 byte limits so `plugin-bridge/1` file-open RPCs never exceed host payload caps.
  * @param {ReadonlyArray<string>} paths Deduplicated validated sibling paths in display order.
  * @param {number} currentIndex Zero-based index of the opened file inside `paths`.
  * @param {{ maxCount?: number, maxUtf8Bytes?: number }} [options] Optional override limits.
@@ -38,9 +41,9 @@ export function boundOpenSiblingPaths(paths, currentIndex, options = {}) {
             ? Math.floor(options.maxUtf8Bytes)
             : MAX_OPEN_SIBLINGS_UTF8_BYTES;
     if (paths.length <= maxCount) {
-        let totalBytes = 0;
+        let totalBytes = 2;
         for (let index = 0; index < paths.length; index += 1) {
-            totalBytes += measureUtf8ByteLength(paths[index]) + 2;
+            totalBytes += measureJsonStringUtf8Bytes(paths[index]) + (index === 0 ? 2 : 3);
             if (totalBytes > maxUtf8Bytes) {
                 return sliceBoundedSiblingWindow(paths, currentIndex, maxCount, maxUtf8Bytes);
             }
@@ -137,14 +140,8 @@ export function formatEntryTimestamp(epochMs, nowMs = Date.now()) {
         return "";
     }
     const safeNowMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
-    let now = new Date(safeNowMs);
-    if (Number.isNaN(now.getTime())) {
-        now = new Date();
-    }
-    const sameDay =
-        date.getFullYear() === now.getFullYear() &&
-        date.getMonth() === now.getMonth() &&
-        date.getDate() === now.getDate();
+    resolveLocalDayBounds(safeNowMs);
+    const sameDay = epochMs >= cachedDayStartMs && epochMs < cachedDayEndMs;
     return sameDay ? formatShortTime(date) : formatShortDate(date);
 }
 
@@ -159,7 +156,7 @@ export function formatFileKindLabel(entry) {
     }
     const extension = resolveLowercaseExtension(entry);
     const upper = extension.toUpperCase();
-    const category = classifyFileCategory(entry);
+    const category = classifyExtensionCategory(extension);
     if (category === "nom") {
         return "NOM document";
     }
@@ -249,7 +246,7 @@ export function formatPluginError(error) {
  * @returns {string}
  */
 function formatShortDate(date) {
-    const yearShort = String(Math.abs(date.getFullYear()) % 100).padStart(2, "0");
+    const yearShort = formatTwoDigits(Math.abs(date.getFullYear()) % 100);
     return `${date.getMonth() + 1}/${date.getDate()}/${yearShort}`;
 }
 
@@ -262,20 +259,92 @@ function formatShortTime(date) {
     const rawHours = date.getHours();
     const suffix = rawHours >= 12 ? "PM" : "AM";
     const hours12 = rawHours % 12 || 12;
-    const minutes = String(date.getMinutes()).padStart(2, "0");
+    const minutes = formatTwoDigits(date.getMinutes());
     return `${hours12}:${minutes} ${suffix}`;
 }
 
 /**
- * Expands a balanced contiguous window around `currentIndex` within `maxCount` and `maxUtf8Bytes`.
+ * Formats a non-negative integer `0..99` as a two-digit string without `.padStart`.
+ * @param {number} value Two-digit integer.
+ * @returns {string}
+ */
+function formatTwoDigits(value) {
+    return value < 10 ? `0${value}` : String(value);
+}
+
+/**
+ * Measures the exact UTF-8 byte length of `text` after JSON string escaping (excluding outer quotes)
+ * without allocating any intermediate strings or buffers.
+ * @param {string} text Candidate string.
+ * @returns {number}
+ */
+function measureJsonStringUtf8Bytes(text) {
+    if (typeof text !== "string" || text.length === 0) {
+        return 0;
+    }
+    let bytes = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code < 0x80) {
+            if (code === 0x22 || code === 0x5c) {
+                bytes += 2;
+            } else if (code < 0x20) {
+                bytes +=
+                    code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d
+                        ? 2
+                        : 6;
+            } else {
+                bytes += 1;
+            }
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdfff) {
+            if (code <= 0xdbff && index + 1 < text.length) {
+                const nextCode = text.charCodeAt(index + 1);
+                if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+                    bytes += 4;
+                    index += 1;
+                    continue;
+                }
+            }
+            bytes += 6;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+/**
+ * Updates the single-entry cached local calendar day `[dayStartMs, dayEndMs)` when `nowMs` falls outside it.
+ * @param {number} nowMs Finite reference epoch milliseconds.
+ */
+function resolveLocalDayBounds(nowMs) {
+    if (nowMs >= cachedDayStartMs && nowMs < cachedDayEndMs) {
+        return;
+    }
+    let referenceDate = new Date(nowMs);
+    if (Number.isNaN(referenceDate.getTime())) {
+        referenceDate = new Date();
+    }
+    referenceDate.setHours(0, 0, 0, 0);
+    cachedDayStartMs = referenceDate.getTime();
+    referenceDate.setDate(referenceDate.getDate() + 1);
+    referenceDate.setHours(0, 0, 0, 0);
+    cachedDayEndMs = referenceDate.getTime();
+}
+
+/**
+ * Expands a balanced contiguous window around `currentIndex` within `maxCount` and `maxUtf8Bytes`
+ * using exact JSON array byte accounting (`[]`, quotes, `,` separators, and string escapes).
  * @param {ReadonlyArray<string>} paths Validated sibling paths.
  * @param {number} currentIndex Opened entry index.
  * @param {number} maxCount Maximum retained sibling count.
- * @param {number} maxUtf8Bytes Maximum retained UTF-8 byte budget (including JSON quotes per path).
+ * @param {number} maxUtf8Bytes Maximum retained JSON-serialized UTF-8 byte budget.
  * @returns {Array<string> | null}
  */
 function sliceBoundedSiblingWindow(paths, currentIndex, maxCount, maxUtf8Bytes) {
-    const currentBytes = measureUtf8ByteLength(paths[currentIndex]) + 2;
+    const currentBytes = measureJsonStringUtf8Bytes(paths[currentIndex]) + 4;
     if (currentBytes > maxUtf8Bytes) {
         return null;
     }
@@ -292,7 +361,7 @@ function sliceBoundedSiblingWindow(paths, currentIndex, maxCount, maxUtf8Bytes) 
         const firstSideLeft = preferLeft ? canStepLeft : !canStepRight;
         preferLeft = !preferLeft;
         const firstIndex = firstSideLeft ? start - 1 : end + 1;
-        const firstBytes = measureUtf8ByteLength(paths[firstIndex]) + 2;
+        const firstBytes = measureJsonStringUtf8Bytes(paths[firstIndex]) + 3;
         if (usedBytes + firstBytes <= maxUtf8Bytes) {
             if (firstSideLeft) {
                 start -= 1;
@@ -307,7 +376,7 @@ function sliceBoundedSiblingWindow(paths, currentIndex, maxCount, maxUtf8Bytes) 
             break;
         }
         const otherIndex = firstSideLeft ? end + 1 : start - 1;
-        const otherBytes = measureUtf8ByteLength(paths[otherIndex]) + 2;
+        const otherBytes = measureJsonStringUtf8Bytes(paths[otherIndex]) + 3;
         if (usedBytes + otherBytes > maxUtf8Bytes) {
             break;
         }

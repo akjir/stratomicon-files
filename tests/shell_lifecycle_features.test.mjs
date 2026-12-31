@@ -1306,7 +1306,7 @@ test("central thumbnails and Tier B previews work across List, Grid, Right Inspe
                     throw err;
                 }
                 blobSeq += 1;
-                const url = `blob:lifecycle-thumb-${blobSeq}`;
+                const url = `blob:null/lifecycle-thumb-${blobSeq}`;
                 return {
                     animated: false,
                     cacheHit: false,
@@ -1335,7 +1335,7 @@ test("central thumbnails and Tier B previews work across List, Grid, Right Inspe
     const photoRow = getPane(harness, windowId).querySelector('[data-sf-entry-path="photo.png"]');
     const photoRowImg = photoRow?.querySelector(".sf-row-thumb-img");
     assert.equal(photoRowImg?.tagName, "IMG");
-    assert.ok(photoRowImg?.src.startsWith("blob:lifecycle-thumb-"));
+    assert.ok(photoRowImg?.src.startsWith("blob:null/lifecycle-thumb-"));
     const pdfRow = getPane(harness, windowId).querySelector('[data-sf-entry-path="report.pdf"]');
     assert.equal(pdfRow?.querySelector(".sf-row-thumb-slot")?.getAttribute("data-sf-thumb-error-code"), "thumbnail_timeout");
 
@@ -1345,7 +1345,7 @@ test("central thumbnails and Tier B previews work across List, Grid, Right Inspe
     const rightDrawer = harness.getDrawerHost("right", windowId);
     const inspectorImg = rightDrawer.querySelector(".sf-inspector-thumb-img");
     assert.equal(inspectorImg?.tagName, "IMG");
-    assert.ok(inspectorImg?.src.startsWith("blob:lifecycle-thumb-"));
+    assert.ok(inspectorImg?.src.startsWith("blob:null/lifecycle-thumb-"));
     assert.ok(rightDrawer.querySelector('[data-sf-preview-chip="dimensions"]')?.textContent.includes("800 × 600"));
     assert.ok(requestedThumbs.some((req) => req.relativePath === "photo.png" && req.size === "lg" && req.preserveAnimation));
 
@@ -1369,7 +1369,7 @@ test("central thumbnails and Tier B previews work across List, Grid, Right Inspe
     await flushMicrotasks(20);
     const pdfTileAfter = getPane(harness, windowId).querySelector('[data-sf-entry-path="report.pdf"]');
     assert.equal(pdfTileAfter?.querySelector("[data-sf-thumb-error-badge]") === null, true);
-    assert.ok(pdfTileAfter?.querySelector(".sf-grid-thumb-img")?.src.startsWith("blob:lifecycle-thumb-"));
+    assert.ok(pdfTileAfter?.querySelector(".sf-grid-thumb-img")?.src.startsWith("blob:null/lifecycle-thumb-"));
 
     // 5. trimPluginMemory() detaches thumbnails and revokes blob URLs; returning visible restores them.
     const releasedBeforeTrim = releasedUrls.length;

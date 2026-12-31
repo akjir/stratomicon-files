@@ -19,11 +19,14 @@ import {
     isSameOrDescendantPath,
     NATURAL_NAME_COLLATOR,
     normalizePathForCompare,
+    resolvePathMode,
     stripCaseInsensitivePrefix,
     WINDOWS_DRIVE_PREFIX_PATTERN,
 } from "./file_browser_paths.js";
+import { EMPTY_STRING_SET } from "./file_browser_ui_helpers.js";
 
 const ARCHIVE_EXTENSIONS = Object.freeze(new Set(["7z", "bz2", "gz", "nomp", "rar", "tar", "xz", "zip"]));
+const ASCII_PRIMARY_WEIGHTS = buildAsciiPrimaryWeightTable();
 const AUDIO_EXTENSIONS = Object.freeze(new Set(["aac", "flac", "m4a", "mp3", "ogg", "opus", "wav"]));
 const CODE_EXTENSIONS = Object.freeze(
     new Set([
@@ -32,10 +35,7 @@ const CODE_EXTENSIONS = Object.freeze(
     ])
 );
 const DOCUMENT_EXTENSIONS = Object.freeze(
-    new Set([
-        "csv", "doc", "docx", "epub", "md", "odp", "ods", "odt", "ppt", "pptx", "rtf", "txt",
-        "xls", "xlsx",
-    ])
+    new Set(["csv", "doc", "docx", "epub", "md", "odp", "ods", "odt", "ppt", "pptx", "rtf", "txt", "xls", "xlsx"])
 );
 const IMAGE_EXTENSIONS = Object.freeze(
     new Set([
@@ -45,6 +45,7 @@ const IMAGE_EXTENSIONS = Object.freeze(
 );
 const INTERNAL_SORT_DIRECTIONS = new Set(["asc", "desc"]);
 const INTERNAL_SORT_FIELDS = new Set(["name", "kind", "newest", "oldest", "size"]);
+const MAX_FAST_ASCII_SIGNIFICANT_DIGITS = 250;
 const MAX_HIGHLIGHT_RANGES_PER_TOKEN = 256;
 const MAX_HIGHLIGHT_SPANS = 64;
 const MAX_QUERY_LENGTH = 160;
@@ -55,41 +56,55 @@ const VIDEO_EXTENSIONS = Object.freeze(
 export const VALID_SORT_DIRECTIONS = createReadonlyStringSet(INTERNAL_SORT_DIRECTIONS);
 export const VALID_SORT_FIELDS = createReadonlyStringSet(INTERNAL_SORT_FIELDS);
 
+let cachedHighlightNameQuery = "";
+let cachedHighlightRawQuery = "";
+let cachedSearchRootIsWindows = false;
+/** @type {"system" | "vault"} */
+let cachedSearchRootMode = "vault";
+let cachedSearchRootNormalized = "";
+let cachedSearchRootPrefix = "";
+let cachedSearchRootRaw = "";
+
+/**
+ * Classifies a normalized lowercase extension (without leading dot) into a canonical file-type category.
+ * @param {string} lowercaseExtension Normalized lowercase extension without leading dot.
+ * @returns {"archive" | "audio" | "code" | "document" | "generic" | "image" | "nom" | "pdf" | "video"}
+ */
+export function classifyExtensionCategory(lowercaseExtension) {
+    if (lowercaseExtension === "nom") {
+        return "nom";
+    }
+    if (lowercaseExtension === "pdf") {
+        return "pdf";
+    }
+    if (IMAGE_EXTENSIONS.has(lowercaseExtension)) {
+        return "image";
+    }
+    if (ARCHIVE_EXTENSIONS.has(lowercaseExtension)) {
+        return "archive";
+    }
+    if (AUDIO_EXTENSIONS.has(lowercaseExtension)) {
+        return "audio";
+    }
+    if (VIDEO_EXTENSIONS.has(lowercaseExtension)) {
+        return "video";
+    }
+    if (CODE_EXTENSIONS.has(lowercaseExtension)) {
+        return "code";
+    }
+    if (DOCUMENT_EXTENSIONS.has(lowercaseExtension)) {
+        return "document";
+    }
+    return "generic";
+}
+
 /**
  * Classifies an explorer entry into a canonical file-type category for icons and SVG placeholders.
  * @param {{ extension?: string, isDir?: boolean, name?: string }} entry Explorer entry.
  * @returns {"archive" | "audio" | "code" | "document" | "folder" | "generic" | "image" | "nom" | "pdf" | "video"}
  */
 export function classifyFileCategory(entry) {
-    if (entry?.isDir) {
-        return "folder";
-    }
-    const extension = resolveLowercaseExtension(entry);
-    if (extension === "nom") {
-        return "nom";
-    }
-    if (extension === "pdf") {
-        return "pdf";
-    }
-    if (IMAGE_EXTENSIONS.has(extension)) {
-        return "image";
-    }
-    if (ARCHIVE_EXTENSIONS.has(extension)) {
-        return "archive";
-    }
-    if (AUDIO_EXTENSIONS.has(extension)) {
-        return "audio";
-    }
-    if (VIDEO_EXTENSIONS.has(extension)) {
-        return "video";
-    }
-    if (CODE_EXTENSIONS.has(extension)) {
-        return "code";
-    }
-    if (DOCUMENT_EXTENSIONS.has(extension)) {
-        return "document";
-    }
-    return "generic";
+    return entry?.isDir ? "folder" : classifyExtensionCategory(resolveLowercaseExtension(entry));
 }
 
 /**
@@ -100,20 +115,14 @@ export function classifyFileCategory(entry) {
  * @returns {string}
  */
 export function computeEntryDisplaySubpath(entry, location, capabilities) {
-    if (!entry || typeof entry.path !== "string" || entry.path.length === 0) {
+    if (!entry || typeof entry.path !== "string" || entry.path.length === 0 || !location || typeof location !== "object") {
         return "";
     }
-    if (!location || typeof location !== "object") {
-        return "";
-    }
-    const mode = resolvePathMode(entry.path, capabilities);
+    const mode = resolveEntryPathMode(entry.path, capabilities);
     if (location.kind === "directory") {
         return computeDirectoryDisplaySubpath(entry.path, getLocationPath(location), mode);
     }
-    if (location.kind === "recents") {
-        return computeRecentsDisplaySubpath(entry.path, mode, capabilities);
-    }
-    return "";
+    return location.kind === "recents" ? computeRecentsDisplaySubpath(entry.path, mode, capabilities) : "";
 }
 
 /**
@@ -129,23 +138,28 @@ export function computeSearchRelativePath(entryPath, rootPath) {
     if (typeof rootPath !== "string" || rootPath.length === 0) {
         return entryPath;
     }
-    const mode = rootPath.startsWith("/") || WINDOWS_DRIVE_PATTERN.test(rootPath) ? "system" : "vault";
-    const normalizedRoot = normalizePathForCompare(rootPath, mode);
-    const normalizedEntry = normalizePathForCompare(entryPath, mode);
-    if (normalizedRoot.length === 0) {
-        return normalizedEntry;
+    resolveCachedSearchRoot(rootPath);
+    if (cachedSearchRootNormalized.length === 0) {
+        return normalizePathForCompare(entryPath, cachedSearchRootMode);
     }
-    if (mode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(normalizedRoot)) {
-        return stripCaseInsensitivePrefix(normalizedEntry, normalizedRoot);
+    if (!cachedSearchRootIsWindows) {
+        if (entryPath === cachedSearchRootNormalized) {
+            return "";
+        }
+        if (isCleanPrefixedPath(entryPath, cachedSearchRootPrefix, cachedSearchRootMode)) {
+            return entryPath.slice(cachedSearchRootPrefix.length);
+        }
     }
-    if (normalizedEntry === normalizedRoot) {
+    const normalizedEntry = normalizePathForCompare(entryPath, cachedSearchRootMode);
+    if (cachedSearchRootIsWindows) {
+        return stripCaseInsensitivePrefix(normalizedEntry, cachedSearchRootNormalized);
+    }
+    if (normalizedEntry === cachedSearchRootNormalized) {
         return "";
     }
-    const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : `${normalizedRoot}/`;
-    if (normalizedEntry.startsWith(prefix)) {
-        return normalizedEntry.slice(prefix.length);
-    }
-    return normalizedEntry;
+    return normalizedEntry.startsWith(cachedSearchRootPrefix)
+        ? normalizedEntry.slice(cachedSearchRootPrefix.length)
+        : normalizedEntry;
 }
 
 /**
@@ -193,7 +207,11 @@ export function matchesSearchFilter(entry, parsedQuery, rootPath = "") {
             return false;
         }
         const extension = resolveLowercaseExtension(entry);
-        if (!parsedQuery.extensions.includes(extension)) {
+        const matchesExtension =
+            parsedQuery.extensionSet instanceof Set
+                ? parsedQuery.extensionSet.has(extension)
+                : parsedQuery.extensions.includes(extension);
+        if (!matchesExtension) {
             return false;
         }
     }
@@ -202,8 +220,7 @@ export function matchesSearchFilter(entry, parsedQuery, rootPath = "") {
         if (nameLower.includes(parsedQuery.nameQuery)) {
             return true;
         }
-        const relativePath = computeSearchRelativePath(entry.path, rootPath);
-        return relativePath.toLowerCase().includes(parsedQuery.nameQuery);
+        return computeSearchRelativePath(entry.path, rootPath).toLowerCase().includes(parsedQuery.nameQuery);
     }
     return true;
 }
@@ -244,9 +261,10 @@ export function parseSearchQuery(rawQuery) {
             ? stripControlCharacters(rawQuery.trim(), MAX_QUERY_LENGTH).trim()
             : "";
     if (cleaned.length === 0) {
-        return { extensions: [], nameQuery: "", raw: "" };
+        return { extensionSet: EMPTY_STRING_SET, extensions: [], nameQuery: "", raw: "" };
     }
     const nameTokens = [];
+    /** @type {Set<string>} */
     const extensionSet = new Set();
     for (const token of cleaned.split(/\s+/)) {
         if (token.toLowerCase().startsWith("ext:")) {
@@ -256,6 +274,7 @@ export function parseSearchQuery(rawQuery) {
         }
     }
     return {
+        extensionSet: extensionSet.size > 0 ? extensionSet : EMPTY_STRING_SET,
         extensions: [...extensionSet],
         nameQuery: nameTokens.join(" "),
         raw: cleaned,
@@ -308,9 +327,10 @@ export function sortEntries(entries, options = {}) {
 
 /**
  * Splits `text` into ordered matched/unmatched highlight segments for `rawQuery` without regexes.
+ * Accepts either a raw query string or a pre-parsed `ParsedSearchQuery` object.
  * Guarantees concatenated segment `.text` equals `String(text ?? "")` verbatim and caps matched spans.
  * @param {unknown} text Candidate display string.
- * @param {unknown} rawQuery Raw or pre-parsed search query string.
+ * @param {unknown} rawQuery Raw search query string or pre-parsed `ParsedSearchQuery`.
  * @returns {Array<HighlightSegment>}
  */
 export function splitHighlightSegments(text, rawQuery) {
@@ -318,7 +338,7 @@ export function splitHighlightSegments(text, rawQuery) {
     if (source.length === 0) {
         return [];
     }
-    const nameQuery = parseSearchQuery(rawQuery).nameQuery;
+    const nameQuery = resolveHighlightNameQuery(rawQuery);
     if (nameQuery.length === 0) {
         return [{ match: false, text: source }];
     }
@@ -351,14 +371,6 @@ export function toggleSortDirection(currentDirection) {
     return currentDirection === "asc" ? "desc" : "asc";
 }
 
-/**
- * Appends `count` copies of `[sourceStart, sourceEnd)` to lower-to-source bound arrays.
- * @param {Array<number>} startMap Lower-to-source start index table.
- * @param {Array<number>} endMap Lower-to-source exclusive end index table.
- * @param {number} sourceStart Inclusive source UTF-16 start index.
- * @param {number} sourceEnd Exclusive source UTF-16 end index.
- * @param {number} count Expanded lowercase UTF-16 code-unit count.
- */
 function appendMappedBounds(startMap, endMap, sourceStart, sourceEnd, count) {
     for (let step = 0; step < count; step += 1) {
         startMap.push(sourceStart);
@@ -367,11 +379,38 @@ function appendMappedBounds(startMap, endMap, sourceStart, sourceEnd, count) {
 }
 
 /**
- * Converts sorted, disjoint `[start, end)` ranges into contiguous highlight segments covering `source`.
- * @param {string} source Original source text.
- * @param {ReadonlyArray<HighlightRange>} ranges Merged, capped match ranges.
- * @returns {Array<HighlightSegment>}
+ * Calibrates a 128-entry printable ASCII primary collation weight table directly from `NATURAL_NAME_COLLATOR`.
+ * @returns {Int16Array}
  */
+function buildAsciiPrimaryWeightTable() {
+    /** @type {Array<number>} */
+    const printableCodes = [];
+    for (let code = 0x20; code <= 0x7e; code += 1) {
+        printableCodes.push(code);
+    }
+    printableCodes.sort(
+        (left, right) =>
+            NATURAL_NAME_COLLATOR.compare(String.fromCharCode(left), String.fromCharCode(right)) ||
+            left - right
+    );
+    const table = new Int16Array(128);
+    table.fill(-1);
+    let rank = 1;
+    for (let index = 0; index < printableCodes.length; index += 1) {
+        if (
+            index > 0 &&
+            NATURAL_NAME_COLLATOR.compare(
+                String.fromCharCode(printableCodes[index - 1]),
+                String.fromCharCode(printableCodes[index])
+            ) !== 0
+        ) {
+            rank += 1;
+        }
+        table[printableCodes[index]] = rank;
+    }
+    return table;
+}
+
 function buildHighlightSegmentsFromRanges(source, ranges) {
     /** @type {Array<HighlightSegment>} */
     const segments = [];
@@ -417,11 +456,6 @@ function buildLowercaseIndexMap(source, rawLower) {
     return { endMap, lowerText, startMap };
 }
 
-/**
- * Adds sanitized comma-separated extension filters into `targetSet`.
- * @param {string} rawList Comma-separated extension list after `ext:`.
- * @param {Set<string>} targetSet Destination extension set.
- */
 function collectExtensionTokens(rawList, targetSet) {
     for (const part of rawList.split(",")) {
         const normalized = part.replace(/^\.+/, "").trim().toLowerCase();
@@ -431,14 +465,6 @@ function collectExtensionTokens(rawList, targetSet) {
     }
 }
 
-/**
- * Collects match ranges across unique whitespace-separated tokens of `nameQuery`.
- * @param {string} source Original source text.
- * @param {string} lowerText Lowercased searchable text.
- * @param {string} nameQuery Normalized lowercase name query containing spaces.
- * @param {LowercaseIndexMap | null} indexMap Optional lower-to-source span map.
- * @returns {Array<HighlightRange>}
- */
 function collectMultiTokenMatchRanges(source, lowerText, nameQuery, indexMap) {
     /** @type {Array<HighlightRange>} */
     const ranges = [];
@@ -455,14 +481,6 @@ function collectMultiTokenMatchRanges(source, lowerText, nameQuery, indexMap) {
     return ranges;
 }
 
-/**
- * Collects bounded, non-overlapping substring match ranges for one well-formed lowercase token.
- * @param {string} source Original source text.
- * @param {string} lowerText Lowercased searchable text.
- * @param {string} token Non-empty lowercase search token.
- * @param {Array<HighlightRange>} targetRanges Destination range array.
- * @param {LowercaseIndexMap | null} indexMap Optional lower-to-source span map.
- */
 function collectTokenMatchRanges(source, lowerText, token, targetRanges, indexMap) {
     if (!isWithinScalarLimit(token, token.length)) {
         return;
@@ -491,16 +509,85 @@ function collectTokenMatchRanges(source, lowerText, token, targetRanges, indexMa
     }
 }
 
+function compareAsciiLower(left, right) {
+    const minLength = left.length < right.length ? left.length : right.length;
+    for (let index = 0; index < minLength; index += 1) {
+        let leftCode = left.charCodeAt(index);
+        let rightCode = right.charCodeAt(index);
+        if (leftCode >= 0x41 && leftCode <= 0x5a) {
+            leftCode += 32;
+        }
+        if (rightCode >= 0x41 && rightCode <= 0x5a) {
+            rightCode += 32;
+        }
+        if (leftCode !== rightCode) {
+            return leftCode < rightCode ? -1 : 1;
+        }
+    }
+    return left.length < right.length ? -1 : left.length > right.length ? 1 : 0;
+}
+
 /**
- * Compares two pre-decorated sort records using `sortBy`, `sortDirection`, `foldersFirst`, and tie-breakers.
- * @template {{ isDir?: boolean, path: string }} T
- * @param {DecoratedSortEntry<T>} left Left sort record.
- * @param {DecoratedSortEntry<T>} right Right sort record.
- * @param {"kind" | "name" | "newest" | "oldest" | "size"} sortBy Active sort field.
- * @param {"asc" | "desc"} sortDirection Active sort direction.
- * @param {boolean} foldersFirst Whether folders always precede files.
- * @returns {number}
+ * Compares two verified printable-ASCII (`0x20..0x7E`) strings using `NATURAL_NAME_COLLATOR`-calibrated
+ * weights and numeric runs without allocating, returning `null` if a numeric run exceeds ICU's chunk limit.
+ * @param {string} left First printable-ASCII string.
+ * @param {string} right Second printable-ASCII string.
+ * @returns {number | null}
  */
+function compareAsciiNatural(left, right) {
+    const leftLength = left.length;
+    const rightLength = right.length;
+    let leftIndex = 0;
+    let rightIndex = 0;
+    while (leftIndex < leftLength && rightIndex < rightLength) {
+        const leftCode = left.charCodeAt(leftIndex);
+        const rightCode = right.charCodeAt(rightIndex);
+        if (isAsciiDigitCode(leftCode) && isAsciiDigitCode(rightCode)) {
+            while (leftIndex < leftLength && left.charCodeAt(leftIndex) === 0x30) {
+                leftIndex += 1;
+            }
+            const leftSigStart = leftIndex;
+            while (leftIndex < leftLength && isAsciiDigitCode(left.charCodeAt(leftIndex))) {
+                leftIndex += 1;
+            }
+            while (rightIndex < rightLength && right.charCodeAt(rightIndex) === 0x30) {
+                rightIndex += 1;
+            }
+            const rightSigStart = rightIndex;
+            while (rightIndex < rightLength && isAsciiDigitCode(right.charCodeAt(rightIndex))) {
+                rightIndex += 1;
+            }
+            const leftSigLength = leftIndex - leftSigStart;
+            const rightSigLength = rightIndex - rightSigStart;
+            if (
+                leftSigLength > MAX_FAST_ASCII_SIGNIFICANT_DIGITS ||
+                rightSigLength > MAX_FAST_ASCII_SIGNIFICANT_DIGITS
+            ) {
+                return null;
+            }
+            if (leftSigLength !== rightSigLength) {
+                return leftSigLength < rightSigLength ? -1 : 1;
+            }
+            for (let offset = 0; offset < leftSigLength; offset += 1) {
+                const leftDigit = left.charCodeAt(leftSigStart + offset);
+                const rightDigit = right.charCodeAt(rightSigStart + offset);
+                if (leftDigit !== rightDigit) {
+                    return leftDigit < rightDigit ? -1 : 1;
+                }
+            }
+            continue;
+        }
+        const leftWeight = ASCII_PRIMARY_WEIGHTS[leftCode];
+        const rightWeight = ASCII_PRIMARY_WEIGHTS[rightCode];
+        if (leftWeight !== rightWeight) {
+            return leftWeight < rightWeight ? -1 : 1;
+        }
+        leftIndex += 1;
+        rightIndex += 1;
+    }
+    return leftIndex === leftLength ? (rightIndex === rightLength ? 0 : -1) : 1;
+}
+
 function compareDecoratedEntries(left, right, sortBy, sortDirection, foldersFirst) {
     if (foldersFirst && left.isDir !== right.isDir) {
         return left.isDir ? -1 : 1;
@@ -518,42 +605,28 @@ function compareDecoratedEntries(left, right, sortBy, sortDirection, foldersFirs
     return compareEntryPaths(left.entry.path, right.entry.path);
 }
 
-/**
- * Compares two entry paths lexicographically as a deterministic final tie-breaker.
- * @param {unknown} rawLeftPath Left entry path.
- * @param {unknown} rawRightPath Right entry path.
- * @returns {number}
- */
 function compareEntryPaths(rawLeftPath, rawRightPath) {
     const leftPath = typeof rawLeftPath === "string" ? rawLeftPath : "";
     const rightPath = typeof rawRightPath === "string" ? rawRightPath : "";
     return leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0;
 }
 
-/**
- * Compares two decorated entries using natural alphanumeric collation with `lowerName` fallback.
- * @template T
- * @param {DecoratedSortEntry<T>} left Left sort record.
- * @param {DecoratedSortEntry<T>} right Right sort record.
- * @returns {number}
- */
 function compareNaturalNames(left, right) {
-    const collated = NATURAL_NAME_COLLATOR.compare(left.lowerName, right.lowerName);
+    if (isDecoratedEntryAscii(left) && isDecoratedEntryAscii(right)) {
+        const fastOrder = compareAsciiNatural(left.name, right.name);
+        if (fastOrder !== null) {
+            return fastOrder !== 0 ? fastOrder : compareAsciiLower(left.name, right.name);
+        }
+    }
+    const leftLower = resolveDecoratedLowerName(left);
+    const rightLower = resolveDecoratedLowerName(right);
+    const collated = NATURAL_NAME_COLLATOR.compare(leftLower, rightLower);
     if (collated !== 0) {
         return collated;
     }
-    return left.lowerName < right.lowerName ? -1 : left.lowerName > right.lowerName ? 1 : 0;
+    return leftLower < rightLower ? -1 : leftLower > rightLower ? 1 : 0;
 }
 
-/**
- * Compares the primary sort key for `size`, `newest`, `oldest`, and `kind` modes.
- * @template T
- * @param {DecoratedSortEntry<T>} left Left sort record.
- * @param {DecoratedSortEntry<T>} right Right sort record.
- * @param {"kind" | "name" | "newest" | "oldest" | "size"} sortBy Active sort field.
- * @param {1 | -1} directionSign `1` for ascending, `-1` for descending.
- * @returns {number}
- */
 function comparePrimarySortKey(left, right, sortBy, directionSign) {
     if (sortBy === "size") {
         if (left.sortSize === right.sortSize) {
@@ -576,44 +649,23 @@ function comparePrimarySortKey(left, right, sortBy, directionSign) {
     return 0;
 }
 
-/**
- * Computes the parent directory subpath relative to an active directory `rootPath`.
- * @param {string} entryPath Entry path.
- * @param {string} rootPath Active directory location path.
- * @param {"system" | "vault"} mode Path mode.
- * @returns {string}
- */
 function computeDirectoryDisplaySubpath(entryPath, rootPath, mode) {
-    if (mode === "system" && rootPath.length === 0) {
-        return "";
-    }
-    if (rootPath.length > 0 && computeSearchRelativePath(entryPath, rootPath).length === 0) {
+    if ((mode === "system" && rootPath.length === 0) || (rootPath.length > 0 && computeSearchRelativePath(entryPath, rootPath).length === 0)) {
         return "";
     }
     const parentPath = getParentPath(entryPath, mode);
     if (parentPath === null) {
         return "";
     }
-    if (mode === "vault" && rootPath.length === 0) {
-        return normalizePathForCompare(parentPath, "vault");
-    }
-    return computeSearchRelativePath(parentPath, rootPath);
+    return mode === "vault" && rootPath.length === 0
+        ? normalizePathForCompare(parentPath, "vault")
+        : computeSearchRelativePath(parentPath, rootPath);
 }
 
-/**
- * Computes the display parent directory path for a Recents entry, collapsing `homePath` in system mode.
- * @param {string} entryPath Entry path.
- * @param {"system" | "vault"} mode Path mode.
- * @param {{ homeLabel?: string, homePath?: string, pathSeparator?: "/" | "\\" } | null | undefined} capabilities Adapter capabilities.
- * @returns {string}
- */
 function computeRecentsDisplaySubpath(entryPath, mode, capabilities) {
     const parentPath = getParentPath(entryPath, mode);
-    if (parentPath === null || parentPath.length === 0) {
-        return "";
-    }
-    if (mode === "vault") {
-        return parentPath;
+    if (parentPath === null || parentPath.length === 0 || mode === "vault") {
+        return parentPath ?? "";
     }
     const homePath = typeof capabilities?.homePath === "string" ? capabilities.homePath.trim() : "";
     const homeLabel =
@@ -635,37 +687,83 @@ function computeRecentsDisplaySubpath(entryPath, mode, capabilities) {
 }
 
 /**
- * Precomputes a monomorphic sort record for one explorer entry.
+ * Precomputes a monomorphic sort record for one explorer entry, skipping unused keys and eager lowercasing.
  * @template {{ extension?: string, isDir?: boolean, modifiedAtMs?: number | null, name: string, path: string, sizeBytes?: number }} T
  * @param {T} entry Source entry.
  * @param {"kind" | "name" | "newest" | "oldest" | "size"} sortBy Active sort field.
  * @returns {DecoratedSortEntry<T>}
  */
 function decorateEntryForSort(entry, sortBy) {
-    const hasTime = typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs);
-    const sortSize =
-        typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) && entry.sizeBytes >= 0
-            ? entry.sizeBytes
-            : 0;
-    const kindKey =
-        sortBy === "kind" ? `${classifyFileCategory(entry)}:${resolveLowercaseExtension(entry)}` : "";
+    const isDir = Boolean(entry?.isDir);
+    const name = typeof entry?.name === "string" ? entry.name : "";
+    let hasTime = false;
+    let sortTime = 0;
+    let sortSize = 0;
+    let kindKey = "";
+    if (sortBy === "size") {
+        sortSize =
+            typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) && entry.sizeBytes >= 0
+                ? entry.sizeBytes
+                : 0;
+    } else if (sortBy === "newest" || sortBy === "oldest") {
+        if (typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs)) {
+            hasTime = true;
+            sortTime = entry.modifiedAtMs;
+        }
+    } else if (sortBy === "kind") {
+        const extension = resolveLowercaseExtension(entry);
+        kindKey = `${isDir ? "folder" : classifyExtensionCategory(extension)}:${extension}`;
+    }
     return {
+        asciiState: -1,
         entry,
         hasTime,
-        isDir: Boolean(entry?.isDir),
+        isDir,
         kindKey,
-        lowerName: typeof entry.name === "string" ? entry.name.toLowerCase() : "",
+        lowerName: null,
+        name,
         sortSize,
-        sortTime: hasTime ? /** @type {number} */ (entry.modifiedAtMs) : 0,
+        sortTime,
     };
 }
 
-/**
- * Sorts raw match ranges, merges overlapping or adjacent intervals, and caps output to `maxSpans`.
- * @param {Array<HighlightRange>} ranges Unsorted match ranges.
- * @param {number} maxSpans Maximum number of merged highlight spans.
- * @returns {Array<HighlightRange>}
- */
+function isAsciiDigitCode(code) {
+    return code >= 0x30 && code <= 0x39;
+}
+
+function isCleanPrefixedPath(entryPath, prefix, mode) {
+    if (!entryPath.startsWith(prefix) || entryPath.includes("//")) {
+        return false;
+    }
+    if (mode === "system" && entryPath.includes("\\")) {
+        return false;
+    }
+    const lastCode = entryPath.charCodeAt(entryPath.length - 1);
+    if (lastCode === 0x2f || lastCode <= 0x20) {
+        return false;
+    }
+    return lastCode < 0x80 || entryPath.trimEnd() === entryPath;
+}
+
+function isDecoratedEntryAscii(record) {
+    if (record.asciiState !== -1) {
+        return record.asciiState === 1;
+    }
+    const ascii = isPrintableAscii(record.name);
+    record.asciiState = ascii ? 1 : 0;
+    return ascii;
+}
+
+function isPrintableAscii(text) {
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code < 0x20 || code > 0x7e) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function mergeAndCapHighlightRanges(ranges, maxSpans) {
     if (ranges.length === 0) {
         return [];
@@ -688,26 +786,57 @@ function mergeAndCapHighlightRanges(ranges, maxSpans) {
     return merged;
 }
 
-/**
- * Resolves the active path mode (`"system"` or `"vault"`) from capabilities or path syntax.
- * @param {string} entryPath Candidate entry path.
- * @param {{ mode?: "system" | "vault" } | null | undefined} capabilities Optional adapter capabilities.
- * @returns {"system" | "vault"}
- */
-function resolvePathMode(entryPath, capabilities) {
+function resolveCachedSearchRoot(rootPath) {
+    if (rootPath === cachedSearchRootRaw) {
+        return;
+    }
+    cachedSearchRootRaw = rootPath;
+    cachedSearchRootMode = rootPath.startsWith("/") || WINDOWS_DRIVE_PATTERN.test(rootPath) ? "system" : "vault";
+    cachedSearchRootNormalized = normalizePathForCompare(rootPath, cachedSearchRootMode);
+    cachedSearchRootIsWindows =
+        cachedSearchRootMode === "system" && WINDOWS_DRIVE_PREFIX_PATTERN.test(cachedSearchRootNormalized);
+    cachedSearchRootPrefix =
+        cachedSearchRootNormalized.length === 0
+            ? ""
+            : cachedSearchRootNormalized.endsWith("/")
+              ? cachedSearchRootNormalized
+              : `${cachedSearchRootNormalized}/`;
+}
+
+function resolveDecoratedLowerName(record) {
+    if (record.lowerName === null) {
+        record.lowerName = record.name.toLowerCase();
+    }
+    return record.lowerName;
+}
+
+function resolveEntryPathMode(entryPath, capabilities) {
     if (capabilities?.mode === "system" || capabilities?.mode === "vault") {
         return capabilities.mode;
     }
-    return entryPath.startsWith("/") || WINDOWS_DRIVE_PATTERN.test(entryPath) ? "system" : "vault";
+    return resolvePathMode(entryPath);
 }
 
-/**
- * Expands `[start, end)` to whole UTF-16 surrogate pair boundaries inside `source`.
- * @param {string} source Original source string.
- * @param {number} start Inclusive start UTF-16 code-unit index.
- * @param {number} end Exclusive end UTF-16 code-unit index.
- * @returns {HighlightRange}
- */
+function resolveHighlightNameQuery(rawQuery) {
+    if (
+        rawQuery &&
+        typeof rawQuery === "object" &&
+        typeof (/** @type {{ nameQuery?: unknown }} */ (rawQuery)).nameQuery === "string"
+    ) {
+        return /** @type {{ nameQuery: string }} */ (rawQuery).nameQuery;
+    }
+    if (typeof rawQuery !== "string" || rawQuery.length === 0) {
+        return "";
+    }
+    if (rawQuery === cachedHighlightRawQuery) {
+        return cachedHighlightNameQuery;
+    }
+    const parsedNameQuery = parseSearchQuery(rawQuery).nameQuery;
+    cachedHighlightRawQuery = rawQuery;
+    cachedHighlightNameQuery = parsedNameQuery;
+    return parsedNameQuery;
+}
+
 function snapRangeToCodePointBoundaries(source, start, end) {
     let snappedStart = start;
     let snappedEnd = end;
@@ -728,45 +857,8 @@ function snapRangeToCodePointBoundaries(source, start, end) {
     return { end: snappedEnd, start: snappedStart };
 }
 
-/**
- * @template T
- * @typedef {{
- *   entry: T,
- *   hasTime: boolean,
- *   isDir: boolean,
- *   kindKey: string,
- *   lowerName: string,
- *   sortSize: number,
- *   sortTime: number,
- * }} DecoratedSortEntry
- */
-
-/**
- * @typedef {{
- *   end: number,
- *   start: number,
- * }} HighlightRange
- */
-
-/**
- * @typedef {{
- *   match: boolean,
- *   text: string,
- * }} HighlightSegment
- */
-
-/**
- * @typedef {{
- *   endMap: Array<number>,
- *   lowerText: string,
- *   startMap: Array<number>,
- * }} LowercaseIndexMap
- */
-
-/**
- * @typedef {{
- *   extensions: Array<string>,
- *   nameQuery: string,
- *   raw: string,
- * }} ParsedSearchQuery
- */
+/** @template T @typedef {{ asciiState: -1 | 0 | 1, entry: T, hasTime: boolean, isDir: boolean, kindKey: string, lowerName: string | null, name: string, sortSize: number, sortTime: number }} DecoratedSortEntry */
+/** @typedef {{ end: number, start: number }} HighlightRange */
+/** @typedef {{ match: boolean, text: string }} HighlightSegment */
+/** @typedef {{ endMap: Array<number>, lowerText: string, startMap: Array<number> }} LowercaseIndexMap */
+/** @typedef {{ extensionSet?: ReadonlySet<string>, extensions: Array<string>, nameQuery: string, raw: string }} ParsedSearchQuery */

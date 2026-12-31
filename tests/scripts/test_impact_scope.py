@@ -140,6 +140,67 @@ class ImpactScopeLiveRepoTests(unittest.TestCase):
         self.assertEqual(dot_skill["changed_paths"], [".agents/skills/commit/SKILL.md"])
         self.assertEqual(dot_skill["rule_paths"], [".agents/skills/commit/SKILL.md"])
 
+        shared_sh = run_impact(REPO_ROOT, "--mode", "task", "--paths", "scripts/_common.sh")
+        self.assertTrue(shared_sh["check_full_rules"])
+        self.assertTrue(shared_sh["pack_plugin"])
+        self.assertIn("tests/scripts/test_wt.py", shared_sh["script_tests"])
+        self.assertIn("tests/scripts/test_verify.py", shared_sh["script_tests"])
+        self.assertIn("scripts/verify.sh", shared_sh["shell_check_files"])
+        self.assertIn("scripts/pack-plugin.sh", shared_sh["shell_check_files"])
+        self.assertIn("scripts/wt.sh", shared_sh["shell_check_files"])
+
+        verify_edit = run_impact(REPO_ROOT, "--mode", "task", "--paths", "scripts/verify.sh")
+        self.assertTrue(verify_edit["check_full_rules"])
+
+    def test_reverse_deps_and_since_option_injection_guard(self) -> None:
+        rev = run_impact(REPO_ROOT, "--reverse-deps", "ui/domain/file_browser_virtualizer.js")
+        self.assertEqual(rev["target"], "ui/domain/file_browser_virtualizer.js")
+        self.assertIn("tests/file_browser_virtualizer.test.mjs", rev["impacted_tests"])
+        self.assertIn("tests/shell_lifecycle.test.mjs", rev["impacted_tests"])
+        self.assertTrue(len(rev["impacted_modules"]) > 0)
+
+        # --json alias works with --reverse-deps too.
+        alias_res = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(IMPACT_SCRIPT),
+                "--root",
+                str(REPO_ROOT),
+                "--reverse-deps",
+                "ui/domain/file_browser_virtualizer.js",
+                "--json",
+            ],
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(alias_res.returncode, 0, alias_res.stderr)
+        self.assertEqual(json.loads(alias_res.stdout), rev)
+
+        # Option-like --since ref fails closed with exit 2.
+        bad_since = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(IMPACT_SCRIPT),
+                "--root",
+                str(REPO_ROOT),
+                "--since",
+                "--output=/tmp/evil",
+            ],
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(bad_since.returncode, 2)
+
 
 class ImpactScopeGitDiffTests(unittest.TestCase):
     """Verifies git diff detection for version-only plugin.nom bumps and added runtime files."""
@@ -219,6 +280,53 @@ class ImpactScopeGitDiffTests(unittest.TestCase):
         self.assertTrue(plan["pack_plugin"])
         self.assertIn("tests/package_parity.test.mjs", plan["js_tests"])
         self.assertTrue(plan["run_tsc"])
+
+    def test_verify_coverage_flags_unreachable_test_even_with_non_empty_imports(self) -> None:
+        (self.repo_dir / "tests" / "unmapped_helper.mjs").write_text(
+            "export const h = 1;\n", encoding="utf-8", newline="\n"
+        )
+        (self.repo_dir / "tests" / "unreachable.test.mjs").write_text(
+            'import { h } from "./unmapped_helper.mjs";\nexport { h };\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        res = subprocess.run(
+            [sys.executable, "-B", str(IMPACT_SCRIPT), "--root", str(self.repo_dir), "--verify-coverage"],
+            cwd=str(self.repo_dir),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("tests/unreachable.test.mjs", res.stderr)
+
+    def test_git_status_z_handles_arrow_and_leading_space_filenames(self) -> None:
+        special = self.repo_dir / "docs" / "a -> b.md"
+        special.parent.mkdir(parents=True, exist_ok=True)
+        special.write_text("# Arrow\n", encoding="utf-8", newline="\n")
+        plan = run_impact(self.repo_dir, "--mode", "task", "--changed")
+        self.assertIn("docs/a -> b.md", plan["changed_paths"])
+        self.assertTrue(plan["check_full_rules"])
+
+    def test_spaced_and_commented_dynamic_imports_expand_reverse_deps(self) -> None:
+        (self.repo_dir / "tests" / "dynamic_spaced.test.mjs").write_text(
+            'export async function load() { return import ("../ui/main.js"); }\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.repo_dir / "tests" / "dynamic_commented.test.mjs").write_text(
+            'export async function load() { return import /* lazy */ ("../ui/main.js"); }\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        plan = run_impact(self.repo_dir, "--mode", "task", "--paths", "ui/main.js")
+        self.assertIn("tests/dynamic_spaced.test.mjs", plan["js_tests"])
+        self.assertIn("tests/dynamic_commented.test.mjs", plan["js_tests"])
+        rev = run_impact(self.repo_dir, "--reverse-deps", "ui/main.js")
+        self.assertIn("tests/dynamic_spaced.test.mjs", rev["impacted_tests"])
+        self.assertIn("tests/dynamic_commented.test.mjs", rev["impacted_tests"])
 
 
 if __name__ == "__main__":

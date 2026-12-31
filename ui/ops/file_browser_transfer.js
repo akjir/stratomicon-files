@@ -161,7 +161,8 @@ async function applyConflictAction(
         destinationPath,
         mode,
         capabilities,
-        operation
+        operation,
+        () => isBatchCancelled(batchContext)
     );
     if (replaced.trashedBeforeFailure) {
         batchContext.trashedBeforeFailureCount += 1;
@@ -244,6 +245,7 @@ function promptConflictChoice(batchContext, entry, existingTarget, canReplace, r
  * @param {"copy" | "move"} mode Transfer mode.
  * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @param {import("./file_browser_jobs.js").FileOperationHandle | null} [operation] Optional active operation handle.
+ * @param {() => boolean} [isCancelled] Cancellation/abort predicate checked before destructive adapter calls.
  * @returns {Promise<{ cancelled?: boolean, result: import("../adapters/fs_adapter.js").TransferBatchResult, trashedBeforeFailure: boolean }>}
  */
 async function replaceConflictingEntry(
@@ -254,7 +256,8 @@ async function replaceConflictingEntry(
     destinationPath,
     mode,
     capabilities,
-    operation = null
+    operation = null,
+    isCancelled = () => Boolean(operation?.isCancelled())
 ) {
     const entryCompareKey = normalizePathCompareKey(entry.path, capabilities.mode);
     const targetPath = existingTarget?.path || destinationPath;
@@ -269,7 +272,7 @@ async function replaceConflictingEntry(
     try {
         if (capabilities.mode === "system" && capabilities.canTrash) {
             const sourceCheck = await verifySourceExistsBeforeDestroy(adapter, entry.path);
-            if (operation?.isCancelled()) {
+            if (isCancelled()) {
                 return {
                     cancelled: true,
                     result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
@@ -283,10 +286,17 @@ async function replaceConflictingEntry(
             const targetName = existingTarget?.name || entry.name;
             await adapter.trashEntries([buildStubEntry(targetPath, targetName, targetIsDir)]);
             trashedExistingTarget = true;
+            if (isCancelled()) {
+                return {
+                    cancelled: true,
+                    result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
+                    trashedBeforeFailure: true,
+                };
+            }
             const followUpRaw = await invokeAdapterTransfer(adapter, [entry], targetDir, mode, "fail", operation);
             const followUp = stripCancelledBatchOutcomes(followUpRaw);
             return {
-                cancelled: followUp.cancelled,
+                cancelled: followUp.cancelled || isCancelled(),
                 result: followUp.result,
                 trashedBeforeFailure: followUp.result.succeeded.length === 0,
             };
@@ -301,7 +311,7 @@ async function replaceConflictingEntry(
             operation
         );
         const overwriteStripped = stripCancelledBatchOutcomes(overwriteRaw);
-        if (overwriteStripped.cancelled) {
+        if (overwriteStripped.cancelled || isCancelled()) {
             return {
                 cancelled: true,
                 result: overwriteStripped.result,
@@ -314,7 +324,7 @@ async function replaceConflictingEntry(
             overwriteResult.failed.some((item) => isConflictErrorCode(item.errorCode));
         if (stillConflicted && capabilities.mode === "system" && capabilities.canDeleteNonNom) {
             const resolvedTarget = existingTarget ?? (await adapter.statPath(destinationPath).catch(() => null));
-            if (operation?.isCancelled()) {
+            if (isCancelled()) {
                 return {
                     cancelled: true,
                     result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
@@ -326,7 +336,7 @@ async function replaceConflictingEntry(
                     return buildFailedReplaceOutcome(entry.path, "self_replace_blocked");
                 }
                 const sourceCheck = await verifySourceExistsBeforeDestroy(adapter, entry.path);
-                if (operation?.isCancelled()) {
+                if (isCancelled()) {
                     return {
                         cancelled: true,
                         result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
@@ -339,6 +349,13 @@ async function replaceConflictingEntry(
                 await runTrackedTransferStep(operation, (jobId) =>
                     adapter.deletePermanently([resolvedTarget], jobId ? { jobId } : undefined)
                 );
+                if (isCancelled()) {
+                    return {
+                        cancelled: true,
+                        result: { failed: [], outcomes: [], skipped: [], succeeded: [] },
+                        trashedBeforeFailure: false,
+                    };
+                }
                 const retryRaw = await invokeAdapterTransfer(
                     adapter,
                     [entry],
@@ -349,7 +366,7 @@ async function replaceConflictingEntry(
                 );
                 const retryStripped = stripCancelledBatchOutcomes(retryRaw);
                 return {
-                    cancelled: retryStripped.cancelled,
+                    cancelled: retryStripped.cancelled || isCancelled(),
                     result: retryStripped.result,
                     trashedBeforeFailure: false,
                 };

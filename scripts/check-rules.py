@@ -12,18 +12,37 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import defaultdict
+from collections import defaultdict, deque
 import importlib.util
 import json
 import os
 import pathlib
+import posixpath
 import re
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _common import (  # noqa: E402
+    DEFAULT_ROOT,
+    JS_COMMENT_OR_STRING_RE,
+    SEMVER_RE,
+    VERSION_MIRRORS,
+    WASM_BLOCK_RE,
+    count_nom_braces,
+    normalize_rel_path,
+    parse_nom_depth1_fields,
+    run_git,
+    strip_js_comments,
+    strip_nom_comment,
+    validate_git_ref,
+)
+
+ROOT = DEFAULT_ROOT
 SKIP_DIRS = {".git", "node_modules", "build", "dist", "__pycache__"}
 TEXT_EXTENSIONS = {
     ".js",
@@ -56,6 +75,15 @@ HELPER_SCRIPTS = frozenset({"scripts/wt-title.py", "scripts/impact-scope.py"})
 CI_WORKFLOW_REL_PATH = ".github/workflows/ci.yml"
 VERIFY_SCRIPT_REL_PATH = "scripts/verify.sh"
 IMPACT_SCOPE_SCRIPT_REL_PATH = "scripts/impact-scope.py"
+SETTINGS_ENTRY_REL_PATH = "ui/entries/files_settings_entry.js"
+SETTINGS_ENTRY_ALLOWED_NON_DOMAIN = frozenset(
+    {
+        SETTINGS_ENTRY_REL_PATH,
+        "ui/shell/file_browser_settings_surface.js",
+        "ui/views/file_browser_settings_view.js",
+        "ui/adapters/fs_adapter_capabilities.js",
+    }
+)
 CI_UNPINNED_TYPESCRIPT_RE = re.compile(r"\bnpm\s+install\s+-g\s+typescript(?:\s|$)")
 CI_DEPRECATED_NODE20_ACTIONS_RE = re.compile(
     r"actions/(?:checkout@v[1-4]|setup-node@v[1-4]|setup-python@v[1-5])\b"
@@ -67,7 +95,7 @@ DIFF_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 AUDIT_JS_WILDCARD_POSTMESSAGE_RE = re.compile(r"\.postMessage\s*\([^)]*,\s*['\"]\*['\"]\s*\)")
 AUDIT_JS_FOR_IN_RE = re.compile(r"\bfor\s*\(\s*(?:const|let|var)\s+\w+\s+in\b")
 AUDIT_JS_MATH_RANDOM_RE = re.compile(r"\bMath\.random\s*\(")
-AUDIT_JS_LOOP_HEADER_RE = re.compile(r"^\s*(?:for|while)\s*\(")
+AUDIT_JS_LOOP_HEADER_RE = re.compile(r"\b(?:for|while)\s*\(")
 AUDIT_JS_LAYOUT_READ_RE = re.compile(
     r"(?:\.getBoundingClientRect\s*\(|\.(?:offsetWidth|offsetHeight|clientWidth|clientHeight|scrollTop|scrollLeft)\b|\bgetComputedStyle\s*\()"
 )
@@ -96,9 +124,6 @@ ADVISORY_PROD_LINE_LIMIT = 800
 MAX_PLUGIN_Z_INDEX = 1200
 MAX_CSS_SELECTOR_LOOKAHEAD = 256
 
-SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-NOM_FIELD_RE = re.compile(r"^([a-z_]+)\s+(.+)$")
-WASM_BLOCK_RE = re.compile(r"^wasm\b")
 FORBIDDEN_MANIFEST_TOKENS = (
     (re.compile(r"^required\s+true\b"), "forbidden Core-only field 'required true'"),
     (re.compile(r"\bribbon_bottom\b"), "forbidden Core-only placement 'ribbon_bottom'"),
@@ -110,74 +135,121 @@ FORBIDDEN_MANIFEST_TOKENS = (
     (re.compile(r"^tier_policy\b"), "removed config_section field 'tier_policy' (use 'storage_bucket')"),
 )
 
-JS_FORBIDDEN_SINKS = (
-    (re.compile(r"\.innerHTML\b"), "forbidden DOM sink .innerHTML"),
-    (re.compile(r"\.outerHTML\b"), "forbidden DOM sink .outerHTML"),
-    (re.compile(r"\.insertAdjacentHTML\s*\("), "forbidden DOM sink .insertAdjacentHTML"),
-    (re.compile(r"\bdocument\.write(?:ln)?\s*\("), "forbidden DOM sink document.write"),
-    (re.compile(r"\beval\s*\("), "forbidden dynamic code eval()"),
-    (re.compile(r"\bnew\s+Function\s*\("), "forbidden dynamic code new Function()"),
-    (re.compile(r"^\s*export\s+\*\s+from\b", re.MULTILINE), "forbidden barrel export * from"),
-    (re.compile(r"\bconsole\.(?:log|info)\s*\("), "forbidden console.log/console.info"),
-)
-JS_TRANSPORT_LEAKS = (
-    (re.compile(r"__TAURI(?:_INTERNALS)?__"), "direct Tauri global in plugin UI"),
-    (re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() in plugin UI"),
-    (re.compile(r"\bEventSource\b"), "direct EventSource in plugin UI"),
-)
-JS_REMOVED_HOST_TOKENS = (
+# Prefiltered JS rules: (literal_substrings, compiled_regex, reason, case_insensitive_prefilter)
+JS_PREFILTERED_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str, bool], ...] = (
+    # Security & DOM sinks
+    (("innerHTML",), re.compile(r"\.innerHTML\b"), "forbidden DOM sink .innerHTML", False),
+    (("outerHTML",), re.compile(r"\.outerHTML\b"), "forbidden DOM sink .outerHTML", False),
     (
+        ("insertAdjacentHTML",),
+        re.compile(r"\.insertAdjacentHTML\s*\("),
+        "forbidden DOM sink .insertAdjacentHTML",
+        False,
+    ),
+    (
+        ("document.write",),
+        re.compile(r"\bdocument\.write(?:ln)?\s*\("),
+        "forbidden DOM sink document.write",
+        False,
+    ),
+    (("eval",), re.compile(r"\beval\s*\("), "forbidden dynamic code eval()", False),
+    (("Function",), re.compile(r"\bnew\s+Function\s*\("), "forbidden dynamic code new Function()", False),
+    (
+        ("export",),
+        re.compile(r"^[ \t]*export\s+\*\s+from\b", re.MULTILINE),
+        "forbidden barrel export * from",
+        False,
+    ),
+    (
+        ("console.",),
+        re.compile(r"\bconsole\.(?:log|info)\s*\("),
+        "forbidden console.log/console.info",
+        False,
+    ),
+    # Transport isolation
+    (("__TAURI",), re.compile(r"__TAURI(?:_INTERNALS)?__"), "direct Tauri global in plugin UI", False),
+    (("fetch",), re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() in plugin UI", False),
+    (("EventSource",), re.compile(r"\bEventSource\b"), "direct EventSource in plugin UI", False),
+    # Removed Stratomicon host tokens & legacy APIs
+    (
+        ("data-density",),
         re.compile(r"(?<![A-Za-z0-9_-])data-density(?![A-Za-z0-9_-])", re.IGNORECASE),
         "removed Stratomicon interface density attribute 'data-density'",
+        True,
     ),
     (
+        (".dataset.density",),
         re.compile(r"\.dataset\.density(?![A-Za-z0-9_$])"),
         "removed Stratomicon interface density property '.dataset.density'",
+        False,
     ),
     (
+        ("uiDensity",),
         re.compile(r"\buiDensity\b"),
         "removed Stratomicon interface density identifier 'uiDensity'",
+        False,
     ),
     (
+        ("ui_density",),
         re.compile(r"\bui_density\b"),
         "removed Stratomicon interface density identifier 'ui_density'",
+        False,
     ),
     (
+        ("--header-height",),
         re.compile(r"(?<![A-Za-z0-9_-])--header-height(?![A-Za-z0-9_-])"),
         "removed Stratomicon CSS token '--header-height' (use '--topbar-height')",
+        False,
     ),
     (
+        ("--surface-2",),
         re.compile(r"(?<![A-Za-z0-9_-])--surface-2(?![A-Za-z0-9_-])"),
         "non-canonical Stratomicon CSS token '--surface-2' (use '--surface-alt')",
+        False,
     ),
     (
+        ("skit-card-compact",),
         re.compile(r"(?<![A-Za-z0-9_-])skit-card-compact(?![A-Za-z0-9_-])"),
         "retired Stratomicon UI kit class 'skit-card-compact' (use 'skit-card-sm')",
+        False,
     ),
     (
+        ("field-stack-compact",),
         re.compile(r"(?<![A-Za-z0-9_-])field-stack-compact(?![A-Za-z0-9_-])"),
         "retired Stratomicon class 'field-stack-compact' (use 'field-stack-sm')",
+        False,
     ),
     (
+        ("btn-subtle",),
         re.compile(r"(?<![A-Za-z0-9_-])btn-subtle(?![A-Za-z0-9_-])"),
         "removed Stratomicon ghost class 'btn-subtle'",
+        False,
     ),
     (
+        ("core:config:changed",),
         re.compile(r"\bcore:config:changed\b"),
         "removed Stratomicon event 'core:config:changed' (use 'core:settings:changed' or context.settings.watch)",
+        False,
     ),
     (
+        ("context.config",),
         re.compile(r"\bcontext\.config\b"),
         "removed Stratomicon namespace 'context.config' (use 'context.settings')",
+        False,
     ),
     (
+        ("setOption", "removeOption"),
         re.compile(r"\.(?:setOption|removeOption)\s*\("),
         "removed legacy config API method (use context.settings.set / context.settings.remove)",
+        False,
     ),
 )
-JS_COMMENT_OR_STRING_RE = re.compile(
-    r"""'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?|`(?:\\[\s\S]|[^`\\])*`?|//[^\n]*|/\*[\s\S]*?(?:\*/|$)"""
-)
+
+# Backwards-compatible exports for external callers/tests.
+JS_FORBIDDEN_SINKS = tuple((pattern, reason) for _pre, pattern, reason, _ci in JS_PREFILTERED_RULES[:8])
+JS_TRANSPORT_LEAKS = tuple((pattern, reason) for _pre, pattern, reason, _ci in JS_PREFILTERED_RULES[8:11])
+JS_REMOVED_HOST_TOKENS = tuple((pattern, reason) for _pre, pattern, reason, _ci in JS_PREFILTERED_RULES[11:])
+
 JS_IMPORT_RE = re.compile(
     r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
 )
@@ -185,7 +257,13 @@ JS_DYNAMIC_IMPORT_RE = re.compile(
     r"""\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
 )
 JS_URL_PATHNAME_RE = re.compile(r"\bnew\s+URL\s*\([^)]*import\.meta\.url[^)]*\)\.pathname\b")
-SH_BARE_PYTHON3_RE = re.compile(r"(?m)^\s*python3\s+")
+SH_BARE_PYTHON3_RE = re.compile(
+    r"(?:^|[;|&`]|\$\(|(?<![A-Za-z0-9_=])\()\s*"
+    r"(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+    r"(?:(?:if|elif|then|else|do|while|until|!|exec|env|time|nohup)\s+|"
+    r"(?:run_with_timeout|timeout)\s+\S+\s+)*)"
+    r"python3(?:\s|$|[;|&)])"
+)
 
 CSS_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
 CSS_COMMENT_OR_STRING_RE = re.compile(
@@ -224,71 +302,41 @@ CSS_RETIRED_HOST_TOKENS = (
     ),
 )
 
-NOMP_ARCHIVE_RE = re.compile(r"stratomicon-files-(\d+\.\d+\.\d+)\.nomp")
-README_TITLE_VER_RE = re.compile(r"Stratomicon Files \(`(\d+\.\d+\.\d+)`\)")
-BACKTICK_PLUGIN_VER_RE = re.compile(r"`stratomicon-files`\s*\(`(\d+\.\d+\.\d+)`\)")
-BACKTICK_VERSION_FIELD_RE = re.compile(r"`version\s+(\d+\.\d+\.\d+)`")
-CODEBASE_MAP_CONTRACT_RE = re.compile(
-    r"`docs/specs/plugin-contract\.md`:\s+Normative\s+`(\d+\.\d+\.\d+)`\s+contract"
-)
-CONTRACT_HEADING_RE = re.compile(
-    r"^#\s+Stratomicon Files Plugin Contract\s+\(v(\d+\.\d+\.\d+)\)",
-    re.MULTILINE,
-)
-CONTRACT_LEAD_RE = re.compile(r"This specification defines the\s+`(\d+\.\d+\.\d+)`\s+")
-PARITY_CONST_RE = re.compile(r'EXPECTED_PLUGIN_VERSION\s*=\s*"(\d+\.\d+\.\d+)"')
-PARITY_ESCAPED_REGEX_RE = re.compile(r"/\\bversion\\s\+(\d+\\\.\d+\\\.\d+)\\b/")
+VERSION_MIRROR_SPECS = VERSION_MIRRORS
 
-VERSION_MIRROR_SPECS: tuple[tuple[str, tuple[tuple[str, re.Pattern[str], bool, bool], ...]], ...] = (
-    (
-        "README.md",
-        (
-            ("README title version", README_TITLE_VER_RE, True, False),
-            ("README .nomp path", NOMP_ARCHIVE_RE, True, False),
-        ),
-    ),
-    (
-        "docs/architecture.md",
-        (
-            ("architecture intro version", BACKTICK_PLUGIN_VER_RE, True, False),
-            ("architecture .nomp path", NOMP_ARCHIVE_RE, True, False),
-        ),
-    ),
-    (
-        "docs/codebase-map.md",
-        (
-            ("codebase-map manifest version", BACKTICK_VERSION_FIELD_RE, True, False),
-            ("codebase-map contract version", CODEBASE_MAP_CONTRACT_RE, True, False),
-        ),
-    ),
-    (
-        "docs/guides/development.md",
-        (
-            ("development guide version", BACKTICK_PLUGIN_VER_RE, True, False),
-            ("development guide .nomp path", NOMP_ARCHIVE_RE, True, False),
-        ),
-    ),
-    (
-        "docs/specs/plugin-contract.md",
-        (
-            ("plugin-contract heading version", CONTRACT_HEADING_RE, True, False),
-            ("plugin-contract lead version", CONTRACT_LEAD_RE, True, False),
-            ("plugin-contract manifest version", BACKTICK_VERSION_FIELD_RE, True, False),
-        ),
-    ),
-    (
-        "docs/specs/stratomicon-host-api-extensions.md",
-        (("host-api-extensions version", BACKTICK_PLUGIN_VER_RE, True, False),),
-    ),
-    (
-        "tests/package_parity.test.mjs",
-        (
-            ("package_parity EXPECTED_PLUGIN_VERSION", PARITY_CONST_RE, True, False),
-            ("package_parity .nomp path", NOMP_ARCHIVE_RE, False, False),
-            ("package_parity escaped version regex", PARITY_ESCAPED_REGEX_RE, False, True),
-        ),
-    ),
-)
+
+class FileCache:
+    """Run-scoped cache of raw file bytes and decoded UTF-8 text to eliminate duplicate disk reads."""
+
+    def __init__(self) -> None:
+        self._bytes: dict[pathlib.Path, bytes] = {}
+        self._text: dict[pathlib.Path, str] = {}
+
+    def get_bytes(self, path: pathlib.Path) -> bytes:
+        cached = self._bytes.get(path)
+        if cached is None:
+            cached = path.read_bytes()
+            self._bytes[path] = cached
+        return cached
+
+    def get_text(self, path: pathlib.Path) -> str:
+        cached = self._text.get(path)
+        if cached is None:
+            cached = self.get_bytes(path).decode("utf-8", errors="replace")
+            self._text[path] = cached
+        return cached
+
+
+def _read_bytes(path: pathlib.Path, file_cache: FileCache | None) -> bytes:
+    if file_cache is not None:
+        return file_cache.get_bytes(path)
+    return path.read_bytes()
+
+
+def _read_text(path: pathlib.Path, file_cache: FileCache | None) -> str:
+    if file_cache is not None:
+        return file_cache.get_text(path)
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def filter_workspace_files(
@@ -299,10 +347,7 @@ def filter_workspace_files(
     """Filters workspace files to those matching any relative file or directory prefix in `raw_paths`."""
     prefixes: list[str] = []
     for raw in raw_paths:
-        normalized = raw.replace("\\", "/").strip()
-        while normalized.startswith("./"):
-            normalized = normalized[2:]
-        normalized = normalized.lstrip("/").rstrip("/")
+        normalized = normalize_rel_path(raw)
         if normalized:
             prefixes.append(normalized)
     if not prefixes:
@@ -333,147 +378,129 @@ def iter_workspace_files(root: pathlib.Path = ROOT) -> list[pathlib.Path]:
     return collected
 
 
-def strip_inline_comment(line: str) -> str:
-    """Removes single-line JS comments to reduce false positives on prose comments."""
-    idx = line.find("//")
-    if idx >= 0 and "://" not in line[max(0, idx - 5) : idx + 3]:
-        return line[:idx]
-    return line
+def _mask_js_comments_and_strings(text: str) -> str:
+    """Blanks JS comments and quoted string/template interiors while preserving newlines."""
 
-
-def strip_js_comments(text: str) -> str:
-    """Blanks JS `//` and `/* ... */` comments outside string literals while preserving newlines."""
     def replace_token(match: re.Match[str]) -> str:
         token = match.group(0)
+        newlines = token.count("\n")
         if token.startswith("//"):
             return ""
         if token.startswith("/*"):
-            return "\n" * token.count("\n")
-        return token
+            return "\n" * newlines if newlines > 0 else " "
+        quote = token[0]
+        if newlines > 0:
+            return f"{quote}" + ("\n" * newlines) + f"{quote}"
+        return f"{quote} {quote}"
 
     return JS_COMMENT_OR_STRING_RE.sub(replace_token, text)
 
 
-def strip_nom_comment(line: str) -> str:
-    """Removes an unquoted `#` trailing comment from one NOM line."""
-    in_string = False
-    escaped = False
-    for index, character in enumerate(line):
-        if in_string:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                in_string = False
-        elif character == '"':
-            in_string = True
-        elif character == "#":
-            return line[:index]
-    return line
-
-
-def count_nom_braces(code: str) -> tuple[int, int]:
-    """Counts unquoted `{` and `}` characters in a comment-stripped NOM line."""
-    open_count = 0
-    close_count = 0
-    in_string = False
-    escaped = False
-    for character in code:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                in_string = False
-        elif character == '"':
-            in_string = True
-        elif character == "{":
-            open_count += 1
-        elif character == "}":
-            close_count += 1
-    return open_count, close_count
-
-
-def parse_nom_depth1_fields(
-    nom_path: pathlib.Path, block_keyword: str, errors: list[str], label: str
-) -> tuple[dict[str, str], list[tuple[int, str]]]:
-    """Parses depth-1 key/value fields and body lines inside a top-level NOM block."""
-    fields: dict[str, str] = {}
-    body_lines: list[tuple[int, str]] = []
-    if nom_path.is_symlink() or not nom_path.is_file():
-        errors.append(f"{label}: missing or symlinked NOM file")
-        return fields, body_lines
-
-    text = nom_path.read_text(encoding="utf-8")
-    saw_header = False
-    in_block = False
-    depth = 0
-    block_prefix = f"{block_keyword} "
-
-    for line_no, raw_line in enumerate(text.splitlines(), 1):
-        code = strip_nom_comment(raw_line).strip()
-        if not code:
+def _extract_shell_command_code(line: str) -> str:
+    """Strips comments and quoted literal text from a shell line while preserving command substitutions."""
+    out: list[str] = []
+    stack: list[str] = ["unquoted"]
+    length = len(line)
+    index = 0
+    while index < length:
+        state = stack[-1]
+        ch = line[index]
+        if state == "single":
+            if ch == "'":
+                stack.pop()
+            out.append(" ")
+            index += 1
             continue
-        if not saw_header:
-            if code != "NOM 1.0.0":
-                errors.append(f"{label}:{line_no}: expected 'NOM 1.0.0' framing header")
-                return fields, body_lines
-            saw_header = True
-            continue
-        open_count, close_count = count_nom_braces(code)
-        if not in_block:
-            if code.startswith(block_prefix) and open_count > 0:
-                in_block = True
-                depth = open_count - close_count
+        if state == "double":
+            if ch == "\\" and index + 1 < length:
+                out.append("  ")
+                index += 2
                 continue
-            errors.append(f"{label}:{line_no}: expected top-level '{block_keyword} ... {{' block")
-            return fields, body_lines
-        body_lines.append((line_no, code))
-        if depth == 1:
-            if WASM_BLOCK_RE.match(code) and open_count > 0:
-                errors.append(f"{label}:{line_no}: zero-WASM invariant violated (wasm block declared)")
-            else:
-                match = NOM_FIELD_RE.match(code)
-                if match is not None and open_count == 0 and close_count == 0:
-                    key, value = match.group(1), match.group(2).strip()
-                    if key in fields:
-                        errors.append(f"{label}:{line_no}: duplicate depth-1 field '{key}'")
-                    else:
-                        fields[key] = value
-        depth += open_count - close_count
-        if depth <= 0:
+            if ch == "$" and index + 1 < length and line[index + 1] == "(":
+                stack.append("subshell")
+                out.append("$(")
+                index += 2
+                continue
+            if ch == "`":
+                stack.append("backtick")
+                out.append("`")
+                index += 1
+                continue
+            if ch == '"':
+                stack.pop()
+            out.append(" ")
+            index += 1
+            continue
+        # unquoted, subshell, or backtick
+        if ch == "\\" and index + 1 < length:
+            out.append("  ")
+            index += 2
+            continue
+        if ch == "#" and (index == 0 or line[index - 1] in " \t;|&(`"):
             break
-
-    if not saw_header or not in_block:
-        errors.append(f"{label}: incomplete NOM '{block_keyword}' block")
-    return fields, body_lines
+        if ch == "'":
+            stack.append("single")
+            out.append(" ")
+            index += 1
+            continue
+        if ch == '"':
+            stack.append("double")
+            out.append(" ")
+            index += 1
+            continue
+        if ch == "$" and index + 1 < length and line[index + 1] == "(":
+            stack.append("subshell")
+            out.append("$(")
+            index += 2
+            continue
+        if ch == ")" and state == "subshell":
+            stack.pop()
+            out.append(")")
+            index += 1
+            continue
+        if ch == "`":
+            if state == "backtick":
+                stack.pop()
+            else:
+                stack.append("backtick")
+            out.append("`")
+            index += 1
+            continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
 
 
 def check_file_hygiene(
-    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    file_cache: FileCache | None = None,
 ) -> None:
     """Enforces LF line endings, trailing EOF newline, and zero trailing whitespace."""
     for path in files:
         if path.suffix not in TEXT_EXTENSIONS:
             continue
         rel = path.relative_to(root).as_posix()
-        raw = path.read_bytes()
+        raw = _read_bytes(path, file_cache)
         if not raw:
             continue
         if b"\r\n" in raw:
             errors.append(f"{rel}: contains CRLF line endings")
         if not raw.endswith(b"\n"):
             errors.append(f"{rel}: missing trailing EOF newline")
-        text = raw.decode("utf-8", errors="replace")
-        for line_no, line in enumerate(text.splitlines(), 1):
-            if line.endswith((" ", "\t")):
-                errors.append(f"{rel}:{line_no}: trailing whitespace")
+        if b" \n" in raw or b"\t\n" in raw or b" \r" in raw or b"\t\r" in raw or raw.endswith((b" ", b"\t")):
+            text = _read_text(path, file_cache)
+            for line_no, line in enumerate(text.splitlines(), 1):
+                if line.endswith((" ", "\t")):
+                    errors.append(f"{rel}:{line_no}: trailing whitespace")
 
 
 def check_license_headers(
-    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    file_cache: FileCache | None = None,
 ) -> None:
     """Enforces the 2-line SPDX GPL-3.0-or-later header on source and script files."""
     for path in files:
@@ -481,7 +508,7 @@ def check_license_headers(
         if suffix not in SLASH_HEADER_EXTENSIONS and suffix not in HASH_HEADER_EXTENSIONS:
             continue
         rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8")
+        text = _read_text(path, file_cache)
         if suffix in SLASH_HEADER_EXTENSIONS:
             valid = text.startswith(SPDX_SLASH_HEADER + "\n")
         elif text.startswith("#!"):
@@ -510,12 +537,24 @@ def check_agents_budget(errors: list[str], root: pathlib.Path = ROOT) -> None:
 
 
 def check_manifest_and_ruleset_parity(
-    errors: list[str], root: pathlib.Path = ROOT
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    all_files: list[pathlib.Path] | None = None,
+    file_cache: FileCache | None = None,
+    manifest_fields_out: dict[str, str] | None = None,
 ) -> str | None:
     """Validates plugin.nom and rulesets/config.nom via comment-aware depth-1 NOM parsing."""
-    manifest_fields, manifest_lines = parse_nom_depth1_fields(
-        root / "plugin.nom", "plugin", errors, "plugin.nom"
+    manifest_path = root / "plugin.nom"
+    manifest_text = (
+        _read_text(manifest_path, file_cache)
+        if manifest_path.is_file() and not manifest_path.is_symlink()
+        else None
     )
+    manifest_fields, manifest_lines = parse_nom_depth1_fields(
+        manifest_path, "plugin", errors, "plugin.nom", text=manifest_text
+    )
+    if manifest_fields_out is not None:
+        manifest_fields_out.update(manifest_fields)
     if manifest_fields:
         if manifest_fields.get("plugin_spec") != "0.5.0":
             errors.append(
@@ -543,13 +582,20 @@ def check_manifest_and_ruleset_parity(
             if pattern.search(code):
                 errors.append(f"plugin.nom:{line_no}: {reason}")
 
-    for path in iter_workspace_files(root):
+    scan_files = all_files if all_files is not None else iter_workspace_files(root)
+    for path in scan_files:
         if path.suffix.lower() == ".wasm":
             rel = path.relative_to(root).as_posix()
             errors.append(f"{rel}: zero-WASM invariant violated (unexpected .wasm binary)")
 
+    ruleset_path = root / "rulesets" / "config.nom"
+    ruleset_text = (
+        _read_text(ruleset_path, file_cache)
+        if ruleset_path.is_file() and not ruleset_path.is_symlink()
+        else None
+    )
     ruleset_fields, _ruleset_lines = parse_nom_depth1_fields(
-        root / "rulesets" / "config.nom", "ruleset", errors, "rulesets/config.nom"
+        ruleset_path, "ruleset", errors, "rulesets/config.nom", text=ruleset_text
     )
     if ruleset_fields:
         if ruleset_fields.get("ruleset_spec") != "0.5.0":
@@ -573,26 +619,29 @@ def check_manifest_and_ruleset_parity(
 
 
 def check_version_mirrors(
-    plugin_version: str, errors: list[str], root: pathlib.Path = ROOT
+    plugin_version: str,
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    file_cache: FileCache | None = None,
 ) -> None:
     """Enforces 1:1 version alignment between plugin.nom and all documentation/test mirrors."""
-    for rel_path, checks in VERSION_MIRROR_SPECS:
+    for rel_path, rules in VERSION_MIRRORS:
         target = root / rel_path
         if target.is_symlink() or not target.is_file():
             errors.append(f"{rel_path}: missing version mirror file")
             continue
-        text = target.read_text(encoding="utf-8")
-        for label, pattern, required, unescape_dots in checks:
-            matches = list(pattern.finditer(text))
-            if required and not matches:
-                errors.append(f"{rel_path}: missing {label} (expected {plugin_version})")
+        text = _read_text(target, file_cache)
+        for rule in rules:
+            matches = list(rule.pattern.finditer(text))
+            if rule.required and not matches:
+                errors.append(f"{rel_path}: missing {rule.label} (expected {plugin_version})")
                 continue
             for match in matches:
-                found = match.group(1).replace(r"\.", ".") if unescape_dots else match.group(1)
+                found = match.group(2).replace(r"\.", ".") if rule.escaped_dots else match.group(2)
                 if found != plugin_version:
                     line_no = text.count("\n", 0, match.start()) + 1
                     errors.append(
-                        f"{rel_path}:{line_no}: {label} drift: found {found}, "
+                        f"{rel_path}:{line_no}: {rule.label} drift: found {found}, "
                         f"expected {plugin_version} (sync via scripts/bump-versions.py)"
                     )
 
@@ -656,13 +705,15 @@ def check_sdk_types_parity(
     errors: list[str],
     advisories: list[str] | None = None,
     root: pathlib.Path = ROOT,
+    file_cache: FileCache | None = None,
 ) -> None:
     """Verifies `types/stratomicon-plugin-sdk.d.ts` has complete unions and matches healthy sibling SDK."""
     local_sdk = root / "types" / "stratomicon-plugin-sdk.d.ts"
     if local_sdk.is_symlink() or not local_sdk.is_file():
         errors.append("types/stratomicon-plugin-sdk.d.ts: missing synced Stratomicon Dev SDK declarations")
         return
-    local_text = local_sdk.read_text(encoding="utf-8")
+    local_bytes = _read_bytes(local_sdk, file_cache)
+    local_text = _read_text(local_sdk, file_cache)
     local_truncated = _has_truncated_dts_union(local_text)
     if local_truncated:
         errors.append(
@@ -682,11 +733,59 @@ def check_sdk_types_parity(
                 f"({len(upstream_truncated)}); skipping byte parity until upstream sync-plugin-api.py is fixed"
             )
         return
-    if local_sdk.read_bytes() != upstream_bytes:
+    if local_bytes != upstream_bytes:
         errors.append(
             "types/stratomicon-plugin-sdk.d.ts: drifted from Stratomicon SDK "
             f"({upstream_sdk}); re-copy sdk/types/stratomicon-plugin-sdk.d.ts"
         )
+
+
+def _resolve_ui_import_rel(src_rel: str, spec: str) -> str | None:
+    """Lexically resolves a relative JS import specifier to a repo-relative POSIX path."""
+    base_dir = posixpath.dirname(src_rel)
+    joined = posixpath.join(base_dir, spec) if base_dir else spec
+    target_rel = posixpath.normpath(joined)
+    if (
+        not target_rel
+        or target_rel == "."
+        or target_rel == ".."
+        or target_rel.startswith("../")
+        or target_rel.startswith("/")
+    ):
+        return None
+    return target_rel
+
+
+def _check_ui_layer_boundaries(
+    ui_edges: dict[str, set[str]],
+    existing_ui_rels: set[str],
+    errors: list[str],
+) -> None:
+    """Enforces ui/domain/ purity and ui/entries/files_settings_entry.js isolation on the UI import graph."""
+    for src_rel in sorted(ui_edges):
+        if not src_rel.startswith("ui/domain/"):
+            continue
+        for target_rel in sorted(ui_edges[src_rel]):
+            if not target_rel.startswith("ui/domain/"):
+                errors.append(
+                    f"{src_rel}: ui/domain/ purity violation: forbidden upward import '{target_rel}'"
+                )
+
+    if SETTINGS_ENTRY_REL_PATH in existing_ui_rels:
+        visited: set[str] = {SETTINGS_ENTRY_REL_PATH}
+        queue: deque[str] = deque([SETTINGS_ENTRY_REL_PATH])
+        while queue:
+            current = queue.popleft()
+            for target_rel in sorted(ui_edges.get(current, ())):
+                if target_rel not in visited:
+                    visited.add(target_rel)
+                    queue.append(target_rel)
+        for mod_rel in sorted(visited):
+            if not mod_rel.startswith("ui/domain/") and mod_rel not in SETTINGS_ENTRY_ALLOWED_NON_DOMAIN:
+                errors.append(
+                    f"{SETTINGS_ENTRY_REL_PATH}: settings-entry isolation violation: "
+                    f"transitively imports forbidden explorer module '{mod_rel}'"
+                )
 
 
 def check_js_rules(
@@ -694,50 +793,89 @@ def check_js_rules(
     errors: list[str],
     advisories: list[str],
     root: pathlib.Path = ROOT,
-) -> None:
-    """Checks plugin UI JS security sinks, transport isolation, comment-stripped ES DAG, and sizes."""
-    js_prod_files = [
+    all_ui_files: list[pathlib.Path] | None = None,
+    file_cache: FileCache | None = None,
+) -> dict[str, set[str]]:
+    """Checks plugin UI JS security sinks, transport isolation, layer boundaries, full ES DAG, and sizes."""
+    scoped_js_files = [
         path
         for path in files
         if path.suffix in {".js", ".mjs"} and path.relative_to(root).as_posix().startswith("ui/")
     ]
-    graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
+    scoped_rels = {path.relative_to(root).as_posix() for path in scoped_js_files}
 
-    for path in js_prod_files:
+    if all_ui_files is not None:
+        dag_ui_files = all_ui_files
+    else:
+        ui_dir = root / "ui"
+        discovered: dict[str, pathlib.Path] = {
+            path.relative_to(root).as_posix(): path for path in scoped_js_files
+        }
+        if ui_dir.is_dir():
+            for entry in ui_dir.rglob("*"):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if entry.suffix not in {".js", ".mjs"}:
+                    continue
+                rel_entry = entry.relative_to(root).as_posix()
+                discovered.setdefault(rel_entry, entry)
+        dag_ui_files = [discovered[key] for key in sorted(discovered)]
+
+    existing_ui_rels = {path.relative_to(root).as_posix() for path in dag_ui_files}
+    ui_edges: dict[str, set[str]] = defaultdict(set)
+    graph: dict[str, list[str]] = defaultdict(list)
+
+    for path in dag_ui_files:
         rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        if len(lines) > ADVISORY_PROD_LINE_LIMIT:
-            advisories.append(f"{rel}: {len(lines)} lines (> {ADVISORY_PROD_LINE_LIMIT})")
-        for idx, line in enumerate(lines, 1):
-            stripped = line.lstrip()
-            if stripped.startswith(("*", "//", "/*")):
-                continue
-            code = strip_inline_comment(line)
-            for pattern, reason in JS_FORBIDDEN_SINKS:
-                if pattern.search(code):
-                    errors.append(f"{rel}:{idx}: {reason}")
-            for pattern, reason in JS_TRANSPORT_LEAKS:
-                if pattern.search(code):
-                    errors.append(f"{rel}:{idx}: {reason}")
+        text = _read_text(path, file_cache)
         stripped_text = strip_js_comments(text)
-        for idx, stripped_line in enumerate(stripped_text.splitlines(), 1):
-            for pattern, reason in JS_REMOVED_HOST_TOKENS:
-                if pattern.search(stripped_line):
-                    errors.append(f"{rel}:{idx}: {reason}")
-        seen_targets: set[pathlib.Path] = set()
-        for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
-            for match in pattern.finditer(stripped_text):
-                target = (path.parent / match.group(1)).resolve()
-                if target.exists() and target not in seen_targets:
-                    seen_targets.add(target)
-                    graph[path.resolve()].append(target)
 
-    find_cycles(graph, errors, "JS ES-module", root=root)
+        if rel in scoped_rels:
+            line_count = text.count("\n") + (0 if not text or text.endswith("\n") else 1)
+            if line_count > ADVISORY_PROD_LINE_LIMIT:
+                advisories.append(f"{rel}: {line_count} lines (> {ADVISORY_PROD_LINE_LIMIT})")
+            stripped_lower: str | None = None
+            for prefilters, pattern, reason, case_insensitive in JS_PREFILTERED_RULES:
+                if case_insensitive:
+                    if stripped_lower is None:
+                        stripped_lower = stripped_text.lower()
+                    haystack = stripped_lower
+                else:
+                    haystack = stripped_text
+                if not any(token in haystack for token in prefilters):
+                    continue
+                if prefilters == ("export",) and ("*" not in haystack or "from" not in haystack):
+                    continue
+                reported_lines: set[int] = set()
+                for match in pattern.finditer(stripped_text):
+                    line_no = stripped_text.count("\n", 0, match.start()) + 1
+                    if line_no not in reported_lines:
+                        reported_lines.add(line_no)
+                        errors.append(f"{rel}:{line_no}: {reason}")
+
+        seen_targets: set[str] = set()
+        for match in JS_IMPORT_RE.finditer(stripped_text):
+            target_rel = _resolve_ui_import_rel(rel, match.group(1))
+            if target_rel is not None and target_rel in existing_ui_rels and target_rel not in seen_targets:
+                seen_targets.add(target_rel)
+                graph[rel].append(target_rel)
+                ui_edges[rel].add(target_rel)
+        if "import" in stripped_text and "(" in stripped_text:
+            for match in JS_DYNAMIC_IMPORT_RE.finditer(stripped_text):
+                target_rel = _resolve_ui_import_rel(rel, match.group(1))
+                if target_rel is not None and target_rel in existing_ui_rels and target_rel not in seen_targets:
+                    seen_targets.add(target_rel)
+                    graph[rel].append(target_rel)
+                    ui_edges[rel].add(target_rel)
+
+    find_cycles_rel(graph, errors, "JS ES-module")
+    _check_ui_layer_boundaries(ui_edges, existing_ui_rels, errors)
+    return ui_edges
 
 
 def mask_css_comments_and_strings(text: str) -> str:
     """Blanks CSS block comments and quoted string interiors while preserving newlines."""
+
     def replace_token(match: re.Match[str]) -> str:
         token = match.group(0)
         newlines = "\n" * token.count("\n")
@@ -830,7 +968,7 @@ def _matches_removed_host_density_selector(text: str, offset: int) -> int | None
         if ch == "/" and cursor + 1 < limit and text[cursor + 1] == "*":
             cursor, _ = _skip_css_block_comment(text, cursor + 2, limit)
             continue
-        if ch in ("\"", "'"):
+        if ch in ('"', "'"):
             cursor, _ = _skip_css_quoted_string(text, cursor, ch, limit)
             continue
         if bracket_depth == 0 and paren_depth == 0 and (ch in "{};,>+~" or ch in " \t\r\n\f"):
@@ -876,7 +1014,7 @@ def find_removed_host_density_selectors(source: str) -> list[int]:
             index, newlines = _skip_css_block_comment(source, index + 2, length)
             line_no += newlines
             continue
-        if ch in ("\"", "'"):
+        if ch in ('"', "'"):
             index, newlines = _skip_css_quoted_string(source, index, ch, length)
             line_no += newlines
             continue
@@ -892,14 +1030,18 @@ def find_removed_host_density_selectors(source: str) -> list[int]:
     return lines
 
 
-def check_css_rules(errors: list[str], root: pathlib.Path = ROOT) -> None:
+def check_css_rules(
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    file_cache: FileCache | None = None,
+) -> None:
     """Enforces STRAT-UIKIT token, scoping, layering, single-scale, and reduced-motion rules on ui/stratomicon-files.css."""
     css_path = root / "ui" / "stratomicon-files.css"
     if css_path.is_symlink() or not css_path.is_file():
         errors.append("ui/stratomicon-files.css: missing plugin stylesheet")
         return
 
-    raw = css_path.read_text(encoding="utf-8")
+    raw = _read_text(css_path, file_cache)
     stripped = CSS_BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
     masked = mask_css_comments_and_strings(raw)
 
@@ -926,12 +1068,13 @@ def check_css_rules(errors: list[str], root: pathlib.Path = ROOT) -> None:
             errors.append(
                 f"ui/stratomicon-files.css:{line_no}: z-index {value} exceeds ceiling {MAX_PLUGIN_Z_INDEX}"
             )
-    for line_no in find_removed_host_density_selectors(raw):
-        errors.append(
-            f"ui/stratomicon-files.css:{line_no}: css_removed_host_density: "
-            "Stratomicon uses a single fixed interface scale; removed host selector "
-            "html[data-density] / :root[data-density] is never emitted"
-        )
+    if "data-density" in raw.lower():
+        for line_no in find_removed_host_density_selectors(raw):
+            errors.append(
+                f"ui/stratomicon-files.css:{line_no}: css_removed_host_density: "
+                "Stratomicon uses a single fixed interface scale; removed host selector "
+                "html[data-density] / :root[data-density] is never emitted"
+            )
     for pattern, reason in CSS_RETIRED_HOST_TOKENS:
         for match in pattern.finditer(masked):
             line_no = masked.count("\n", 0, match.start()) + 1
@@ -965,13 +1108,16 @@ def _module_sets_dont_write_bytecode(tree: ast.Module) -> bool:
 
 
 def check_script_cross_os_hygiene(
-    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    file_cache: FileCache | None = None,
 ) -> None:
     """Enforces cross-OS LF writes, explicit UTF-8 encoding, bytecode suppression, and portable shell idioms."""
     for path in files:
         rel = path.relative_to(root).as_posix()
         if path.suffix == ".py" and rel.startswith(("scripts/", "tests/scripts/")):
-            text = path.read_text(encoding="utf-8")
+            text = _read_text(path, file_cache)
             try:
                 tree = ast.parse(text, filename=rel)
             except SyntaxError as error:
@@ -982,6 +1128,15 @@ def check_script_cross_os_hygiene(
                     f"{rel}:1: Python script must set sys.dont_write_bytecode = True "
                     "(CROSS-OS-SCRIPT-HYGIENE)"
                 )
+            needs_call_walk = (
+                "read_text" in text
+                or "write_text" in text
+                or "bash" in text
+                or '"sh"' in text
+                or "'sh'" in text
+            )
+            if not needs_call_walk:
+                continue
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
@@ -1032,7 +1187,9 @@ def check_script_cross_os_hygiene(
                         "(CROSS-OS-SCRIPT-HYGIENE)"
                     )
         elif path.suffix == ".mjs" and rel.startswith("tests/"):
-            text = path.read_text(encoding="utf-8")
+            text = _read_text(path, file_cache)
+            if "import.meta.url" not in text:
+                continue
             for match in JS_URL_PATHNAME_RE.finditer(text):
                 line_no = text.count("\n", 0, match.start()) + 1
                 errors.append(
@@ -1041,13 +1198,17 @@ def check_script_cross_os_hygiene(
                     "(CROSS-OS-JS-PATH)"
                 )
         elif path.suffix == ".sh" and rel.startswith("scripts/"):
-            text = path.read_text(encoding="utf-8")
+            text = _read_text(path, file_cache)
+            if "python3" not in text:
+                continue
             lines = text.splitlines()
             for line_no, line in enumerate(lines, 1):
-                stripped = line.lstrip()
-                if stripped.startswith("#"):
+                if "python3" not in line:
                     continue
-                if SH_BARE_PYTHON3_RE.match(line):
+                code = _extract_shell_command_code(line)
+                if "python3" not in code:
+                    continue
+                if SH_BARE_PYTHON3_RE.search(code):
                     window = "\n".join(lines[max(0, line_no - 5) : line_no])
                     if "command -v python3" not in window:
                         errors.append(
@@ -1088,18 +1249,30 @@ def extract_entry_path_tokens(entry: dict[str, object]) -> list[str]:
     return paths
 
 
-def check_workspace_folders(folders: object, root: pathlib.Path, errors: list[str]) -> None:
+def check_workspace_folders(
+    folders: object,
+    root: pathlib.Path,
+    errors: list[str],
+    manifest_id: str | None = None,
+    file_cache: FileCache | None = None,
+) -> None:
     """Validates workspace folders exist and root folder name stays synced with plugin.nom id."""
     if not isinstance(folders, list) or not folders:
         errors.append(f"{WORKSPACE_FILENAME}: folders must be a non-empty list")
         return
 
-    manifest_id: str | None = None
-    manifest_path = root / "plugin.nom"
-    if manifest_path.is_file() and not manifest_path.is_symlink():
-        probe_errors: list[str] = []
-        fields, _ = parse_nom_depth1_fields(manifest_path, "plugin", probe_errors, "plugin.nom")
-        manifest_id = fields.get("id")
+    if manifest_id is None:
+        manifest_path = root / "plugin.nom"
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            probe_errors: list[str] = []
+            fields, _ = parse_nom_depth1_fields(
+                manifest_path,
+                "plugin",
+                probe_errors,
+                "plugin.nom",
+                text=_read_text(manifest_path, file_cache),
+            )
+            manifest_id = fields.get("id")
 
     for index, folder in enumerate(folders):
         if not isinstance(folder, dict) or not isinstance(folder.get("path"), str):
@@ -1121,7 +1294,10 @@ def check_workspace_folders(folders: object, root: pathlib.Path, errors: list[st
 
 
 def check_workspace_gitignore_exclusions(
-    settings: dict[str, object], root: pathlib.Path, errors: list[str]
+    settings: dict[str, object],
+    root: pathlib.Path,
+    errors: list[str],
+    file_cache: FileCache | None = None,
 ) -> None:
     """Ensures rooted build directories in .gitignore stay excluded from search and watchers."""
     gitignore_path = root / ".gitignore"
@@ -1133,7 +1309,7 @@ def check_workspace_gitignore_exclusions(
     search_map = search_exclude if isinstance(search_exclude, dict) else {}
     watcher_map = watcher_exclude if isinstance(watcher_exclude, dict) else {}
 
-    for line in gitignore_path.read_text(encoding="utf-8").splitlines():
+    for line in _read_text(gitignore_path, file_cache).splitlines():
         match = GITIGNORE_ROOT_DIR_RE.match(line.strip())
         if not match:
             continue
@@ -1149,7 +1325,12 @@ def check_workspace_gitignore_exclusions(
             )
 
 
-def check_workspace_settings(settings: object, root: pathlib.Path, errors: list[str]) -> None:
+def check_workspace_settings(
+    settings: object,
+    root: pathlib.Path,
+    errors: list[str],
+    file_cache: FileCache | None = None,
+) -> None:
     """Checks required editor hygiene settings and .gitignore exclusion parity."""
     if not isinstance(settings, dict):
         errors.append(f"{WORKSPACE_FILENAME}: settings must be a JSON object")
@@ -1168,7 +1349,7 @@ def check_workspace_settings(settings: object, root: pathlib.Path, errors: list[
             f"{WORKSPACE_FILENAME}: [markdown] must set files.trimTrailingWhitespace to true"
         )
 
-    check_workspace_gitignore_exclusions(settings, root, errors)
+    check_workspace_gitignore_exclusions(settings, root, errors, file_cache=file_cache)
 
 
 def check_workspace_problem_matchers(
@@ -1212,7 +1393,7 @@ def check_workspace_entry_paths(
 def check_workspace_tasks(
     tasks_section: object, root: pathlib.Path, errors: list[str]
 ) -> set[str]:
-    """Checks task path references and problemMatchers and returns referenced scripts."""
+    """Checks task path references, anti-hang node --test flags, and problemMatchers."""
     referenced_scripts: set[str] = set()
     if not isinstance(tasks_section, dict) or not isinstance(tasks_section.get("tasks"), list):
         errors.append(f"{WORKSPACE_FILENAME}: tasks.tasks must be a list")
@@ -1226,6 +1407,19 @@ def check_workspace_tasks(
         tokens = extract_entry_path_tokens(task)
         check_workspace_entry_paths(tokens, "task", label, root, referenced_scripts, errors)
         check_workspace_problem_matchers(task.get("problemMatcher"), label, errors)
+
+        raw_args = task.get("args")
+        str_args = [item for item in raw_args if isinstance(item, str)] if isinstance(raw_args, list) else []
+        is_node_test_task = task.get("command") == "node" and "--test" in str_args
+        if is_node_test_task or label == "Run active test file":
+            if "--test-force-exit" not in str_args:
+                errors.append(
+                    f"{WORKSPACE_FILENAME}: task '{label}' missing '--test-force-exit' anti-hang flag"
+                )
+            if not any(arg.startswith("--test-timeout=") for arg in str_args):
+                errors.append(
+                    f"{WORKSPACE_FILENAME}: task '{label}' missing '--test-timeout=' anti-hang flag"
+                )
     return referenced_scripts
 
 
@@ -1274,7 +1468,12 @@ def check_workspace_script_coverage(
             )
 
 
-def check_workspace_config(errors: list[str], root: pathlib.Path = ROOT) -> None:
+def check_workspace_config(
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    manifest_id: str | None = None,
+    file_cache: FileCache | None = None,
+) -> None:
     """Keeps stratomicon-files.code-workspace aligned with scripts, tests, .gitignore, and hygiene."""
     workspace_path = root / WORKSPACE_FILENAME
     if not workspace_path.exists():
@@ -1282,7 +1481,7 @@ def check_workspace_config(errors: list[str], root: pathlib.Path = ROOT) -> None
         return
 
     try:
-        data = json.loads(workspace_path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text(workspace_path, file_cache))
     except json.JSONDecodeError as exc:
         errors.append(f"{WORKSPACE_FILENAME}: invalid JSON: {exc}")
         return
@@ -1291,26 +1490,27 @@ def check_workspace_config(errors: list[str], root: pathlib.Path = ROOT) -> None
         errors.append(f"{WORKSPACE_FILENAME}: root JSON value must be an object")
         return
 
-    check_workspace_folders(data.get("folders"), root, errors)
-    check_workspace_settings(data.get("settings"), root, errors)
+    check_workspace_folders(
+        data.get("folders"), root, errors, manifest_id=manifest_id, file_cache=file_cache
+    )
+    check_workspace_settings(data.get("settings"), root, errors, file_cache=file_cache)
     referenced_scripts = check_workspace_tasks(data.get("tasks"), root, errors)
     check_workspace_launch(data.get("launch"), root, errors)
     check_workspace_script_coverage(root, referenced_scripts, errors)
 
 
-def find_cycles(
-    graph: dict[pathlib.Path, list[pathlib.Path]],
+def find_cycles_rel(
+    graph: dict[str, list[str]],
     errors: list[str],
     label: str,
-    root: pathlib.Path = ROOT,
 ) -> None:
-    """Detects circular dependencies via iterative three-color DFS."""
-    state: dict[pathlib.Path, int] = {}
+    """Detects circular dependencies via iterative three-color DFS over repo-relative paths."""
+    state: dict[str, int] = {}
     reported: set[tuple[str, ...]] = set()
     for start in sorted(graph.keys()):
         if state.get(start, 0) != 0:
             continue
-        path_stack: list[pathlib.Path] = [start]
+        path_stack: list[str] = [start]
         iter_stack: list[int] = [0]
         state[start] = 1
         while path_stack:
@@ -1323,10 +1523,7 @@ def find_cycles(
                 nxt_state = state.get(nxt, 0)
                 if nxt_state == 1:
                     cycle_start = path_stack.index(nxt)
-                    cycle = tuple(
-                        p.relative_to(root).as_posix()
-                        for p in path_stack[cycle_start:] + [nxt]
-                    )
+                    cycle = tuple(path_stack[cycle_start:] + [nxt])
                     if cycle not in reported:
                         reported.add(cycle)
                         errors.append(f"{label} circular import: {' -> '.join(cycle)}")
@@ -1340,8 +1537,22 @@ def find_cycles(
                 iter_stack.pop()
 
 
+def find_cycles(
+    graph: dict[pathlib.Path, list[pathlib.Path]],
+    errors: list[str],
+    label: str,
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Backwards-compatible Path-keyed cycle detector."""
+    rel_graph: dict[str, list[str]] = {
+        node.relative_to(root).as_posix(): [nxt.relative_to(root).as_posix() for nxt in neighbors]
+        for node, neighbors in graph.items()
+    }
+    find_cycles_rel(rel_graph, errors, label)
+
+
 def extract_brace_block(text: str, signature: str) -> str:
-    """Extracts the body inside `{ ... }` following a shell function signature."""
+    """Extracts the body inside `{ ... }` following a shell function signature, ignoring quotes and comments."""
     start = text.find(signature)
     if start < 0:
         return ""
@@ -1349,14 +1560,53 @@ def extract_brace_block(text: str, signature: str) -> str:
     if open_brace < 0:
         return ""
     depth = 0
-    for index in range(open_brace, len(text)):
+    in_single = False
+    in_double = False
+    in_comment = False
+    index = open_brace
+    length = len(text)
+    while index < length:
         ch = text[index]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+            index += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            index += 1
+            continue
+        if in_double:
+            if ch == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if ch == '"':
+                in_double = False
+            index += 1
+            continue
+        if ch == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if ch == "#" and (index == 0 or text[index - 1] in " \t\n;|&("):
+            in_comment = True
+            index += 1
+            continue
+        if ch == "'":
+            in_single = True
+            index += 1
+            continue
+        if ch == '"':
+            in_double = True
+            index += 1
+            continue
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0:
                 return text[open_brace + 1 : index]
+        index += 1
     return ""
 
 
@@ -1385,12 +1635,16 @@ def _extract_shell_commands(function_body: str, command_prefix: str) -> list[str
     return matched
 
 
-def check_ci_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
+def check_ci_workflow_pinning(
+    root: pathlib.Path,
+    errors: list[str],
+    file_cache: FileCache | None = None,
+) -> None:
     """Verifies .github/workflows/ci.yml pins TypeScript, uses Node 24 actions, sets timeouts, and runs --full."""
     ci_path = root / CI_WORKFLOW_REL_PATH
     if not ci_path.is_file():
         return
-    text = ci_path.read_text(encoding="utf-8")
+    text = _read_text(ci_path, file_cache)
     if CI_UNPINNED_TYPESCRIPT_RE.search(text):
         errors.append(
             f"{CI_WORKFLOW_REL_PATH}: unpinned 'npm install -g typescript' is forbidden; "
@@ -1407,13 +1661,20 @@ def check_ci_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         errors.append(f"{CI_WORKFLOW_REL_PATH}: must execute './scripts/verify.sh --full'")
 
 
-def check_verify_script_parity(root: pathlib.Path, errors: list[str]) -> None:
+def check_verify_script_parity(
+    root: pathlib.Path,
+    errors: list[str],
+    precomputed_ui_edges: dict[str, set[str]] | None = None,
+    prod_sources: set[str] | None = None,
+    test_mjs_files: list[pathlib.Path] | None = None,
+    file_cache: FileCache | None = None,
+) -> None:
     """Verifies scripts/verify.sh anti-hang Node flags and scripts/impact-scope.py test coverage."""
     verify_path = root / VERIFY_SCRIPT_REL_PATH
     if not verify_path.is_file():
         errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing verification gate runner")
         return
-    text = verify_path.read_text(encoding="utf-8")
+    text = _read_text(verify_path, file_cache)
 
     node_body = extract_brace_block(text, "run_node_tests()")
     if not node_body:
@@ -1456,7 +1717,13 @@ def check_verify_script_parity(root: pathlib.Path, errors: list[str]) -> None:
             else:
                 impact_mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(impact_mod)
-                coverage_errors = impact_mod.verify_node_test_coverage(root)
+                coverage_errors = impact_mod.verify_node_test_coverage(
+                    root,
+                    precomputed_ui_edges=precomputed_ui_edges,
+                    file_cache=file_cache,
+                    prod_sources=prod_sources,
+                    test_mjs_files=test_mjs_files,
+                )
                 errors.extend(coverage_errors)
 
 
@@ -1465,28 +1732,15 @@ def _collect_diff_added_lines(
     diff_range: str,
 ) -> dict[str, list[tuple[int, str]]]:
     """Parses added/modified lines with 1-based line numbers from `git diff -U0 <diff_range>`."""
-    proc = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.noprefix=false",
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            "-U0",
-            diff_range,
-        ],
-        cwd=str(root),
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-        timeout=30,
-        check=False,
+    validate_git_ref(diff_range, "--audit-diff")
+    proc = run_git(
+        root,
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "-U0",
+        "--end-of-options",
+        diff_range,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git diff {diff_range} failed: {proc.stderr.strip()}")
@@ -1514,16 +1768,7 @@ def _collect_diff_added_lines(
             current_line += 1
 
     if diff_range == "HEAD":
-        status_proc = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
-            cwd=str(root),
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
+        status_proc = run_git(root, "ls-files", "--others", "--exclude-standard")
         if status_proc.returncode == 0:
             for rel_line in status_proc.stdout.splitlines():
                 rel = rel_line.strip().replace("\\", "/")
@@ -1540,27 +1785,58 @@ def _collect_diff_added_lines(
 
 
 def _compute_line_in_loop_flags(lines: list[str], loop_header_re: re.Pattern[str]) -> list[bool]:
-    """Marks 0-based line indices that lie inside a brace-delimited `for`/`while` block."""
+    """Marks 0-based line indices inside brace-delimited or single-statement `for`/`while` loops (comment/string-aware)."""
+    masked_lines = _mask_js_comments_and_strings("\n".join(lines)).splitlines()
+    if len(masked_lines) < len(lines):
+        masked_lines.extend([""] * (len(lines) - len(masked_lines)))
+
     in_loop: list[bool] = [False] * len(lines)
     brace_depth = 0
     loop_depths: list[int] = []
     pending_loop = False
-    for idx, line in enumerate(lines):
-        stripped = line.lstrip()
-        if stripped.startswith(("//", "*", "/*")):
-            in_loop[idx] = bool(loop_depths)
-            continue
-        if loop_header_re.search(line):
+    header_paren_depth = 0
+    header_complete = False
+
+    for idx, line in enumerate(masked_lines):
+        header_match = loop_header_re.search(line)
+        scan_start = 0
+        if header_match is not None and not pending_loop:
             pending_loop = True
-        opens = line.count("{")
-        closes = line.count("}")
-        if pending_loop and opens > 0:
-            loop_depths.append(brace_depth + 1)
-            pending_loop = False
-        in_loop[idx] = bool(loop_depths)
-        brace_depth = max(0, brace_depth + opens - closes)
-        while loop_depths and brace_depth < loop_depths[-1]:
-            loop_depths.pop()
+            header_paren_depth = 0
+            header_complete = False
+            scan_start = header_match.end() - 1  # position of '('
+
+        line_inside = bool(loop_depths)
+        if pending_loop and header_complete and line.strip():
+            line_inside = True
+
+        for pos, ch in enumerate(line):
+            if pending_loop and pos >= scan_start and not header_complete:
+                if ch == "(":
+                    header_paren_depth += 1
+                elif ch == ")":
+                    header_paren_depth = max(0, header_paren_depth - 1)
+                    if header_paren_depth == 0:
+                        header_complete = True
+                continue
+
+            if ch == "{":
+                if pending_loop and header_complete:
+                    loop_depths.append(brace_depth + 1)
+                    pending_loop = False
+                    header_complete = False
+                    line_inside = True
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                while loop_depths and brace_depth < loop_depths[-1]:
+                    loop_depths.pop()
+            elif ch == ";" and pending_loop and header_complete:
+                line_inside = True
+                pending_loop = False
+                header_complete = False
+
+        in_loop[idx] = line_inside or bool(loop_depths)
     return in_loop
 
 
@@ -1580,14 +1856,21 @@ def audit_diff_lines(
             continue
 
         full_text = file_path.read_text(encoding="utf-8", errors="replace")
+        stripped_text = strip_js_comments(full_text)
         full_lines = full_text.splitlines()
+        stripped_lines = stripped_text.splitlines()
+
+        def code_for_line(line_no: int, raw_line: str) -> str:
+            if 1 <= line_no <= len(stripped_lines):
+                return stripped_lines[line_no - 1]
+            return strip_js_comments(raw_line)
 
         if rel.startswith("tests/") and rel.endswith(".test.mjs"):
             for line_no, raw_line in entries:
-                stripped = raw_line.lstrip()
-                if not stripped or stripped.startswith(("//", "*", "/*")):
+                code = code_for_line(line_no, raw_line)
+                if not code.strip():
                     continue
-                if AUDIT_JS_UNSAFE_DOM_ASSERT_RE.search(raw_line):
+                if AUDIT_JS_UNSAFE_DOM_ASSERT_RE.search(code):
                     findings.append(
                         f"[Stability] {rel}:{line_no} | OOM-GUARDRAIL | potential raw DOM node passed to assert.equal/deepEqual (project to primitives)"
                     )
@@ -1599,11 +1882,10 @@ def audit_diff_lines(
         in_loop = _compute_line_in_loop_flags(full_lines, AUDIT_JS_LOOP_HEADER_RE)
         reported_disposals: set[str] = set()
         for line_no, raw_line in entries:
-            stripped = raw_line.lstrip()
-            if not stripped or stripped.startswith(("//", "*", "/*")):
+            code = code_for_line(line_no, raw_line)
+            if not code.strip():
                 continue
-            code = strip_inline_comment(raw_line)
-            if AUDIT_JS_WILDCARD_POSTMESSAGE_RE.search(raw_line):
+            if AUDIT_JS_WILDCARD_POSTMESSAGE_RE.search(code):
                 findings.append(
                     f"[Security] {rel}:{line_no} | P-TRANSPORT-SECURITY | postMessage with '*' targetOrigin (verify non-secret handshake or pin origin)"
                 )
@@ -1626,7 +1908,7 @@ def audit_diff_lines(
                     )
             for pattern, teardown_token, message in AUDIT_JS_DISPOSAL_PAIRS:
                 if teardown_token not in reported_disposals and pattern.search(code):
-                    if teardown_token not in full_text:
+                    if teardown_token not in stripped_text:
                         reported_disposals.add(teardown_token)
                         findings.append(
                             f"[Stability] {rel}:{line_no} | P-DISPOSE-RESOURCES | {message}"
@@ -1639,15 +1921,31 @@ def run_audit_diff_command(
     root: pathlib.Path,
     diff_range: str,
     fail_on_audit: bool,
+    json_output: bool = False,
 ) -> int:
     """Runs the zero-token diff-scoped security and performance pre-scan."""
     try:
         added_by_file = _collect_diff_added_lines(root, diff_range)
-    except RuntimeError as error:
+    except (RuntimeError, ValueError) as error:
         print(f"Audit diff error: {error}", file=sys.stderr)
         return 2
     findings = audit_diff_lines(root, added_by_file)
     total_lines = sum(len(items) for items in added_by_file.values())
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "diff_range": diff_range,
+                    "files_scanned": len(added_by_file),
+                    "findings": findings,
+                    "lines_scanned": total_lines,
+                    "ok": len(findings) == 0,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 1 if (fail_on_audit and findings) else 0
     if not findings:
         print(
             f"Audit diff clean ({len(added_by_file)} file(s), {total_lines} added line(s) scanned for {diff_range})."
@@ -1661,7 +1959,7 @@ def run_audit_diff_command(
     return 1 if fail_on_audit else 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Runs all automated hygiene, boundary, DAG, CSS, script, CI, and parity checks."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -1673,6 +1971,12 @@ def main() -> int:
         "--show-advisories",
         action="store_true",
         help="Print informational file-size advisories.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON output for rules check or --audit-diff.",
     )
     parser.add_argument(
         "--scope",
@@ -1696,12 +2000,20 @@ def main() -> int:
         action="store_true",
         help="Exit with code 1 when --audit-diff emits any cue.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.audit_diff is not None:
-        return run_audit_diff_command(ROOT, args.audit_diff, args.fail_on_audit)
+        return run_audit_diff_command(
+            ROOT, args.audit_diff, args.fail_on_audit, json_output=args.json_output
+        )
 
+    file_cache = FileCache()
     all_files = iter_workspace_files()
+    all_ui_js_files = [
+        path
+        for path in all_files
+        if path.suffix in {".js", ".mjs"} and path.relative_to(ROOT).as_posix().startswith("ui/")
+    ]
     scoped_paths = [item for item in (args.paths or []) if item]
     is_full = args.scope == "all" and not scoped_paths
     files = filter_workspace_files(all_files, scoped_paths) if scoped_paths else all_files
@@ -1731,9 +2043,11 @@ def main() -> int:
 
     errors: list[str] = []
     advisories: list[str] = []
+    manifest_fields: dict[str, str] = {}
+    ui_edges: dict[str, set[str]] | None = None
 
-    check_file_hygiene(files, errors)
-    check_license_headers(files, errors)
+    check_file_hygiene(files, errors, file_cache=file_cache)
+    check_license_headers(files, errors, file_cache=file_cache)
 
     if is_full or args.scope == "docs" or any(
         path.name == "AGENTS.md" or path.relative_to(ROOT).as_posix().startswith("docs/")
@@ -1741,38 +2055,87 @@ def main() -> int:
     ):
         check_agents_budget(errors)
 
-    mirror_trigger_files = {rel for rel, _ in VERSION_MIRROR_SPECS} | {"plugin.nom", "rulesets/config.nom"}
+    mirror_trigger_files = {rel for rel, _ in VERSION_MIRRORS} | {"plugin.nom", "rulesets/config.nom"}
     if is_full or any(path.relative_to(ROOT).as_posix() in mirror_trigger_files for path in files):
-        plugin_version = check_manifest_and_ruleset_parity(errors)
+        plugin_version = check_manifest_and_ruleset_parity(
+            errors,
+            all_files=all_files,
+            file_cache=file_cache,
+            manifest_fields_out=manifest_fields,
+        )
         if plugin_version is not None:
-            check_version_mirrors(plugin_version, errors)
+            check_version_mirrors(plugin_version, errors, file_cache=file_cache)
 
     if is_full or args.scope == "js" or any(
         path.suffix in {".js", ".mjs"} and path.relative_to(ROOT).as_posix().startswith("ui/")
         for path in files
     ):
-        check_js_rules(all_files if is_full else files, errors, advisories)
+        ui_edges = check_js_rules(
+            all_files if is_full else files,
+            errors,
+            advisories,
+            all_ui_files=all_ui_js_files,
+            file_cache=file_cache,
+        )
 
     if is_full or args.scope == "js" or any(
         path.relative_to(ROOT).as_posix() == "ui/stratomicon-files.css" for path in files
     ):
-        check_css_rules(errors)
+        check_css_rules(errors, file_cache=file_cache)
 
     if is_full or args.scope in {"scripts", "js"} or any(
         path.suffix in {".py", ".sh", ".mjs"} for path in files
     ):
-        check_script_cross_os_hygiene(files, errors)
+        check_script_cross_os_hygiene(files, errors, file_cache=file_cache)
 
     if is_full or args.scope == "js" or any(
         path.relative_to(ROOT).as_posix() == "types/stratomicon-plugin-sdk.d.ts"
         for path in files
     ):
-        check_sdk_types_parity(errors, advisories)
+        check_sdk_types_parity(errors, advisories, file_cache=file_cache)
 
     if is_full:
-        check_workspace_config(errors)
-        check_ci_workflow_pinning(ROOT, errors)
-        check_verify_script_parity(ROOT, errors)
+        check_workspace_config(
+            errors,
+            manifest_id=manifest_fields.get("id"),
+            file_cache=file_cache,
+        )
+        check_ci_workflow_pinning(ROOT, errors, file_cache=file_cache)
+        prod_js_sources = {
+            path.relative_to(ROOT).as_posix()
+            for path in all_ui_js_files
+            if path.suffix == ".js"
+        }
+        all_test_mjs_files = [
+            path
+            for path in all_files
+            if path.suffix == ".mjs" and path.relative_to(ROOT).as_posix().startswith("tests/")
+        ]
+        check_verify_script_parity(
+            ROOT,
+            errors,
+            precomputed_ui_edges=ui_edges,
+            prod_sources=prod_js_sources,
+            test_mjs_files=all_test_mjs_files,
+            file_cache=file_cache,
+        )
+
+    mode_label = "full" if is_full else f"scoped:{args.scope}"
+    if args.json_output:
+        print(
+            json.dumps(
+                {
+                    "advisories": advisories,
+                    "errors": errors,
+                    "files_scanned": len(files),
+                    "mode": mode_label,
+                    "ok": len(errors) == 0,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if not errors else 1
 
     if args.show_advisories and advisories:
         print(f"Advisories ({len(advisories)}):")
@@ -1785,7 +2148,6 @@ def main() -> int:
             print(f"  [error] {item}", file=sys.stderr)
         return 1
 
-    mode_label = "full" if is_full else f"scoped:{args.scope}"
     print(
         f"Rule check passed ({len(files)} files scanned, {len(advisories)} size advisories, mode={mode_label})."
     )

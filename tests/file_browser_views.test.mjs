@@ -4,6 +4,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createInitialExplorerState } from "../ui/domain/file_browser_state.js";
+import { buildPreviewCacheKey, resolveThumbnailTarget } from "../ui/domain/file_browser_thumbnail_policy.js";
 import {
     EMPTY_STRING_SET,
     getExplorerStyleScope,
@@ -20,6 +22,7 @@ import {
     VIRTUALIZE_THRESHOLD,
 } from "../ui/domain/file_browser_virtualizer.js";
 import { createExplorerThumbnailService } from "../ui/ops/file_browser_thumbnails.js";
+import { openBatchRenameModal } from "../ui/views/file_browser_batch_rename_modal.js";
 import {
     buildLeftFooterDom,
     buildLeftPanelDom,
@@ -29,10 +32,12 @@ import {
     renderLeftSidebar,
     renderSortPopoverContent,
 } from "../ui/views/file_browser_chrome_view.js";
+import { resolveStageThumbnailBindingSpec } from "../ui/views/file_browser_inspector_preview.js";
 import {
     disposeInspectorThumbnails,
     renderDetailsInspector,
 } from "../ui/views/file_browser_inspector_view.js";
+import { buildEntryContextMenu } from "../ui/views/file_browser_menus.js";
 import {
     disposePaneVirtualizer,
     getPaneScrollContainer,
@@ -40,7 +45,9 @@ import {
     syncPaneSelectionDom,
 } from "../ui/views/file_browser_pane_content.js";
 import { buildPaneDom, renderPane } from "../ui/views/file_browser_pane_view.js";
+import { openEntryPreviewModal } from "../ui/views/file_browser_preview_modal.js";
 import { buildSettingsDom, renderSettingsState } from "../ui/views/file_browser_settings_view.js";
+import { createEntryRowIcon, createPreviewPlaceholderSvg, createUiIcon } from "../ui/views/file_icons.js";
 import { createMockThumbnailsApi, MockDocument } from "./helpers/mock_dom.mjs";
 import { STRATOMICON_UI } from "./helpers/stratomicon_ui.mjs";
 
@@ -748,16 +755,36 @@ test("inspector preserves <select data-sf-opens-with> DOM identity and focus on 
     assert.equal(updatedSelect.children.length, 3);
     assert.equal(originalButton.textContent.includes("Open with Text Editor"), true);
 
-    // Changing entry metadata (sizeBytes) must rebuild DOM.
+    // Changing volatile entry metadata (sizeBytes, modifiedAtMs, createdAtMs, permissionsText)
+    // updates subtitle and <dd> cells in place without rebuilding <select> or stealing focus.
+    updatedSelect.focus();
     renderDetailsInspector(documentObject, UI_KIT, container, {
         capabilities,
         openWithApps: apps,
         selectedAppId: "code",
-        selectedEntries: [{ ...fileEntry, sizeBytes: 4096 }],
+        selectedEntries: [
+            {
+                ...fileEntry,
+                createdAtMs: 1796600000000,
+                modifiedAtMs: 1796700000000,
+                permissionsText: "rwxr-xr-x",
+                sizeBytes: 4096,
+            },
+        ],
     });
-    const metadataRebuiltSelect = container.querySelector("[data-sf-opens-with]");
-    assert.equal(Boolean(metadataRebuiltSelect && metadataRebuiltSelect !== updatedSelect), true);
+    const metadataUpdatedSelect = container.querySelector("[data-sf-opens-with]");
+    assert.equal(
+        metadataUpdatedSelect === updatedSelect,
+        true,
+        "volatile metadata refresh must preserve <select data-sf-opens-with> DOM identity"
+    );
+    assert.equal(
+        documentObject.activeElement === updatedSelect,
+        true,
+        "volatile metadata refresh must preserve keyboard focus on <select>"
+    );
     assert.ok(container.textContent.includes("4.0 KB"));
+    assert.ok(container.textContent.includes("rwxr-xr-x"));
 
     // Detaching cached CTA or select inside non-empty container invalidates cache cleanly.
     container.querySelector("[data-sf-inspector-open]")?.remove();
@@ -2196,7 +2223,7 @@ test("List and Grid views render central thumbnails for eligible files and clean
                     if (options.target.path.endsWith("track.mp3")) {
                         return { animated: false, mimeType: "audio/mpeg", status: "unsupported" };
                     }
-                    const url = `blob:view-${requests.length}`;
+                    const url = `blob:null/view-${requests.length}`;
                     return {
                         animated: options.target.path.endsWith(".gif"),
                         cacheHit: false,
@@ -2243,7 +2270,7 @@ test("List and Grid views render central thumbnails for eligible files and clean
     const symlinkRow = refs.contentHost.querySelector('[data-sf-entry-path="/home/stefan/link.png"]');
     const gifImg = gifRow?.querySelector(".sf-row-thumb-img");
     assert.equal(gifImg?.tagName, "IMG");
-    assert.ok(gifImg?.src.startsWith("blob:view-"));
+    assert.ok(gifImg?.src.startsWith("blob:null/view-"));
     assert.equal(gifImg?.hidden, false);
     assert.equal(txtRow?.querySelector("img") === null, true, "text file must not mount row thumbnail");
     assert.equal(folderRow?.querySelector("img") === null, true, "folder must not mount row thumbnail");
@@ -2270,7 +2297,7 @@ test("List and Grid views render central thumbnails for eligible files and clean
     const gifTileImg = gifTile?.querySelector(".sf-grid-thumb-img");
     const pdfTileImg = pdfTile?.querySelector(".sf-grid-thumb-img");
     assert.equal(gifTileImg?.tagName, "IMG");
-    assert.ok(gifTileImg?.src.startsWith("blob:view-"));
+    assert.ok(gifTileImg?.src.startsWith("blob:null/view-"));
     assert.ok(gifTile?.querySelector('[data-sf-thumb-animated-badge="true"]'), "animated Grid tile must display ANIM badge");
     assert.equal(
         pdfTile?.querySelector('[data-sf-thumb-error-badge="thumbnail_os_backend_failed"]')?.textContent,
@@ -2328,7 +2355,7 @@ test("List and Grid views render central thumbnails for eligible files and clean
 
     const detailImg = inspectorHost.querySelector(".sf-inspector-thumb-img");
     assert.equal(detailImg?.tagName, "IMG");
-    assert.ok(detailImg?.src.startsWith("blob:view-"));
+    assert.ok(detailImg?.src.startsWith("blob:null/view-"));
     assert.ok(inspectorHost.querySelector('[data-sf-preview-chip="dimensions"]')?.textContent.includes("600 × 400"));
     assert.equal(inspectorHost.querySelector('[data-sf-preview-chip="size"]') === null, true, "duplicate size chip must be filtered");
     assert.equal(inspectorHost.querySelector('[data-sf-preview-chip="extension"]') === null, true, "duplicate extension chip must be filtered");
@@ -2363,7 +2390,7 @@ test("Details Inspector renders Tier B excerpts, archive/folder samples, .nom co
                         sourceHeight: 512,
                         sourceWidth: 512,
                         status: "ready",
-                        url: "blob:cover-thumb",
+                        url: "blob:null/cover-thumb",
                         width: 256,
                     };
                 },
@@ -2426,7 +2453,7 @@ test("Details Inspector renders Tier B excerpts, archive/folder samples, .nom co
     assert.deepEqual(requestedTargets, [{ size: "lg", target: { kind: "vault", relativePath: "assets/banner.png" } }]);
     const coverImg = container.querySelector(".sf-inspector-thumb-img");
     assert.equal(coverImg?.tagName, "IMG");
-    assert.equal(coverImg?.src, "blob:cover-thumb");
+    assert.equal(coverImg?.src, "blob:null/cover-thumb");
 
     // Archive and folder previews render <ul> sample lists.
     const zipEntry = createEntry({ name: "bundle.zip", path: "/home/stefan/bundle.zip", sizeBytes: 4096 });
@@ -2609,7 +2636,7 @@ test("inspector blocks 0-byte and .nom stage thumbnails even when preview.thumbn
                         sourceHeight: 512,
                         sourceWidth: 512,
                         status: "ready",
-                        url: `blob:insp-${requestedTargets.length}`,
+                        url: `blob:null/insp-${requestedTargets.length}`,
                         width: 256,
                     };
                 },
@@ -2763,4 +2790,854 @@ test("cohesive view split modules expose expected direct exports without pass-th
     assert.equal(typeof inspectorPreview.syncTierBPreviewSection, "function");
     assert.equal(settingsView.buildSettingsDom === buildSettingsDom, true, "settings view must export buildSettingsDom directly");
     assert.equal(settingsView.renderSettingsState === renderSettingsState, true, "settings view must export renderSettingsState directly");
+});
+
+test("openEntryPreviewModal closes on lifecycleSignal abort and validates inspectorPreviewKey against buildPreviewCacheKey", async (t) => {
+    const documentObject = new MockDocument();
+    const overlays = UI_KIT.overlays.createOverlayService({ documentObject, shell: {} });
+    const lifecycleController = new AbortController();
+    t.after(() => {
+        overlays.dispose();
+        lifecycleController.abort();
+    });
+
+    const entryV1 = createEntry({
+        modifiedAtMs: 1796551000000,
+        name: "notes.txt",
+        path: "/home/stefan/notes.txt",
+        sizeBytes: 512,
+    });
+    const entryV2 = createEntry({
+        modifiedAtMs: 1796559000000,
+        name: "notes.txt",
+        path: "/home/stefan/notes.txt",
+        sizeBytes: 1024,
+    });
+
+    let inspectCalls = 0;
+    const state = createInitialExplorerState(UI_KIT);
+    state.capabilities = createCapabilities({ canOpenWith: false });
+    state.thumbnailService = /** @type {any} */ ({
+        hasPreviews: true,
+        hasThumbnails: false,
+        async inspectEntryPreview(targetEntry) {
+            inspectCalls += 1;
+            return {
+                animated: false,
+                coverRelativePath: null,
+                excerptLines: [`Fresh size ${targetEntry.sizeBytes}`],
+                fileName: targetEntry.name,
+                height: null,
+                kind: "text",
+                metadata: [],
+                mimeType: "text/plain",
+                sizeBytes: targetEntry.sizeBytes,
+                thumbnailSupported: false,
+                title: targetEntry.name,
+                width: null,
+            };
+        },
+    });
+
+    const staleTarget = resolveThumbnailTarget(entryV1, "system");
+    assert.ok(staleTarget !== null);
+    state.pane.inspectorPreviewPath = entryV1.path;
+    state.pane.inspectorPreviewKey = buildPreviewCacheKey(staleTarget, entryV1);
+    state.pane.inspectorPreview = {
+        animated: false,
+        coverRelativePath: null,
+        excerptLines: ["Stale cached text"],
+        fileName: "notes.txt",
+        height: null,
+        kind: "text",
+        metadata: [],
+        mimeType: "text/plain",
+        sizeBytes: 512,
+        thumbnailSupported: false,
+        title: "notes.txt",
+        width: null,
+    };
+
+    // 1. Stale inspectorPreviewKey (in-place modified file) must NOT show stale excerpt and must re-fetch.
+    openEntryPreviewModal({
+        adapter: /** @type {any} */ ({ async listOpenWithApps() { return []; } }),
+        documentObject,
+        entry: entryV2,
+        lifecycleSignal: lifecycleController.signal,
+        onOpenEntry: async () => {},
+        overlays,
+        state,
+        useFileHandling: true,
+    });
+    assert.equal(overlays.isModalOpen(), true);
+    assert.equal(documentObject.body.textContent.includes("Stale cached text"), false, "stale cached preview must be skipped");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(inspectCalls, 1, "modified entry must fetch fresh Tier B preview");
+    assert.equal(documentObject.body.textContent.includes("Fresh size 1024"), true);
+
+    // Aborting lifecycleSignal closes the open Quick Preview modal cleanly.
+    lifecycleController.abort();
+    assert.equal(overlays.isModalOpen(), false, "lifecycleSignal abort must close Quick Preview modal");
+
+    // 2. Matching inspectorPreviewKey reuses cached preview without calling inspectEntryPreview.
+    const lifecycle2 = new AbortController();
+    t.after(() => lifecycle2.abort());
+    inspectCalls = 0;
+    openEntryPreviewModal({
+        adapter: /** @type {any} */ ({ async listOpenWithApps() { return []; } }),
+        documentObject,
+        entry: entryV1,
+        lifecycleSignal: lifecycle2.signal,
+        onOpenEntry: async () => {},
+        overlays,
+        state,
+        useFileHandling: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(inspectCalls, 0, "fresh matching inspectorPreviewKey must reuse cached preview");
+    assert.equal(documentObject.body.textContent.includes("Stale cached text"), true);
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(overlays.isModalOpen(), false);
+
+    // 3. Absent inspectorPreviewKey falls back to inspectorPreviewPath equality.
+    state.pane.inspectorPreviewKey = null;
+    openEntryPreviewModal({
+        adapter: /** @type {any} */ ({ async listOpenWithApps() { return []; } }),
+        documentObject,
+        entry: entryV2,
+        lifecycleSignal: lifecycle2.signal,
+        onOpenEntry: async () => {},
+        overlays,
+        state,
+        useFileHandling: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(inspectCalls, 0, "null inspectorPreviewKey falls back to inspectorPreviewPath");
+    assert.equal(documentObject.body.textContent.includes("Stale cached text"), true);
+    lifecycle2.abort();
+    assert.equal(overlays.isModalOpen(), false);
+});
+
+test("openBatchRenameModal resolves null on disposed overlays, tolerates omitted lifecycleSignal, and ignores IME composing Enter", async (t) => {
+    const documentObject = new MockDocument();
+    const overlays = UI_KIT.overlays.createOverlayService({ documentObject, shell: {} });
+    const state = createInitialExplorerState(UI_KIT);
+    state.capabilities = createCapabilities({ canWrite: true });
+    const entries = [
+        createEntry({ name: "a.txt", path: "/home/stefan/a.txt" }),
+        createEntry({ name: "b.txt", path: "/home/stefan/b.txt" }),
+    ];
+    t.after(() => overlays.dispose());
+
+    // 1. Omitted lifecycleSignal + IME composing Enter does not submit; real Enter submits and stops propagation.
+    const modalPromise = openBatchRenameModal({
+        adapter: {
+            async listDirectory() {
+                return { entries, parentPath: "/home/stefan", path: "/home/stefan", truncated: false };
+            },
+        },
+        documentObject,
+        entries,
+        overlays,
+        state,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const patternInput = documentObject.body.querySelector("[data-sf-batch-pattern]");
+    assert.ok(patternInput !== null);
+    let stopped = false;
+    patternInput.dispatchEvent({
+        isComposing: true,
+        key: "Enter",
+        stopPropagation() {
+            stopped = true;
+        },
+        type: "keydown",
+    });
+    assert.equal(overlays.isModalOpen(), true, "IME composing Enter must not submit batch rename");
+    assert.equal(stopped, false);
+
+    patternInput.dispatchEvent({
+        isComposing: false,
+        key: "Enter",
+        stopPropagation() {
+            stopped = true;
+        },
+        type: "keydown",
+    });
+    const plan = await modalPromise;
+    assert.ok(plan !== null && plan.canExecute === true);
+    assert.equal(stopped, true, "non-composing Enter must stopPropagation");
+    assert.equal(overlays.isModalOpen(), false);
+
+    // 2. Disposed overlays resolves null immediately instead of hanging.
+    overlays.dispose();
+    const disposedResult = await openBatchRenameModal({
+        adapter: {},
+        documentObject,
+        entries,
+        overlays,
+        state,
+    });
+    assert.equal(disposedResult, null, "disposed overlays must resolve null immediately");
+
+    // 3. Missing showCustomModal resolves null immediately.
+    const missingOverlayResult = await openBatchRenameModal({
+        adapter: {},
+        documentObject,
+        entries,
+        overlays: /** @type {any} */ ({}),
+        state,
+    });
+    assert.equal(missingOverlayResult, null);
+});
+
+test("thumbnail bindings handle img error events with generation guards and release handles if onReady throws", async (t) => {
+    const documentObject = new MockDocument();
+    const lifecycle = new AbortController();
+    const releasedUrls = [];
+    let reqSeq = 0;
+    const service = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: createMockThumbnailsApi({
+                async request() {
+                    reqSeq += 1;
+                    const url = `blob:null/err-test-${reqSeq}`;
+                    return {
+                        animated: true,
+                        cacheHit: false,
+                        contentType: "image/gif",
+                        etag: `"${reqSeq}"`,
+                        height: 64,
+                        providerId: "os:linux:glycin",
+                        release() {
+                            releasedUrls.push(url);
+                        },
+                        sourceHeight: 64,
+                        sourceWidth: 64,
+                        status: "ready",
+                        url,
+                        width: 64,
+                    };
+                },
+            }),
+        }),
+        lifecycleSignal: lifecycle.signal,
+        maxCacheEntries: 1,
+    });
+    t.after(() => {
+        service.dispose();
+        lifecycle.abort();
+    });
+
+    // 1. Inspector <img> decode error restores placeholder, releases handle, clears animated attr, and shows Retry.
+    const stage = documentObject.createElement("div");
+    const placeholder = documentObject.createElement("span");
+    stage.appendChild(placeholder);
+    documentObject.body.appendChild(stage);
+    const binding = service.bindInspectorStage({
+        documentObject,
+        entry: createEntry({ extension: "gif", name: "anim.gif", path: "/home/stefan/anim.gif" }),
+        mode: "system",
+        placeholderElement: placeholder,
+        preserveAnimation: true,
+        size: "lg",
+        stageElement: stage,
+        ui: UI_KIT,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const stageImg = stage.querySelector("img");
+    assert.ok(stageImg !== null);
+    assert.equal(stage.getAttribute("data-sf-thumb-state"), "ready");
+    assert.equal(stage.getAttribute("data-sf-thumb-animated"), "true");
+
+    stageImg.dispatchEvent({ type: "error" });
+    assert.equal(stage.getAttribute("data-sf-thumb-state"), "error");
+    assert.equal(stage.getAttribute("data-sf-thumb-error-code"), "thumbnail_load_failed");
+    assert.equal(stage.getAttribute("data-sf-thumb-animated"), null);
+    assert.equal(stage.querySelector("[data-sf-thumb-animated-badge]") === null, true);
+    assert.equal(placeholder.hidden, false);
+    assert.equal(stageImg.hidden, true);
+    assert.equal(stageImg.getAttribute("src"), null);
+    assert.ok(stage.querySelector("[data-sf-thumb-retry]") !== null, "decode error must expose Retry button");
+    binding.dispose();
+
+    // 2. Pane scope <img> decode error restores placeholder, releases handle, clears animated attr, and invokes onError.
+    const paneScope = service.createPaneScope({ documentObject, globalObject: {} });
+    const tile1 = documentObject.createElement("div");
+    const ph1 = documentObject.createElement("span");
+    const img1 = documentObject.createElement("img");
+    tile1.append(ph1, img1);
+    documentObject.body.appendChild(tile1);
+    const paneErrors = [];
+    paneScope.registerSlot({
+        entry: createEntry({ extension: "gif", name: "bad-decode.gif", path: "/home/stefan/bad-decode.gif" }),
+        imageElement: img1,
+        mode: "system",
+        onError(_error, code) {
+            paneErrors.push(code);
+        },
+        placeholderElement: ph1,
+        preserveAnimation: true,
+        size: "md",
+        tileElement: tile1,
+    });
+    paneScope.observeAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(tile1.getAttribute("data-sf-thumb-state"), "ready");
+    assert.equal(tile1.getAttribute("data-sf-thumb-animated"), "true");
+
+    img1.dispatchEvent({ type: "error" });
+    assert.equal(tile1.getAttribute("data-sf-thumb-state"), "error");
+    assert.equal(tile1.getAttribute("data-sf-thumb-error-code"), "thumbnail_load_failed");
+    assert.equal(tile1.getAttribute("data-sf-thumb-animated"), null);
+    assert.equal(ph1.hidden, false);
+    assert.equal(img1.hidden, true);
+    assert.deepEqual(paneErrors, ["thumbnail_load_failed"]);
+
+    // 3. If slot.onReady throws after acquiring a handle, loadSlot catch releases the handle and clears animated attr.
+    const tile2 = documentObject.createElement("div");
+    const ph2 = documentObject.createElement("span");
+    const img2 = documentObject.createElement("img");
+    tile2.append(ph2, img2);
+    documentObject.body.appendChild(tile2);
+    const onReadyErrors = [];
+    paneScope.registerSlot({
+        entry: createEntry({ extension: "gif", name: "throw-ready.gif", path: "/home/stefan/throw-ready.gif" }),
+        imageElement: img2,
+        mode: "system",
+        onError(_error, code) {
+            onReadyErrors.push(code);
+        },
+        onReady() {
+            throw new Error("onReady callback boom");
+        },
+        placeholderElement: ph2,
+        preserveAnimation: true,
+        size: "md",
+        tileElement: tile2,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(tile2.getAttribute("data-sf-thumb-state"), "error");
+    assert.equal(tile2.getAttribute("data-sf-thumb-animated"), null);
+    assert.equal(ph2.hidden, false);
+    assert.equal(img2.hidden, true);
+    assert.equal(onReadyErrors.length, 1);
+
+    // Loading a 4th item with maxCacheEntries=1 proves tile1 and tile2 released their handles so LRU can evict them.
+    const tile3 = documentObject.createElement("div");
+    const ph3 = documentObject.createElement("span");
+    const img3 = documentObject.createElement("img");
+    tile3.append(ph3, img3);
+    documentObject.body.appendChild(tile3);
+    paneScope.registerSlot({
+        entry: createEntry({ extension: "png", name: "evict.png", path: "/home/stefan/evict.png" }),
+        imageElement: img3,
+        mode: "system",
+        placeholderElement: ph3,
+        size: "md",
+        tileElement: tile3,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(releasedUrls.length >= 2, true, "error/throw paths must release acquired thumbnail handles");
+    paneScope.dispose();
+});
+
+test("list column header sync updates aria-sort and chevron in place without destroying focused header buttons across <=200 and >200 rows", () => {
+    const documentObject = new MockDocument();
+
+    for (const rowCount of [12, VIRTUALIZE_THRESHOLD + 60]) {
+        const refs = buildPaneDom(documentObject, UI_KIT);
+        documentObject.body.appendChild(refs.root);
+        refs.body.clientWidth = 680;
+        refs.body.clientHeight = 400;
+        const rows = createVirtualRows(rowCount);
+
+        renderPane(
+            documentObject,
+            UI_KIT,
+            refs,
+            createPaneModel({
+                sortBy: "name",
+                sortDirection: "asc",
+                viewMode: "list",
+                visibleRows: rows,
+            })
+        );
+        const headerBefore = refs.contentHost.querySelector(".sf-list-header");
+        const sizeCol = headerBefore?.querySelector('[data-sf-sort-column="size"]');
+        const sizeBtn = sizeCol?.querySelector("button");
+        assert.ok(headerBefore && sizeCol && sizeBtn);
+        sizeBtn.focus();
+
+        // Re-render with updated sort column & direction (new rows array as on sort).
+        renderPane(
+            documentObject,
+            UI_KIT,
+            refs,
+            createPaneModel({
+                sortBy: "size",
+                sortDirection: "desc",
+                viewMode: "list",
+                visibleRows: [...rows].reverse(),
+            })
+        );
+        const headerAfter = refs.contentHost.querySelector(".sf-list-header");
+        const sizeColAfter = headerAfter?.querySelector('[data-sf-sort-column="size"]');
+        const sizeBtnAfter = sizeColAfter?.querySelector("button");
+        assert.equal(headerAfter === headerBefore, true, `rowCount=${rowCount}: list header must update in place`);
+        assert.equal(sizeBtnAfter === sizeBtn, true, `rowCount=${rowCount}: sort button DOM identity must stay preserved`);
+        assert.equal(documentObject.activeElement === sizeBtn, true, `rowCount=${rowCount}: keyboard focus on sort header must stay preserved`);
+        assert.equal(sizeCol.getAttribute("aria-sort"), "descending");
+        assert.equal(sizeBtn.classList.contains("sf-list-header-btn-active"), true);
+        assert.equal(sizeBtn.querySelector("polyline")?.getAttribute("points"), CHEVRON_DOWN_POINTS);
+        assert.equal(
+            headerAfter?.querySelector('[data-sf-sort-column="name"]')?.getAttribute("aria-sort"),
+            "none"
+        );
+        disposePaneVirtualizer(refs.contentHost);
+    }
+});
+
+test("IntersectionObserver.observe is never called on detached nodes during virtualized scroll, virtual reuse, or keyed non-virtual reuse", () => {
+    const documentObject = new MockDocument();
+    const observedConnectionStates = [];
+    class ConnectedCheckingObserver {
+        constructor(callback) {
+            this.callback = callback;
+        }
+        disconnect() {}
+        observe(target) {
+            observedConnectionStates.push(Boolean(target.isConnected));
+        }
+        unobserve() {}
+    }
+
+    const fakeGlobal = { IntersectionObserver: ConnectedCheckingObserver };
+    const lifecycle = new AbortController();
+    const thumbnailService = createExplorerThumbnailService({
+        context: /** @type {any} */ ({
+            thumbnails: createMockThumbnailsApi({
+                async request() {
+                    return { animated: false, mimeType: "image/png", status: "unsupported" };
+                },
+            }),
+        }),
+        globalObject: fakeGlobal,
+        lifecycleSignal: lifecycle.signal,
+    });
+
+    const makeImageRows = (count, prefix) =>
+        Array.from({ length: count }, (_, index) => ({
+            depth: 0,
+            entry: createEntry({
+                extension: "png",
+                name: `${prefix}-${index}.png`,
+                path: `/home/stefan/${prefix}-${index}.png`,
+                sizeBytes: 1024 + index,
+            }),
+            expanded: false,
+        }));
+
+    // 1. Virtualized (>200) initial mount, scroll, and virtualized reuse.
+    const refs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(refs.root);
+    refs.body.clientWidth = 680;
+    refs.body.clientHeight = 400;
+    const manyRows = makeImageRows(VIRTUALIZE_THRESHOLD + 80, "v");
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({
+            globalObject: fakeGlobal,
+            thumbnailService,
+            viewMode: "grid",
+            visibleRows: manyRows,
+        })
+    );
+    refs.body.scrollTop = 18 + 25 * 192;
+    refs.body.dispatchEvent({ type: "scroll" });
+
+    // Re-render virtualized view with fresh rows (exercises tryReuseVirtualizedView).
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({
+            globalObject: fakeGlobal,
+            thumbnailService,
+            viewMode: "grid",
+            visibleRows: makeImageRows(VIRTUALIZE_THRESHOLD + 90, "v2"),
+        })
+    );
+
+    // 2. Non-virtualized (<=200) initial mount + keyed reuse inserting a new image row.
+    const fewRows = makeImageRows(4, "k");
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({
+            globalObject: fakeGlobal,
+            thumbnailService,
+            viewMode: "list",
+            visibleRows: fewRows,
+        })
+    );
+    const firstNode = refs.contentHost.querySelector(`[data-sf-entry-path="${fewRows[0].entry.path}"]`);
+    assert.ok(firstNode !== null);
+    const updatedFewRows = [
+        fewRows[1],
+        fewRows[0],
+        {
+            depth: 0,
+            entry: createEntry({ extension: "png", name: "k-added.png", path: "/home/stefan/k-added.png", sizeBytes: 500 }),
+            expanded: false,
+        },
+    ];
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({
+            globalObject: fakeGlobal,
+            thumbnailService,
+            viewMode: "list",
+            visibleRows: updatedFewRows,
+        })
+    );
+    assert.equal(
+        refs.contentHost.querySelector(`[data-sf-entry-path="${fewRows[0].entry.path}"]`) === firstNode,
+        true,
+        "keyed non-virtualized reuse must preserve surviving DOM row identity across reorder + insert"
+    );
+
+    assert.equal(observedConnectionStates.length > 0, true, "observer.observe must have been exercised");
+    assert.equal(
+        observedConnectionStates.every((connected) => connected === true),
+        true,
+        "observer.observe must NEVER be called on a detached node"
+    );
+
+    disposePaneVirtualizer(refs.contentHost);
+    thumbnailService.dispose();
+    lifecycle.abort();
+});
+
+test("resolveStageThumbnailBindingSpec normalizes leading-dot and omitted .nom extensions and menus disable Compress when canCompressInLocation is false", () => {
+    const mockThumbService = /** @type {any} */ ({ hasThumbnails: true });
+    const model = { capabilities: createCapabilities({ mode: "vault" }), inQuickPreview: false };
+    const preview = /** @type {any} */ ({
+        coverRelativePath: "assets/cover.png",
+        thumbnailSupported: true,
+    });
+
+    const dottedNom = createEntry({ extension: ".nom", isNom: false, name: "doc.nom", path: "docs/doc.nom", sizeBytes: 128 });
+    const omittedExtNom = createEntry({ extension: "", isNom: false, name: "guide.NOM", path: "docs/guide.NOM", sizeBytes: 128 });
+    const dottedSpec = resolveStageThumbnailBindingSpec(dottedNom, model, preview, mockThumbService);
+    const omittedSpec = resolveStageThumbnailBindingSpec(omittedExtNom, model, preview, mockThumbService);
+    assert.deepEqual(dottedSpec?.targetOverride, { kind: "vault", relativePath: "assets/cover.png" });
+    assert.deepEqual(omittedSpec?.targetOverride, { kind: "vault", relativePath: "assets/cover.png" });
+
+    // Menu Compress gating when canCompressInLocation is false vs true/omitted.
+    const fileEntry = createEntry({ name: "report.txt", path: "/home/stefan/report.txt" });
+    const baseOpts = {
+        actions: /** @type {any} */ ({
+            compressEntries() {},
+            copyPath() {},
+            copyToClipboard() {},
+            cutToClipboard() {},
+            deleteEntriesPermanently() {},
+            emptyTrash() {},
+            openEntry() {},
+            openInNewWindow() {},
+            openTerminal() {},
+            pasteIntoFolder() {},
+            previewEntry() {},
+            renameEntry() {},
+            restoreTrashEntries() {},
+            revealInExplorer() {},
+            toggleExecutable() {},
+            togglePin() {},
+            trashEntries() {},
+        }),
+        capabilities: createCapabilities({ canCompress: true }),
+        isPinned: false,
+        isTrashView: false,
+        openWithApps: [],
+        selectedEntries: [fileEntry],
+    };
+    const disabledMenu = buildEntryContextMenu(fileEntry, { ...baseOpts, canCompressInLocation: false });
+    const enabledMenu = buildEntryContextMenu(fileEntry, baseOpts);
+    assert.equal(
+        disabledMenu.find((item) => item.type !== "separator" && item.label === "Compress")?.disabled,
+        true,
+        "Compress must be disabled when canCompressInLocation is false"
+    );
+    assert.equal(
+        enabledMenu.find((item) => item.type !== "separator" && item.label === "Compress")?.disabled,
+        false,
+        "Compress must remain enabled by default when capabilities.canCompress is true"
+    );
+});
+
+test("file_icons caches and clones SVG templates on cloneNode-capable documents and matches MockDocument output", () => {
+    const mockDoc = new MockDocument();
+    const docWithClone = new MockDocument();
+    let createNsCalls = 0;
+    const origCreateNs = docWithClone.createElementNS.bind(docWithClone);
+    const attachCloneNode = (element) => {
+        element.cloneNode = (deep) => {
+            const copy = origCreateNs(element.namespaceURI, element.tagName.toLowerCase());
+            for (const [key, value] of element.attributes.entries()) {
+                copy.setAttribute(key, value);
+            }
+            if (deep) {
+                for (const child of element.childNodes) {
+                    if (child.nodeType === 3) {
+                        copy.appendChild(docWithClone.createTextNode(child.textContent));
+                    } else {
+                        copy.appendChild(child.cloneNode(true));
+                    }
+                }
+            }
+            attachCloneNode(copy);
+            return copy;
+        };
+    };
+    docWithClone.createElementNS = (ns, tag) => {
+        createNsCalls += 1;
+        const el = origCreateNs(ns, tag);
+        attachCloneNode(el);
+        return el;
+    };
+
+    const uiIcon1 = createUiIcon(docWithClone, UI_KIT.dom, "folder", "sf-row-icon");
+    const callsAfterFirstUi = createNsCalls;
+    const uiIcon2 = createUiIcon(docWithClone, UI_KIT.dom, "folder", "sf-other-icon", "sm");
+    assert.equal(createNsCalls, callsAfterFirstUi, "subsequent createUiIcon calls must clone cached SVG template");
+    assert.equal(uiIcon1 !== uiIcon2, true);
+    assert.equal(uiIcon2.classList.contains("skit-icon-sm"), true);
+    assert.equal(uiIcon2.classList.contains("sf-other-icon"), true);
+
+    const pngEntry = createEntry({ extension: "png", name: "photo.png" });
+    const webpEntry = createEntry({ extension: "webp", name: "banner.webp" });
+    const tile1 = createPreviewPlaceholderSvg(docWithClone, UI_KIT.dom, pngEntry, "tile");
+    const callsAfterFirstPlaceholder = createNsCalls;
+    const tile2 = createPreviewPlaceholderSvg(docWithClone, UI_KIT.dom, webpEntry, "tile");
+    assert.equal(
+        createNsCalls,
+        callsAfterFirstPlaceholder,
+        "subsequent createPreviewPlaceholderSvg calls for same (variant, category) must clone cached template"
+    );
+    assert.equal(tile1.querySelector("text")?.textContent, "PNG");
+    assert.equal(tile2.querySelector("text")?.textContent, "WEBP");
+
+    // MockDocument (without cloneNode) produces identical icon and placeholder structure.
+    const mockRowIcon = createEntryRowIcon(mockDoc, UI_KIT.dom, pngEntry, "sf-row-icon");
+    assert.equal(mockRowIcon.getAttribute("viewBox"), "0 0 24 24");
+    assert.equal(mockRowIcon.getAttribute("stroke-width"), "1.8");
+    assert.equal(mockRowIcon.classList.contains("sf-cat-image"), true);
+    assert.equal(mockRowIcon.classList.contains("sf-row-icon"), true);
+    const mockPlaceholder = createPreviewPlaceholderSvg(mockDoc, UI_KIT.dom, webpEntry, "tile");
+    assert.equal(mockPlaceholder.querySelector("text")?.textContent, "WEBP");
+});
+
+test("renderLeftSidebar toggles .sf-sidebar-item-active in place across navigation and renderPane schedules breadcrumb scroll via rAF", () => {
+    const documentObject = new MockDocument();
+    const sidebarRefs = buildLeftPanelDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(sidebarRefs.root);
+    const places = [
+        { icon: "home", id: "home", kind: "home", label: "Home", path: "/home/stefan" },
+        { icon: "documents", id: "docs", kind: "user_dir", label: "Documents", path: "/home/stefan/Documents" },
+    ];
+
+    renderLeftSidebar(documentObject, UI_KIT, sidebarRefs, {
+        activeLocation: { kind: "directory", path: "/home/stefan", title: "Home" },
+        mode: "system",
+        places,
+    });
+    const homeBtn = sidebarRefs.placesList.querySelector('[data-sf-place-path="/home/stefan"]');
+    const docsBtn = sidebarRefs.placesList.querySelector('[data-sf-place-path="/home/stefan/Documents"]');
+    const recentsBtn = sidebarRefs.viewsList.querySelector('[data-sf-view-kind="recents"]');
+    assert.ok(homeBtn && docsBtn && recentsBtn);
+    assert.equal(homeBtn.classList.contains("sf-sidebar-item-active"), true);
+    docsBtn.focus();
+
+    // Navigating to Documents toggles active class in place without destroying buttons or losing focus.
+    renderLeftSidebar(documentObject, UI_KIT, sidebarRefs, {
+        activeLocation: { kind: "directory", path: "/home/stefan/Documents", title: "Documents" },
+        mode: "system",
+        places,
+    });
+    assert.equal(sidebarRefs.placesList.querySelector('[data-sf-place-path="/home/stefan"]') === homeBtn, true);
+    assert.equal(sidebarRefs.placesList.querySelector('[data-sf-place-path="/home/stefan/Documents"]') === docsBtn, true);
+    assert.equal(documentObject.activeElement === docsBtn, true, "in-place active toggle must preserve focus");
+    assert.equal(homeBtn.classList.contains("sf-sidebar-item-active"), false);
+    assert.equal(docsBtn.classList.contains("sf-sidebar-item-active"), true);
+
+    // Switching to Recents view also toggles in place.
+    renderLeftSidebar(documentObject, UI_KIT, sidebarRefs, {
+        activeLocation: { kind: "recents", path: "", title: "Recents" },
+        mode: "system",
+        places,
+    });
+    assert.equal(sidebarRefs.viewsList.querySelector('[data-sf-view-kind="recents"]') === recentsBtn, true);
+    assert.equal(docsBtn.classList.contains("sf-sidebar-item-active"), false);
+    assert.equal(recentsBtn.classList.contains("sf-sidebar-item-active"), true);
+
+    // renderPane schedules scrollBreadcrumbsToEnd via requestAnimationFrame when available.
+    const paneRefs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(paneRefs.root);
+    let scrollWidthReads = 0;
+    Object.defineProperty(paneRefs.breadcrumbs, "scrollWidth", {
+        configurable: true,
+        get() {
+            scrollWidthReads += 1;
+            return 510;
+        },
+    });
+    /** @type {Array<Function>} */
+    const queuedFrames = [];
+    const cancelledFrames = [];
+    const rafGlobal = {
+        cancelAnimationFrame(id) {
+            cancelledFrames.push(id);
+        },
+        requestAnimationFrame(cb) {
+            queuedFrames.push(cb);
+            return queuedFrames.length;
+        },
+    };
+    renderPane(
+        documentObject,
+        UI_KIT,
+        paneRefs,
+        createPaneModel({
+            globalObject: rafGlobal,
+            location: { kind: "directory", path: "/home/stefan/A", title: "A" },
+        })
+    );
+    assert.equal(scrollWidthReads, 0, "rAF-scheduled breadcrumb scroll must not read scrollWidth synchronously");
+    assert.equal(queuedFrames.length, 1);
+
+    // Second navigation cancels prior queued frame and coalesces to latest.
+    renderPane(
+        documentObject,
+        UI_KIT,
+        paneRefs,
+        createPaneModel({
+            globalObject: rafGlobal,
+            location: { kind: "directory", path: "/home/stefan/B", title: "B" },
+        })
+    );
+    assert.deepEqual(cancelledFrames, [1]);
+    assert.equal(queuedFrames.length, 2);
+    queuedFrames[1]();
+    assert.equal(scrollWidthReads, 1);
+    assert.equal(paneRefs.breadcrumbs.scrollLeft, 510);
+});
+
+test("renderPane unchanged-visibleRows fast path preserves nodes across <=200 and >200 rows and measures virtual viewport before chrome writes", () => {
+    const documentObject = new MockDocument();
+
+    // 1. Unchanged visibleRows fast path preserves DOM nodes while syncing header & selection/cut/cursor.
+    for (const rowCount of [8, VIRTUALIZE_THRESHOLD + 40]) {
+        const refs = buildPaneDom(documentObject, UI_KIT);
+        documentObject.body.appendChild(refs.root);
+        refs.body.clientWidth = 680;
+        refs.body.clientHeight = 400;
+        const rows = createVirtualRows(rowCount);
+
+        renderPane(
+            documentObject,
+            UI_KIT,
+            refs,
+            createPaneModel({
+                cursorId: rows[0].entry.path,
+                selectedIds: new Set([rows[0].entry.path]),
+                sortBy: "name",
+                sortDirection: "asc",
+                viewMode: "list",
+                visibleRows: rows,
+            })
+        );
+        const row0Before = refs.contentHost.querySelector(`[data-sf-entry-path="${rows[0].entry.path}"]`);
+        const row1Before = refs.contentHost.querySelector(`[data-sf-entry-path="${rows[1].entry.path}"]`);
+        assert.ok(row0Before && row1Before);
+
+        renderPane(
+            documentObject,
+            UI_KIT,
+            refs,
+            createPaneModel({
+                cursorId: rows[1].entry.path,
+                cutPaths: new Set([rows[1].entry.path]),
+                selectedIds: new Set([rows[1].entry.path]),
+                sortBy: "size",
+                sortDirection: "desc",
+                viewMode: "list",
+                visibleRows: rows,
+            })
+        );
+        assert.equal(
+            refs.contentHost.querySelector(`[data-sf-entry-path="${rows[0].entry.path}"]`) === row0Before,
+            true,
+            `rowCount=${rowCount}: unchanged visibleRows must preserve row 0 node`
+        );
+        assert.equal(
+            refs.contentHost.querySelector(`[data-sf-entry-path="${rows[1].entry.path}"]`) === row1Before,
+            true,
+            `rowCount=${rowCount}: unchanged visibleRows must preserve row 1 node`
+        );
+        assert.equal(row0Before.classList.contains("sf-item-selected"), false);
+        assert.equal(row1Before.classList.contains("sf-item-selected"), true);
+        assert.equal(row1Before.classList.contains("sf-item-cursor"), true);
+        assert.equal(row1Before.classList.contains("sf-item-cut"), true);
+        assert.equal(
+            refs.contentHost.querySelector('[data-sf-sort-column="size"]')?.getAttribute("aria-sort"),
+            "descending"
+        );
+        disposePaneVirtualizer(refs.contentHost);
+    }
+
+    // 2. Virtualized renderPane reads scrollContainer layout BEFORE writing breadcrumbs/scrollTop.
+    const refs = buildPaneDom(documentObject, UI_KIT);
+    documentObject.body.appendChild(refs.root);
+    const events = [];
+    Object.defineProperty(refs.body, "clientWidth", {
+        configurable: true,
+        get() {
+            events.push("readClientWidth");
+            return 680;
+        },
+    });
+    Object.defineProperty(refs.body, "clientHeight", {
+        configurable: true,
+        get() {
+            events.push("readClientHeight");
+            return 400;
+        },
+    });
+    const originalReplaceBreadcrumbs = refs.breadcrumbs.replaceChildren.bind(refs.breadcrumbs);
+    refs.breadcrumbs.replaceChildren = (...nodes) => {
+        events.push("writeBreadcrumbs");
+        return originalReplaceBreadcrumbs(...nodes);
+    };
+
+    const bigRows = createVirtualRows(VIRTUALIZE_THRESHOLD + 50);
+    renderPane(
+        documentObject,
+        UI_KIT,
+        refs,
+        createPaneModel({
+            location: { kind: "directory", path: "/home/stefan/Big", title: "Big" },
+            viewMode: "list",
+            visibleRows: bigRows,
+        })
+    );
+    const firstReadIdx = events.indexOf("readClientWidth");
+    const firstCrumbWriteIdx = events.indexOf("writeBreadcrumbs");
+    assert.equal(firstReadIdx >= 0 && firstCrumbWriteIdx > firstReadIdx, true, "virtual viewport read must precede breadcrumb DOM write");
+    disposePaneVirtualizer(refs.contentHost);
 });

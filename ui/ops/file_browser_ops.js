@@ -10,13 +10,14 @@ import { emitPluginEvent, PLUGIN_EVENT_TOPICS, PLUGIN_ID } from "../domain/file_
 import { formatPluginError } from "../domain/file_browser_formatters.js";
 import { createExplorerLocation } from "../domain/file_browser_model.js";
 import { isSafeSystemPath } from "../domain/file_browser_path_security.js";
-import { getLocationPath } from "../domain/file_browser_paths.js";
+import { getLocationPath, getParentPath } from "../domain/file_browser_paths.js";
 import { usesStratomiconFileHandling } from "../domain/file_browser_state.js";
 import {
     buildUndoMoveRecords,
     formatTransferStatus,
     partitionTransferEntries,
 } from "../domain/file_browser_transfer_summary.js";
+import { openEntryPreviewModal } from "../views/file_browser_preview_modal.js";
 import {
     createFileOperationTracker,
     formatOperationLabel,
@@ -31,7 +32,7 @@ import {
     deduplicateValidSystemPaths,
     emptyTransferResult,
     formatCopyPathToast,
-    openEntryPreviewModal,
+    pruneCompletedCutClipboardEntries,
     statPathsInChunks,
 } from "./file_browser_ops_helpers.js";
 import {
@@ -60,9 +61,10 @@ export function createFileOperations(deps) {
     const {
         adapter, documentObject, globalObject, lifecycleSignal,
         navigatePane, notifyStatus, overlays, pluginId = PLUGIN_ID, refreshAllPanes,
-        renderChromeOnly = () => {}, shell, state,
+        renderChromeOnly = () => {}, shell, state, syncSelectionView = () => {},
     } = deps;
     const { clearSelection } = state.ui.selection;
+    let legacyCutPasteInFlight = false;
     if (!Array.isArray(state.activeOperations)) {
         state.activeOperations = [];
     }
@@ -74,18 +76,42 @@ export function createFileOperations(deps) {
         windowId: state.windowId ?? null,
     });
 
-    const notifySiblingsMutated = (targetDir = null) => {
-        if (!lifecycleSignal.aborted) {
-            emitPluginEvent(shell, pluginId, PLUGIN_EVENT_TOPICS.FS_MUTATED, {
-                sourceWindowId: state.windowId ?? null,
-                targetDir,
-            });
+    const notifySiblingsMutated = (targetDir = null, mutationOptions = {}) => {
+        if (lifecycleSignal.aborted) {
+            return;
         }
+        const affectedDirs = buildAffectedDirs(targetDir, mutationOptions?.affectedDirs);
+        const affectsPlaces = shouldRefreshPlacesForMutation(
+            affectedDirs,
+            state.capabilities,
+            Boolean(mutationOptions?.affectsPlaces)
+        );
+        /** @type {Record<string, unknown>} */
+        const payload = {
+            affectedDirs,
+            affectsPlaces,
+            sourceWindowId: state.windowId ?? null,
+            targetDir,
+        };
+        if (mutationOptions?.affectsTrash) {
+            payload.affectsTrash = true;
+        }
+        emitPluginEvent(shell, pluginId, PLUGIN_EVENT_TOPICS.FS_MUTATED, payload);
     };
 
-    const refreshAndBroadcast = async (targetDir = null) => {
-        notifySiblingsMutated(targetDir);
-        await refreshAllPanes();
+    const refreshAndBroadcast = async (targetDir = null, forceIncludePlaces = false, mutationOptions = {}) => {
+        const affectedDirs = buildAffectedDirs(targetDir, mutationOptions?.affectedDirs);
+        const includePlaces = shouldRefreshPlacesForMutation(
+            affectedDirs,
+            state.capabilities,
+            Boolean(forceIncludePlaces || mutationOptions?.affectsPlaces)
+        );
+        notifySiblingsMutated(targetDir, {
+            affectedDirs,
+            affectsPlaces: includePlaces,
+            affectsTrash: Boolean(mutationOptions?.affectsTrash),
+        });
+        await refreshAllPanes(includePlaces ? undefined : { includePlaces: false });
     };
 
     const history = createUndoHistoryController({
@@ -100,6 +126,36 @@ export function createFileOperations(deps) {
         adapter, batchRenameInProgress: false, clearSelection, compressInProgress: false, documentObject,
         history, lifecycleSignal, notifyStatus, operations, overlays, refreshAllPanes: refreshAndBroadcast, state,
     };
+
+    const createScopedRuntime = (extraDirs, forcePlaces = false, affectsTrash = false) => ({
+        adapter,
+        get batchRenameInProgress() {
+            return runtime.batchRenameInProgress;
+        },
+        set batchRenameInProgress(value) {
+            runtime.batchRenameInProgress = value;
+        },
+        clearSelection,
+        get compressInProgress() {
+            return runtime.compressInProgress;
+        },
+        set compressInProgress(value) {
+            runtime.compressInProgress = value;
+        },
+        documentObject,
+        history,
+        lifecycleSignal,
+        notifyStatus,
+        operations,
+        overlays,
+        refreshAllPanes: (targetDir = null, forceIncludePlaces = false) =>
+            refreshAndBroadcast(targetDir, forceIncludePlaces || forcePlaces, {
+                affectedDirs: extraDirs,
+                affectsPlaces: forcePlaces,
+                affectsTrash,
+            }),
+        state,
+    });
 
     const executeTransfer = async (entries, targetDir, mode, options = {}) => {
         const expectedEpoch = state.historyEpoch;
@@ -127,6 +183,12 @@ export function createFileOperations(deps) {
 
         const entryByPath = new Map(cleanEntries.map((entry) => [entry.path, entry]));
         const transferEntries = [...partition.sameParentEntries, ...partition.crossDirEntries];
+        const movedSourceDirs =
+            mode === "move" ? collectEntryAffectedDirs(transferEntries, state.capabilities.mode) : [];
+        const movedVaultRootFolder =
+            mode === "move" &&
+            state.capabilities.mode === "vault" &&
+            transferEntries.some((entry) => entry.isDir && getParentPath(entry.path, "vault") === "");
         const operation = operations.beginOperation({
             kind: mode,
             label: formatOperationLabel(mode, transferEntries),
@@ -149,13 +211,13 @@ export function createFileOperations(deps) {
             if (typeof options?.onBeforeRefresh === "function") {
                 options.onBeforeRefresh(aggregate);
             }
-            await refreshAndBroadcast(targetDir);
+            await refreshAndBroadcast(targetDir, movedVaultRootFolder, { affectedDirs: movedSourceDirs });
             return aggregate;
         } catch (error) {
             operation.finish();
             if (!isOperationStale(lifecycleSignal, state, expectedEpoch)) {
                 notifyStatus(formatPluginError(error), "error");
-                await refreshAndBroadcast(targetDir);
+                await refreshAndBroadcast(targetDir, movedVaultRootFolder, { affectedDirs: movedSourceDirs });
             }
             return emptyTransferResult();
         }
@@ -263,7 +325,14 @@ export function createFileOperations(deps) {
         },
         createFile: () => runPromptAndCreateEntry(runtime, "file"),
         createFolder: () => runPromptAndCreateEntry(runtime, "folder"),
-        deletePermanently: (entries) => runDeletePermanently(runtime, entries),
+        deletePermanently: (entries) => {
+            const deletable = Array.isArray(entries) ? entries.filter((entry) => entry && entry.trashId === null) : [];
+            const extraDirs = collectEntryAffectedDirs(deletable, state.capabilities.mode);
+            return runDeletePermanently(
+                extraDirs.length > 0 ? createScopedRuntime(extraDirs) : runtime,
+                entries
+            );
+        },
         emptyTrash: () => runEmptyTrash(runtime),
         executeTransfer,
         hasCancelableOperation: () => operations.hasCancelable(),
@@ -273,9 +342,17 @@ export function createFileOperations(deps) {
             if (targetDir === null || !Array.isArray(rawPaths) || rawPaths.length === 0) {
                 return;
             }
-            const validPaths = deduplicateValidSystemPaths(rawPaths);
-            if (validPaths.length === 0) {
+            const dedupedPaths = deduplicateValidSystemPaths(rawPaths, MAX_COPY_PATHS + 1);
+            if (dedupedPaths.length === 0) {
                 return;
+            }
+            const truncated = dedupedPaths.length > MAX_COPY_PATHS;
+            const validPaths = truncated ? dedupedPaths.slice(0, MAX_COPY_PATHS) : dedupedPaths;
+            if (truncated) {
+                notifyStatus(
+                    `Dropped list exceeds ${MAX_COPY_PATHS} items; importing first ${MAX_COPY_PATHS}.`,
+                    "warn"
+                );
             }
             const dropEntries = await statPathsInChunks(adapter, validPaths, lifecycleSignal);
             if (!dropEntries || isOperationStale(lifecycleSignal, state, expectedEpoch)) {
@@ -286,7 +363,7 @@ export function createFileOperations(deps) {
         openEntry,
         openEntryExternally,
         async paste(explicitTargetDir = null) {
-            if (state.clipboard.entries.length === 0) {
+            if (lifecycleSignal.aborted || state.clipboard.entries.length === 0) {
                 return;
             }
             const location = state.navigation.location;
@@ -299,44 +376,124 @@ export function createFileOperations(deps) {
             if (targetDir === null) {
                 return;
             }
+            const expectedEpoch = state.historyEpoch;
             const entries = [...state.clipboard.entries];
             const mode = state.clipboard.mode;
-            await executeTransfer(entries, targetDir, mode === "cut" ? "move" : "copy", {
-                onBeforeRefresh(result) {
-                    pruneCompletedCutClipboardEntries(state, mode, result);
-                },
-            });
+            const isCut = mode === "cut";
+            if (isCut) {
+                if (legacyCutPasteInFlight) {
+                    return;
+                }
+                legacyCutPasteInFlight = true;
+            }
+            try {
+                await executeTransfer(entries, targetDir, isCut ? "move" : "copy", {
+                    onBeforeRefresh(result) {
+                        pruneCompletedCutClipboardEntries(state, mode, result, {
+                            expectedEpoch,
+                            lifecycleSignal,
+                            syncSelectionView,
+                        });
+                    },
+                });
+            } finally {
+                if (isCut) {
+                    legacyCutPasteInFlight = false;
+                }
+            }
         },
         previewEntry,
-        renameEntries: (entries) => runRenameEntries(runtime, entries),
-        renameEntry: (entry) => runRenameEntry(runtime, entry),
+        renameEntries: (entries) => {
+            const extraDirs = collectEntryAffectedDirs(entries, state.capabilities.mode);
+            return runRenameEntries(
+                extraDirs.length > 0 ? createScopedRuntime(extraDirs) : runtime,
+                entries
+            );
+        },
+        renameEntry: (entry) => {
+            const extraDirs = entry?.isDir && typeof entry.path === "string" ? [entry.path] : [];
+            const isVaultTopFolder =
+                Boolean(entry?.isDir) &&
+                state.capabilities.mode === "vault" &&
+                getParentPath(entry.path, "vault") === "";
+            return runRenameEntry(
+                extraDirs.length > 0 || isVaultTopFolder
+                    ? createScopedRuntime(extraDirs, isVaultTopFolder)
+                    : runtime,
+                entry
+            );
+        },
         runRedo: history.runRedo,
         runUndo: history.runUndo,
-        trashEntries: (entries, options = {}) => runTrashEntries(runtime, entries, options),
+        trashEntries: (entries, options = {}) => {
+            const trashable = Array.isArray(entries) ? entries.filter((entry) => entry && entry.trashId === null) : [];
+            const extraDirs = collectEntryAffectedDirs(trashable, state.capabilities.mode);
+            return runTrashEntries(
+                extraDirs.length > 0 ? createScopedRuntime(extraDirs, false, true) : runtime,
+                entries,
+                options
+            );
+        },
     };
 }
 
 /**
- * Removes successfully moved paths from the clipboard after a Cut paste completes.
- * @param {import("../domain/file_browser_state.js").ExplorerRuntimeState} state Explorer state.
- * @param {"copy" | "cut"} transferClipboardMode Clipboard mode captured before transfer.
- * @param {import("./file_browser_transfer.js").TransferExecutionSummary} result Transfer summary.
+ * Deduplicates non-null directory/folder paths affected by a mutation, preserving order.
+ * @param {string | null | undefined} targetDir Primary destination or parent directory path.
+ * @param {ReadonlyArray<string> | null | undefined} extraDirs Additional affected directories or folder paths.
+ * @returns {Array<string> | null}
  */
-function pruneCompletedCutClipboardEntries(state, transferClipboardMode, result) {
-    if (
-        transferClipboardMode !== "cut" ||
-        state.clipboard.mode !== "cut" ||
-        result.succeeded.length === 0
-    ) {
-        return;
+function buildAffectedDirs(targetDir, extraDirs) {
+    const hasTarget = typeof targetDir === "string";
+    const hasExtras = Array.isArray(extraDirs) && extraDirs.length > 0;
+    if (!hasTarget && !hasExtras) {
+        return null;
     }
-    const movedSources = new Set(result.succeeded.map((item) => item.sourcePath));
-    state.clipboard.entries = state.clipboard.entries.filter((item) => !movedSources.has(item.path));
-    state.clipboard.paths = state.clipboard.entries.map((item) => item.path);
-    if (state.clipboard.entries.length === 0) {
-        state.clipboard.clipboardId = null;
-        state.clipboard.mode = "copy";
+    /** @type {Array<string>} */
+    const result = [];
+    const seen = new Set();
+    const pushIfValid = (candidate) => {
+        if (typeof candidate === "string" && !seen.has(candidate)) {
+            seen.add(candidate);
+            result.push(candidate);
+        }
+    };
+    if (hasTarget) {
+        pushIfValid(targetDir);
     }
+    if (hasExtras) {
+        for (const dir of extraDirs) {
+            pushIfValid(dir);
+        }
+    }
+    return result.length > 0 ? result : null;
+}
+
+/**
+ * Collects source parent directories and folder paths affected by moving, renaming, or deleting `entries`.
+ * @param {ReadonlyArray<import("../adapters/fs_adapter.js").ExplorerEntry>} entries Mutated entries.
+ * @param {"system" | "vault"} mode Active path mode.
+ * @returns {Array<string>}
+ */
+function collectEntryAffectedDirs(entries, mode) {
+    /** @type {Array<string>} */
+    const dirs = [];
+    if (!Array.isArray(entries)) {
+        return dirs;
+    }
+    for (const entry of entries) {
+        if (!entry || typeof entry.path !== "string") {
+            continue;
+        }
+        const parent = getParentPath(entry.path, mode);
+        if (typeof parent === "string") {
+            dirs.push(parent);
+        }
+        if (entry.isDir) {
+            dirs.push(entry.path);
+        }
+    }
+    return dirs;
 }
 
 /**
@@ -399,6 +556,42 @@ function resolveDropTargetDir(runtime, explicitTargetDir) {
 }
 
 /**
+ * Returns true when a mutation touching `affectedDirs` may change sidebar places.
+ * @param {ReadonlyArray<string> | null} affectedDirs Deduplicated affected directories, or `null` for global mutations.
+ * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
+ * @param {boolean} [forceIncludePlaces] Explicit Places refresh flag.
+ * @returns {boolean}
+ */
+function shouldRefreshPlacesForMutation(affectedDirs, capabilities, forceIncludePlaces = false) {
+    if (forceIncludePlaces || affectedDirs === null) {
+        return true;
+    }
+    for (const dir of affectedDirs) {
+        if (shouldRefreshPlacesForTargetDir(dir, capabilities)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Returns true when a mutation targeting `targetDir` may affect sidebar places (unknown/multi-dir
+ * targets, Vault root `""`, or Desktop filesystem roots).
+ * @param {string | null | undefined} targetDir Target directory path, or `null` for global/multi-dir mutations.
+ * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
+ * @returns {boolean}
+ */
+function shouldRefreshPlacesForTargetDir(targetDir, capabilities) {
+    if (typeof targetDir !== "string") {
+        return true;
+    }
+    if (capabilities.mode === "vault") {
+        return targetDir.length === 0;
+    }
+    return getParentPath(targetDir, "system") === null;
+}
+
+/**
  * Validates copy/move host write capabilities and returns an error string when blocked.
  * @param {import("../adapters/fs_adapter.js").ExplorerCapabilities} capabilities Active capabilities.
  * @param {"copy" | "move"} mode Transfer mode.
@@ -426,7 +619,7 @@ function validateTransferCapability(capabilities, mode) {
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   operations: import("./file_browser_jobs.js").FileOperationTracker,
  *   overlays: UiOverlayService,
- *   refreshAllPanes: (targetDir?: string | null) => Promise<void>,
+ *   refreshAllPanes: (targetDir?: string | null, forceIncludePlaces?: boolean) => Promise<void>,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
  * }} FileOperationsRuntime
  */
@@ -441,10 +634,11 @@ function validateTransferCapability(capabilities, mode) {
  *   notifyStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   overlays: UiOverlayService,
  *   pluginId?: string,
- *   refreshAllPanes: () => Promise<void>,
+ *   refreshAllPanes: (options?: { includePlaces?: boolean }) => Promise<void>,
  *   renderChromeOnly?: () => void,
  *   shell?: Partial<ShellPluginApi> | null,
  *   state: import("../domain/file_browser_state.js").ExplorerRuntimeState,
+ *   syncSelectionView?: () => void,
  * }} FileOperationsDeps
  */
 
