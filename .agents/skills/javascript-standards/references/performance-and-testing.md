@@ -27,10 +27,15 @@ Details for Sections 4 and 5 of [SKILL.md](../SKILL.md).
   cleaned up in `finally`), revoking any allocated `blob:` URLs before throwing on post-`await` abort.
 - Gate `visibilitychange` media/thumbnail restoration on document ownership, `isConnected`, and
   visible non-hidden/non-inert containers, separating viewport eviction from memory trims.
-- **Scroll-safe async re-renders:** Lock `container.style.minHeight` before clearing children,
-  suppress scroll listeners during swap, await mount before restoring `scrollTop`, and clear both in
-  success/error/dispose paths. Focus via `element.focus({ preventScroll: true })` (fallback in
+- **Scroll preservation:** Wrap scrollable DOM replacements in `context.ui.dom.preserveScrollPosition`
+  or `replaceChildrenSafe` (which locks descendant `minHeight` and restores scrolled ancestors in
+  `finally`); for async mounts, lock `container.style.minHeight`, suppress scroll listeners during
+  swap, await mount before restoring `scrollTop`, and clear both in success/error/dispose paths.
+  Focus inline/replaced controls via `element.focus({ preventScroll: true })` (fallback in
   `try/catch`) and nudge scroll via `getBoundingClientRect()` only when outside visible bounds.
+- **Detach-safe inline editors:** Prefer synchronous in-place updates under a re-render guard
+  ignoring detach `focusout`, cancel blur timers before re-render, guard blur with
+  `root?.isConnected === false`, and fall back focus when deleting the last row.
 - **Scroll-safe `O(1)`/`O(delta)` lists & trees:**
   - Pair cached view models with a `WeakMap` DOM cache updating active/selected rows in place without
     `replaceChildren`, using one `sync*ActiveRow(s)` function as the sole writer.

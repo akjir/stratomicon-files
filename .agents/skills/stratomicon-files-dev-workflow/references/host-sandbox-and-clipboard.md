@@ -12,7 +12,8 @@ After Stratomicon Core updates, inspect `git -C ../stratomicon show <commit>` re
   `isAuthorizedInteractive()` holds. Avoid extra pre-launch `await` RPCs before `shell.openSystemFile`,
   `systemFs.openWithApp`, and `systemFs.openTerminal` (`iframe_rpc_system_fs.js` requires active focus
   + `navigator.userActivation.isActive`; destructive `deletePermanently`/`emptyTrash`/`setExecutable`
-  require active focus).
+  require active focus). Host reverse-RPC callbacks (e.g. `shell.clipboard.registerAction`) re-verify
+  plugin active status and live permissions at invocation time (fail closed on runtime revocation).
 - **`plugin-bridge/1` async safety:** Skip sibling `shell.emit(...)` if `parentSignal.aborted`, wrap
   every `shell.emit(...)` in `Promise.resolve(...).catch(() => {})`, and keep per-window overrides
   (`viewMode`) local rather than mutating device-scoped `context.settings`.
@@ -35,7 +36,8 @@ Applies to `tests/shell_iframe_sandbox.test.mjs` and `tests/architecture_optimiz
   Left/Right drawers share the pane's `localX`/`localY` CSS viewport coordinates.
 - Mock `baseTransport.pluginMoveVaultFile(pluginId, oldPath, newPath)` for Vault moves; verify
   `STRAT-PLUGIN-025` clipboard + `getCutState()`/`onCutStateChange()`; call
-  `await settleSandboxMessages(...)` between `shell.dispose()` and `sandbox.dispose()`.
+  `await settleSandboxMessages(...)` between `shell.dispose()` and `sandbox.dispose()`, and assert
+  positive multi-hop async RPC completions with `waitForCondition` rather than a single settle pass.
 - `MockDocumentFragment` implements `appendChild`/`append` (not `insertBefore`); assemble children in
   display order. Keep `tests/helpers/mock_dom.mjs` firing capture listeners before bubble listeners.
 

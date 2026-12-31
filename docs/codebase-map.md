@@ -141,7 +141,7 @@ Host injects 7-namespace `context.ui`. Test column names suites in `tests/<name>
 | `node-test-reporter.mjs` | Compact failure-only `node --test` reporter. | `test_verify.py` |
 | `pack-plugin.sh` | Deterministic `.nomp` pack (`strat-plugin pack`/fallback). | `package_parity.test.mjs` |
 | `verify.sh` | Gate runner (`--fast`, `--changed`, `--paths`, `--push`, `--timing`). | `test_verify.py` |
-| `wt.sh` | `wt/<slug>` worktrees (`list`, `ready-list`, `status --json`). | `test_wt.py` |
+| `wt.sh` | `wt/<slug>` worktrees (`list`, `ready-list`, `resolve-this`, `preflight-merge --require-review`, `--json`). | `test_wt.py` |
 | `wt-title.py` | Title sync & `ready-queue --json` merge classifier. | `test_wt.py` |
 
 ### Integration Suites, Types & Helpers

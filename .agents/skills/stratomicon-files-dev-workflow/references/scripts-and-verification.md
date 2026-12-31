@@ -63,8 +63,10 @@ Enforced by `scripts/check-rules.py`:
 ## 4. Workspace, CI & `strat-plugin` Guards
 - `verify.sh` auto-runs `strat-plugin check .` via `STRAT_PLUGIN_BIN`, `PATH`, or `../stratomicon`
   builds (`STRAT_PLUGIN_BIN=none` skips; invalid explicit path fails closed).
-- `wt.sh` / `wt-title.py` enforce `wt/<slug>`, reject reserved slugs (`all`, `list`, `discard`), cap
-  HTTP reads at `1_048_576` B, fail-closed `ready-list`, and isolate runners via `--origin-only`.
+- `wt.sh` / `wt-title.py` enforce `wt/<slug>`, reject reserved slugs (`all`, `list`, `discard`,
+  `this`), cap HTTP reads at `1_048_576` B, support `resolve-this` and `preflight-merge --require-review`
+  (`ANALYZE`/`DRAFT`/`BUILDING`/`REVIEW`/`MERGING`/`ALL: MERGING` states), fail-closed `ready-list`
+  (`--allow-campaign` for single merges), and isolate batch runners via `--origin-only`.
 - Top-level non-`_` `scripts/*.{sh,py}` outside `HELPER_SCRIPTS` (`wt-title.py`, `impact-scope.py`)
   MUST appear as literal repo paths in `stratomicon-files.code-workspace` (no globs). Keep
   `.github/workflows/ci.yml` pinned (`typescript@X.Y.Z`, Node 24 v7+, `timeout-minutes`, `--full`).
